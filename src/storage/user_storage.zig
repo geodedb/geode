@@ -476,9 +476,16 @@ pub const UserStorageBackend = struct {
             const node = self.store.getNodePtr(node_id) orelse continue;
             if (!std.mem.eql(u8, node.graph_name, SECURITY_GRAPH_NAME)) continue;
 
-            const id_val = getIntProp(self.store, node_id, "id", -1);
-            if (id_val < 0) continue;
-            const grant_id: u64 = @intCast(id_val);
+            // Round-trip the u64 grant_id via bit-cast through the i64-typed
+            // Int property. A negative i64 here is a high-bit u64, not an
+            // invalid record. Use explicit property-presence checks instead
+            // of a sentinel value.
+            const id_prop = self.store.getNodeProperty(node_id, "id") orelse continue;
+            const id_val = switch (id_prop) {
+                .Int => |v| v,
+                else => continue,
+            };
+            const grant_id: u64 = @bitCast(id_val);
 
             try self.graph_grant_nodes.put(grant_id, node_id);
         }
@@ -509,9 +516,13 @@ pub const UserStorageBackend = struct {
             const node = self.store.getNodePtr(node_id) orelse continue;
             if (!std.mem.eql(u8, node.graph_name, SECURITY_GRAPH_NAME)) continue;
 
-            const id_val = getIntProp(self.store, node_id, "id", -1);
-            if (id_val < 0) continue;
-            const grant_id: u64 = @intCast(id_val);
+            // Bit-cast round-trip: grant_id is a u64 hash, may exceed i64.max.
+            const id_prop = self.store.getNodeProperty(node_id, "id") orelse continue;
+            const id_val = switch (id_prop) {
+                .Int => |v| v,
+                else => continue,
+            };
+            const grant_id: u64 = @bitCast(id_val);
 
             const uid_val = getIntProp(self.store, node_id, "user_id", -1);
             if (uid_val < 0) continue;
@@ -545,9 +556,13 @@ pub const UserStorageBackend = struct {
             const node = self.store.getNodePtr(node_id) orelse continue;
             if (!std.mem.eql(u8, node.graph_name, SECURITY_GRAPH_NAME)) continue;
 
-            const id_val = getIntProp(self.store, node_id, "id", -1);
-            if (id_val < 0) continue;
-            const grant_id: u64 = @intCast(id_val);
+            // Bit-cast round-trip: grant_id is a u64 hash, may exceed i64.max.
+            const id_prop = self.store.getNodeProperty(node_id, "id") orelse continue;
+            const id_val = switch (id_prop) {
+                .Int => |v| v,
+                else => continue,
+            };
+            const grant_id: u64 = @bitCast(id_val);
 
             var record = blankGraphGrantRecord(grant_id);
             const uid_val = getIntProp(self.store, node_id, "user_id", 0);
@@ -1154,7 +1169,11 @@ pub const UserStorageBackend = struct {
         const node_id = self.graph_grant_nodes.get(record.id) orelse try self.createEntityNode(GRAPH_GRANT_LABEL);
         try self.graph_grant_nodes.put(record.id, node_id);
 
-        try self.store.setNodeProperty(node_id, "id", .{ .Int = safeI64(record.id) });
+        // grant_id is a Wyhash-derived u64; ~half of all outputs exceed i64.max.
+        // Bit-cast preserves the full u64 round-trip through the i64-typed Int
+        // property; safeI64 would clamp high values to i64.max and collide on
+        // reload (verified by tests/test_rbac_grant_chain_restart.zig).
+        try self.store.setNodeProperty(node_id, "id", .{ .Int = @bitCast(record.id) });
         try self.store.setNodeProperty(node_id, "user_id", .{ .Int = safeI64(record.user_id) });
         try self.store.setNodeProperty(node_id, "graph_name", .{ .String = record.getGraphName() });
         try self.store.setNodeProperty(node_id, "action", .{ .Int = record.action });

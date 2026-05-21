@@ -3920,6 +3920,25 @@ pub fn build(b: *std.Build) void {
     const admin_bootstrap_step = b.step("test-admin-bootstrap", "Reproduction tests for admin-bootstrap env-var + offline-reset bugs (must fail pre-fix)");
     admin_bootstrap_step.dependOn(&run_admin_bootstrap_tests.step);
 
+    // RBAC GRANT → restart chain corruption reproduction.
+    // Pins the verifyGraphGrantRecords failure surface across READ/WRITE/SCHEMA
+    // and multi-grant scenarios. MUST fail pre-fix; PASS once seal/verify
+    // symmetry in auth_graph_manager.zig is restored.
+    const rbac_grant_chain_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_rbac_grant_chain_restart.zig"), .target = target, .optimize = optimize });
+    rbac_grant_chain_test_mod.addImport("geode", root_mod);
+    rbac_grant_chain_test_mod.addImport("auth_lib", auth_ext_mod);
+    rbac_grant_chain_test_mod.addImport("geode_auth", auth_mod);
+    rbac_grant_chain_test_mod.addImport("user_storage", user_storage_mod);
+    rbac_grant_chain_test_mod.addImport("auth_graph_manager", auth_graph_manager_mod);
+    rbac_grant_chain_test_mod.addImport("cli_auth_helpers", cli_auth_helpers_mod);
+    rbac_grant_chain_test_mod.addImport("logging", logging_mod);
+    rbac_grant_chain_test_mod.addImport("transport/thread_pool", thread_pool_mod);
+    const rbac_grant_chain_tests = b.addTest(.{ .root_module = rbac_grant_chain_test_mod });
+    const run_rbac_grant_chain_tests = b.addRunArtifact(rbac_grant_chain_tests);
+    shardDep(test_step, &run_rbac_grant_chain_tests.step, 1, test_shard_loads, test_shard_index);
+    const rbac_grant_chain_step = b.step("test-rbac-grant-chain-restart", "Repro: GRANT <action> then data-dir reload must keep verifyChain green");
+    rbac_grant_chain_step.dependOn(&run_rbac_grant_chain_tests.step);
+
     // Issue #819: admin-bootstrap data-dir permission hardening (CWE-538 /
     // CWE-732).  Exercises the pure permission-check helper in
     // src/server/data_dir_permissions.zig via std.testing.tmpDir fixtures.
