@@ -1623,8 +1623,81 @@ pub fn executeStatementWithContext(allocator: std.mem.Allocator, stmt: ast.State
             };
         },
         .CreateGraphType => |cgt| {
-            // CREATE GRAPH TYPE implementation
-            _ = cgt;
+            // CREATE GRAPH TYPE — register any FLE-annotated fields with the
+            // schema catalog so encrypted fields are actually enforced at
+            // runtime. Pre-fix, this handler was a no-op; the parser accepted
+            // @encrypted but the executor discarded the annotation, leaving
+            // ../geode-test-harness/geodetestlab-cli/specs/fle_field_encryption_audit.yml
+            // limitation #1 in place. Now we walk cgt.fields, parse each
+            // field's annotations into FieldMetadata, and write them through
+            // SchemaCatalog.configureField (which deep-copies and persists).
+            const annotations_mod = @import("schema/annotations.zig");
+            const fle_cat = fle_catalog;
+
+            // Track whether any field had FLE annotations; we only touch the
+            // global catalog when there is something to register so empty
+            // CREATE GRAPH TYPE statements (the common case) stay free of
+            // catalog-init side effects.
+            var any_annotated = false;
+            for (cgt.fields) |f| {
+                if (f.annotations.len > 0) {
+                    any_annotated = true;
+                    break;
+                }
+            }
+
+            if (any_annotated) {
+                const catalog = fle_cat.globalCatalog(allocator) catch |err| {
+                    log.warn("CREATE GRAPH TYPE: globalCatalog failed; FLE annotations not registered", &.{
+                        Attr.string("type", cgt.name),
+                        Attr.string("error", @errorName(err)),
+                    });
+                    return ExecutionResult{
+                        .columns = try allocator.alloc([]const u8, 0),
+                        .rows = try allocator.alloc([]Value, 0),
+                        .flags = std.ArrayList([]const u8).empty,
+                    };
+                };
+
+                for (cgt.fields) |field| {
+                    if (field.annotations.len == 0) continue;
+
+                    // Concatenate all annotation texts for this field into a
+                    // single buffer the AnnotationParser can consume. The
+                    // parser yields slices INTO this buffer, so it must live
+                    // until configureField (which deep-copies) returns.
+                    var ann_buf: std.ArrayList(u8) = .empty;
+                    defer ann_buf.deinit(allocator);
+                    for (field.annotations) |ann| {
+                        try ann_buf.appendSlice(allocator, ann.text);
+                        try ann_buf.append(allocator, ' ');
+                    }
+
+                    var tmp_type = annotations_mod.TypeMetadata.init(allocator, cgt.name);
+                    defer tmp_type.deinit();
+
+                    annotations_mod.applyAnnotations(allocator, &tmp_type, field.name, ann_buf.items) catch |err| {
+                        log.warn("CREATE GRAPH TYPE: failed to parse field annotations", &.{
+                            Attr.string("type", cgt.name),
+                            Attr.string("field", field.name),
+                            Attr.string("annotation_text", ann_buf.items),
+                            Attr.string("error", @errorName(err)),
+                        });
+                        continue;
+                    };
+
+                    if (tmp_type.getField(field.name)) |field_meta| {
+                        catalog.configureField(cgt.name, field_meta) catch |err| {
+                            log.warn("CREATE GRAPH TYPE: failed to configure FLE field", &.{
+                                Attr.string("type", cgt.name),
+                                Attr.string("field", field.name),
+                                Attr.string("error", @errorName(err)),
+                            });
+                        };
+                    }
+                }
+            }
+
             return ExecutionResult{
                 .columns = try allocator.alloc([]const u8, 0),
                 .rows = try allocator.alloc([]Value, 0),

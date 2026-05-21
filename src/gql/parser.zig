@@ -5944,9 +5944,36 @@ pub const Parser = struct {
             const field_name = self.cur.lexeme;
             self.advance();
 
-            // Field type (required)
-            if (self.cur.kind != .identifier) return error.UnexpectedToken;
-            const type_name = self.cur.lexeme;
+            // Optional ':' between field name and type (PostgreSQL-style).
+            // Pre-fix the executor was a no-op so the only public surface
+            // was the parse error; spec callers documented the colon form
+            // (`ssn: STRING @encrypted`) which we now accept alongside the
+            // bare `ssn STRING` form.
+            if (self.cur.kind == .colon) {
+                self.advance();
+            }
+
+            // Field type (required). GQL reserves STRING/INTEGER/FLOAT/
+            // BOOLEAN/etc. as type keywords for CAST expressions, so the
+            // lexer emits them as their own TokenKind (not .identifier).
+            // Widen the acceptance set so CREATE GRAPH TYPE field definitions
+            // can use them — the previous .identifier-only check rejected
+            // every standard scalar type and made the entire DDL path
+            // unreachable.
+            const type_name = switch (self.cur.kind) {
+                .identifier,
+                .STRING,
+                .INTEGER,
+                .FLOAT,
+                .BOOLEAN,
+                .DECIMAL,
+                .TIMESTAMP,
+                .DATETIME,
+                .DATE,
+                .TIME,
+                => self.cur.lexeme,
+                else => return error.UnexpectedToken,
+            };
             self.advance();
 
             // Optional PRIMARY KEY

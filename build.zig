@@ -3939,6 +3939,18 @@ pub fn build(b: *std.Build) void {
     const rbac_grant_chain_step = b.step("test-rbac-grant-chain-restart", "Repro: GRANT <action> then data-dir reload must keep verifyChain green");
     rbac_grant_chain_step.dependOn(&run_rbac_grant_chain_tests.step);
 
+    // FLE @encrypted DDL → executor wiring reproduction.
+    // Pre-fix the .CreateGraphType branch in execution.zig was a no-op so
+    // @encrypted annotations never reached the FLE catalog. PASS proves the
+    // round-trip through SchemaCatalog.configureField is intact.
+    const fle_create_graph_type_mod = b.createModule(.{ .root_source_file = b.path("tests/test_fle_create_graph_type.zig"), .target = target, .optimize = optimize });
+    fle_create_graph_type_mod.addImport("geode", root_mod);
+    const fle_create_graph_type_tests = b.addTest(.{ .root_module = fle_create_graph_type_mod });
+    const run_fle_create_graph_type_tests = b.addRunArtifact(fle_create_graph_type_tests);
+    shardDep(test_step, &run_fle_create_graph_type_tests.step, 1, test_shard_loads, test_shard_index);
+    const fle_create_graph_type_step = b.step("test-fle-create-graph-type", "Repro: CREATE GRAPH TYPE @encrypted DDL must register fields in FLE catalog");
+    fle_create_graph_type_step.dependOn(&run_fle_create_graph_type_tests.step);
+
     // Issue #819: admin-bootstrap data-dir permission hardening (CWE-538 /
     // CWE-732).  Exercises the pure permission-check helper in
     // src/server/data_dir_permissions.zig via std.testing.tmpDir fixtures.
