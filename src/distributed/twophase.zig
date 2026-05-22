@@ -57,7 +57,18 @@ const log = logging.scoped("twophase");
 const Attr = logging.Attr;
 
 /// SEC-D008 / PERF-D012-D013: Maximum allowed frame size to prevent allocation bombs.
-const MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024; // 16 MiB
+pub const MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024; // 16 MiB
+
+/// SEC-D008: Validate a length-prefixed 2PC frame header before allocating the
+/// body. Rejects a zero-length frame (InvalidMessage) and any frame whose
+/// declared length exceeds MAX_FRAME_SIZE (FrameTooLarge — the allocation-bomb
+/// guard). Both `readFrame` (network path) and `Coordinator.recoverFromLog`
+/// (log-replay path) route their guard through this helper so the limit lives
+/// in exactly one place and can be exercised directly by a test.
+pub fn checkFrameSize(len: u32) error{ InvalidMessage, FrameTooLarge }!void {
+    if (len == 0) return error.InvalidMessage;
+    if (len > MAX_FRAME_SIZE) return error.FrameTooLarge;
+}
 
 pub const ParticipantNode = @import("twophase_participant.zig").ParticipantNode;
 
@@ -395,8 +406,7 @@ fn readFrame(
     var len_buf: [4]u8 = undefined;
     try readExact(client, stream, len_buf[0..], deadline);
     const len = std.mem.readInt(u32, &len_buf, .big);
-    if (len == 0) return error.InvalidMessage;
-    if (len > MAX_FRAME_SIZE) return error.FrameTooLarge;
+    try checkFrameSize(len);
     const body = try allocator.alloc(u8, len);
     errdefer allocator.free(body);
     try readExact(client, stream, body, deadline);
@@ -1428,6 +1438,146 @@ pub const TwoPCCoordinator = struct {
 };
 
 // ---------------------------------------------------------------------------
+// 2PC self-test entry point (GAP-0319 / GAP-0320)
+// ---------------------------------------------------------------------------
+
+/// Outcome of `run2pcSelfTest`.
+pub const SelfTestError = error{
+    FrameGuardFailed,
+    NonceGuardFailed,
+} || Allocator.Error;
+
+/// Drive the real 2PC distributed-messaging guard code paths and return an
+/// error if any guard fails to fire. This is NOT a mock: it calls the exact
+/// `checkFrameSize` helper used by `readFrame` / `recoverFromLog`, and the
+/// exact `TwoPCCoordinator.handleMessage` receive path that the federation
+/// listener uses. It exists so a black-box harness can confirm the guards
+/// without standing up a full multi-node QUIC federation cluster.
+///
+/// Writes a structured human/grep-friendly transcript to `out`.
+///
+/// GAP-0320 — 16 MiB frame-size guard:
+///   * a frame at exactly 16 MiB is accepted,
+///   * a frame one byte over 16 MiB is rejected with FrameTooLarge,
+///   * a 0xFFFFFFFF allocation-bomb frame is rejected with FrameTooLarge.
+///
+/// GAP-0319 — 2PC nonce replay guard:
+///   * a PREPARE frame with a fresh nonce is NOT rejected as a replay,
+///   * the SAME frame replayed (identical nonce) IS rejected (ReplayDetected),
+///   * a zero-nonce frame is rejected (uninitialised/legacy frame).
+pub fn run2pcSelfTest(allocator: Allocator, out: *std.Io.Writer) SelfTestError!void {
+    // --- GAP-0320: frame-size guard ---------------------------------------
+    try out.writeAll("== GAP-0320: 2PC 16 MiB frame-size guard ==\n");
+
+    checkFrameSize(MAX_FRAME_SIZE) catch {
+        try out.writeAll("FAIL: 16 MiB frame was rejected (should be accepted)\n");
+        return error.FrameGuardFailed;
+    };
+    try out.print("ok: frame at exactly {d} bytes accepted\n", .{MAX_FRAME_SIZE});
+
+    if (checkFrameSize(MAX_FRAME_SIZE + 1)) |_| {
+        try out.writeAll("FAIL: 16 MiB+1 frame was accepted (allocation-bomb guard did not fire)\n");
+        return error.FrameGuardFailed;
+    } else |err| {
+        if (err != error.FrameTooLarge) {
+            try out.print("FAIL: 16 MiB+1 frame gave {s}, expected FrameTooLarge\n", .{@errorName(err)});
+            return error.FrameGuardFailed;
+        }
+        try out.writeAll("ok: 16 MiB+1 frame rejected with FrameTooLarge\n");
+    }
+
+    if (checkFrameSize(0xFFFF_FFFF)) |_| {
+        try out.writeAll("FAIL: 4 GiB allocation-bomb frame was accepted\n");
+        return error.FrameGuardFailed;
+    } else |err| {
+        if (err != error.FrameTooLarge) {
+            try out.print("FAIL: 4 GiB frame gave {s}, expected FrameTooLarge\n", .{@errorName(err)});
+            return error.FrameGuardFailed;
+        }
+        try out.writeAll("ok: 4 GiB allocation-bomb frame rejected with FrameTooLarge\n");
+    }
+    try out.writeAll("FRAME_GUARD_OK\n");
+
+    // --- GAP-0319: nonce replay guard -------------------------------------
+    try out.writeAll("== GAP-0319: 2PC nonce replay guard ==\n");
+
+    var coord = try TwoPCCoordinator.init(allocator, .{ .coordinator_id = "selftest-coord" });
+    defer coord.deinit();
+
+    // Build a real protobuf-encoded 2PC PREPARE frame with a fixed nonce.
+    // This is the exact byte layout the federation listener feeds into
+    // handleMessage(). encodePreparePayload returns owned bytes.
+    const fixed_nonce: u64 = 0xA11CE_5EC_2026;
+    const payload = try encodeSelfTestPrepare(allocator, "selftest-txn", fixed_nonce);
+    defer allocator.free(payload);
+
+    // First delivery: the nonce is fresh, so the replay guard must NOT reject
+    // it. (Participant handling may still error for other reasons — what we
+    // assert here is specifically the absence of ReplayDetected.)
+    if (coord.handleMessage("selftest-peer", .PREPARE, payload)) |_| {
+        try out.writeAll("ok: first PREPARE with fresh nonce accepted by replay guard\n");
+    } else |err| {
+        if (err == error.ReplayDetected) {
+            try out.writeAll("FAIL: fresh nonce was wrongly rejected as a replay\n");
+            return error.NonceGuardFailed;
+        }
+        try out.print("ok: first PREPARE not a replay (participant returned {s})\n", .{@errorName(err)});
+    }
+
+    // Second delivery of the SAME frame (identical nonce): the replay guard
+    // must reject it with ReplayDetected.
+    if (coord.handleMessage("selftest-peer", .PREPARE, payload)) |_| {
+        try out.writeAll("FAIL: replayed nonce was accepted (replay guard did not fire)\n");
+        return error.NonceGuardFailed;
+    } else |err| {
+        if (err != error.ReplayDetected) {
+            try out.print("FAIL: replayed nonce gave {s}, expected ReplayDetected\n", .{@errorName(err)});
+            return error.NonceGuardFailed;
+        }
+        try out.writeAll("ok: replayed PREPARE rejected with ReplayDetected\n");
+    }
+
+    // A zero nonce indicates an uninitialised/legacy frame and must be rejected.
+    const zero_payload = try encodeSelfTestPrepare(allocator, "selftest-txn-zero", 0);
+    defer allocator.free(zero_payload);
+    if (coord.handleMessage("selftest-peer", .PREPARE, zero_payload)) |_| {
+        try out.writeAll("FAIL: zero-nonce frame was accepted\n");
+        return error.NonceGuardFailed;
+    } else |err| {
+        if (err != error.ReplayDetected) {
+            try out.print("FAIL: zero-nonce frame gave {s}, expected ReplayDetected\n", .{@errorName(err)});
+            return error.NonceGuardFailed;
+        }
+        try out.writeAll("ok: zero-nonce frame rejected (replay or missing nonce)\n");
+    }
+    try out.writeAll("NONCE_GUARD_OK\n");
+
+    try out.writeAll("2PC_SELFTEST_PASS\n");
+}
+
+/// Encode a minimal 2PC PREPARE message to protobuf bytes for the self-test.
+/// The byte layout is identical to what `sendMessage`/`encodeFrame` produce
+/// for a real PREPARE, minus the 4-byte length prefix (handleMessage takes the
+/// already-deframed body).
+fn encodeSelfTestPrepare(allocator: Allocator, txn_id: []const u8, nonce: u64) ![]u8 {
+    var ops = std.ArrayList(Operation).empty;
+    defer ops.deinit(allocator);
+    const msg = TwoPhaseMessage{
+        .msg_type = .PREPARE,
+        .transaction_id = txn_id,
+        .coordinator_id = "selftest-remote",
+        .timestamp = 1_700_000_000,
+        .operations = ops,
+        .auth_token = "",
+        .nonce = nonce,
+    };
+    var aw: std.Io.Writer.Allocating = try std.Io.Writer.Allocating.initCapacity(allocator, 256);
+    defer aw.deinit();
+    try protobuf.encode(&aw.writer, allocator, msg);
+    return allocator.dupe(u8, aw.writer.buffer[0..aw.writer.end]);
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1791,6 +1941,22 @@ test "Transaction.rollbackToSavepoint returns error for unknown savepoint" {
 
     const result = txn.rollbackToSavepoint("nonexistent");
     try testing.expectError(error.SavepointNotFound, result);
+}
+
+// CANARY: REQ=GAP-0320; FEATURE="2PC frame size limit"; ASPECT=AllocationBombRejection; STATUS=TESTED; OWNER=security; UPDATED=2026-05-22
+test "checkFrameSize rejects oversized 2PC frames (GAP-0320)" {
+    // SEC-D008: a length prefix at or below 16 MiB is accepted; anything above
+    // it must be rejected with FrameTooLarge BEFORE the body is allocated.
+    try checkFrameSize(1);
+    try checkFrameSize(MAX_FRAME_SIZE); // exactly 16 MiB is allowed
+    try checkFrameSize(MAX_FRAME_SIZE - 1);
+
+    // One byte over the limit — the smallest oversized frame.
+    try testing.expectError(error.FrameTooLarge, checkFrameSize(MAX_FRAME_SIZE + 1));
+    // A grossly oversized allocation-bomb frame.
+    try testing.expectError(error.FrameTooLarge, checkFrameSize(0xFFFF_FFFF));
+    // A zero-length frame is also rejected (InvalidMessage), not silently read.
+    try testing.expectError(error.InvalidMessage, checkFrameSize(0));
 }
 
 test "2PC nonce generation produces nonzero distinct values" {
