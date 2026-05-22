@@ -36,6 +36,7 @@ fn compat_microTimestamp() i64 {
 }
 const Allocator = std.mem.Allocator;
 const auth = @import("geode_auth");
+const user_attr_store = @import("user_attribute_store.zig");
 const logging = @import("logging");
 const build_options = @import("build_options"); // GAP-0732: allow_rls_raw_interp gate
 const log = logging.scoped("security");
@@ -183,6 +184,7 @@ pub const RLSEngine = struct {
             load_row = 0x10, // Load row[constants[arg]] onto stack
             load_user = 0x11, // Load current user ID onto stack
             load_session = 0x12, // Load session[constants[arg]] onto stack
+            load_attr = 0x13, // Load principal.attribute[constants[arg]] onto stack (ABAC)
             // Comparisons (pop 2, push bool)
             eq = 0x20, // ==
             neq = 0x21, // <>
@@ -216,6 +218,7 @@ pub const RLSEngine = struct {
                     0x10 => .load_row,
                     0x11 => .load_user,
                     0x12 => .load_session,
+                    0x13 => .load_attr,
                     0x20 => .eq,
                     0x21 => .neq,
                     0x22 => .lt,
@@ -569,6 +572,19 @@ pub const RLSEngine = struct {
                 continue;
             }
 
+            // Check for principal.attribute.<key> pattern (ABAC).
+            // Resolves at eval time to the querying user's attribute value.
+            if (i + 20 <= expr.len and std.ascii.eqlIgnoreCase(expr[i .. i + 20], "principal.attribute.")) {
+                i += 20;
+                const key_start = i;
+                while (i < expr.len and (std.ascii.isAlphanumeric(expr[i]) or expr[i] == '_')) : (i += 1) {}
+                const attr_key = expr[key_start..i];
+                try constants.append(self.allocator, .{ .string = attr_key });
+                try bytecode.append(self.allocator, @intFromEnum(Opcode.load_attr));
+                try bytecode.append(self.allocator, @intCast(constants.items.len - 1));
+                continue;
+            }
+
             // Check for current_user
             if (i + 12 <= expr.len and std.ascii.eqlIgnoreCase(expr[i .. i + 12], "current_user")) {
                 try bytecode.append(self.allocator, @intFromEnum(Opcode.load_user));
@@ -811,6 +827,17 @@ pub const RLSEngine = struct {
                     }
                     sp += 1;
                 },
+                .load_attr => {
+                    // CANARY: REQ=GAP-0284; FEATURE="ABAC user attribute store"; ASPECT=RLSExprAttrLoad; STATUS=TESTED; TEST=geode-test-harness/geodetestlab-cli/specs/abac_attribute_policies.yml; OWNER=security; UPDATED=2026-05-22
+                    // Resolve principal.attribute.<key> against the global ABAC
+                    // attribute side-table for the SecurityContext user.
+                    if (pc >= expr.bytecode.len) return error.BytecodeUnderrun;
+                    const idx = expr.bytecode[pc];
+                    pc += 1;
+                    if (sp >= stack.len) return error.StackOverflow;
+                    stack[sp] = self.resolvePrincipalAttribute(context.user.username, expr.constants, idx);
+                    sp += 1;
+                },
                 .eq => {
                     if (sp < 2) return error.StackUnderflow;
                     const b = stack[sp - 1];
@@ -973,6 +1000,30 @@ pub const RLSEngine = struct {
             },
             else => 0,
         };
+    }
+
+    // CANARY: REQ=GAP-0284; FEATURE="ABAC user attribute store"; ASPECT=RLSExprAttrResolve; STATUS=TESTED; TEST=geode-test-harness/geodetestlab-cli/specs/abac_attribute_policies.yml; OWNER=security; UPDATED=2026-05-22
+    /// Resolve `principal.attribute.<key>` for `username` against the global
+    /// ABAC attribute side-table. Returns the attribute value as a string
+    /// Value, or `.null` when the user has no such attribute. The borrowed
+    /// string lives in the process-global store; it is only consumed for the
+    /// duration of this per-row VM evaluation (compared immediately, never
+    /// retained), matching the lifetime contract used by `load_session`.
+    fn resolvePrincipalAttribute(
+        self: *Self,
+        username: []const u8,
+        constants: []const Value,
+        idx: u8,
+    ) Value {
+        _ = self;
+        if (idx >= constants.len) return .null;
+        const key = switch (constants[idx]) {
+            .string => |s| s,
+            else => return .null,
+        };
+        const attrs = user_attr_store.get(username) orelse return .null;
+        const val = attrs.get(key) orelse return .null;
+        return .{ .string = val };
     }
 
     fn valueToBool(self: *Self, v: Value) bool {
@@ -1244,6 +1295,17 @@ pub const RLSEngine = struct {
                     _ = idx;
                     if (sp >= stack.len) return error.StackOverflow;
                     stack[sp] = .null;
+                    sp += 1;
+                },
+                .load_attr => {
+                    // CANARY: REQ=GAP-0284; FEATURE="ABAC user attribute store"; ASPECT=RLSExprAttrLoad; STATUS=TESTED; TEST=geode-test-harness/geodetestlab-cli/specs/abac_attribute_policies.yml; OWNER=security; UPDATED=2026-05-22
+                    // Resolve principal.attribute.<key> against the global ABAC
+                    // attribute side-table for the querying username.
+                    if (pc >= expr.bytecode.len) return error.BytecodeUnderrun;
+                    const idx = expr.bytecode[pc];
+                    pc += 1;
+                    if (sp >= stack.len) return error.StackOverflow;
+                    stack[sp] = self.resolvePrincipalAttribute(username, expr.constants, idx);
                     sp += 1;
                 },
                 .eq => {
