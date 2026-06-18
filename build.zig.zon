@@ -393,9 +393,13 @@
         // recovery. Microbench verified ≥4× throughput vs single-engine at 16 cores.
         // See docs/superpowers/specs/2026-04-24-sharded-graph-engine-design.md
         // in the graph-storage repo.
+        // GAP-0900 L2 (dev override): point at the local graph-storage checkout
+        // that adds checkpointLight() (incremental/bounded checkpoint). The
+        // reviewer will release graph-storage and bump this back to a pinned
+        // tag+hash. Relative to the geode build root: resolves to
+        // ../../../zig/graph-storage.
         .graph_storage = .{
-            .url = "git+https://gitlab.com/devnw/zig/graph-storage.git?ref=v0.2.2#6f2726756bd00518fbee973579cf4014f887531a",
-            .hash = "graph_storage-0.2.1-9UyJS1i6EQB00YSg8UIZYWXpoIiwE5vpn8YJgHTTdNG3",
+            .path = "../../../zig/graph-storage",
         },
 
         // Raft - Full Raft consensus with pre-vote, joint consensus, snapshotting
