@@ -1648,6 +1648,9 @@ pub fn build(b: *std.Build) void {
     }) });
     cluster_steady_tests.root_module.link_libc = true;
     const run_cluster_steady_tests = b.addRunArtifact(cluster_steady_tests);
+    // Spawns `./zig-out/bin/geode` — pin the run to the freshly installed
+    // binary (same stale-binary/SKIP trap as test-cluster-replicable-mutations).
+    run_cluster_steady_tests.step.dependOn(&install_geode_exe.step);
     const cluster_steady_step = b.step("test-cluster-steady-state", "Run 3-node distinct-IP CA-TLS steady-state leader-hold regression");
     cluster_steady_step.dependOn(&run_cluster_steady_tests.step);
 
@@ -1754,6 +1757,14 @@ pub fn build(b: *std.Build) void {
     }) });
     cluster_replicable_mut_tests.root_module.link_libc = true;
     const run_cluster_replicable_mut_tests = b.addRunArtifact(cluster_replicable_mut_tests);
+    // The test spawns `./zig-out/bin/geode`, so it MUST run against the binary
+    // built from the checked-out sources.  Without this dependency the run step
+    // races/skips the install step and silently exercises whatever stale binary
+    // is lying in zig-out (observed 2026-07-02: a stale pre-gate binary made the
+    // leader "accept" unreplicated writes, faking a gateUnreplicatedWrite
+    // regression; a missing binary turns the whole suite into 7 green SKIPs).
+    // Same wiring as run_cluster_3node_subproc_tests below.
+    run_cluster_replicable_mut_tests.step.dependOn(&install_geode_exe.step);
     const cluster_replicable_mut_step = b.step("test-cluster-replicable-mutations", "Run 3-node subprocess edge/delete/merge/SET replication regression (2026-06-09 gaps)");
     cluster_replicable_mut_step.dependOn(&run_cluster_replicable_mut_tests.step);
 
