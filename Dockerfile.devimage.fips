@@ -17,14 +17,14 @@
 # amd64-only: the validated FIPS provider is x86_64 Linux only.
 
 # Stage 1: source the validated OpenSSL FIPS provider.
-FROM registry.gitlab.com/devnw/ci-catalog/zig-fips:0.16.0 AS fipsprov
+FROM registry.gitlab.com/devnw/ci-catalog/zig-fips:0.16.0@sha256:05e0ba40946a2bd032f290fb25156132367703dcb601d7ced3987263ca2d1b1a AS fipsprov
 
 # Stage 2: runtime image.
 # MUST be glibc >= 2.38: the validated OpenSSL FIPS provider .so copied from the
 # zig-fips image references `__isoc23_strtol@GLIBC_2.38`, so it cannot even load
-# on bookworm-slim (glibc 2.36). debian:trixie-slim ships glibc 2.40. (This is
+# on bookworm-slim (glibc 2.36). The pinned trixie runtime has glibc 2.41. (This is
 # also why dev-image-build-fips targets x86_64-linux-gnu.2.38.)
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Docker sets TARGETARCH; for FIPS this is always amd64.
@@ -53,8 +53,12 @@ COPY dist/linux-fips-amd64/geode /usr/local/bin/geode
 COPY docker/health-check.sh /usr/local/bin/health-check.sh
 RUN chmod +x /usr/local/bin/geode /usr/local/bin/health-check.sh
 
-USER geode
+USER 10000
 WORKDIR /home/geode
+
+# Verify the copied provider and actual release executable in this runtime.
+RUN /usr/local/ssl/bin/openssl list -providers -provider fips \
+    && /usr/local/bin/geode --version
 ENV LOG_LEVEL=error
 
 # Enable the out-of-band liveness endpoint the HEALTHCHECK probes:
@@ -67,7 +71,7 @@ ENV GEODE_METRICS_PORT=9090
 EXPOSE 3141/udp 50051/tcp 9090/tcp
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD /usr/local/bin/health-check.sh
+    CMD ["/usr/local/bin/health-check.sh"]
 
 ENTRYPOINT ["/usr/local/bin/geode"]
 CMD ["serve", "--data-dir", "/data", "--log-level", "error"]

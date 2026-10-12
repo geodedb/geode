@@ -176,6 +176,8 @@ cache:
 variables:
   DOCKER_BUILDKIT: 1
   ZIG_VERSION: "0.16.0"
+  # The FIPS build and runtime copy the same qualified provider bytes.
+  FIPS_IMAGE: "registry.gitlab.com/devnw/ci-catalog/zig-fips:0.16.0@sha256:05e0ba40946a2bd032f290fb25156132367703dcb601d7ced3987263ca2d1b1a"
   ZIG_GLOBAL_CACHE_DIR: "${CI_PROJECT_DIR}/zig-cache"
   ZIG_LOCAL_CACHE_DIR: "${CI_PROJECT_DIR}/.zig-cache"
   ZIG_IMAGE: "registry.gitlab.com/devnw/ci-catalog/zig:${ZIG_VERSION}"
@@ -990,7 +992,7 @@ test-macos-unit:
         echo "=== provisioning OpenSSL FIPS provider from ci-catalog zig-fips:${ZIG_VERSION} ==="
         echo "${CI_JOB_TOKEN}" | docker login -u gitlab-ci-token --password-stdin registry.gitlab.com || true
         docker rm -f "fipsprov-${CI_JOB_ID:-local}" 2>/dev/null || true
-        docker create --name "fipsprov-${CI_JOB_ID:-local}" "registry.gitlab.com/devnw/ci-catalog/zig-fips:${ZIG_VERSION}"
+        docker create --name "fipsprov-${CI_JOB_ID:-local}" "${FIPS_IMAGE}"
         docker cp "fipsprov-${CI_JOB_ID:-local}":/usr/local/ssl /usr/local/ssl
         docker rm "fipsprov-${CI_JOB_ID:-local}"
         [ -x /usr/local/ssl/bin/openssl ] && echo "FIPS provider ready at /usr/local/ssl" || { echo "ERROR: FIPS provider extraction failed"; exit 1; }
@@ -1023,7 +1025,7 @@ test-macos-unit:
         echo "=== provisioning OpenSSL FIPS provider from ci-catalog zig-fips:${ZIG_VERSION} ==="
         echo "${CI_JOB_TOKEN}" | docker login -u gitlab-ci-token --password-stdin registry.gitlab.com || true
         docker rm -f "fipsprov-${CI_JOB_ID:-local}" 2>/dev/null || true
-        docker create --name "fipsprov-${CI_JOB_ID:-local}" "registry.gitlab.com/devnw/ci-catalog/zig-fips:${ZIG_VERSION}"
+        docker create --name "fipsprov-${CI_JOB_ID:-local}" "${FIPS_IMAGE}"
         docker cp "fipsprov-${CI_JOB_ID:-local}":/usr/local/ssl /usr/local/ssl
         docker rm "fipsprov-${CI_JOB_ID:-local}"
         [ -x /usr/local/ssl/bin/openssl ] && echo "FIPS provider ready at /usr/local/ssl" || { echo "ERROR: FIPS provider extraction failed"; exit 1; }
@@ -1771,7 +1773,7 @@ snapshot:
         echo "=== provisioning OpenSSL FIPS provider from ci-catalog zig-fips:${ZIG_VERSION} ==="
         echo "${CI_JOB_TOKEN}" | docker login -u gitlab-ci-token --password-stdin registry.gitlab.com || true
         docker rm -f "fipsprov-${CI_JOB_ID:-local}" 2>/dev/null || true
-        docker create --name "fipsprov-${CI_JOB_ID:-local}" "registry.gitlab.com/devnw/ci-catalog/zig-fips:${ZIG_VERSION}"
+        docker create --name "fipsprov-${CI_JOB_ID:-local}" "${FIPS_IMAGE}"
         docker cp "fipsprov-${CI_JOB_ID:-local}":/usr/local/ssl /usr/local/ssl
         docker rm "fipsprov-${CI_JOB_ID:-local}"
         [ -x /usr/local/ssl/bin/openssl ] && echo "FIPS provider ready at /usr/local/ssl" || { echo "ERROR: FIPS provider extraction failed"; exit 1; }
@@ -2076,7 +2078,7 @@ dev-image:
 #   -Dfips=true  : validated OpenSSL FIPS provider (OPENSSL_CONF + -Dopenssl_path)
 zig-fips-test-0.16.0:
   stage: test
-  image: registry.gitlab.com/devnw/ci-catalog/zig-fips:0.16.0
+  image: $FIPS_IMAGE
   needs: []
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_TAG == null'
@@ -2101,7 +2103,7 @@ zig-fips-test-0.16.0:
 # best-effort and will likely fail there.
 dev-image-build-fips:
   stage: release
-  image: registry.gitlab.com/devnw/ci-catalog/zig-fips:0.16.0
+  image: $FIPS_IMAGE
   needs: []
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_TAG == null'
@@ -2397,7 +2399,7 @@ build-release:
         echo "=== provisioning OpenSSL FIPS provider from ci-catalog zig-fips:${ZIG_VERSION} ==="
         echo "${CI_JOB_TOKEN}" | docker login -u gitlab-ci-token --password-stdin registry.gitlab.com || true
         docker rm -f "fipsprov-${CI_JOB_ID:-local}" 2>/dev/null || true
-        docker create --name "fipsprov-${CI_JOB_ID:-local}" "registry.gitlab.com/devnw/ci-catalog/zig-fips:${ZIG_VERSION}"
+        docker create --name "fipsprov-${CI_JOB_ID:-local}" "${FIPS_IMAGE}"
         docker cp "fipsprov-${CI_JOB_ID:-local}":/usr/local/ssl /usr/local/ssl
         docker rm "fipsprov-${CI_JOB_ID:-local}"
         [ -x /usr/local/ssl/bin/openssl ] && echo "FIPS provider ready at /usr/local/ssl" || { echo "ERROR: FIPS provider extraction failed"; exit 1; }

@@ -280,6 +280,23 @@ def test_generated_release_images_execute_binary_as_runtime_user() -> None:
         assert copy < user < smoke < entrypoint, spec["path"]
 
 
+def test_fips_build_and_runtime_share_pinned_provider_and_load_it() -> None:
+    """SONNY-4885: verify provider identity and non-root executable image gates."""
+    ci = (REPO_ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8")
+    match = re.search(r'^  FIPS_IMAGE: "([^"\n]+@sha256:[a-f0-9]{64})"$', ci, re.MULTILINE)
+    assert match is not None, "FIPS build provider must be immutable"
+    provider = match.group(1)
+    assert '"registry.gitlab.com/devnw/ci-catalog/zig-fips:${ZIG_VERSION}"' not in ci
+    for name in ("Dockerfile.release.fips", "Dockerfile.devimage.fips"):
+        content = (REPO_ROOT / name).read_text(encoding="utf-8")
+        assert f"FROM {provider} AS fipsprov" in content, name
+        user = content.index("USER 10000")
+        provider_check = content.index("RUN /usr/local/ssl/bin/openssl list -providers -provider fips")
+        binary_check = content.index("&& /usr/local/bin/geode --version")
+        entrypoint = content.index('ENTRYPOINT ["/usr/local/bin/geode"]')
+        assert user < provider_check < binary_check < entrypoint, name
+
+
 # ---------------------------------------------------------------------------
 # Bug 731 (#1): the shipped HEALTHCHECK is broken by default.
 #
@@ -429,6 +446,7 @@ if __name__ == "__main__":
         test_dockerfile_base_exists,
         test_release_manifest_check_passes,
         test_generated_release_images_execute_binary_as_runtime_user,
+        test_fips_build_and_runtime_share_pinned_provider_and_load_it,
         test_health_check_passes_multiword_password_as_single_argv_regression,
         test_health_check_without_credentials_makes_no_authenticated_attempt,
         test_healthcheck_images_do_not_depend_on_a_refused_cli_flag,

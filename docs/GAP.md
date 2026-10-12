@@ -29,3 +29,13 @@ along with registered client and fuzz sources. A required CI job extracts the
 actual filtered package, builds its default artifacts and clients, and runs the
 security regressions from that archive. The previous archive failed four default
 generator compilations with missing script source files.
+
+## SONNY-4885 — load the release FIPS provider in the runtime image
+
+The actual Zig FIPS builder's OpenSSL 3.6.2 libcrypto requires GLIBC_2.38.
+The same FIPS executable and provider fail to load on the old bookworm runtime
+and succeed on the pinned trixie runtime. Pin CI provisioning and both FIPS
+Dockerfiles to the same provider image digest; require provider loading and the
+actual executable's version command to succeed as the unprivileged image user
+during each image build. The ordinary release image remains compatible with
+bookworm, as verified separately with its actual executable.
