@@ -1152,7 +1152,7 @@ pub fn wireGpsPolicyHooks(
     // database-wide writes. Runs after hydrateCatalog, which loaded them.
     const grant_migration = @import("grant_migration");
     const retired = grant_migration.retireMigratedGrantPolicies(allocator, agm, &agm.hmac_key, catalog) catch |err| blk: {
-        log.warn("GPS: retiring grant-migrated Policy rows failed; a stale row may keep a revoked grant in force until the next restart", &.{
+        log.warn("GPS: retiring grant-migrated Policy rows failed; legacy allows are disabled and persistent cleanup will retry at the next restart", &.{
             Attr.string("error", @errorName(err)),
         });
         break :blk 0;

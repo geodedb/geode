@@ -601,3 +601,58 @@ test "geode.auth.policy_create takes a row condition; policy_list and SHOW POLIC
     try testing.expectEqualStrings("using", shown.columns[5]);
     try testing.expectEqualStrings("owner = current_user()", shown.rows[0][5].Str);
 }
+
+// CANARY: REQ=REQ-SONNY-4878-ROW-DENY-UNKNOWN; FEATURE="GPS Row Conditions"; ASPECT=UnknownDenyValues; STATUS=TESTED; TEST=tests/test_rls_session_row_conditions.zig; OWNER=security; UPDATED=2026-10-12
+test "SONNY-4878: deny row policies fail closed for unknown values even beside an allow policy" {
+    const unknown_rows = [_]TestRow{
+        .{ .entries = &.{} },
+        .{ .entries = &.{.{ "owner", .null_ }} },
+        .{ .entries = &.{.{ "owner", .other }} },
+    };
+    for ([_][]const u8{ "owner = current_user()", "owner <> current_user()" }) |expr| {
+        var cat = policy_catalog.PolicyCatalog.init(testing.allocator);
+        defer cat.deinit();
+        var deny = spec("deny_unknown_owner", expr);
+        deny.effect = .deny;
+        try cat.addPolicyStrict(deny);
+        policy_catalog.setGlobalCatalog(&cat);
+        defer policy_catalog.clearGlobalCatalog();
+        const alice: gps.RowSession = .{ .username = "alice", .tenant_id = null, .active_graph = null };
+        for (unknown_rows) |row| {
+            try testing.expect(!gps.rowPoliciesAllow(testing.allocator, alice, "g", row.accessor()));
+        }
+        const known_row = TestRow{ .entries = &.{.{ "owner", .{ .string = "alice" } }} };
+        for ([_]?[]const u8{ null, "" }) |username| {
+            const no_user: gps.RowSession = .{ .username = username, .tenant_id = null, .active_graph = null };
+            try testing.expect(!gps.rowPoliciesAllow(testing.allocator, no_user, "g", known_row.accessor()));
+        }
+        // A known comparison still has its ordinary equality/inequality value.
+        const bob_row = TestRow{ .entries = &.{.{ "owner", .{ .string = "bob" } }} };
+        const is_equal = std.mem.eql(u8, expr, "owner = current_user()");
+        try testing.expectEqual(!is_equal, gps.rowPoliciesAllow(testing.allocator, alice, "g", known_row.accessor()));
+        try testing.expectEqual(is_equal, gps.rowPoliciesAllow(testing.allocator, alice, "g", bob_row.accessor()));
+        try cat.addPolicyStrict(spec("allow_other_row_property", "viewer = current_user()"));
+        const missing_owner = TestRow{ .entries = &.{.{ "viewer", .{ .string = "alice" } }} };
+        try testing.expect(!gps.rowPoliciesAllow(testing.allocator, alice, "g", missing_owner.accessor()));
+    }
+}
+
+test "SONNY-4878: unknown deny row comparisons compose conservatively with AND and OR" {
+    const allocator = testing.allocator;
+    const empty_row = TestRow{ .entries = &.{} };
+    for ([_]struct { []const u8, bool }{
+        .{ "owner = current_user() AND current_tenant() = 'other'", true },
+        .{ "owner = current_user() AND current_tenant() = 'acme'", false },
+        .{ "owner = current_user() OR current_tenant() = 'other'", false },
+    }) |case| {
+        var cat = policy_catalog.PolicyCatalog.init(allocator);
+        defer cat.deinit();
+        var deny = spec("compound_deny", case[0]);
+        deny.effect = .deny;
+        try cat.addPolicyStrict(deny);
+        policy_catalog.setGlobalCatalog(&cat);
+        defer policy_catalog.clearGlobalCatalog();
+        const alice: gps.RowSession = .{ .username = "alice", .tenant_id = "acme", .active_graph = "g" };
+        try testing.expectEqual(case[1], gps.rowPoliciesAllow(allocator, alice, "g", empty_row.accessor()));
+    }
+}

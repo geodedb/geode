@@ -768,6 +768,7 @@ pub fn rowPoliciesAllow(allocator: std.mem.Allocator, session: RowSession, graph
             .resource_label = null,
             .principal_attributes = entries,
             .row = row,
+            .deny_unknown_row = policy.effect == .deny,
         });
         switch (policy.effect) {
             .deny => if (holds) return false,

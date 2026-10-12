@@ -61,6 +61,18 @@ pub fn retireMigratedGrantPolicies(
     hmac_key: *const [32]u8,
     cat: *PolicyCatalog,
 ) !u32 {
+    // CANARY: REQ=REQ-SONNY-4877-GRANT-RETIREMENT-FAIL-CLOSED; FEATURE="PerGraphGrants"; ASPECT=DisableBeforeRetirement; STATUS=TESTED; TEST=tests/test_gps_grant_migration.zig; OWNER=security; UPDATED=2026-10-12
+    // Startup reports cleanup errors and continues. Disable every legacy allow
+    // before allocating or touching persistent storage, so an incomplete
+    // retirement cannot preserve a revoked grant in the live decision catalog.
+    // alterPolicy without a rename allocates nothing and invalidates cached
+    // decisions. Keep legacy denies active until they are successfully removed.
+    for (cat.listPolicies()) |p| {
+        if (p.effect == .allow and p.enabled and std.mem.startsWith(u8, p.name, migrated_policy_prefix)) {
+            try cat.alterPolicy(p.name, false, null);
+        }
+    }
+
     // Collect first: removePolicy reorders the catalog's list.
     var names: std.ArrayList([]u8) = .empty;
     defer {
@@ -69,7 +81,9 @@ pub fn retireMigratedGrantPolicies(
     }
     for (cat.listPolicies()) |p| {
         if (!std.mem.startsWith(u8, p.name, migrated_policy_prefix)) continue;
-        try names.append(allocator, try allocator.dupe(u8, p.name));
+        const name = try allocator.dupe(u8, p.name);
+        errdefer allocator.free(name);
+        try names.append(allocator, name);
     }
 
     var retired: u32 = 0;

@@ -146,3 +146,56 @@ test "retire: a migrated row only in the catalog (never stored) is still dropped
     try testing.expectEqual(@as(u32, 1), try grant_migration.retireMigratedGrantPolicies(allocator, &mgr, &HMAC_KEY, &cat));
     try testing.expectEqual(@as(usize, 0), cat.listPolicies().len);
 }
+
+// CANARY: REQ=REQ-SONNY-4877-GRANT-RETIREMENT-FAIL-CLOSED; FEATURE="PerGraphGrants"; ASPECT=RetirementAllocationFailure; STATUS=TESTED; TEST=tests/test_gps_grant_migration.zig; OWNER=security; UPDATED=2026-10-12
+test "SONNY-4877: incomplete retirement cannot authorize a revoked grant" {
+    const allocator = testing.allocator;
+    const gps = geode.security.gps;
+    const principal_mod = geode.security.principal;
+    for ([_]usize{ 0, 1 }) |fail_index| {
+        var store = try graph_store.GraphStore.init(allocator);
+        defer store.deinit();
+        var mgr = try AuthGraphManager.init(allocator, &store);
+        defer mgr.deinit();
+        var cat = PolicyCatalog.init(allocator);
+        defer cat.deinit();
+        try plantMigrated(&mgr, &cat, "retired-user", "restricted", .read);
+        try plantMigrated(&mgr, &cat, "retired-user", "second", .read);
+        policy_catalog_mod.setGlobalCatalog(&cat);
+        defer policy_catalog_mod.clearGlobalCatalog();
+        const principal = principal_mod.Principal{
+            .user_id = 1,
+            .username = "retired-user",
+            .session_id = null,
+            .tenant_id = null,
+            .active_graph = "restricted",
+            .roles = &.{},
+            .custom_roles = &.{},
+            .auth_method = .password,
+            .auth_version = 1,
+            .mfa_state = .none,
+            .elevation_until = null,
+            .api_key_id = null,
+            .certificate_subject = null,
+            .risk_context = principal_mod.RiskContext.unknown,
+            .attributes = principal_mod.AttributeMap.emptySentinel(),
+            .source = .test_harness,
+        };
+        const request = gps.DecisionRequest{
+            .principal = &principal,
+            .action = .read,
+            .resource = .{ .graph = "restricted" },
+        };
+        try testing.expectEqual(gps.PolicyDecisionKind.allow, (try gps.decide(allocator, &request)).kind);
+        var failing = testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        try testing.expectError(error.OutOfMemory, grant_migration.retireMigratedGrantPolicies(failing.allocator(), &mgr, &HMAC_KEY, &cat));
+        // Startup catches retirement errors. Neither the first legacy row nor
+        // a later row may still grant access when cleanup was incomplete.
+        try testing.expect((try gps.decide(allocator, &request)).kind != .allow);
+        var second = request;
+        second.resource = .{ .graph = "second" };
+        try testing.expect((try gps.decide(allocator, &second)).kind != .allow);
+        try testing.expectEqual(@as(u32, 2), try grant_migration.retireMigratedGrantPolicies(allocator, &mgr, &HMAC_KEY, &cat));
+        try mgr.verifyChain(&HMAC_KEY);
+    }
+}

@@ -75,6 +75,10 @@ pub const PolicyEvalContext = struct {
     /// The row being read, for row conditions (`owner = current_user()`).
     /// Null for a statement-level decision: every row condition is then false.
     row: ?RowAccessor = null,
+    /// Row DENY evaluation treats an unknown comparison as potentially true.
+    /// ALLOW and statement-level evaluation retain the false default. There
+    /// is no NOT operator: this preserves conservative AND/OR composition.
+    deny_unknown_row: bool = false,
 };
 
 /// The session functions a policy expression can call.
@@ -104,7 +108,7 @@ pub const SessionFn = enum {
 pub const CmpOp = enum { eq, ne };
 
 /// A row property as a row condition sees it. Only `string` compares; the
-/// others make every comparison false (fail-closed).
+/// others are unknown: ALLOW rejects them, while row DENY matches conservatively.
 pub const RowValue = union(enum) {
     missing,
     null_,
@@ -227,16 +231,15 @@ fn evalPredicate(p: *const Predicate, ctx: PolicyEvalContext) bool {
     };
 }
 
-/// A row condition. Fail-closed: false unless the session function has a
-/// non-empty value and the row property is a string; only then does `=` or
-/// `<>` compare them.
+/// Known strings compare normally. Unknown row/session values cannot grant
+/// ALLOW access or evade a DENY condition (SONNY-4878).
 fn evalRowCondition(property: []const u8, func: SessionFn, op: CmpOp, ctx: PolicyEvalContext) bool {
-    const session_value = func.value(ctx) orelse return false;
-    if (session_value.len == 0) return false;
-    const row = ctx.row orelse return false;
+    const session_value = func.value(ctx) orelse return ctx.deny_unknown_row;
+    if (session_value.len == 0) return ctx.deny_unknown_row;
+    const row = ctx.row orelse return ctx.deny_unknown_row;
     const row_value = switch (row.get(property)) {
         .string => |v| v,
-        .missing, .null_, .other => return false,
+        .missing, .null_, .other => return ctx.deny_unknown_row,
     };
     const equal = std.mem.eql(u8, row_value, session_value);
     return switch (op) {
