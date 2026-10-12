@@ -2831,3 +2831,18 @@ hook-env-regression:
     - apt-get update -qq && apt-get install -y --no-install-recommends git
   script:
     - python3 scripts/test_hook_env.py
+
+# Verify the actual filtered release archive contains every default build input.
+test-source-package:
+  stage: test
+  image: $ZIG_IMAGE
+  tags: [company, dedicated, linux, x86, aws-spot]
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends python3
+    - *zig-vendor-cache
+  script:
+    - python3 scripts/check_source_package.py --jobs 4
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_TAG'

@@ -21,3 +21,11 @@ conditions retain their false-on-unknown behavior. Known comparisons retain
 normal equality and inequality; AND and OR compose conservatively for DENY.
 The row-policy regression step covers missing, null, non-string and empty
 identity values, competing ALLOW policies, known values and boolean composition.
+
+## SONNY-4848 — complete release source archives
+
+The Zig package now includes scripts required by the default installed generators,
+along with registered client and fuzz sources. A required CI job extracts the
+actual filtered package, builds its default artifacts and clients, and runs the
+security regressions from that archive. The previous archive failed four default
+generator compilations with missing script source files.
