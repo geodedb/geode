@@ -2,18 +2,99 @@
 
 ## [Unreleased] - Time-Series Audit and Gap Closure
 
+### Security
+
+- **BREAKING: fail-closed default role.** A user with no stored built-in
+  role (not a superuser, no `HAS_ROLE` edge to `admin`, `user`, `readwrite`
+  or `readonly`) used to fall back to `readwrite` and could read and write
+  every graph. It now resolves to `none`: no global read, write, schema or
+  admin, and no access to any graph (the `default` graph included) except
+  those it holds a per-graph grant on, where the grant works as granted
+  (`READ` reads, `WRITE` writes). The bootstrap admin, `CREATE USER` (which
+  stores the `user` role when no `ROLE` is given) and explicitly assigned
+  roles are unchanged. Operators upgrading a store with users that have no
+  role must assign one (`ALTER USER u SET ROLE readwrite`) or grant per
+  graph. See docs/GQL_AUTH_DDL.md, "Users with no stored role".
+  Regression: `zig build test-default-role-fail-closed`.
+- **`SHOW USERS` no longer raises read-only users to `readwrite`:** the
+  persistent auth resolver read a query's read snapshot, which lacks the
+  security graph, and fell back to the default role.
+- **Per-graph `REVOKE` removes the right grant:** grant ids above
+  `maxInt(i64)` were clamped when stored, so a revoke failed (58030) or hit
+  another grant, and the auth chain failed to verify at restart.
+- **Per-graph `GRANT` and `REVOKE` take effect at once:** they now
+  invalidate cached authorization decisions, so a revoked `READ` grant stops
+  working without a restart.
+- **Per-graph grants are scoped to their graph and take effect at once, for
+  every role (REQ-SEC-PER-GRAPH-GRANTS).** For a user with an explicit role,
+  a runtime `GRANT WRITE ON GRAPH g TO u` only took effect after a server
+  restart, and from then on it allowed writes on **every** graph: grants
+  reached authorization only as Policy rows migrated from them at startup,
+  and the handlers' database-wide write check matched any graph-scoped allow
+  policy. `REVOKE` never removed the migrated row, so a migrated grant could
+  not be revoked. Now `gps.decide` reads `READ`, `WRITE` and `SCHEMA` grants
+  from the live grant table for every role, on the request's graph only;
+  the write gate asks for write on the graph the program changes; an allow
+  policy scoped to one graph (`CREATE POLICY ... ON GRAPH g`) covers only
+  that graph; and startup drops the `auto_migrated_grant_*` policies earlier
+  versions created. Global role permissions are unchanged. A `FOR WRITE`
+  policy that relied on a single-graph scope to allow writes everywhere must
+  be re-created `ON GRAPH *`. See docs/GQL_AUTH_DDL.md, "Per-graph grant
+  semantics". Regression: `zig build test-per-graph-grants`.
+
 ### Added
 
+- **RLS row conditions with session functions:** a policy `USING` condition
+  can compare a row property with `current_user()`, `current_tenant()` or
+  `current_graph()`, with `=` or `<>`, in either order, for example
+  `CREATE POLICY own_rows ON GRAPH docs FOR READ USING owner = current_user()`
+  or `CALL geode.auth.policy_create('own_rows', 'docs', 'owner =
+  current_user()')`. A READ or MATCH policy with a row condition filters the
+  nodes each session reads, on every read path: a user sees the rows the
+  condition allows for them. The function is evaluated for the reading
+  session when the row is read. A missing, null or non-string property, or a
+  session function with no value, denies the row (fail-closed, `<>` too).
+  Row verdicts are never cached. Admin sessions bypass row conditions, as they
+  bypass expression RLS policies. A row condition on a policy for a write
+  action is refused with 42000. Until now these conditions were refused with
+  42000 (since b5130bf4), and before that they were stored but denied
+  everything. A policy stored in that earlier period now compiles at startup
+  and filters rows. See `docs/security/gps-policy-ddl.md`, "USING conditions".
+- **Policy listings show the condition:** `SHOW POLICIES` has a new last
+  column, `using`, and `CALL geode.auth.policy_list()` a new last column,
+  `condition`, holding the policy's USING text.
 - **CANARY Governance Tokens:** 24 CANARY markers added across timeseries source files (GAP-0281)
 - **Legacy GAP ID Mapping:** Documented mapping from Grey Cardinal GAP-004/005/006 to GAP-0279+ numbering (GAP-0288)
 - **Time-Series Audit Report:** `docs/TIMESERIES_AUDIT_REPORT.md` tracking all timeseries gap status
 
 ### Fixed
 
+- **GPS decision cache key includes the session's tenant and active graph:**
+  a policy condition such as `current_graph() = 'sales'` reads them. The key
+  held only the user, so the same user's cached decision in one graph or
+  tenant was served in another until a policy or auth change cleared the
+  cache.
 - **Documentation Accuracy:** Updated MIGRATION_GUIDE.md to reflect partial server wiring status and list in-progress functions (GAP-0291)
 - **SUM/FIRST/LAST Aggregations:** Added test coverage for missing aggregation types (GAP-0284)
 - **valueAt/timeBucketAvg Edge Cases:** Added boundary and empty-input tests (GAP-0285)
 - **Step/Nearest Interpolation:** Added tests for step and nearest interpolation methods (GAP-0286)
+- **`FOR ... RETURN` aggregates over the loop's rows:** `FOR x IN [1, 2, 3]
+  RETURN sum(x)` returned three rows of NULL instead of one row of 6, and
+  `count`, `avg`, `min`, `max` and `collect` failed with UnknownFunction. The
+  RETURN after a FOR now projects all of the rows the FOR produces, as a
+  RETURN after a MATCH does: aggregates run over every row, a non-aggregated
+  item beside one needs a `GROUP BY` (now accepted after a FOR's RETURN;
+  42803 without it), and an empty list gives one row with `sum` NULL and
+  `count` 0. Its `DISTINCT`, `ORDER BY`, `SKIP` and `LIMIT`, which were
+  ignored, now apply.
+- **`FOR ... RETURN x` names its column `x`:** an unaliased FOR column was
+  named `?column?`. Columns are now named as after a MATCH: a variable after
+  itself, `m.prop` after `prop`, an aggregate after its function.
+- **FOR after MATCH, after WITH, and nested:** `MATCH (n) WITH n FOR x IN
+  n.list RETURN x` returned one NULL per node, and its aggregates ran over
+  the matched rows rather than the loop's. The FOR now runs over every row of
+  the part before it. `MATCH (n) FOR x IN n.list RETURN ...` and nested
+  `FOR x IN a FOR y IN x RETURN ...`, which were syntax errors, are accepted.
 
 ---
 

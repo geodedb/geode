@@ -997,7 +997,7 @@ fn freeRowValues(allocator: std.mem.Allocator, result: *ExecutionResult, row: []
 /// statement runs (`.Query` in `executeStatementWithContext`), and both the
 /// window and the statement read those values. They were evaluated here and
 /// again by the statement, so a `LET $r = rand()` had two values.
-fn windowParam(name: ?[]const u8, context: ExecutionContext) !?usize {
+pub fn windowParam(name: ?[]const u8, context: ExecutionContext) !?usize {
     const n = name orelse return null;
     for (context.query_param_names, context.query_param_values) |pn, pv| {
         if (std.mem.eql(u8, pn, n)) return try windowValue(pv);
@@ -1204,13 +1204,15 @@ pub fn checkPermission(context: ExecutionContext, permission: @import("security/
     };
 
     // CANARY: REQ=REQ-AUTH-GRANT-PERSIST-003; FEATURE="GQL Auth DDL Persistence"; ASPECT=Enforcement; STATUS=TESTED; TEST=geodetestlab/specs/geode_auth_ddl_persistence.yml; OWNER=security; UPDATED=2026-05-12
-    // Graph-grant widening now lives inside decide() (Task 2-5). The semantics
-    // are unchanged: a GRANT on the active graph widens access beyond the
-    // user's global role. Phase 4 will promote grants to first-class Policy rows.
+    // A GRANT on the active graph widens access beyond the user's global role
+    // there (gps.decide reads the live grant table). REQ-SEC-PER-GRAPH-GRANTS:
+    // the request names the active graph, so a grant or a graph-scoped policy
+    // counts on that graph only; with no active graph it is database-wide and
+    // only a global permission (or a `*` policy) allows it.
     const req = gps.DecisionRequest{
         .principal = principal_ptr,
         .action = action,
-        .resource = .{ .database = {} },
+        .resource = if (principal_ptr.active_graph) |g| .{ .graph = g } else .{ .database = {} },
     };
     // smp_allocator is the governance-approved global allocator for src/ (page_allocator is banned).
     const decision = try gps.decide(std.heap.smp_allocator, &req);

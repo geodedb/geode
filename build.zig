@@ -8726,6 +8726,40 @@ pub fn build(b: *std.Build) void {
     const sonny2743_step = b.step("test-sonny2743-whole-program-gate", "Run SONNY-2743 regression (a program that changes the store is write-gated and write-locked whatever its last query; store-free and point-read paths only for programs that do nothing else; read-only gRPC sessions are refused and the store is unchanged)");
     sonny2743_step.dependOn(&run_sonny2743_tests.step);
 
+    // Fail-closed default role (REQ-SEC-DEFAULT-ROLE-FAIL-CLOSED): a user with
+    // no stored role gets no global access, only what its per-graph grants give.
+    const default_role_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_default_role_fail_closed.zig"), .target = target, .optimize = optimize });
+    default_role_test_mod.link_libc = true;
+    default_role_test_mod.addImport("geode", root_mod);
+    default_role_test_mod.addImport("schema", schema_mod);
+    default_role_test_mod.addImport("protobuf", protobuf_mod);
+    default_role_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    default_role_test_mod.addImport("logging", logging_mod);
+    default_role_test_mod.addImport("user_storage", user_storage_mod);
+    const default_role_tests = b.addTest(.{ .root_module = default_role_test_mod });
+    const run_default_role_tests = b.addRunArtifact(default_role_tests);
+    shardDep(test_step, &run_default_role_tests.step, 1, test_shard_loads, test_shard_index);
+    const default_role_step = b.step("test-default-role-fail-closed", "Run the fail-closed default role regression (a user with no stored role gets no global read/write/admin; per-graph grants work as granted; explicit roles and the bootstrap admin unchanged)");
+    default_role_step.dependOn(&run_default_role_tests.step);
+
+    // REQ-SEC-PER-GRAPH-GRANTS: a per-graph GRANT/REVOKE takes effect at once
+    // and only on its graph, for every role; grants survive a restart scoped.
+    const per_graph_grants_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_per_graph_grants.zig"), .target = target, .optimize = optimize });
+    per_graph_grants_test_mod.link_libc = true;
+    per_graph_grants_test_mod.addImport("geode", root_mod);
+    per_graph_grants_test_mod.addImport("schema", schema_mod);
+    per_graph_grants_test_mod.addImport("protobuf", protobuf_mod);
+    per_graph_grants_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    per_graph_grants_test_mod.addImport("logging", logging_mod);
+    per_graph_grants_test_mod.addImport("auth_graph_manager", auth_graph_manager_mod);
+    per_graph_grants_test_mod.addImport("policy_persistence", policy_persistence_mod);
+    per_graph_grants_test_mod.addImport("grant_migration", grant_migration_mod);
+    const per_graph_grants_tests = b.addTest(.{ .root_module = per_graph_grants_test_mod });
+    const run_per_graph_grants_tests = b.addRunArtifact(per_graph_grants_tests);
+    shardDep(test_step, &run_per_graph_grants_tests.step, 1, test_shard_loads, test_shard_index);
+    const per_graph_grants_step = b.step("test-per-graph-grants", "Run the per-graph grants regression (GRANT/REVOKE READ|WRITE|SCHEMA ON GRAPH take effect at once and only on that graph, for every role; global roles unchanged; grants survive a restart scoped)");
+    per_graph_grants_step.dependOn(&run_per_graph_grants_tests.step);
+
     // SONNY-2749: a program's writes run under the write lock of the graph they
     // write (query_traits.statementPlan.lock_graph), not the session graph's; a
     // program that changes data on several graphs is refused. Races MERGEs of
@@ -12078,6 +12112,7 @@ pub fn build(b: *std.Build) void {
     agm_unit_test_mod.addImport("build_options", build_options_mod);
     agm_unit_test_mod.addImport("geode", root_mod);
     agm_unit_test_mod.addImport("auth_graph_manager", auth_graph_manager_mod);
+    agm_unit_test_mod.addImport("user_storage", user_storage_mod);
     const agm_unit_tests = b.addTest(.{ .root_module = agm_unit_test_mod });
     const run_agm_unit_tests = b.addRunArtifact(agm_unit_tests);
     shardDep(test_step, &run_agm_unit_tests.step, 0, test_shard_loads, test_shard_index);
@@ -12487,6 +12522,16 @@ pub fn build(b: *std.Build) void {
     const for_write_body_step = b.step("test-for-write-body", "Run geode#876 FOR … IN write-body composition regressions");
     for_write_body_step.dependOn(&run_for_write_body_tests.step);
 
+    // FOR ... RETURN aggregates over the loop's rows and names a bare
+    // variable column after it. See tests/test_for_aggregation.zig.
+    const for_aggregation_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_for_aggregation.zig"), .target = target, .optimize = optimize });
+    for_aggregation_test_mod.addImport("geode", root_mod);
+    const for_aggregation_tests = b.addTest(.{ .root_module = for_aggregation_test_mod });
+    const run_for_aggregation_tests = b.addRunArtifact(for_aggregation_tests);
+    shardDep(test_step, &run_for_aggregation_tests.step, 0, test_shard_loads, test_shard_index);
+    const for_aggregation_step = b.step("test-for-aggregation", "Run FOR ... RETURN aggregation and column-naming regressions");
+    for_aggregation_step.dependOn(&run_for_aggregation_tests.step);
+
     // geode#873 / #877 / ENG-3905 residual: vector_dot truncates to an integer,
     // the vector scalar functions panic on out-of-range magnitudes, and
     // vector_knn silently returns [] for an unrelated-label index, a LIST-typed
@@ -12648,6 +12693,19 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_rls_policy_ddl_tests.step, 0, test_shard_loads, test_shard_index);
     const rls_policy_ddl_step = b.step("test-rls-policy-ddl", "Run RLS policy compile-error-at-DDL regressions");
     rls_policy_ddl_step.dependOn(&run_rls_policy_ddl_tests.step);
+
+    // RLS row conditions: a policy USING condition comparing a row property with
+    // a session function (owner = current_user()) filters each user's rows.
+    const rls_session_row_conditions_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_rls_session_row_conditions.zig"), .target = target, .optimize = optimize });
+    rls_session_row_conditions_test_mod.addImport("geode", root_mod);
+    rls_session_row_conditions_test_mod.addImport("logging", logging_mod);
+    rls_session_row_conditions_test_mod.addImport("auth_graph_manager", auth_graph_manager_mod);
+    rls_session_row_conditions_test_mod.addImport("policy_persistence", policy_persistence_mod);
+    const rls_session_row_conditions_tests = b.addTest(.{ .root_module = rls_session_row_conditions_test_mod });
+    const run_rls_session_row_conditions_tests = b.addRunArtifact(rls_session_row_conditions_tests);
+    shardDep(test_step, &run_rls_session_row_conditions_tests.step, 1, test_shard_loads, test_shard_index);
+    const rls_session_row_conditions_step = b.step("test-rls-session-row-conditions", "Run RLS row-condition regressions (owner = current_user() per-user visibility, fail-closed, decision cache, restart, listing)");
+    rls_session_row_conditions_step.dependOn(&run_rls_session_row_conditions_tests.step);
 
     // FTS-INDEX-OPTIONS: CREATE INDEX ... OPTIONS { ... } parsed the braces and discarded
     // every key (same class as ENG-3906).

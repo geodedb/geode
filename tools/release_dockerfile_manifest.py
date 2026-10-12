@@ -117,6 +117,9 @@ def render_dockerfile(spec: dict[str, Any]) -> str:
             f"USER {runtime_uid(spec)}",
             "WORKDIR /home/geode",
             "",
+            "# Fail image publication if the release binary cannot load in this runtime",
+            'RUN ["/usr/local/bin/geode", "--version"]',
+            "",
         ]
     )
     if spec.get("env"):

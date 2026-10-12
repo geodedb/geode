@@ -3,6 +3,7 @@
 // Extends RBAC, FLE, and Audit with graph-scoped access control
 
 const std = @import("std");
+const policy_version = @import("policy_version.zig");
 
 // Zig 0.16 compat: std.time.milliTimestamp/timestamp/microTimestamp removed.
 fn compat_milliTimestamp() i64 {
@@ -125,6 +126,11 @@ pub const GraphRBACPolicy = struct {
     /// Per-graph explicit privilege grants: (user_id, graph_hash, action) -> present.
     /// action: 0=read, 1=write, 2=schema. Distinct from role-based access.
     graph_user_grants: std.AutoHashMap(GraphGrantKey, void),
+    /// Guards `graph_user_grants`. REQ-SEC-PER-GRAPH-GRANTS: gps.decide reads
+    /// grants on every connection's request (read, write and schema gates,
+    /// not only bind), while a GRANT or REVOKE on another connection may
+    /// rehash the map.
+    grants_mutex: std.Io.Mutex = std.Io.Mutex.init,
 
     const Self = @This();
 
@@ -317,15 +323,34 @@ pub const GraphRBACPolicy = struct {
     /// action: 0=read, 1=write, 2=schema
     pub fn grantGraphPermission(self: *Self, user_id: u64, graph_name: []const u8, action: u8) !void {
         const key = GraphGrantKey.init(user_id, graph_name, action);
-        try self.graph_user_grants.put(key, {});
+        const had = blk: {
+            self.lockGrants();
+            defer self.unlockGrants();
+            break :blk try self.graph_user_grants.fetchPut(key, {});
+        };
+        // After the change, so a decision cached under the old version
+        // cannot be served once the version moves.
+        if (had == null) _ = policy_version.incrementPolicyVersion();
     }
 
     // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-040; FEATURE="AuthDDLPersistence"; ASPECT=RevokeGraphPermission; STATUS=IMPL; OWNER=security; UPDATED=2026-05-12
     /// Remove an explicit per-graph privilege grant for a user.
     /// Returns true if the grant was present (and removed), false if it was absent.
+    ///
+    /// A change bumps the GPS policy version. gps.decide caches decisions keyed
+    /// by (auth_version, policy_version, ...), and a grant changes neither the
+    /// user's auth_version nor a policy: without the bump a revoked READ grant
+    /// kept allowing bind_graph from the cache, so the user went on reading the
+    /// graph until restart, and a deny cached before a GRANT outlived it.
     pub fn revokeGraphPermission(self: *Self, user_id: u64, graph_name: []const u8, action: u8) bool {
         const key = GraphGrantKey.init(user_id, graph_name, action);
-        return self.graph_user_grants.remove(key);
+        const removed = blk: {
+            self.lockGrants();
+            defer self.unlockGrants();
+            break :blk self.graph_user_grants.remove(key);
+        };
+        if (removed) _ = policy_version.incrementPolicyVersion();
+        return removed;
     }
 
     // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-041; FEATURE="AuthDDLPersistence"; ASPECT=HasGraphGrant; STATUS=IMPL; OWNER=security; UPDATED=2026-05-12
@@ -333,7 +358,17 @@ pub const GraphRBACPolicy = struct {
     /// action: 0=read, 1=write, 2=schema
     pub fn hasGraphGrant(self: *Self, user_id: u64, graph_name: []const u8, action: u8) bool {
         const key = GraphGrantKey.init(user_id, graph_name, action);
+        self.lockGrants();
+        defer self.unlockGrants();
         return self.graph_user_grants.contains(key);
+    }
+
+    fn lockGrants(self: *Self) void {
+        self.grants_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    }
+
+    fn unlockGrants(self: *Self) void {
+        self.grants_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     }
 
     // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-025; FEATURE="AuthDDLPersistence"; ASPECT=LoadGraphGrants; STATUS=IMPL; OWNER=security; UPDATED=2026-05-11

@@ -90,6 +90,47 @@ Geode ships four built-in roles that cannot be deleted:
 The default bootstrap user (created by `ensureDefaultUser` at first startup) is
 a member of the `admin` role.
 
+### Users with no stored role (fail-closed default)
+
+**Breaking change (2026-10).** A user whose record in `__geode_security`
+carries no built-in role (no `HAS_ROLE` edge to `admin`, `user`, `readwrite`
+or `readonly`, and not a superuser) used to resolve to `readwrite`: read and
+write on every graph, with no grant. That failed open. Such a user now
+resolves to `none`:
+
+| | No stored role (`none`) |
+|---|---|
+| Global read, write or schema | None. |
+| Admin (user, role, tenant, policy administration) | None. |
+| A graph with no grant | No access: no bind (`USE GRAPH`, a HELLO graph), no read, no write. This includes the `default` graph every session starts on. |
+| A graph with a per-graph grant | That grant's privileges there, as for every role (see Persistence): `READ` binds and reads it, `WRITE` writes it, `SCHEMA` changes its schema. `ALL` gives all three. To write a graph the user also needs `READ` on it, to bind it. |
+| Programs that read no store (`RETURN 1`) | Allowed. |
+
+`none` is the absence of a role, not a built-in role: `Role.fromString`
+does not parse it, so `ALTER USER … SET ROLE none` does not assign it (it is
+refused as an unknown role unless a custom role of that name exists). `SHOW USERS`
+lists such a user with the role `none`. To give the user access, assign a
+built-in role (`ALTER USER u SET ROLE readonly`) or grant per graph
+(`GRANT READ ON GRAPH g TO u`).
+
+`CREATE USER` without a `ROLE` clause is unaffected: it stores the `user`
+role. Users are left with no stored role by records written outside the
+auth DDL (older versions, direct imports into `__geode_security`). The
+bootstrap admin is a superuser and resolves to `admin` with or without a
+role edge. Explicitly assigned roles resolve exactly as before.
+
+Write grants are not capped at read for these users. Grants are additive
+over the global role and a `WRITE` grant allows writes on its graph "even if
+the global role wouldn't" ([Per-graph grant semantics](#per-graph-grant-semantics));
+capping them for one role would break that contract.
+
+Implementation: `role_resolver.authRoleFromRecord` (the fallback),
+`user_management.Role.None`, `gps.isGrantOnly`, the per-graph grant step of
+`gps.decide`, `gps.writePermittedOn`, `gps.graphReadPermitted` and
+`session_graph.programReadPermitted` (the QUIC and gRPC handler gates).
+Regression: `tests/test_default_role_fail_closed.zig`
+(`zig build test-default-role-fail-closed`).
+
 `CREATE ROLE admin` (or any other built-in name) is **idempotent**: it returns
 an acknowledgement of the form `"already exists: <name> (built-in)"` and does
 not create a duplicate entry.
@@ -123,16 +164,58 @@ All auth DDL mutations persist to the HMAC-chained `__geode_security` graph via
 - **`GRANT READ|WRITE|SCHEMA|ALL ON GRAPH <g> TO <u>`** / **`REVOKE …`** → a
   `GraphGrant` node `(user_id, graph_name, action)` is created/removed in
   `__geode_security`, and the in-memory `GraphRBACPolicy` is updated immediately.
-  Grants are **additive** over the user's global role — they widen access, never
-  restrict it. Enforcement occurs at BIND time (a READ grant allows `u` to bind
-  graph `g`) and at query time (a WRITE/SCHEMA grant allows `u` to perform that
-  op on `g` even if the global role wouldn't).
+  See [Per-graph grant semantics](#per-graph-grant-semantics).
 
 On startup, `server_init` hydrates the security state from `__geode_security`:
 users are loaded via the existing `PersistentUserResolver`; custom roles are
 loaded via `auth_dispatch.hydrateCustomRolesFromGraph`; per-graph grants are
 loaded via `GraphRBACPolicy.loadGraphGrants(agm.listGraphGrants(...))`. All
 hydration is best-effort — a failure logs a warning and does not crash startup.
+
+### Per-graph grant semantics
+
+**Security fix (2026-10, REQ-SEC-PER-GRAPH-GRANTS).** For every role:
+
+| | Effect |
+|---|---|
+| Global role permission (`readwrite` writes, `admin` everything, ...) | Allows the operation on **every** graph. Unchanged. |
+| `GRANT READ ON GRAPH g TO u` | `u` may bind `g` (`USE GRAPH g`, a HELLO graph) and read it. |
+| `GRANT WRITE ON GRAPH g TO u` | `u` may change data on `g`, and on no other graph. |
+| `GRANT SCHEMA ON GRAPH g TO u` | `u` may create, replace or drop graph `g` (`CREATE GRAPH g`, `DROP GRAPH g`). Graph DDL also passes the write and bind gates, so a role without global write needs `WRITE` on `g` too (and `READ`, if it cannot bind `g` otherwise). Index and constraint DDL apply to every graph and still need the global schema permission (or a `FOR SCHEMA` policy on `*`). |
+| `GRANT ALL ON GRAPH g TO u` | All three, on `g`. |
+| `REVOKE ... ON GRAPH g FROM u` | Takes the privilege away. |
+| A deny policy covering `g` | Overrides a grant on `g`. |
+
+- **Additive.** A grant widens access beyond the global role, on its graph
+  only; it never restricts what the global role allows.
+- **Immediate.** `GRANT` and `REVOKE` take effect for the next statement on
+  every session, with no restart and no reconnect: `gps.decide` reads the
+  live grant table, and a change invalidates cached authorization decisions.
+- **Scoped.** A grant counts only for a request on its graph. A database-wide
+  request (a procedure, a self-locking `CALL`, index or constraint DDL) is
+  never allowed by a grant.
+- **Durable.** Grants survive a restart with the same scope: they are
+  reloaded from their `GraphGrant` nodes.
+- **Bind.** Binding a graph needs `READ` on it (or `admin`, or `readwrite` in
+  a single-tenant deployment). A user that should write `g` and does not
+  bind graphs through its role needs `READ` and `WRITE` on `g`.
+
+Until 2026-10, for a user with an explicit role, a runtime `GRANT` took
+effect only after a restart (grants reached authorization only as Policy
+rows migrated from them at startup), and after that restart a `WRITE` grant
+on one graph allowed writes on **every** graph (the database-wide write check
+matched any graph-scoped allow policy). A `REVOKE` never removed the migrated
+row, so a migrated grant could not be revoked. Startup now drops the
+`auto_migrated_grant_*` policies earlier versions created (a policy an
+operator named with that prefix is dropped too). The same scoping applies to
+`CREATE POLICY ... ON GRAPH g`: an allow policy scoped to one graph allows
+on that graph only; use `ON GRAPH *` for every graph.
+
+Implementation: the per-graph grant step of `gps.decide`,
+`gps.allowPolicyCovers`, `gps.writePermittedOn` (the QUIC and gRPC write
+gate), `session_graph.maySchema`, and
+`grant_migration.retireMigratedGrantPolicies`. Regression:
+`tests/test_per_graph_grants.zig` (`zig build test-per-graph-grants`).
 
 The write-through path is implemented as injectable callbacks to avoid Zig module
 diamond issues: `PersistentUserWriter` (user create/delete/password/role/active),
@@ -169,10 +252,11 @@ create/revoke) are wired at startup in `server_init`.
    see the RLS notes in [`../CLAUDE.md`](../CLAUDE.md) Known Limitations.
 
 4. **The BIND-time per-graph grant check is additive (permissive in default
-   config).** In the default single-tenant configuration every authenticated user
+   config).** In the default single-tenant configuration a `readwrite` user
    can bind any graph, so a `GRANT READ ON GRAPH g TO u` only becomes
    load-bearing under stricter multi-tenant modes where graph-level access is
-   restricted by default.
+   restricted by default, for `readonly`/`user` principals, and for users with
+   no stored role, for whom every grant is load-bearing.
 
 5. **No `SHOW GRANTS` statement yet.** Per-graph grant survival is verified
    indirectly via restart health and role-change assertions; a dedicated

@@ -86,13 +86,14 @@
       "notes": [
         "This Dockerfile is used by GoReleaser to build GPU-enabled release Docker images.",
         "The binary is copied from the GoReleaser build context.",
-        "Requires NVIDIA Container Toolkit on the host system."
+        "Requires NVIDIA Container Toolkit on the host system.",
+        "Ubuntu 24.04 supplies the glibc symbols required by the GNU release binary (SONNY-4884)."
       ],
-      "base_image": "nvidia/cuda:13.4.2-runtime-ubuntu22.04",
+      "base_image": "nvidia/cuda:13.4.2-runtime-ubuntu24.04@sha256:6eb1cce4caa426c4aea6c7f05b8c6acbc6972341f18276676d35399975d9fc54",
       "package_manager": "apt",
       "runtime_packages": [
         "ca-certificates",
-        "libssl3",
+        "libssl3t64",
         "libvulkan1"
       ],
       "user_setup": "useradd -m -u 10000 geode",
@@ -125,7 +126,7 @@
       "manual": true,
       "notes": [
         "Multi-stage: copies validated OpenSSL FIPS provider from ci-catalog/zig-fips image.",
-        "MANUALLY MAINTAINED — do not run release_dockerfile_manifest.py sync on this file.",
+        "MANUALLY MAINTAINED \u2014 do not run release_dockerfile_manifest.py sync on this file.",
         "amd64-only: FIPS-validated OpenSSL provider is x86_64 Linux.",
         "The geode binary must be built with -Dfips=true -Dopenssl_path=/usr/local/ssl."
       ]

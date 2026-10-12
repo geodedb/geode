@@ -17,18 +17,18 @@
 
 # Stage 1: source the validated OpenSSL FIPS provider.
 # Pinned to the same version used by the zig-fips CI catalog component.
-FROM registry.gitlab.com/devnw/ci-catalog/zig-fips:0.16.0 AS fipsprov
+FROM registry.gitlab.com/devnw/ci-catalog/zig-fips:0.16.0@sha256:05e0ba40946a2bd032f290fb25156132367703dcb601d7ced3987263ca2d1b1a AS fipsprov
 
-# Stage 2: runtime image
-FROM debian:bookworm-slim
+# Stage 2: runtime image (provider libcrypto requires GLIBC_2.38; SONNY-4885)
+FROM debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Install runtime dependencies (ca-certificates + base TLS libs for system calls;
-# libssl3 satisfies any dynamic linker probes for the Debian-packaged libssl.
+# libssl3t64 satisfies dynamic linker probes for the Debian-packaged libssl.
 # The validated FIPS provider itself arrives via the COPY below.)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    libssl3 \
+    libssl3t64 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 10000 geode \
     && mkdir -p /data /certs /var/log/geode \
@@ -55,8 +55,12 @@ COPY docker/health-check.sh /usr/local/bin/health-check.sh
 RUN chmod +x /usr/local/bin/geode /usr/local/bin/health-check.sh
 
 # Switch to non-root user
-USER geode
+USER 10000
 WORKDIR /home/geode
+
+# Verify the copied provider and actual release executable in this runtime.
+RUN /usr/local/ssl/bin/openssl list -providers -provider fips \
+    && /usr/local/bin/geode --version
 
 # Enable the out-of-band liveness endpoint the HEALTHCHECK probes:
 # GET http://127.0.0.1:$GEODE_METRICS_PORT/health (bound to loopback unless
@@ -70,7 +74,7 @@ EXPOSE 3141/udp 50051/tcp 9090/tcp
 
 # Health check using shared script (see docker/health-check.sh)
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD /usr/local/bin/health-check.sh
+    CMD ["/usr/local/bin/health-check.sh"]
 
 # Default entrypoint
 ENTRYPOINT ["/usr/local/bin/geode"]

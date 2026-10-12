@@ -611,5 +611,10 @@
         "benchmarks",
         "tools",
         "geodetestlab",
+        "scripts",
+        "clients",
+        "fuzz",
+        "LICENSE",
+        "README.md",
     },
 }
