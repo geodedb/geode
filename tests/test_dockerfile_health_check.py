@@ -266,6 +266,20 @@ def test_release_manifest_check_passes() -> None:
     assert result.returncode == 0, f"Release manifest check failed:\nstdout: {result.stdout}\nstderr: {result.stderr}"
 
 
+def test_generated_release_images_execute_binary_as_runtime_user() -> None:
+    """SONNY-4884: loader failures must fail image builds before publication."""
+    manifest = json.loads((REPO_ROOT / "release/dockerfile_manifest.json").read_text(encoding="utf-8"))
+    for spec in manifest["dockerfiles"]:
+        if spec.get("manual"):
+            continue
+        content = (REPO_ROOT / spec["path"]).read_text(encoding="utf-8")
+        copy = content.index("COPY geode /usr/local/bin/geode")
+        user = content.index("USER 10000")
+        smoke = content.index('RUN ["/usr/local/bin/geode", "--version"]')
+        entrypoint = content.index('ENTRYPOINT ["/usr/local/bin/geode"]')
+        assert copy < user < smoke < entrypoint, spec["path"]
+
+
 # ---------------------------------------------------------------------------
 # Bug 731 (#1): the shipped HEALTHCHECK is broken by default.
 #
@@ -414,6 +428,7 @@ if __name__ == "__main__":
         test_no_orphan_inline_health_checks,
         test_dockerfile_base_exists,
         test_release_manifest_check_passes,
+        test_generated_release_images_execute_binary_as_runtime_user,
         test_health_check_passes_multiword_password_as_single_argv_regression,
         test_health_check_without_credentials_makes_no_authenticated_attempt,
         test_healthcheck_images_do_not_depend_on_a_refused_cli_flag,
