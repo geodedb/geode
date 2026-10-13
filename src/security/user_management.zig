@@ -809,6 +809,10 @@ pub fn createUserWithHash(allocator: std.mem.Allocator, username: []const u8, pa
     }
 }
 
+// Test-only observation for SONNY-4920. Production authentication has no
+// diagnostic stores: both accesses below are compile-time gated by is_test.
+threadlocal var auth_error_for_test: ?anyerror = null;
+
 /// Authenticate user with username and password.
 /// The Argon2id verification (10-50ms) runs OUTSIDE the mutex to avoid
 /// serializing all auth operations behind a single lock.
@@ -825,7 +829,9 @@ pub fn createUserWithHash(allocator: std.mem.Allocator, username: []const u8, pa
 /// identically for existing and non-existing usernames.
 /// CANARY: REQ=REQ-SEC-AUTH-UNAVAILABLE-001; FEATURE="AuthOutcomeClassification"; ASPECT=Authenticate; STATUS=TESTED; TEST=tests/test_auth_unavailable_classification.zig; OWNER=security; UPDATED=2026-08-28
 pub fn authenticate(username: []const u8, password: []const u8) !AuthResult {
+    if (@import("builtin").is_test) auth_error_for_test = null;
     return authenticateChecked(username, password) catch |err| {
+        if (@import("builtin").is_test) auth_error_for_test = err;
         if (err == error.Unauthenticated) return err;
         log.warn("authentication could not be completed", &.{
             Attr.string("error", @errorName(err)),
@@ -1562,6 +1568,10 @@ test "authenticate_concurrent_cached_user_singleflights_persistent_refresh" {
         start: *std.atomic.Value(bool),
         ok: *std.atomic.Value(u32),
         failed: *std.atomic.Value(u32),
+        elapsed_ns: ?u64 = null,
+        public_error: ?anyerror = null,
+        core_error: ?anyerror = null,
+        role: ?Role = null,
 
         fn run(ctx: *@This()) void {
             while (!ctx.start.load(.acquire)) {
@@ -1569,10 +1579,23 @@ test "authenticate_concurrent_cached_user_singleflights_persistent_refresh" {
                 // loop simply spins hotter, which is harmless.
                 std.Thread.yield() catch {};
             }
-            const auth = authenticate("alice", "Password1!") catch {
+            const started_ns = compat_monotonicNs();
+            defer {
+                const finished_ns = compat_monotonicNs();
+                // The clock helper returns zero on failure. Diagnostics must
+                // never panic and hide the original authentication assertion.
+                ctx.elapsed_ns = if (started_ns != 0 and finished_ns >= started_ns)
+                    finished_ns - started_ns
+                else
+                    null;
+                ctx.core_error = auth_error_for_test;
+            }
+            const auth = authenticate("alice", "Password1!") catch |err| {
+                ctx.public_error = err;
                 _ = ctx.failed.fetchAdd(1, .acq_rel);
                 return;
             };
+            ctx.role = auth.role;
             if (auth.role == .Admin) {
                 _ = ctx.ok.fetchAdd(1, .acq_rel);
             } else {
@@ -1594,6 +1617,19 @@ test "authenticate_concurrent_cached_user_singleflights_persistent_refresh" {
     start.store(true, .release);
     for (&threads) |*thread| thread.join();
 
+    // Emit only after every thread joins, and only on failure. No passwords,
+    // hashes, usernames, flight keys, or credential-bearing objects are logged.
+    if (ok.load(.acquire) != worker_count or failed.load(.acquire) != 0 or
+        state.auth_version_calls.load(.acquire) != baseline_version_lookups + 1)
+    {
+        for (contexts, 0..) |ctx, index| {
+            std.debug.print("auth refresh worker {d}: elapsed_ns={?d} public_error={s} core_error={s} role={s}\n", .{
+                index,                                                   ctx.elapsed_ns,
+                if (ctx.public_error) |err| @errorName(err) else "none", if (ctx.core_error) |err| @errorName(err) else "none",
+                if (ctx.role) |role| @tagName(role) else "none",
+            });
+        }
+    }
     try testing.expectEqual(@as(u32, worker_count), ok.load(.acquire));
     try testing.expectEqual(@as(u32, 0), failed.load(.acquire));
     try testing.expectEqual(baseline_version_lookups + 1, state.auth_version_calls.load(.acquire));

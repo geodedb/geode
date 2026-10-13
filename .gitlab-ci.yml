@@ -2830,9 +2830,11 @@ hook-env-regression:
   stage: lint
   image: python:3.14-slim-bookworm
   before_script:
-    - apt-get update -qq && apt-get install -y --no-install-recommends git
+    - apt-get update -qq && apt-get install -y --no-install-recommends git make
   script:
     - python3 scripts/test_hook_env.py
+    - python3 scripts/test_cross_compile_gates.py
+    - python3 scripts/test_pre_push_shard_budget.py
 
 # Verify the actual filtered release archive contains every default build input.
 test-source-package:

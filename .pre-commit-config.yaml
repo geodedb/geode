@@ -326,7 +326,9 @@ repos:
     entry: bash scripts/hook-env.sh bash
     args:
     - -c
-    - make cross-compile-required 2>&1 | tail -20
+    - |
+      set -o pipefail
+      make cross-compile-required 2>&1 | tail -20
     language: system
     files: \.(zig|zon)$
     exclude: ^(vendor/|dist/|zig-out/|\.zig-cache/)
@@ -390,26 +392,40 @@ repos:
       # bug is tracked separately (docs/bugs/2026-06-04-cluster-raft-no-stable-quorum-writes-time-out.md);
       # it must not wedge every unrelated .zig push behind a known-failing test.
       export GEODE_SKIP_SUBPROC_CLUSTER=1
-      pids=()
-      for idx in 0 1 2 3; do
-        mkdir -p "$PWD/.zig-cache/shard-${idx}"
-        timeout --signal=TERM --kill-after=60 40m \
-          zig build test -Dtest-shard-total=4 -Dtest-shard-index="$idx" \
-            --cache-dir "$PWD/.zig-cache/shard-${idx}" --summary failures \
-          > ".zig-cache/pre-push-shard-${idx}.log" 2>&1 &
-        pids+=($!)
-      done
+      # SONNY-4920: each Zig scheduler otherwise sees the entire same
+      # affinity and independently schedules that many build/test jobs.
+      budget="$(python3 scripts/pre_push_shard_budget.py)" || exit 1
+      read -r parallel_shards shard_jobs <<< "$budget"
+      if ! [[ "$parallel_shards" =~ ^[1-4]$ && "$shard_jobs" =~ ^[1-9][0-9]*$ ]]; then
+        echo "invalid pre-push shard CPU budget" >&2
+        exit 1
+      fi
+      echo "pre-push: four shards, up to ${parallel_shards} at once, ${shard_jobs} Zig jobs each"
       rc=0
-      for i in "${!pids[@]}"; do
-        shard_rc=0
-        wait "${pids[$i]}" || shard_rc=$?
-        if [ "$shard_rc" -eq 124 ]; then
-          echo "shard ${i} TIMED OUT after 40m (see .zig-cache/pre-push-shard-${i}.log) — the pre-push wedge, not a test failure"
-          rc=1
-        elif [ "$shard_rc" -ne 0 ]; then
-          echo "shard ${i} FAILED (rc=${shard_rc}) — see .zig-cache/pre-push-shard-${i}.log"
-          rc=1
-        fi
+      for ((base=0; base<4; base+=parallel_shards)); do
+        pids=()
+        indices=()
+        for ((idx=base; idx<4 && idx<base+parallel_shards; idx++)); do
+          mkdir -p "$PWD/.zig-cache/shard-${idx}"
+          timeout --signal=TERM --kill-after=60 40m \
+            zig build test "-j${shard_jobs}" -Dtest-shard-total=4 -Dtest-shard-index="$idx" \
+              --cache-dir "$PWD/.zig-cache/shard-${idx}" --summary failures \
+            > ".zig-cache/pre-push-shard-${idx}.log" 2>&1 &
+          pids+=($!)
+          indices+=("$idx")
+        done
+        for slot in "${!pids[@]}"; do
+          i="${indices[$slot]}"
+          shard_rc=0
+          wait "${pids[$slot]}" || shard_rc=$?
+          if [ "$shard_rc" -eq 124 ]; then
+            echo "shard ${i} TIMED OUT after 40m (see .zig-cache/pre-push-shard-${i}.log) — the pre-push wedge, not a test failure"
+            rc=1
+          elif [ "$shard_rc" -ne 0 ]; then
+            echo "shard ${i} FAILED (rc=${shard_rc}) — see .zig-cache/pre-push-shard-${i}.log"
+            rc=1
+          fi
+        done
       done
       if [ "$rc" -ne 0 ]; then
         for i in 0 1 2 3; do
@@ -567,6 +583,20 @@ repos:
     entry: bash scripts/hook-env.sh python3 scripts/test_hook_env.py
     language: system
     files: ^(scripts/(hook-env\.sh|test_hook_env\.py)|\.pre-commit-config\.yaml)$
+    pass_filenames: false
+    stages: [pre-commit, pre-push]
+  - id: cross-compile-gate-regression
+    name: required cross-build failure propagation regressions
+    entry: bash scripts/hook-env.sh python3 scripts/test_cross_compile_gates.py
+    language: system
+    files: ^(Makefile|scripts/test_cross_compile_gates\.py|\.pre-commit-config\.yaml)$
+    pass_filenames: false
+    stages: [pre-commit, pre-push]
+  - id: pre-push-shard-budget-regression
+    name: pre-push shard CPU budget regressions
+    entry: bash scripts/hook-env.sh python3 scripts/test_pre_push_shard_budget.py
+    language: system
+    files: ^(scripts/(pre_push_shard_budget\.py|test_pre_push_shard_budget\.py|hook-env\.sh)|\.pre-commit-config\.yaml)$
     pass_filenames: false
     stages: [pre-commit, pre-push]
   - id: check-version-tag
