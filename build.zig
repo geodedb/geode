@@ -13081,6 +13081,20 @@ pub fn build(b: *std.Build) void {
     const sonny6276_step = b.step("test-sonny6276-explain-access-path", "Run SONNY-6276 regression (EXPLAIN says IndexSeek exactly where PROFILE reports the executor seeked a catalog btree/hash index: not for a fulltext index, an index on another label or property, an equality under an AND, a dropped index, or the tenant-bound legacy executor; no U:HeuristicIndexSelection flag for a plain equality; gRPC in process)");
     sonny6276_step.dependOn(&run_sonny6276_tests.step);
 
+    // SONNY-6707: EXPLAIN and PROFILE name a catalog index only when it is in the session's graph. See tests/test_sonny6707_explain_index_graph_scope.zig.
+    const sonny6707_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6707_explain_index_graph_scope.zig"), .target = target, .optimize = optimize });
+    sonny6707_test_mod.link_libc = true;
+    sonny6707_test_mod.addImport("geode", root_mod);
+    sonny6707_test_mod.addImport("schema", schema_mod);
+    sonny6707_test_mod.addImport("protobuf", protobuf_mod);
+    sonny6707_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    sonny6707_test_mod.addImport("logging", logging_mod);
+    const sonny6707_tests = b.addTest(.{ .root_module = sonny6707_test_mod });
+    const run_sonny6707_tests = b.addRunArtifact(sonny6707_tests);
+    shardDep(test_step, &run_sonny6707_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny6707_step = b.step("test-sonny6707-explain-index-graph-scope", "Run SONNY-6707 regression (EXPLAIN IndexSeek and PROFILE index_name come from a btree/hash catalog index in the session graph, not from another graph's same-named label and property; gRPC in process)");
+    sonny6707_step.dependOn(&run_sonny6707_tests.step);
+
     // SONNY-3181, SONNY-3189: an operator chain longer than the parser's cap
     // (max_expr_links) is refused with 42000; up to it, the query analysis,
     // the printer and the evaluator walk chains with loops. gRPC in process
