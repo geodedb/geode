@@ -490,6 +490,22 @@ fn getenv(name: [*:0]const u8) ?[:0]const u8 {
 // std.c.unsetenv is not exposed in Zig 0.16; bind the POSIX symbol directly.
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
+/// Decide the SDK `allow_loopback` flag for an OTLP/HTTP endpoint.
+///
+/// The OTel SDK rejects user-configured loopback endpoints unless the
+/// flag is set. An `http://` endpoint is plaintext by definition (OTel
+/// spec) and a plaintext OTLP endpoint is the standard local-collector
+/// deployment, so plain HTTP implies the opt-in. `OTEL_EXPORTER_OTLP_INSECURE`
+/// (or its per-signal variants) opts in explicitly for any other endpoint.
+/// `https://` endpoints never set the flag.
+fn resolveAllowLoopback(endpoint: []const u8, signal_insecure: ?[:0]const u8) bool {
+    if (std.mem.startsWith(u8, endpoint, "https://")) return false;
+    if (std.ascii.eqlIgnoreCase(signal_insecure orelse "", "true")) return true;
+    const shared_insecure = getenv("OTEL_EXPORTER_OTLP_INSECURE") orelse "";
+    if (std.ascii.eqlIgnoreCase(shared_insecure, "true")) return true;
+    return std.mem.startsWith(u8, endpoint, "http://");
+}
+
 /// Detect `OTEL_METRICS_EXPORTER=otlp` in the environment and, when set,
 /// construct an OTLP/HTTP metric exporter + PeriodicMetricReader and
 /// start the background push loop.
@@ -546,12 +562,12 @@ fn tryWireOtlpReader(allocator: std.mem.Allocator, provider: *MeterProvider) !vo
         .endpoint = endpoint,
         .protocol = .http_protobuf,
         .timeout_ms = timeout_ms,
-        // The loopback default is grandfathered; user-set loopback needs
-        // the allow_loopback flag. We default to false here — operators
-        // who point at a loopback collector (other than the OTel default)
-        // should set `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://127.0.0.1:4318`
-        // and also set allow_loopback if the SDK validates it strictly.
-        .allow_loopback = false,
+        // The loopback default is grandfathered by the SDK; a user-set
+        // loopback collector (e.g. http://127.0.0.1:44318) needs the
+        // allow_loopback flag or validate() rejects it with
+        // error.InvalidEndpoint. Plain http endpoints and the INSECURE
+        // env vars opt in — see resolveAllowLoopback.
+        .allow_loopback = resolveAllowLoopback(endpoint, getenv("OTEL_EXPORTER_OTLP_METRICS_INSECURE")),
     };
     var owned = (try exporter_factory.metricExporterFor(
         allocator,
@@ -636,7 +652,7 @@ fn tryWireOtlpTracer(allocator: std.mem.Allocator, resource: *Resource) !void {
         .endpoint = endpoint,
         .protocol = .http_protobuf,
         .timeout_ms = timeout_ms,
-        .allow_loopback = false,
+        .allow_loopback = resolveAllowLoopback(endpoint, getenv("OTEL_EXPORTER_OTLP_TRACES_INSECURE")),
     };
     var owned = (try exporter_factory.spanExporterFor(
         allocator,
