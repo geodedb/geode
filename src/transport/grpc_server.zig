@@ -981,7 +981,8 @@ fn authorizeAdminSession(session_id: []const u8, allocator: std.mem.Allocator) !
 /// SONNY-2729: the RLS post-filter could not run and withheld every row;
 /// the request is answered with its error instead of the rows.
 fn postFilterErrorResponse(allocator: std.mem.Allocator, err: anyerror) ![]u8 {
-    const info = proto_util.mapError(err);
+    var error_message_buffer: [192]u8 = undefined;
+    const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
     var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
     defer resp.deinit(allocator);
     return encodeMessage(allocator, resp);
@@ -1192,7 +1193,8 @@ fn abortFailedTransaction(state: *server_state.ServerState, request_graph: []con
 /// SONNY-3348 (round 19, m5): the error a failed COMMIT or ROLLBACK message
 /// carries: the code the statement form answers.
 fn txnEndError(err: anyerror) schema.Error {
-    const info = proto_util.mapError(err);
+    var error_message_buffer: [192]u8 = undefined;
+    const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
     return .{ .code = info.code, .message = info.message };
 }
 
@@ -2366,66 +2368,8 @@ fn parseAlterUserSetPassword(query: []const u8) ?struct { username: []const u8, 
 /// fails validation, or null if it passes.
 /// GAP-0284: Parity with QUIC handler's validatePasswordFallback.
 // CANARY: REQ=REQ-GAP-0284-PWD-VALIDATE-GRPC; FEATURE="PasswordPolicyEnforcement"; ASPECT=GrpcFallbackValidation; STATUS=IMPL; OWNER=security; UPDATED=2026-04-01
-fn validatePasswordFallback(password: []const u8) ?[]const u8 {
-    const policy = geode_auth.PasswordPolicy.geodeSecure();
-
-    if (password.len < policy.min_length) return "Password too short (minimum 20 characters)";
-    if (password.len > policy.max_length) return "Password too long (maximum 256 characters)";
-
-    if (policy.require_uppercase) {
-        var found = false;
-        for (password) |c| {
-            if (std.ascii.isUpper(c)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return "Password must contain at least one uppercase letter";
-    }
-
-    if (policy.require_lowercase) {
-        var found = false;
-        for (password) |c| {
-            if (std.ascii.isLower(c)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return "Password must contain at least one lowercase letter";
-    }
-
-    if (policy.require_digit) {
-        var found = false;
-        for (password) |c| {
-            if (std.ascii.isDigit(c)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return "Password must contain at least one digit";
-    }
-
-    if (!policy.allow_spaces) {
-        for (password) |c| {
-            if (c == ' ') return "Password must not contain spaces";
-        }
-    }
-
-    if (policy.require_passphrase) {
-        var word_count: usize = 0;
-        var in_word = false;
-        for (password) |c| {
-            if (c == ' ') {
-                in_word = false;
-            } else {
-                if (!in_word) word_count += 1;
-                in_word = true;
-            }
-        }
-        if (word_count < policy.min_words) return "Password must be a passphrase with at least 3 words";
-    }
-
-    return null;
+fn validatePasswordFallback(password: []const u8) ?geode_auth.PasswordPolicy.Violation {
+    return geode_auth.PasswordPolicy.geodeSecure().validate(password);
 }
 
 /// `pub` as a SONNY-3313 test seam only (a Handshake on a real accepted
@@ -2996,30 +2940,11 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                 return encodeMessage(allocator, resp);
             }
 
-            // Validate password against SecurityManager policy BEFORE updating
-            if (state.security_manager) |sm| {
-                sm.validatePassword(parsed.new_password) catch |err| {
-                    const msg = switch (err) {
-                        error.PasswordTooShort => "Password too short (minimum 20 characters)",
-                        error.PasswordTooLong => "Password too long (maximum 256 characters)",
-                        error.PasswordMissingUppercase => "Password must contain at least one uppercase letter",
-                        error.PasswordMissingLowercase => "Password must contain at least one lowercase letter",
-                        error.PasswordMissingDigit => "Password must contain at least one digit",
-                        error.PasswordContainsSpaces => "Password must not contain spaces",
-                        error.PasswordNotPassphrase => "Password must be a passphrase with at least 3 words",
-                        else => "Password does not meet security policy requirements",
-                    };
-                    var resp = try buildErrorResponse(allocator, "28P01", msg, &.{}, &.{});
-                    defer resp.deinit(allocator);
-                    return encodeMessage(allocator, resp);
-                };
-            } else {
-                // Fallback policy enforcement when SecurityManager is null
-                if (validatePasswordFallback(parsed.new_password)) |msg| {
-                    var resp = try buildErrorResponse(allocator, "28P01", msg, &.{}, &.{});
-                    defer resp.deinit(allocator);
-                    return encodeMessage(allocator, resp);
-                }
+            const password_policy = if (state.security_manager) |sm| sm.password_policy else geode_auth.PasswordPolicy.geodeSecure();
+            if (password_policy.validate(parsed.new_password)) |reason| {
+                var resp = try buildErrorResponse(allocator, "28P01", reason.message(), &.{}, &.{});
+                defer resp.deinit(allocator);
+                return encodeMessage(allocator, resp);
             }
 
             user_mgmt.updateUserPassword(allocator, parsed.username, parsed.new_password) catch |err| {
@@ -3123,7 +3048,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                 // it reports a rollback that could not undo every change.
                 const incomplete = verdict != .refuse and state.takeRollbackIncomplete();
                 if (verdict != .rollback or incomplete) {
-                    const info = proto_util.mapError(if (incomplete) error.RollbackIncomplete else if (verdict == .commit) error.TransactionRolledBack else error.TransactionAborted);
+                    var error_message_buffer: [192]u8 = undefined;
+                    const info = proto_util.mapErrorWithBuffer(if (incomplete) error.RollbackIncomplete else if (verdict == .commit) error.TransactionRolledBack else error.TransactionAborted, &error_message_buffer);
                     var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                     defer resp.deinit(allocator);
                     return encodeMessage(allocator, resp);
@@ -3133,7 +3059,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             // SONNY-3247: every parameter the program names is one the request
             // supplies (42P02 otherwise), checked before any path runs it.
             execution.checkProgramParams(&parse_result.program, bindings.names, bindings.values) catch |err| {
-                const info = proto_util.mapError(err);
+                var error_message_buffer: [192]u8 = undefined;
+                const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                 var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                 defer resp.deinit(allocator);
                 return encodeMessage(allocator, resp);
@@ -3488,7 +3415,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         // SONNY-3028: CREATE GRAPH of a new graph, or DROP
                         // GRAPH IF EXISTS of a missing one: no lock to take.
                         if (err == error.GraphNotFound and stmt_plan.lock_graph_may_be_missing) break :blk null;
-                        const info = proto_util.mapError(err);
+                        var error_message_buffer: [192]u8 = undefined;
+                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
@@ -3508,7 +3436,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                             read_session.?.store(),
                         );
                     } else |err| {
-                        const info = proto_util.mapError(err);
+                        var error_message_buffer: [192]u8 = undefined;
+                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
@@ -3682,7 +3611,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     // validation (it also declines a statement that writes now).
                     execution.validateProgramShapes(&parse_result.program, exec_context) catch |err| {
                         failed_in_txn = true;
-                        const info = proto_util.mapError(err);
+                        var error_message_buffer: [192]u8 = undefined;
+                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
@@ -3699,7 +3629,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                             true,
                         ) catch |err| {
                             failed_in_txn = true;
-                            const info = proto_util.mapError(err);
+                            var error_message_buffer: [192]u8 = undefined;
+                            const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                             var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                             defer resp.deinit(allocator);
                             return encodeMessage(allocator, resp);
@@ -3713,7 +3644,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                             // request still holds its write lock.
                             geode.graph_storage_adapter.settleThreadSessionTxn() catch |err| {
                                 failed_in_txn = true;
-                                const info = proto_util.mapError(err);
+                                var error_message_buffer: [192]u8 = undefined;
+                                const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                                 var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                                 defer resp.deinit(allocator);
                                 return encodeMessage(allocator, resp);
@@ -3775,7 +3707,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
 
                     var exec_result = execution.executeStatementWithContext(allocator, target_stmt.*, exec_context) catch |err| {
                         failed_in_txn = true;
-                        const info = proto_util.mapError(err);
+                        var error_message_buffer: [192]u8 = undefined;
+                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
@@ -3783,7 +3716,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     defer exec_result.deinit(allocator);
                     geode.graph_storage_adapter.settleThreadSessionTxn() catch |err| {
                         failed_in_txn = true;
-                        const info = proto_util.mapError(err);
+                        var error_message_buffer: [192]u8 = undefined;
+                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
@@ -3861,7 +3795,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                                     // scan fails with fails its transaction.
                                     failed_in_txn = true;
                                     if (!geode.eval.isResourceLimitError(err)) return err;
-                                    const info = proto_util.mapError(err);
+                                    var error_message_buffer: [192]u8 = undefined;
+                                    const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                                     var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                                     defer resp.deinit(allocator);
                                     return encodeMessage(allocator, resp);
@@ -3898,7 +3833,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                                         // SONNY-3348 (round 19, m2): and it fails
                                         // its transaction, as the executor's do.
                                         failed_in_txn = true;
-                                        const info = proto_util.mapError(err);
+                                        var error_message_buffer: [192]u8 = undefined;
+                                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                                         var err_resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                                         defer err_resp.deinit(allocator);
                                         const encoded = try encodeMessage(allocator, err_resp);
@@ -3928,7 +3864,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
 
                     var exec_result = execution.executeProgramWithContext(allocator, &parse_result.program, exec_context) catch |err| {
                         failed_in_txn = true;
-                        const info = proto_util.mapError(err);
+                        var error_message_buffer: [192]u8 = undefined;
+                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
@@ -3938,7 +3875,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     // SONNY-3027: see the .profile arm.
                     geode.graph_storage_adapter.settleThreadSessionTxn() catch |err| {
                         failed_in_txn = true;
-                        const info = proto_util.mapError(err);
+                        var error_message_buffer: [192]u8 = undefined;
+                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
@@ -4104,7 +4042,8 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
             // SONNY-3348 (round 19, m2): a later page's failure fails the
             // transaction the statement ran in, as its first page's would.
             abortTxnAfterPullFailure(state);
-            const info = proto_util.mapError(err);
+            var error_message_buffer: [192]u8 = undefined;
+            const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
             var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
             defer resp.deinit(allocator);
             const pull_resp = schema.PullResponse{ .response = resp };

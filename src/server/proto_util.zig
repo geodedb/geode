@@ -20,6 +20,23 @@ pub const ErrorInfo = struct {
     message: []const u8,
 };
 
+/// Password thresholds are configured at runtime. The caller owns the buffer
+/// through response encoding; diagnostics never include the candidate password.
+pub fn mapErrorWithBuffer(err: anyerror, buffer: []u8) ErrorInfo {
+    return switch (err) {
+        error.PasswordTooShort,
+        error.PasswordTooLong,
+        error.PasswordNotPassphrase,
+        error.PasswordMissingUppercase,
+        error.PasswordMissingLowercase,
+        error.PasswordMissingDigit,
+        error.PasswordMissingSpecial,
+        error.PasswordContainsSpaces,
+        => .{ .code = "22000", .message = @import("geode_auth").PasswordPolicy.geodeSecure().describe(err, buffer) },
+        else => mapError(err),
+    };
+}
+
 pub fn parseParams(allocator: std.mem.Allocator, params: []const schema.Param) !ParamBindings {
     if (params.len == 0) {
         return .{ .names = &.{}, .values = &.{} };
@@ -354,7 +371,15 @@ pub fn mapError(err: anyerror) ErrorInfo {
         error.StringDataRightTruncation => .{ .code = "22001", .message = "String data right truncation" },
         error.InvalidKeyProvider => .{ .code = "42704", .message = "Invalid TDE key provider" },
         error.InvalidGuardrailConfiguration => .{ .code = "42704", .message = "Invalid CDC guardrail configuration" },
-        error.PasswordPolicyViolation => .{ .code = "22000", .message = "password does not meet policy requirements (min 8 chars, letters and numbers)" },
+        error.PasswordPolicyViolation => .{ .code = "22000", .message = "Password does not meet the configured passphrase policy" },
+        error.PasswordTooShort => .{ .code = "22000", .message = "Password too short" },
+        error.PasswordTooLong => .{ .code = "22000", .message = "Password too long" },
+        error.PasswordNotPassphrase => .{ .code = "22000", .message = "Password must meet the configured word minimum" },
+        error.PasswordMissingUppercase => .{ .code = "22000", .message = "Password must contain at least one uppercase letter" },
+        error.PasswordMissingLowercase => .{ .code = "22000", .message = "Password must contain at least one lowercase letter" },
+        error.PasswordMissingDigit => .{ .code = "22000", .message = "Password must contain at least one digit" },
+        error.PasswordMissingSpecial => .{ .code = "22000", .message = "Password must contain at least one special character" },
+        error.PasswordContainsSpaces => .{ .code = "22000", .message = "Password must not contain spaces" },
         error.UnknownProcedure => .{ .code = "42883", .message = "Unknown procedure" },
         // docs/@BUGS_731.md bug 8b: an unresolved scalar function used to
         // silently evaluate to NULL; surface it with the same

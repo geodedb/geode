@@ -72,20 +72,20 @@ test "bug731 policy: rejections explain themselves" {
     const policy = PasswordPolicy.geodeSecure();
 
     const short = policy.validate("Two Words") orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, short, "too short") != null);
+    try testing.expect(std.mem.indexOf(u8, short.message(), "too short") != null);
 
     const single_word = policy.validate("Supercalifragilistic") orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, single_word, "passphrase") != null);
+    try testing.expect(std.mem.indexOf(u8, single_word.message(), "passphrase") != null);
 
     const no_upper = policy.validate("correct horse battery staple") orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, no_upper, "uppercase") != null);
+    try testing.expect(std.mem.indexOf(u8, no_upper.message(), "uppercase") != null);
 
     const no_lower = policy.validate("CORRECT HORSE BATTERY STAPLE") orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, no_lower, "lowercase") != null);
+    try testing.expect(std.mem.indexOf(u8, no_lower.message(), "lowercase") != null);
 
     // The CLI surfaces the same reason rather than a bare boolean.
     const cli_reason = cli_auth.passwordPolicyError("Two Words") orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings(short, cli_reason);
+    try testing.expectEqualStrings(short.message(), cli_reason.message());
 }
 
 test "bug731 policy: a compliant password is accepted by every entry point" {
