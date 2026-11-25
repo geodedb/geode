@@ -1,0 +1,82 @@
+version: "1.0"
+name: "Geode Query File Input Tests"
+description: "Test Geode query command file input functionality (-f/--file option)"
+
+cli:
+  binary: "./zig-out/bin/geode"
+  server:
+    enabled: true
+    startup_timeout_ms: 30000
+    args: ["--log-level", "error"]
+
+secrets: {}
+
+invariants: []
+
+fuzz:
+  enabled: false
+
+tests:
+  - name: "query-help-shows-file-option"
+    description: "Test that query help shows file option"
+    args: ["query", "--help"]
+    expect:
+      exit_code: 0
+      stdout_contains: ["-f, --file", "Read and execute GQL file", "queries.gql"]
+    tags: ["query", "help", "file", "documentation"]
+
+  - name: "query-file-simple"
+    description: "Test executing simple GQL file with multiple statements"
+    args: ["query", "-f", "./testing/shell/file_input_test.gql"]
+    expect:
+      exit_code: 0
+      stdout_contains: ['"status_class":"00000"']
+    tags: ["query", "file", "basic"]
+
+  - name: "query-file-long-form"
+    description: "Test file option with --file long form"
+    args: ["query", "--file", "./testing/shell/file_input_test.gql"]
+    expect:
+      exit_code: 0
+      stdout_contains: ['"status_class":"00000"']
+    tags: ["query", "file", "basic"]
+
+  - name: "query-file-with-server"
+    description: "Test file option with explicit server"
+    args: ["query", "--server", "127.0.0.1:3141", "-f", "./testing/shell/file_input_test.gql"]
+    expect:
+      exit_code: 0
+      stdout_contains: ['"status_class":"00000"']
+    tags: ["query", "file", "server"]
+
+  - name: "query-file-with-insecure"
+    description: "Test file option with insecure flag"
+    args: ["query", "--insecure", "-f", "./testing/shell/file_input_test.gql"]
+    expect:
+      exit_code: 0
+      stdout_contains: ['"status_class":"00000"']
+    tags: ["query", "file", "insecure"]
+
+  - name: "query-file-transaction-context"
+    description: "Test that file statements share transaction context"
+    args: ["query", "-f", "./testing/shell/file_input_transaction.gql"]
+    expect:
+      exit_code: 0
+      stdout_contains: ['"status_class":"00000"', '"completed"', '"statement_count"']
+    tags: ["query", "file", "transaction"]
+
+  - name: "query-file-not-found"
+    description: "Test error handling for non-existent file"
+    args: ["query", "-f", "./nonexistent_file.gql"]
+    expect:
+      exit_code: 1
+      stderr_contains: ["Failed to open file", "nonexistent_file.gql"]
+    tags: ["query", "file", "error"]
+
+  - name: "query-file-missing-argument"
+    description: "Test error when -f is missing file path argument"
+    args: ["query", "-f"]
+    expect:
+      exit_code: 2
+      stderr_contains: ["--file requires a file path"]
+    tags: ["query", "file", "error", "usage"]

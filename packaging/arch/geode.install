@@ -1,0 +1,58 @@
+post_install() {
+    echo ""
+    echo "Geode Graph Database has been installed."
+    echo ""
+    echo "To start the service:"
+    echo "  sudo systemctl start geode"
+    echo ""
+    echo "To enable on boot:"
+    echo "  sudo systemctl enable geode"
+    echo ""
+    echo "Configuration file: /etc/geode/geode.conf"
+    echo "Data directory: /var/lib/geode"
+    echo "Log directory: /var/log/geode"
+    echo ""
+
+    # Create system user and directories via systemd-sysusers and tmpfiles
+    systemd-sysusers
+    systemd-tmpfiles --create
+}
+
+post_upgrade() {
+    # Reload systemd to pick up any service file changes
+    systemctl daemon-reload
+
+    # Restart service if it was running
+    if systemctl is-active --quiet geode.service; then
+        echo "Restarting Geode service..."
+        systemctl restart geode.service
+    fi
+
+    echo ""
+    echo "Geode has been upgraded to version $1"
+    echo ""
+}
+
+pre_remove() {
+    # Stop the service before removal
+    if systemctl is-active --quiet geode.service; then
+        echo "Stopping Geode service..."
+        systemctl stop geode.service
+    fi
+
+    # Disable the service
+    if systemctl is-enabled --quiet geode.service; then
+        systemctl disable geode.service
+    fi
+}
+
+post_remove() {
+    # Reload systemd
+    systemctl daemon-reload
+
+    echo ""
+    echo "Geode has been removed."
+    echo "Note: Data directory (/var/lib/geode) was preserved."
+    echo "Remove manually if no longer needed: sudo rm -rf /var/lib/geode /var/log/geode"
+    echo ""
+}

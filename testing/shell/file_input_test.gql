@@ -1,0 +1,3 @@
+RETURN 'statement_1' AS result;
+RETURN 42 AS answer;
+RETURN 1 AS a, 2 AS b, 3 AS c;

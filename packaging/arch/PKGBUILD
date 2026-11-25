@@ -1,0 +1,64 @@
+# Maintainer: Geode Team <team@geode-db.io>
+pkgname=geode
+pkgver=0.16.0
+pkgrel=1
+pkgdesc="Enterprise-ready graph database with GQL compliance"
+arch=('x86_64')
+url="https://github.com/geode-db/geode"
+license=('MIT')
+depends=('openssl')
+makedepends=('zig')
+backup=('etc/geode/geode.conf')
+install=geode.install
+source=("$pkgname-$pkgver.tar.gz"
+        "geode.service"
+        "geode.install"
+        "geode.sysusers"
+        "geode.tmpfiles")
+sha256sums=('SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP')
+
+build() {
+    cd "$srcdir/$pkgname-$pkgver"
+    make build
+}
+
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+
+    # Binary
+    install -Dm755 zig-out/bin/geode "$pkgdir/usr/bin/geode"
+
+    # Systemd service
+    install -Dm644 "$srcdir/../geode.service" "$pkgdir/usr/lib/systemd/system/geode.service"
+
+    # Sysusers and tmpfiles for automatic user/directory creation
+    install -Dm644 "$srcdir/../geode.sysusers" "$pkgdir/usr/lib/sysusers.d/geode.conf"
+    install -Dm644 "$srcdir/../geode.tmpfiles" "$pkgdir/usr/lib/tmpfiles.d/geode.conf"
+
+    # Configuration directory
+    install -Dm644 /dev/null "$pkgdir/etc/geode/geode.conf"
+    cat > "$pkgdir/etc/geode/geode.conf" << 'EOF'
+# Geode Graph Database Configuration
+# See: https://github.com/geode-db/geode
+
+[server]
+listen = 0.0.0.0:3141
+data_dir = /var/lib/geode
+
+[security]
+# tls_cert = /etc/geode/server.crt
+# tls_key = /etc/geode/server.key
+
+[logging]
+level = info
+dir = /var/log/geode
+EOF
+
+    # License and docs
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

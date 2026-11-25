@@ -1,0 +1,3 @@
+# Create geode system user and group
+g geode - -
+u geode - "Geode Graph Database" /var/lib/geode /usr/bin/nologin

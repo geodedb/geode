@@ -1,0 +1,656 @@
+version: "1.0"
+name: "New Functions Comprehensive Tests"
+description: "Test suite for newly exposed functions from language_metadata.zig"
+
+cli:
+  binary: "./zig-out/bin/geode"
+  server:
+    enabled: true
+    port: null
+    data_dir: null
+    startup_timeout_ms: 30000
+    cleanup: true
+    args: ["--log-level", "error"]
+  client:
+    timeout_ms: 30000
+    tls_verify: false
+    format: "json"
+
+tests:
+  # ==========================================================================
+  # AGGREGATE FUNCTIONS - Missing: sum, collect
+  # ==========================================================================
+
+  - name: "setup-aggregate-test-data"
+    description: "Create test data for aggregate functions"
+    args: ["query", "-"]
+    stdin: |
+      CREATE (p1:AggPerson {name: 'Alice', age: 30, salary: 50000})
+      CREATE (p2:AggPerson {name: 'Bob', age: 25, salary: 60000})
+      CREATE (p3:AggPerson {name: 'Charlie', age: 35, salary: 70000})
+    expect:
+      exit_code: 0
+    tags: ["setup", "aggregate"]
+
+  - name: "sum-function"
+    description: "SUM aggregate function"
+    args: ["query", "-"]
+    stdin: "MATCH (p:AggPerson) RETURN sum(p.salary) AS total_salary"
+    expect:
+      exit_code: 0
+      stdout_contains: ["180000"]
+    tags: ["aggregate", "sum"]
+
+  - name: "collect-function"
+    description: "COLLECT aggregate function"
+    args: ["query", "-"]
+    stdin: "MATCH (p:AggPerson) RETURN collect(p.name) AS names"
+    expect:
+      exit_code: 0
+      stdout_contains: ["Alice", "Bob", "Charlie"]
+    tags: ["aggregate", "collect"]
+
+  # ==========================================================================
+  # MATH FUNCTIONS - Missing: rand, sign, log10, asin, acos, atan, atan2, pi, e
+  # ==========================================================================
+
+  - name: "rand-function"
+    description: "RAND function returns value between 0 and 1"
+    args: ["query", "-"]
+    stdin: "RETURN rand() >= 0.0 AND rand() <= 1.0 AS valid_range"
+    expect:
+      exit_code: 0
+      stdout_contains: ["true"]
+    tags: ["math", "rand"]
+
+  - name: "sign-function-positive"
+    description: "SIGN function with positive number"
+    args: ["query", "-"]
+    stdin: "RETURN sign(42) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["1"]
+    tags: ["math", "sign"]
+
+  - name: "sign-function-negative"
+    description: "SIGN function with negative number"
+    args: ["query", "-"]
+    stdin: "RETURN sign(-42) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["-1"]
+    tags: ["math", "sign"]
+
+  - name: "sign-function-zero"
+    description: "SIGN function with zero"
+    args: ["query", "-"]
+    stdin: "RETURN sign(0) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["0"]
+    tags: ["math", "sign"]
+
+  - name: "log10-function"
+    description: "LOG10 function"
+    args: ["query", "-"]
+    stdin: "RETURN log10(100) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["2"]
+    tags: ["math", "log10"]
+
+  - name: "asin-function"
+    description: "ASIN function"
+    args: ["query", "-"]
+    stdin: "RETURN asin(0) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["0"]
+    tags: ["math", "trig"]
+
+  - name: "acos-function"
+    description: "ACOS function"
+    args: ["query", "-"]
+    stdin: "RETURN acos(1) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["0"]
+    tags: ["math", "trig"]
+
+  - name: "atan-function"
+    description: "ATAN function"
+    args: ["query", "-"]
+    stdin: "RETURN atan(0) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["0"]
+    tags: ["math", "trig"]
+
+  - name: "atan2-function"
+    description: "ATAN2 function"
+    args: ["query", "-"]
+    stdin: "RETURN atan2(0, 1) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["0"]
+    tags: ["math", "trig"]
+
+  - name: "pi-function"
+    description: "PI constant function"
+    args: ["query", "-"]
+    stdin: "RETURN pi() AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["3.14"]
+    tags: ["math", "constant"]
+
+  - name: "e-function"
+    description: "E constant function"
+    args: ["query", "-"]
+    stdin: "RETURN e() AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["2.71"]
+    tags: ["math", "constant"]
+
+  # ==========================================================================
+  # STRING FUNCTIONS - Missing: size, toLower, toUpper, lTrim, rTrim, split,
+  #                              startsWith, endsWith, contains (function)
+  # ==========================================================================
+
+  - name: "size-string-function"
+    description: "SIZE function on string"
+    args: ["query", "-"]
+    stdin: "RETURN size('hello') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["5"]
+    tags: ["string", "size"]
+
+  - name: "size-list-function"
+    description: "SIZE function on list"
+    args: ["query", "-"]
+    stdin: "RETURN size([1, 2, 3, 4, 5]) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["5"]
+    tags: ["list", "size"]
+
+  - name: "toLower-function"
+    description: "toLower function"
+    args: ["query", "-"]
+    stdin: "RETURN toLower('HELLO WORLD') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["hello world"]
+    tags: ["string", "toLower"]
+
+  - name: "toUpper-function"
+    description: "toUpper function"
+    args: ["query", "-"]
+    stdin: "RETURN toUpper('hello world') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["HELLO WORLD"]
+    tags: ["string", "toUpper"]
+
+  - name: "lTrim-function"
+    description: "lTrim function"
+    args: ["query", "-"]
+    stdin: "RETURN lTrim('   hello') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["hello"]
+    tags: ["string", "ltrim"]
+
+  - name: "rTrim-function"
+    description: "rTrim function"
+    args: ["query", "-"]
+    stdin: "RETURN rTrim('hello   ') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["hello"]
+    tags: ["string", "rtrim"]
+
+  - name: "split-function"
+    description: "SPLIT function"
+    args: ["query", "-"]
+    stdin: "RETURN split('a,b,c', ',') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["a", "b", "c"]
+    tags: ["string", "split"]
+
+  - name: "startsWith-function"
+    description: "startsWith function"
+    args: ["query", "-"]
+    stdin: "RETURN startsWith('hello world', 'hello') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["true"]
+    tags: ["string", "startsWith"]
+
+  - name: "endsWith-function"
+    description: "endsWith function"
+    args: ["query", "-"]
+    stdin: "RETURN endsWith('hello world', 'world') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["true"]
+    tags: ["string", "endsWith"]
+
+  - name: "contains-function"
+    description: "contains function"
+    args: ["query", "-"]
+    stdin: "RETURN contains('hello world', 'lo wo') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["true"]
+    tags: ["string", "contains"]
+
+  # ==========================================================================
+  # LIST FUNCTIONS - Missing: last
+  # ==========================================================================
+
+  - name: "last-function"
+    description: "LAST function"
+    args: ["query", "-"]
+    stdin: "RETURN last([1, 2, 3, 4, 5]) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["5"]
+    tags: ["list", "last"]
+
+  - name: "reverse-list-function"
+    description: "REVERSE function on list"
+    args: ["query", "-"]
+    stdin: "RETURN reverse([1, 2, 3]) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["3", "2", "1"]
+    tags: ["list", "reverse"]
+
+  # ==========================================================================
+  # CONVERSION FUNCTIONS - Missing: toBoolean
+  # ==========================================================================
+
+  - name: "toBoolean-true-string"
+    description: "toBoolean with 'true' string"
+    args: ["query", "-"]
+    stdin: "RETURN toBoolean('true') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["true"]
+    tags: ["conversion", "toBoolean"]
+
+  - name: "toBoolean-false-string"
+    description: "toBoolean with 'false' string"
+    args: ["query", "-"]
+    stdin: "RETURN toBoolean('false') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["false"]
+    tags: ["conversion", "toBoolean"]
+
+  - name: "toString-function"
+    description: "toString function"
+    args: ["query", "-"]
+    stdin: "RETURN toString(42) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["42"]
+    tags: ["conversion", "toString"]
+
+  # ==========================================================================
+  # TEMPORAL FUNCTIONS - Missing: timestamp, duration
+  # ==========================================================================
+
+  - name: "timestamp-function"
+    description: "timestamp function returns Unix timestamp in milliseconds"
+    args: ["query", "-"]
+    stdin: "RETURN timestamp() > 0 AS valid"
+    expect:
+      exit_code: 0
+      stdout_contains: ["true"]
+    tags: ["temporal", "timestamp"]
+
+  - name: "duration-function"
+    description: "duration function"
+    args: ["query", "-"]
+    stdin: "RETURN duration('P1D') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["P1D"]
+    tags: ["temporal", "duration"]
+
+  - name: "date-function"
+    description: "date function creates date"
+    args: ["query", "-"]
+    stdin: "RETURN date('2024-01-15') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["2024-01-15"]
+    tags: ["temporal", "date"]
+
+  - name: "time-function"
+    description: "time function creates time"
+    args: ["query", "-"]
+    stdin: "RETURN time('14:30:00') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["14:30:00"]
+    tags: ["temporal", "time"]
+
+  - name: "datetime-function"
+    description: "datetime function creates datetime"
+    args: ["query", "-"]
+    stdin: "RETURN datetime('2024-01-15T14:30:00') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["2024-01-15"]
+    tags: ["temporal", "datetime"]
+
+  # ==========================================================================
+  # GRAPH FUNCTIONS - id, type, labels, properties, keys, nodes, relationships
+  # ==========================================================================
+
+  - name: "setup-graph-function-data"
+    description: "Create test graph data for graph functions"
+    args: ["query", "-"]
+    stdin: |
+      CREATE (a:GraphPerson {name: 'Alice', age: 30})
+      CREATE (b:GraphPerson {name: 'Bob', age: 25})
+      CREATE (a)-[r:KNOWS {since: 2020}]->(b)
+    expect:
+      exit_code: 0
+    tags: ["setup", "graph"]
+
+  - name: "id-function"
+    description: "id function returns node ID"
+    args: ["query", "-"]
+    stdin: "MATCH (p:GraphPerson {name: 'Alice'}) RETURN id(p) IS NOT NULL AS has_id"
+    expect:
+      exit_code: 0
+      stdout_contains: ["true"]
+    tags: ["graph", "id"]
+
+  - name: "type-function"
+    description: "type function returns relationship type"
+    args: ["query", "-"]
+    stdin: "MATCH ()-[r:KNOWS]->() RETURN type(r) AS rel_type"
+    expect:
+      exit_code: 0
+      stdout_contains: ["KNOWS"]
+    tags: ["graph", "type"]
+
+  - name: "labels-function"
+    description: "labels function returns node labels"
+    args: ["query", "-"]
+    stdin: "MATCH (p:GraphPerson {name: 'Alice'}) RETURN labels(p) AS node_labels"
+    expect:
+      exit_code: 0
+      stdout_contains: ["GraphPerson"]
+    tags: ["graph", "labels"]
+
+  - name: "properties-function"
+    description: "properties function returns all properties"
+    args: ["query", "-"]
+    stdin: "MATCH (p:GraphPerson {name: 'Alice'}) RETURN properties(p) AS props"
+    expect:
+      exit_code: 0
+      stdout_contains: ["name", "Alice", "age"]
+    tags: ["graph", "properties"]
+
+  - name: "keys-function"
+    description: "keys function returns property keys"
+    args: ["query", "-"]
+    stdin: "MATCH (p:GraphPerson {name: 'Alice'}) RETURN keys(p) AS prop_keys"
+    expect:
+      exit_code: 0
+      stdout_contains: ["name", "age"]
+    tags: ["graph", "keys"]
+
+  # ==========================================================================
+  # PATH FUNCTIONS - shortestPath, allShortestPaths
+  # ==========================================================================
+
+  - name: "setup-path-function-data"
+    description: "Create test graph data for path functions"
+    args: ["query", "-"]
+    stdin: |
+      CREATE (a:PathNode {name: 'A'})
+      CREATE (b:PathNode {name: 'B'})
+      CREATE (c:PathNode {name: 'C'})
+      CREATE (d:PathNode {name: 'D'})
+      CREATE (a)-[:PATH_EDGE]->(b)
+      CREATE (b)-[:PATH_EDGE]->(c)
+      CREATE (a)-[:PATH_EDGE]->(d)
+      CREATE (d)-[:PATH_EDGE]->(c)
+    expect:
+      exit_code: 0
+    tags: ["setup", "path"]
+
+  - name: "shortestPath-function"
+    description: "shortestPath function"
+    args: ["query", "-"]
+    stdin: "MATCH (a:PathNode {name: 'A'}), (c:PathNode {name: 'C'}), p = shortestPath((a)-[*]-(c)) RETURN length(p) AS path_length"
+    expect:
+      exit_code: 0
+      stdout_contains: ["2"]
+    tags: ["path", "shortestPath"]
+
+  # ==========================================================================
+  # VECTOR FUNCTIONS - Missing: vectori32, distance, similarity, cosine,
+  #                              euclidean, manhattan
+  # ==========================================================================
+
+  - name: "vectori32-function"
+    description: "vectori32 function creates integer vector"
+    args: ["query", "-"]
+    stdin: "RETURN vectori32('[1, 2, 3]') AS vec"
+    expect:
+      exit_code: 0
+      stdout_contains: ["1", "2", "3"]
+    tags: ["vector", "vectori32"]
+
+  - name: "distance-function"
+    description: "distance function (default L2)"
+    args: ["query", "-"]
+    stdin: "RETURN distance(vectorf32('[1.0, 0.0]'), vectorf32('[0.0, 1.0]')) AS dist"
+    expect:
+      exit_code: 0
+      stdout_contains: ["1.41"]
+    tags: ["vector", "distance"]
+
+  - name: "similarity-function"
+    description: "similarity function (cosine similarity)"
+    args: ["query", "-"]
+    stdin: "RETURN similarity(vectorf32('[1.0, 0.0]'), vectorf32('[1.0, 0.0]')) AS sim"
+    expect:
+      exit_code: 0
+      stdout_contains: ["1"]
+    tags: ["vector", "similarity"]
+
+  - name: "cosine-function"
+    description: "cosine function alias"
+    args: ["query", "-"]
+    stdin: "RETURN cosine(vectorf32('[1.0, 0.0]'), vectorf32('[1.0, 0.0]')) AS sim"
+    expect:
+      exit_code: 0
+      stdout_contains: ["1"]
+    tags: ["vector", "cosine"]
+
+  - name: "euclidean-function"
+    description: "euclidean distance function"
+    args: ["query", "-"]
+    stdin: "RETURN euclidean(vectorf32('[3.0, 0.0]'), vectorf32('[0.0, 4.0]')) AS dist"
+    expect:
+      exit_code: 0
+      stdout_contains: ["5"]
+    tags: ["vector", "euclidean"]
+
+  - name: "manhattan-function"
+    description: "manhattan distance function"
+    args: ["query", "-"]
+    stdin: "RETURN manhattan(vectorf32('[1.0, 2.0]'), vectorf32('[4.0, 6.0]')) AS dist"
+    expect:
+      exit_code: 0
+      stdout_contains: ["7"]
+    tags: ["vector", "manhattan"]
+
+  # ==========================================================================
+  # PREDICATE FUNCTIONS - all, any, none, single
+  # ==========================================================================
+
+  - name: "all-predicate-function"
+    description: "all predicate function"
+    args: ["query", "-"]
+    stdin: "RETURN all(x IN [1, 2, 3] WHERE x > 0) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["true"]
+    tags: ["predicate", "all"]
+
+  - name: "all-predicate-false"
+    description: "all predicate function returns false"
+    args: ["query", "-"]
+    stdin: "RETURN all(x IN [1, 2, 3] WHERE x > 2) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["false"]
+    tags: ["predicate", "all"]
+
+  - name: "any-predicate-function"
+    description: "any predicate function"
+    args: ["query", "-"]
+    stdin: "RETURN any(x IN [1, 2, 3] WHERE x > 2) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["true"]
+    tags: ["predicate", "any"]
+
+  - name: "any-predicate-false"
+    description: "any predicate function returns false"
+    args: ["query", "-"]
+    stdin: "RETURN any(x IN [1, 2, 3] WHERE x > 5) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["false"]
+    tags: ["predicate", "any"]
+
+  - name: "none-predicate-function"
+    description: "none predicate function"
+    args: ["query", "-"]
+    stdin: "RETURN none(x IN [1, 2, 3] WHERE x > 5) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["true"]
+    tags: ["predicate", "none"]
+
+  - name: "none-predicate-false"
+    description: "none predicate function returns false"
+    args: ["query", "-"]
+    stdin: "RETURN none(x IN [1, 2, 3] WHERE x > 2) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["false"]
+    tags: ["predicate", "none"]
+
+  - name: "single-predicate-function"
+    description: "single predicate function"
+    args: ["query", "-"]
+    stdin: "RETURN single(x IN [1, 2, 3] WHERE x > 2) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["true"]
+    tags: ["predicate", "single"]
+
+  - name: "single-predicate-false"
+    description: "single predicate function returns false"
+    args: ["query", "-"]
+    stdin: "RETURN single(x IN [1, 2, 3] WHERE x > 1) AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["false"]
+    tags: ["predicate", "single"]
+
+  # ==========================================================================
+  # NULL HANDLING FUNCTIONS - Missing: nullIf
+  # ==========================================================================
+
+  - name: "nullIf-function-returns-null"
+    description: "nullIf returns NULL when values are equal"
+    args: ["query", "-"]
+    stdin: "RETURN nullIf('inactive', 'inactive') IS NULL AS is_null"
+    expect:
+      exit_code: 0
+      stdout_contains: ["true"]
+    tags: ["null", "nullIf"]
+
+  - name: "nullIf-function-returns-value"
+    description: "nullIf returns value when values are different"
+    args: ["query", "-"]
+    stdin: "RETURN nullIf('active', 'inactive') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["active"]
+    tags: ["null", "nullIf"]
+
+  - name: "coalesce-multiple-values"
+    description: "coalesce with multiple values"
+    args: ["query", "-"]
+    stdin: "RETURN coalesce(null, null, 'found', 'not-this') AS result"
+    expect:
+      exit_code: 0
+      stdout_contains: ["found"]
+    tags: ["null", "coalesce"]
+
+  # ==========================================================================
+  # GRAPH DEGREE FUNCTIONS - indegree, outdegree
+  # ==========================================================================
+
+  - name: "setup-degree-test-data"
+    description: "Create test graph for degree functions"
+    args: ["query", "-"]
+    stdin: |
+      CREATE (a:DegreeNode {name: 'A'})
+      CREATE (b:DegreeNode {name: 'B'})
+      CREATE (c:DegreeNode {name: 'C'})
+      CREATE (a)-[:LINKS]->(b)
+      CREATE (a)-[:LINKS]->(c)
+      CREATE (b)-[:LINKS]->(c)
+    expect:
+      exit_code: 0
+    tags: ["setup", "degree"]
+
+  - name: "indegree-function"
+    description: "indegree function counts incoming edges"
+    args: ["query", "-"]
+    stdin: "MATCH (n:DegreeNode {name: 'C'}) RETURN indegree(n) AS in_degree"
+    expect:
+      exit_code: 0
+      stdout_contains: ["2"]
+    tags: ["graph", "indegree"]
+
+  - name: "outdegree-function"
+    description: "outdegree function counts outgoing edges"
+    args: ["query", "-"]
+    stdin: "MATCH (n:DegreeNode {name: 'A'}) RETURN outdegree(n) AS out_degree"
+    expect:
+      exit_code: 0
+      stdout_contains: ["2"]
+    tags: ["graph", "outdegree"]
+
+  - name: "degree-functions-combined"
+    description: "Combined degree function usage"
+    args: ["query", "-"]
+    stdin: "MATCH (n:DegreeNode) RETURN n.name, indegree(n) AS in_deg, outdegree(n) AS out_deg ORDER BY n.name"
+    expect:
+      exit_code: 0
+      stdout_contains: ["A", "B", "C"]
+    tags: ["graph", "degree"]
+
+invariants:
+  - type: "server_running"
+
+tags: ["functions", "new", "comprehensive"]

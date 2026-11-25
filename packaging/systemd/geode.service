@@ -1,0 +1,38 @@
+[Unit]
+Description=Geode Graph Database Server
+Documentation=https://github.com/geode-db/geode
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=geode
+Group=geode
+ExecStart=/usr/bin/geode serve --listen 0.0.0.0:3141 --data-dir /var/lib/geode
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=30
+TimeoutStopSec=30
+
+# Security hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=/var/lib/geode /var/log/geode
+
+# Resource limits
+LimitNOFILE=65536
+LimitNPROC=4096
+
+# Environment
+Environment=GEODE_DATA_DIR=/var/lib/geode
+Environment=GEODE_LOG_DIR=/var/log/geode
+
+[Install]
+WantedBy=multi-user.target

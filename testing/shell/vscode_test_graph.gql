@@ -1,0 +1,1975 @@
+// ============================================================================
+// GEODE VSCODE EXTENSION TEST GRAPH
+// ============================================================================
+// A comprehensive graph for testing VSCode extension features including:
+// - Schema exploration
+// - Query execution
+// - Graph navigation
+// - Autocomplete and syntax highlighting
+//
+// Run with: ./zig-out/bin/geode shell //insecure
+// Then: /source ./testing/shell/vscode_test_graph.gql
+//
+// NOTE: This file does NOT clean up - the graph persists for exploration
+// ============================================================================
+
+// ============================================================================
+// SECTION 1: GRAPH SETUP
+// ============================================================================
+
+CREATE GRAPH IF NOT EXISTS techcorp;
+USE GRAPH techcorp;
+
+// Clean any existing data for fresh start
+MATCH (n) DETACH DELETE n;
+
+// ============================================================================
+// SECTION 2: LOCATIONS
+// ============================================================================
+
+CREATE (:Location {
+    name: 'San Francisco HQ',
+    type: 'headquarters',
+    city: 'San Francisco',
+    state: 'California',
+    country: 'USA',
+    timezone: 'America/Los_Angeles',
+    capacity: 500,
+    opened: '2015-03-01'
+});
+
+CREATE (:Location {
+    name: 'New York Office',
+    type: 'regional',
+    city: 'New York',
+    state: 'New York',
+    country: 'USA',
+    timezone: 'America/New_York',
+    capacity: 200,
+    opened: '2017-06-15'
+});
+
+CREATE (:Location {
+    name: 'London Office',
+    type: 'regional',
+    city: 'London',
+    state: 'England',
+    country: 'UK',
+    timezone: 'Europe/London',
+    capacity: 150,
+    opened: '2018-01-20'
+});
+
+CREATE (:Location {
+    name: 'Tokyo Office',
+    type: 'regional',
+    city: 'Tokyo',
+    state: 'Tokyo',
+    country: 'Japan',
+    timezone: 'Asia/Tokyo',
+    capacity: 100,
+    opened: '2019-09-01'
+});
+
+CREATE (:Location {
+    name: 'Berlin Office',
+    type: 'satellite',
+    city: 'Berlin',
+    state: 'Berlin',
+    country: 'Germany',
+    timezone: 'Europe/Berlin',
+    capacity: 50,
+    opened: '2020-04-01'
+});
+
+CREATE (:Location {
+    name: 'Sydney Office',
+    type: 'satellite',
+    city: 'Sydney',
+    state: 'NSW',
+    country: 'Australia',
+    timezone: 'Australia/Sydney',
+    capacity: 40,
+    opened: '2021-02-15'
+});
+
+// ============================================================================
+// SECTION 3: DEPARTMENTS
+// ============================================================================
+
+CREATE (:Department {
+    name: 'Engineering',
+    code: 'ENG',
+    budget: 15000000,
+    headcount_target: 120,
+    founded: '2015-03-01',
+    mission: 'Build world-class software products'
+});
+
+CREATE (:Department {
+    name: 'Product',
+    code: 'PROD',
+    budget: 5000000,
+    headcount_target: 30,
+    founded: '2015-03-01',
+    mission: 'Define and deliver customer value'
+});
+
+CREATE (:Department {
+    name: 'Design',
+    code: 'DES',
+    budget: 3000000,
+    headcount_target: 25,
+    founded: '2016-01-01',
+    mission: 'Create beautiful and intuitive experiences'
+});
+
+CREATE (:Department {
+    name: 'Sales',
+    code: 'SALES',
+    budget: 8000000,
+    headcount_target: 50,
+    founded: '2015-06-01',
+    mission: 'Drive revenue growth'
+});
+
+CREATE (:Department {
+    name: 'Marketing',
+    code: 'MKT',
+    budget: 6000000,
+    headcount_target: 35,
+    founded: '2015-06-01',
+    mission: 'Build brand awareness and demand'
+});
+
+CREATE (:Department {
+    name: 'Human Resources',
+    code: 'HR',
+    budget: 2000000,
+    headcount_target: 15,
+    founded: '2015-03-01',
+    mission: 'Attract and retain top talent'
+});
+
+CREATE (:Department {
+    name: 'Finance',
+    code: 'FIN',
+    budget: 1500000,
+    headcount_target: 12,
+    founded: '2015-03-01',
+    mission: 'Ensure financial health and compliance'
+});
+
+CREATE (:Department {
+    name: 'Legal',
+    code: 'LEG',
+    budget: 2500000,
+    headcount_target: 10,
+    founded: '2016-06-01',
+    mission: 'Protect the company and enable growth'
+});
+
+CREATE (:Department {
+    name: 'Customer Success',
+    code: 'CS',
+    budget: 4000000,
+    headcount_target: 40,
+    founded: '2017-01-01',
+    mission: 'Ensure customer satisfaction and retention'
+});
+
+CREATE (:Department {
+    name: 'Data Science',
+    code: 'DS',
+    budget: 4500000,
+    headcount_target: 20,
+    founded: '2018-06-01',
+    mission: 'Derive insights from data'
+});
+
+// ============================================================================
+// SECTION 4: SKILLS
+// ============================================================================
+
+// Programming Languages
+CREATE (:Skill {name: 'Python', category: 'Programming', level: 'language', demand: 'high'});
+CREATE (:Skill {name: 'JavaScript', category: 'Programming', level: 'language', demand: 'high'});
+CREATE (:Skill {name: 'TypeScript', category: 'Programming', level: 'language', demand: 'high'});
+CREATE (:Skill {name: 'Go', category: 'Programming', level: 'language', demand: 'high'});
+CREATE (:Skill {name: 'Rust', category: 'Programming', level: 'language', demand: 'medium'});
+CREATE (:Skill {name: 'Java', category: 'Programming', level: 'language', demand: 'medium'});
+CREATE (:Skill {name: 'C++', category: 'Programming', level: 'language', demand: 'medium'});
+CREATE (:Skill {name: 'Zig', category: 'Programming', level: 'language', demand: 'emerging'});
+CREATE (:Skill {name: 'SQL', category: 'Programming', level: 'language', demand: 'high'});
+CREATE (:Skill {name: 'GQL', category: 'Programming', level: 'language', demand: 'emerging'});
+
+// Frameworks
+CREATE (:Skill {name: 'React', category: 'Framework', level: 'frontend', demand: 'high'});
+CREATE (:Skill {name: 'Vue.js', category: 'Framework', level: 'frontend', demand: 'medium'});
+CREATE (:Skill {name: 'Node.js', category: 'Framework', level: 'backend', demand: 'high'});
+CREATE (:Skill {name: 'Django', category: 'Framework', level: 'backend', demand: 'medium'});
+CREATE (:Skill {name: 'FastAPI', category: 'Framework', level: 'backend', demand: 'high'});
+CREATE (:Skill {name: 'Spring Boot', category: 'Framework', level: 'backend', demand: 'medium'});
+
+// Data & ML
+CREATE (:Skill {name: 'Machine Learning', category: 'Data Science', level: 'advanced', demand: 'high'});
+CREATE (:Skill {name: 'Deep Learning', category: 'Data Science', level: 'advanced', demand: 'high'});
+CREATE (:Skill {name: 'TensorFlow', category: 'Data Science', level: 'framework', demand: 'high'});
+CREATE (:Skill {name: 'PyTorch', category: 'Data Science', level: 'framework', demand: 'high'});
+CREATE (:Skill {name: 'Data Engineering', category: 'Data Science', level: 'advanced', demand: 'high'});
+CREATE (:Skill {name: 'Apache Spark', category: 'Data Science', level: 'framework', demand: 'medium'});
+
+// Infrastructure
+CREATE (:Skill {name: 'AWS', category: 'Infrastructure', level: 'cloud', demand: 'high'});
+CREATE (:Skill {name: 'GCP', category: 'Infrastructure', level: 'cloud', demand: 'high'});
+CREATE (:Skill {name: 'Azure', category: 'Infrastructure', level: 'cloud', demand: 'medium'});
+CREATE (:Skill {name: 'Kubernetes', category: 'Infrastructure', level: 'orchestration', demand: 'high'});
+CREATE (:Skill {name: 'Docker', category: 'Infrastructure', level: 'container', demand: 'high'});
+CREATE (:Skill {name: 'Terraform', category: 'Infrastructure', level: 'iac', demand: 'high'});
+
+// Databases
+CREATE (:Skill {name: 'PostgreSQL', category: 'Database', level: 'relational', demand: 'high'});
+CREATE (:Skill {name: 'MongoDB', category: 'Database', level: 'document', demand: 'medium'});
+CREATE (:Skill {name: 'Redis', category: 'Database', level: 'cache', demand: 'high'});
+CREATE (:Skill {name: 'Elasticsearch', category: 'Database', level: 'search', demand: 'medium'});
+CREATE (:Skill {name: 'Graph Databases', category: 'Database', level: 'graph', demand: 'emerging'});
+
+// Soft Skills
+CREATE (:Skill {name: 'Leadership', category: 'Soft Skill', level: 'management', demand: 'high'});
+CREATE (:Skill {name: 'Communication', category: 'Soft Skill', level: 'essential', demand: 'high'});
+CREATE (:Skill {name: 'Project Management', category: 'Soft Skill', level: 'management', demand: 'high'});
+CREATE (:Skill {name: 'Agile', category: 'Soft Skill', level: 'methodology', demand: 'high'});
+CREATE (:Skill {name: 'Mentoring', category: 'Soft Skill', level: 'development', demand: 'medium'});
+
+// ============================================================================
+// SECTION 5: EMPLOYEES - EXECUTIVES
+// ============================================================================
+
+CREATE (:Employee {
+    id: 'E001',
+    name: 'Sarah Chen',
+    email: 'sarah.chen@techcorp.com',
+    title: 'Chief Executive Officer',
+    level: 'C-Suite',
+    salary: 450000,
+    equity_shares: 500000,
+    hire_date: '2015-01-01',
+    birth_year: 1975,
+    education: 'MBA, Stanford; BS Computer Science, MIT',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E002',
+    name: 'Michael Torres',
+    email: 'michael.torres@techcorp.com',
+    title: 'Chief Technology Officer',
+    level: 'C-Suite',
+    salary: 400000,
+    equity_shares: 400000,
+    hire_date: '2015-01-15',
+    birth_year: 1978,
+    education: 'PhD Computer Science, Berkeley',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E003',
+    name: 'Emily Watson',
+    email: 'emily.watson@techcorp.com',
+    title: 'Chief Financial Officer',
+    level: 'C-Suite',
+    salary: 380000,
+    equity_shares: 350000,
+    hire_date: '2015-02-01',
+    birth_year: 1972,
+    education: 'MBA Finance, Wharton; CPA',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E004',
+    name: 'David Kim',
+    email: 'david.kim@techcorp.com',
+    title: 'Chief Product Officer',
+    level: 'C-Suite',
+    salary: 370000,
+    equity_shares: 300000,
+    hire_date: '2015-03-01',
+    birth_year: 1980,
+    education: 'MS HCI, Carnegie Mellon',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E005',
+    name: 'Lisa Johnson',
+    email: 'lisa.johnson@techcorp.com',
+    title: 'Chief People Officer',
+    level: 'C-Suite',
+    salary: 340000,
+    equity_shares: 250000,
+    hire_date: '2016-01-01',
+    birth_year: 1976,
+    education: 'MS Organizational Psychology, Columbia',
+    active: true
+});
+
+// ============================================================================
+// SECTION 6: EMPLOYEES - VP LEVEL
+// ============================================================================
+
+CREATE (:Employee {
+    id: 'E010',
+    name: 'James Wilson',
+    email: 'james.wilson@techcorp.com',
+    title: 'VP Engineering - Platform',
+    level: 'VP',
+    salary: 320000,
+    equity_shares: 150000,
+    hire_date: '2015-04-01',
+    birth_year: 1982,
+    education: 'MS Computer Science, Stanford',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E011',
+    name: 'Amanda Rodriguez',
+    email: 'amanda.rodriguez@techcorp.com',
+    title: 'VP Engineering - Applications',
+    level: 'VP',
+    salary: 310000,
+    equity_shares: 140000,
+    hire_date: '2015-06-01',
+    birth_year: 1984,
+    education: 'MS Software Engineering, CMU',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E012',
+    name: 'Robert Chang',
+    email: 'robert.chang@techcorp.com',
+    title: 'VP Sales',
+    level: 'VP',
+    salary: 300000,
+    equity_shares: 120000,
+    hire_date: '2015-08-01',
+    birth_year: 1979,
+    education: 'MBA, Harvard',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E013',
+    name: 'Jennifer Lee',
+    email: 'jennifer.lee@techcorp.com',
+    title: 'VP Marketing',
+    level: 'VP',
+    salary: 290000,
+    equity_shares: 110000,
+    hire_date: '2016-02-01',
+    birth_year: 1983,
+    education: 'MBA Marketing, Kellogg',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E014',
+    name: 'Thomas Brown',
+    email: 'thomas.brown@techcorp.com',
+    title: 'VP Customer Success',
+    level: 'VP',
+    salary: 280000,
+    equity_shares: 100000,
+    hire_date: '2017-03-01',
+    birth_year: 1981,
+    education: 'BS Business Administration, UCLA',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E015',
+    name: 'Maria Garcia',
+    email: 'maria.garcia@techcorp.com',
+    title: 'VP Data Science',
+    level: 'VP',
+    salary: 300000,
+    equity_shares: 120000,
+    hire_date: '2018-07-01',
+    birth_year: 1985,
+    education: 'PhD Statistics, Stanford',
+    active: true
+});
+
+// ============================================================================
+// SECTION 7: EMPLOYEES - DIRECTORS
+// ============================================================================
+
+CREATE (:Employee {
+    id: 'E020',
+    name: 'Kevin Martinez',
+    email: 'kevin.martinez@techcorp.com',
+    title: 'Director of Backend Engineering',
+    level: 'Director',
+    salary: 250000,
+    equity_shares: 60000,
+    hire_date: '2016-01-15',
+    birth_year: 1986,
+    education: 'MS Computer Science, Berkeley',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E021',
+    name: 'Rachel Green',
+    email: 'rachel.green@techcorp.com',
+    title: 'Director of Frontend Engineering',
+    level: 'Director',
+    salary: 245000,
+    equity_shares: 55000,
+    hire_date: '2016-03-01',
+    birth_year: 1987,
+    education: 'BS Computer Science, MIT',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E022',
+    name: 'Daniel Park',
+    email: 'daniel.park@techcorp.com',
+    title: 'Director of Infrastructure',
+    level: 'Director',
+    salary: 255000,
+    equity_shares: 62000,
+    hire_date: '2016-05-01',
+    birth_year: 1984,
+    education: 'MS Systems Engineering, Georgia Tech',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E023',
+    name: 'Sophie Turner',
+    email: 'sophie.turner@techcorp.com',
+    title: 'Director of Product Design',
+    level: 'Director',
+    salary: 235000,
+    equity_shares: 50000,
+    hire_date: '2016-08-01',
+    birth_year: 1988,
+    education: 'MFA Interaction Design, SVA',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E024',
+    name: 'Chris Anderson',
+    email: 'chris.anderson@techcorp.com',
+    title: 'Director of Product Management',
+    level: 'Director',
+    salary: 240000,
+    equity_shares: 52000,
+    hire_date: '2017-01-01',
+    birth_year: 1985,
+    education: 'MBA, Booth',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E025',
+    name: 'Michelle Wong',
+    email: 'michelle.wong@techcorp.com',
+    title: 'Director of Sales - Enterprise',
+    level: 'Director',
+    salary: 230000,
+    equity_shares: 48000,
+    hire_date: '2017-04-01',
+    birth_year: 1983,
+    education: 'BS Business, USC',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E026',
+    name: 'Brian Taylor',
+    email: 'brian.taylor@techcorp.com',
+    title: 'Director of Sales - SMB',
+    level: 'Director',
+    salary: 220000,
+    equity_shares: 45000,
+    hire_date: '2017-06-01',
+    birth_year: 1986,
+    education: 'BA Economics, Yale',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E027',
+    name: 'Ashley Davis',
+    email: 'ashley.davis@techcorp.com',
+    title: 'Director of Marketing',
+    level: 'Director',
+    salary: 225000,
+    equity_shares: 46000,
+    hire_date: '2017-09-01',
+    birth_year: 1987,
+    education: 'MBA Marketing, Stern',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E028',
+    name: 'Jason Miller',
+    email: 'jason.miller@techcorp.com',
+    title: 'Director of Customer Success',
+    level: 'Director',
+    salary: 215000,
+    equity_shares: 42000,
+    hire_date: '2018-01-01',
+    birth_year: 1984,
+    education: 'BS Psychology, Northwestern',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E029',
+    name: 'Nicole Thompson',
+    email: 'nicole.thompson@techcorp.com',
+    title: 'Director of ML Engineering',
+    level: 'Director',
+    salary: 260000,
+    equity_shares: 65000,
+    hire_date: '2018-09-01',
+    birth_year: 1986,
+    education: 'PhD Machine Learning, MIT',
+    active: true
+});
+
+// ============================================================================
+// SECTION 8: EMPLOYEES - SENIOR ENGINEERS & MANAGERS
+// ============================================================================
+
+CREATE (:Employee {
+    id: 'E030',
+    name: 'Alex Rivera',
+    email: 'alex.rivera@techcorp.com',
+    title: 'Staff Software Engineer',
+    level: 'Staff',
+    salary: 220000,
+    equity_shares: 35000,
+    hire_date: '2016-06-01',
+    birth_year: 1988,
+    education: 'MS Computer Science, CMU',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E031',
+    name: 'Samantha White',
+    email: 'samantha.white@techcorp.com',
+    title: 'Staff Software Engineer',
+    level: 'Staff',
+    salary: 215000,
+    equity_shares: 33000,
+    hire_date: '2016-09-01',
+    birth_year: 1989,
+    education: 'BS Computer Science, Stanford',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E032',
+    name: 'Ryan Chen',
+    email: 'ryan.chen@techcorp.com',
+    title: 'Principal Engineer',
+    level: 'Principal',
+    salary: 280000,
+    equity_shares: 80000,
+    hire_date: '2015-06-01',
+    birth_year: 1982,
+    education: 'PhD Distributed Systems, MIT',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E033',
+    name: 'Laura Martinez',
+    email: 'laura.martinez@techcorp.com',
+    title: 'Engineering Manager',
+    level: 'Manager',
+    salary: 200000,
+    equity_shares: 28000,
+    hire_date: '2017-02-01',
+    birth_year: 1987,
+    education: 'MS Computer Science, Berkeley',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E034',
+    name: 'Steven Huang',
+    email: 'steven.huang@techcorp.com',
+    title: 'Engineering Manager',
+    level: 'Manager',
+    salary: 195000,
+    equity_shares: 26000,
+    hire_date: '2017-05-01',
+    birth_year: 1988,
+    education: 'BS Computer Engineering, Purdue',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E035',
+    name: 'Emma Wilson',
+    email: 'emma.wilson@techcorp.com',
+    title: 'Senior Product Manager',
+    level: 'Senior',
+    salary: 185000,
+    equity_shares: 24000,
+    hire_date: '2017-08-01',
+    birth_year: 1989,
+    education: 'MBA, Haas',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E036',
+    name: 'Brandon Lee',
+    email: 'brandon.lee@techcorp.com',
+    title: 'Senior UX Designer',
+    level: 'Senior',
+    salary: 175000,
+    equity_shares: 22000,
+    hire_date: '2017-11-01',
+    birth_year: 1990,
+    education: 'MFA Design, RISD',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E037',
+    name: 'Olivia Brown',
+    email: 'olivia.brown@techcorp.com',
+    title: 'Senior Data Scientist',
+    level: 'Senior',
+    salary: 190000,
+    equity_shares: 25000,
+    hire_date: '2018-03-01',
+    birth_year: 1988,
+    education: 'PhD Statistics, Columbia',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E038',
+    name: 'Nathan Kim',
+    email: 'nathan.kim@techcorp.com',
+    title: 'Senior ML Engineer',
+    level: 'Senior',
+    salary: 195000,
+    equity_shares: 26000,
+    hire_date: '2018-06-01',
+    birth_year: 1989,
+    education: 'MS Machine Learning, CMU',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E039',
+    name: 'Victoria Scott',
+    email: 'victoria.scott@techcorp.com',
+    title: 'Account Executive',
+    level: 'Senior',
+    salary: 140000,
+    equity_shares: 15000,
+    hire_date: '2018-02-01',
+    birth_year: 1991,
+    education: 'BA Business, Duke',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E040',
+    name: 'Derek Johnson',
+    email: 'derek.johnson@techcorp.com',
+    title: 'Account Executive',
+    level: 'Senior',
+    salary: 135000,
+    equity_shares: 14000,
+    hire_date: '2018-05-01',
+    birth_year: 1990,
+    education: 'BS Marketing, Penn State',
+    active: true
+});
+
+// ============================================================================
+// SECTION 9: EMPLOYEES - MID-LEVEL
+// ============================================================================
+
+CREATE (:Employee {
+    id: 'E050',
+    name: 'Jordan Adams',
+    email: 'jordan.adams@techcorp.com',
+    title: 'Software Engineer',
+    level: 'Mid',
+    salary: 150000,
+    equity_shares: 12000,
+    hire_date: '2019-01-15',
+    birth_year: 1993,
+    education: 'BS Computer Science, UCLA',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E051',
+    name: 'Taylor Morgan',
+    email: 'taylor.morgan@techcorp.com',
+    title: 'Software Engineer',
+    level: 'Mid',
+    salary: 145000,
+    equity_shares: 11000,
+    hire_date: '2019-03-01',
+    birth_year: 1994,
+    education: 'BS Computer Science, Michigan',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E052',
+    name: 'Casey Williams',
+    email: 'casey.williams@techcorp.com',
+    title: 'Software Engineer',
+    level: 'Mid',
+    salary: 148000,
+    equity_shares: 11500,
+    hire_date: '2019-05-01',
+    birth_year: 1993,
+    education: 'BS Software Engineering, CMU',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E053',
+    name: 'Morgan Taylor',
+    email: 'morgan.taylor@techcorp.com',
+    title: 'DevOps Engineer',
+    level: 'Mid',
+    salary: 155000,
+    equity_shares: 13000,
+    hire_date: '2019-07-01',
+    birth_year: 1992,
+    education: 'BS Computer Engineering, UIUC',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E054',
+    name: 'Quinn Parker',
+    email: 'quinn.parker@techcorp.com',
+    title: 'Product Designer',
+    level: 'Mid',
+    salary: 130000,
+    equity_shares: 10000,
+    hire_date: '2019-09-01',
+    birth_year: 1994,
+    education: 'BFA Design, Parsons',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E055',
+    name: 'Riley Cooper',
+    email: 'riley.cooper@techcorp.com',
+    title: 'Product Manager',
+    level: 'Mid',
+    salary: 145000,
+    equity_shares: 11000,
+    hire_date: '2019-11-01',
+    birth_year: 1993,
+    education: 'MBA, Ross',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E056',
+    name: 'Avery Nelson',
+    email: 'avery.nelson@techcorp.com',
+    title: 'Data Analyst',
+    level: 'Mid',
+    salary: 120000,
+    equity_shares: 8000,
+    hire_date: '2020-01-15',
+    birth_year: 1995,
+    education: 'MS Analytics, Northwestern',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E057',
+    name: 'Cameron Hughes',
+    email: 'cameron.hughes@techcorp.com',
+    title: 'Marketing Manager',
+    level: 'Mid',
+    salary: 125000,
+    equity_shares: 9000,
+    hire_date: '2020-03-01',
+    birth_year: 1992,
+    education: 'MBA Marketing, Fuqua',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E058',
+    name: 'Dylan Foster',
+    email: 'dylan.foster@techcorp.com',
+    title: 'Customer Success Manager',
+    level: 'Mid',
+    salary: 115000,
+    equity_shares: 7500,
+    hire_date: '2020-05-01',
+    birth_year: 1994,
+    education: 'BA Communications, USC',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E059',
+    name: 'Jamie Brooks',
+    email: 'jamie.brooks@techcorp.com',
+    title: 'Sales Development Rep',
+    level: 'Mid',
+    salary: 85000,
+    equity_shares: 5000,
+    hire_date: '2020-07-01',
+    birth_year: 1996,
+    education: 'BA Business, ASU',
+    active: true
+});
+
+// ============================================================================
+// SECTION 10: EMPLOYEES - JUNIOR / RECENT HIRES
+// ============================================================================
+
+CREATE (:Employee {
+    id: 'E070',
+    name: 'Parker Reynolds',
+    email: 'parker.reynolds@techcorp.com',
+    title: 'Junior Software Engineer',
+    level: 'Junior',
+    salary: 120000,
+    equity_shares: 6000,
+    hire_date: '2023-01-15',
+    birth_year: 1999,
+    education: 'BS Computer Science, Georgia Tech',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E071',
+    name: 'Skyler Mitchell',
+    email: 'skyler.mitchell@techcorp.com',
+    title: 'Junior Software Engineer',
+    level: 'Junior',
+    salary: 115000,
+    equity_shares: 5500,
+    hire_date: '2023-03-01',
+    birth_year: 2000,
+    education: 'BS Computer Science, Cornell',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E072',
+    name: 'Reese Campbell',
+    email: 'reese.campbell@techcorp.com',
+    title: 'Junior Data Scientist',
+    level: 'Junior',
+    salary: 110000,
+    equity_shares: 5000,
+    hire_date: '2023-06-01',
+    birth_year: 1999,
+    education: 'MS Data Science, NYU',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E073',
+    name: 'Drew Phillips',
+    email: 'drew.phillips@techcorp.com',
+    title: 'Associate Product Manager',
+    level: 'Junior',
+    salary: 105000,
+    equity_shares: 4500,
+    hire_date: '2023-08-01',
+    birth_year: 2000,
+    education: 'BA Economics, Princeton',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E074',
+    name: 'Blake Harrison',
+    email: 'blake.harrison@techcorp.com',
+    title: 'Junior Designer',
+    level: 'Junior',
+    salary: 95000,
+    equity_shares: 4000,
+    hire_date: '2023-09-01',
+    birth_year: 2000,
+    education: 'BFA Graphic Design, Pratt',
+    active: true
+});
+
+CREATE (:Employee {
+    id: 'E075',
+    name: 'Charlie Evans',
+    email: 'charlie.evans@techcorp.com',
+    title: 'SDR',
+    level: 'Entry',
+    salary: 65000,
+    equity_shares: 2000,
+    hire_date: '2024-01-15',
+    birth_year: 2001,
+    education: 'BA Communications, Boston University',
+    active: true
+});
+
+// Former Employee
+CREATE (:Employee {
+    id: 'E099',
+    name: 'Max Sullivan',
+    email: 'max.sullivan@techcorp.com',
+    title: 'Software Engineer',
+    level: 'Mid',
+    salary: 0,
+    equity_shares: 0,
+    hire_date: '2018-06-01',
+    departure_date: '2023-04-15',
+    birth_year: 1992,
+    education: 'BS Computer Science, Texas',
+    active: false
+});
+
+// ============================================================================
+// SECTION 11: PROJECTS
+// ============================================================================
+
+CREATE (:Project {
+    name: 'Apollo Platform',
+    code: 'APOLLO',
+    description: 'Core platform infrastructure and APIs',
+    status: 'active',
+    priority: 'critical',
+    start_date: '2015-03-01',
+    budget: 5000000,
+    phase: 'maintenance'
+});
+
+CREATE (:Project {
+    name: 'Atlas Analytics',
+    code: 'ATLAS',
+    description: 'Real-time analytics and dashboards',
+    status: 'active',
+    priority: 'high',
+    start_date: '2019-01-01',
+    budget: 2000000,
+    phase: 'growth'
+});
+
+CREATE (:Project {
+    name: 'Beacon AI',
+    code: 'BEACON',
+    description: 'AI-powered recommendations engine',
+    status: 'active',
+    priority: 'high',
+    start_date: '2021-06-01',
+    budget: 3000000,
+    phase: 'development'
+});
+
+CREATE (:Project {
+    name: 'Catalyst Mobile',
+    code: 'CATALYST',
+    description: 'Mobile application platform',
+    status: 'active',
+    priority: 'medium',
+    start_date: '2020-03-01',
+    budget: 1500000,
+    phase: 'growth'
+});
+
+CREATE (:Project {
+    name: 'Delta Integration',
+    code: 'DELTA',
+    description: 'Third-party integrations framework',
+    status: 'active',
+    priority: 'medium',
+    start_date: '2022-01-01',
+    budget: 1000000,
+    phase: 'development'
+});
+
+CREATE (:Project {
+    name: 'Echo Security',
+    code: 'ECHO',
+    description: 'Security and compliance platform',
+    status: 'active',
+    priority: 'critical',
+    start_date: '2023-01-01',
+    budget: 2500000,
+    phase: 'development'
+});
+
+CREATE (:Project {
+    name: 'Fusion Search',
+    code: 'FUSION',
+    description: 'Advanced search and discovery',
+    status: 'planning',
+    priority: 'high',
+    start_date: '2024-01-01',
+    budget: 1800000,
+    phase: 'planning'
+});
+
+CREATE (:Project {
+    name: 'Genesis Graph',
+    code: 'GENESIS',
+    description: 'Graph-based data platform powered by Geode',
+    status: 'active',
+    priority: 'high',
+    start_date: '2024-06-01',
+    budget: 2200000,
+    phase: 'development'
+});
+
+CREATE (:Project {
+    name: 'Legacy Migration',
+    code: 'LEGACY',
+    description: 'Migration from legacy systems',
+    status: 'completed',
+    priority: 'low',
+    start_date: '2018-01-01',
+    end_date: '2020-12-31',
+    budget: 800000,
+    phase: 'completed'
+});
+
+// ============================================================================
+// SECTION 12: CUSTOMERS
+// ============================================================================
+
+CREATE (:Customer {
+    id: 'C001',
+    name: 'Acme Corporation',
+    industry: 'Manufacturing',
+    size: 'Enterprise',
+    employees: 50000,
+    annual_revenue: 5000000000,
+    contract_value: 500000,
+    contract_start: '2018-01-01',
+    status: 'active',
+    health_score: 92
+});
+
+CREATE (:Customer {
+    id: 'C002',
+    name: 'Global Finance Inc',
+    industry: 'Financial Services',
+    size: 'Enterprise',
+    employees: 25000,
+    annual_revenue: 8000000000,
+    contract_value: 750000,
+    contract_start: '2017-06-01',
+    status: 'active',
+    health_score: 88
+});
+
+CREATE (:Customer {
+    id: 'C003',
+    name: 'HealthFirst Medical',
+    industry: 'Healthcare',
+    size: 'Enterprise',
+    employees: 15000,
+    annual_revenue: 2000000000,
+    contract_value: 400000,
+    contract_start: '2019-03-01',
+    status: 'active',
+    health_score: 95
+});
+
+CREATE (:Customer {
+    id: 'C004',
+    name: 'TechStart Solutions',
+    industry: 'Technology',
+    size: 'Mid-Market',
+    employees: 500,
+    annual_revenue: 100000000,
+    contract_value: 120000,
+    contract_start: '2020-01-01',
+    status: 'active',
+    health_score: 78
+});
+
+CREATE (:Customer {
+    id: 'C005',
+    name: 'RetailMax',
+    industry: 'Retail',
+    size: 'Enterprise',
+    employees: 80000,
+    annual_revenue: 15000000000,
+    contract_value: 600000,
+    contract_start: '2019-09-01',
+    status: 'active',
+    health_score: 85
+});
+
+CREATE (:Customer {
+    id: 'C006',
+    name: 'EduLearn Academy',
+    industry: 'Education',
+    size: 'Mid-Market',
+    employees: 2000,
+    annual_revenue: 250000000,
+    contract_value: 80000,
+    contract_start: '2021-01-01',
+    status: 'active',
+    health_score: 90
+});
+
+CREATE (:Customer {
+    id: 'C007',
+    name: 'GreenEnergy Co',
+    industry: 'Energy',
+    size: 'Enterprise',
+    employees: 10000,
+    annual_revenue: 3000000000,
+    contract_value: 350000,
+    contract_start: '2020-06-01',
+    status: 'active',
+    health_score: 82
+});
+
+CREATE (:Customer {
+    id: 'C008',
+    name: 'FastLogistics',
+    industry: 'Logistics',
+    size: 'Mid-Market',
+    employees: 3000,
+    annual_revenue: 500000000,
+    contract_value: 150000,
+    contract_start: '2022-03-01',
+    status: 'active',
+    health_score: 75
+});
+
+CREATE (:Customer {
+    id: 'C009',
+    name: 'MediaStream Corp',
+    industry: 'Media',
+    size: 'Enterprise',
+    employees: 8000,
+    annual_revenue: 2500000000,
+    contract_value: 280000,
+    contract_start: '2021-09-01',
+    status: 'active',
+    health_score: 88
+});
+
+CREATE (:Customer {
+    id: 'C010',
+    name: 'SmallBiz Startup',
+    industry: 'Technology',
+    size: 'SMB',
+    employees: 50,
+    annual_revenue: 5000000,
+    contract_value: 25000,
+    contract_start: '2023-01-01',
+    status: 'active',
+    health_score: 70
+});
+
+CREATE (:Customer {
+    id: 'C011',
+    name: 'OldCorp Industries',
+    industry: 'Manufacturing',
+    size: 'Enterprise',
+    employees: 30000,
+    annual_revenue: 4000000000,
+    contract_value: 300000,
+    contract_start: '2017-01-01',
+    status: 'churned',
+    churn_date: '2023-06-30',
+    health_score: 0
+});
+
+// ============================================================================
+// SECTION 13: RELATIONSHIPS - DEPARTMENT STRUCTURE
+// ============================================================================
+
+// Departments to locations
+MATCH (d:Department {name: 'Engineering'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (d)-[:HEADQUARTERED_IN]->(l);
+
+MATCH (d:Department {name: 'Product'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (d)-[:HEADQUARTERED_IN]->(l);
+
+MATCH (d:Department {name: 'Design'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (d)-[:HEADQUARTERED_IN]->(l);
+
+MATCH (d:Department {name: 'Sales'}), (l:Location {name: 'New York Office'})
+CREATE (d)-[:HEADQUARTERED_IN]->(l);
+
+MATCH (d:Department {name: 'Marketing'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (d)-[:HEADQUARTERED_IN]->(l);
+
+MATCH (d:Department {name: 'Human Resources'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (d)-[:HEADQUARTERED_IN]->(l);
+
+MATCH (d:Department {name: 'Finance'}), (l:Location {name: 'New York Office'})
+CREATE (d)-[:HEADQUARTERED_IN]->(l);
+
+MATCH (d:Department {name: 'Legal'}), (l:Location {name: 'New York Office'})
+CREATE (d)-[:HEADQUARTERED_IN]->(l);
+
+MATCH (d:Department {name: 'Customer Success'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (d)-[:HEADQUARTERED_IN]->(l);
+
+MATCH (d:Department {name: 'Data Science'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (d)-[:HEADQUARTERED_IN]->(l);
+
+// ============================================================================
+// SECTION 14: RELATIONSHIPS - EMPLOYEE DEPARTMENTS
+// ============================================================================
+
+// Executives
+MATCH (e:Employee {id: 'E001'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:LEADS]->(d);
+
+MATCH (e:Employee {id: 'E002'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E003'}), (d:Department {name: 'Finance'})
+CREATE (e)-[:LEADS]->(d);
+
+MATCH (e:Employee {id: 'E004'}), (d:Department {name: 'Product'})
+CREATE (e)-[:LEADS]->(d);
+
+MATCH (e:Employee {id: 'E005'}), (d:Department {name: 'Human Resources'})
+CREATE (e)-[:LEADS]->(d);
+
+// VPs
+MATCH (e:Employee {id: 'E010'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E011'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E012'}), (d:Department {name: 'Sales'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E013'}), (d:Department {name: 'Marketing'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E014'}), (d:Department {name: 'Customer Success'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E015'}), (d:Department {name: 'Data Science'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+// Directors
+MATCH (e:Employee {id: 'E020'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E021'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E022'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E023'}), (d:Department {name: 'Design'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E024'}), (d:Department {name: 'Product'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E025'}), (d:Department {name: 'Sales'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E026'}), (d:Department {name: 'Sales'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E027'}), (d:Department {name: 'Marketing'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E028'}), (d:Department {name: 'Customer Success'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E029'}), (d:Department {name: 'Data Science'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+// Staff and Seniors
+MATCH (e:Employee {id: 'E030'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E031'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E032'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E033'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E034'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E035'}), (d:Department {name: 'Product'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E036'}), (d:Department {name: 'Design'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E037'}), (d:Department {name: 'Data Science'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E038'}), (d:Department {name: 'Data Science'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E039'}), (d:Department {name: 'Sales'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E040'}), (d:Department {name: 'Sales'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+// Mid-level
+MATCH (e:Employee {id: 'E050'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E051'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E052'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E053'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E054'}), (d:Department {name: 'Design'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E055'}), (d:Department {name: 'Product'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E056'}), (d:Department {name: 'Data Science'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E057'}), (d:Department {name: 'Marketing'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E058'}), (d:Department {name: 'Customer Success'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E059'}), (d:Department {name: 'Sales'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+// Juniors
+MATCH (e:Employee {id: 'E070'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E071'}), (d:Department {name: 'Engineering'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E072'}), (d:Department {name: 'Data Science'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E073'}), (d:Department {name: 'Product'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E074'}), (d:Department {name: 'Design'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+MATCH (e:Employee {id: 'E075'}), (d:Department {name: 'Sales'})
+CREATE (e)-[:BELONGS_TO]->(d);
+
+// ============================================================================
+// SECTION 15: RELATIONSHIPS - REPORTING STRUCTURE
+// ============================================================================
+
+// Reports to CEO
+MATCH (e:Employee {id: 'E002'}), (ceo:Employee {id: 'E001'})
+CREATE (e)-[:REPORTS_TO]->(ceo);
+
+MATCH (e:Employee {id: 'E003'}), (ceo:Employee {id: 'E001'})
+CREATE (e)-[:REPORTS_TO]->(ceo);
+
+MATCH (e:Employee {id: 'E004'}), (ceo:Employee {id: 'E001'})
+CREATE (e)-[:REPORTS_TO]->(ceo);
+
+MATCH (e:Employee {id: 'E005'}), (ceo:Employee {id: 'E001'})
+CREATE (e)-[:REPORTS_TO]->(ceo);
+
+// VPs report to CTO or respective C-suite
+MATCH (e:Employee {id: 'E010'}), (m:Employee {id: 'E002'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E011'}), (m:Employee {id: 'E002'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E012'}), (m:Employee {id: 'E001'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E013'}), (m:Employee {id: 'E001'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E014'}), (m:Employee {id: 'E001'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E015'}), (m:Employee {id: 'E002'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+// Directors report to VPs
+MATCH (e:Employee {id: 'E020'}), (m:Employee {id: 'E010'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E021'}), (m:Employee {id: 'E011'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E022'}), (m:Employee {id: 'E010'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E023'}), (m:Employee {id: 'E004'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E024'}), (m:Employee {id: 'E004'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E025'}), (m:Employee {id: 'E012'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E026'}), (m:Employee {id: 'E012'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E027'}), (m:Employee {id: 'E013'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E028'}), (m:Employee {id: 'E014'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E029'}), (m:Employee {id: 'E015'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+// Staff/Senior report to Directors or Managers
+MATCH (e:Employee {id: 'E030'}), (m:Employee {id: 'E020'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E031'}), (m:Employee {id: 'E021'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E032'}), (m:Employee {id: 'E010'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E033'}), (m:Employee {id: 'E020'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E034'}), (m:Employee {id: 'E021'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E035'}), (m:Employee {id: 'E024'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E036'}), (m:Employee {id: 'E023'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E037'}), (m:Employee {id: 'E029'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E038'}), (m:Employee {id: 'E029'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E039'}), (m:Employee {id: 'E025'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E040'}), (m:Employee {id: 'E026'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+// Mid-level report to managers
+MATCH (e:Employee {id: 'E050'}), (m:Employee {id: 'E033'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E051'}), (m:Employee {id: 'E033'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E052'}), (m:Employee {id: 'E034'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E053'}), (m:Employee {id: 'E022'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E054'}), (m:Employee {id: 'E036'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E055'}), (m:Employee {id: 'E035'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E056'}), (m:Employee {id: 'E037'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E057'}), (m:Employee {id: 'E027'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E058'}), (m:Employee {id: 'E028'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E059'}), (m:Employee {id: 'E039'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+// Juniors report to seniors/mid-level
+MATCH (e:Employee {id: 'E070'}), (m:Employee {id: 'E050'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E071'}), (m:Employee {id: 'E051'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E072'}), (m:Employee {id: 'E056'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E073'}), (m:Employee {id: 'E055'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E074'}), (m:Employee {id: 'E054'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+MATCH (e:Employee {id: 'E075'}), (m:Employee {id: 'E059'})
+CREATE (e)-[:REPORTS_TO]->(m);
+
+// ============================================================================
+// SECTION 16: RELATIONSHIPS - EMPLOYEE SKILLS
+// ============================================================================
+
+// Principal Engineer - broad skills
+MATCH (e:Employee {id: 'E032'}), (s:Skill {name: 'Python'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 12}]->(s);
+
+MATCH (e:Employee {id: 'E032'}), (s:Skill {name: 'Go'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 8}]->(s);
+
+MATCH (e:Employee {id: 'E032'}), (s:Skill {name: 'Kubernetes'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 6}]->(s);
+
+MATCH (e:Employee {id: 'E032'}), (s:Skill {name: 'AWS'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 10}]->(s);
+
+MATCH (e:Employee {id: 'E032'}), (s:Skill {name: 'Leadership'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'advanced', years: 8}]->(s);
+
+// Staff Engineers
+MATCH (e:Employee {id: 'E030'}), (s:Skill {name: 'Python'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 8}]->(s);
+
+MATCH (e:Employee {id: 'E030'}), (s:Skill {name: 'PostgreSQL'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'advanced', years: 6}]->(s);
+
+MATCH (e:Employee {id: 'E030'}), (s:Skill {name: 'FastAPI'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 4}]->(s);
+
+MATCH (e:Employee {id: 'E031'}), (s:Skill {name: 'TypeScript'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 6}]->(s);
+
+MATCH (e:Employee {id: 'E031'}), (s:Skill {name: 'React'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 7}]->(s);
+
+MATCH (e:Employee {id: 'E031'}), (s:Skill {name: 'Node.js'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'advanced', years: 5}]->(s);
+
+// ML Team
+MATCH (e:Employee {id: 'E029'}), (s:Skill {name: 'Machine Learning'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 10}]->(s);
+
+MATCH (e:Employee {id: 'E029'}), (s:Skill {name: 'PyTorch'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 7}]->(s);
+
+MATCH (e:Employee {id: 'E029'}), (s:Skill {name: 'Deep Learning'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 8}]->(s);
+
+MATCH (e:Employee {id: 'E038'}), (s:Skill {name: 'Machine Learning'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'advanced', years: 5}]->(s);
+
+MATCH (e:Employee {id: 'E038'}), (s:Skill {name: 'TensorFlow'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'advanced', years: 4}]->(s);
+
+MATCH (e:Employee {id: 'E038'}), (s:Skill {name: 'Python'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 6}]->(s);
+
+// Data Scientists
+MATCH (e:Employee {id: 'E037'}), (s:Skill {name: 'Python'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 7}]->(s);
+
+MATCH (e:Employee {id: 'E037'}), (s:Skill {name: 'SQL'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 8}]->(s);
+
+MATCH (e:Employee {id: 'E037'}), (s:Skill {name: 'Apache Spark'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'advanced', years: 4}]->(s);
+
+MATCH (e:Employee {id: 'E072'}), (s:Skill {name: 'Python'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'intermediate', years: 2}]->(s);
+
+MATCH (e:Employee {id: 'E072'}), (s:Skill {name: 'Machine Learning'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'intermediate', years: 1}]->(s);
+
+// Infrastructure
+MATCH (e:Employee {id: 'E022'}), (s:Skill {name: 'AWS'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 10}]->(s);
+
+MATCH (e:Employee {id: 'E022'}), (s:Skill {name: 'Kubernetes'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 7}]->(s);
+
+MATCH (e:Employee {id: 'E022'}), (s:Skill {name: 'Terraform'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 5}]->(s);
+
+MATCH (e:Employee {id: 'E053'}), (s:Skill {name: 'Docker'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'advanced', years: 4}]->(s);
+
+MATCH (e:Employee {id: 'E053'}), (s:Skill {name: 'Kubernetes'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'advanced', years: 3}]->(s);
+
+MATCH (e:Employee {id: 'E053'}), (s:Skill {name: 'GCP'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'intermediate', years: 2}]->(s);
+
+// Frontend
+MATCH (e:Employee {id: 'E021'}), (s:Skill {name: 'JavaScript'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 12}]->(s);
+
+MATCH (e:Employee {id: 'E021'}), (s:Skill {name: 'React'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 8}]->(s);
+
+MATCH (e:Employee {id: 'E021'}), (s:Skill {name: 'TypeScript'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'expert', years: 6}]->(s);
+
+// Designers
+MATCH (e:Employee {id: 'E023'}), (s:Skill {name: 'Leadership'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'advanced', years: 6}]->(s);
+
+MATCH (e:Employee {id: 'E036'}), (s:Skill {name: 'Communication'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'advanced', years: 5}]->(s);
+
+// Graph/Zig enthusiasts (relevant to Geode!)
+MATCH (e:Employee {id: 'E032'}), (s:Skill {name: 'Zig'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'intermediate', years: 2}]->(s);
+
+MATCH (e:Employee {id: 'E032'}), (s:Skill {name: 'Graph Databases'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'advanced', years: 3}]->(s);
+
+MATCH (e:Employee {id: 'E032'}), (s:Skill {name: 'GQL'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'intermediate', years: 1}]->(s);
+
+MATCH (e:Employee {id: 'E030'}), (s:Skill {name: 'Graph Databases'})
+CREATE (e)-[:HAS_SKILL {proficiency: 'intermediate', years: 2}]->(s);
+
+// ============================================================================
+// SECTION 17: RELATIONSHIPS - PROJECT ASSIGNMENTS
+// ============================================================================
+
+// Apollo Platform team
+MATCH (e:Employee {id: 'E032'}), (p:Project {code: 'APOLLO'})
+CREATE (e)-[:WORKS_ON {role: 'Tech Lead', allocation: 0.5, since: '2015-06-01'}]->(p);
+
+MATCH (e:Employee {id: 'E030'}), (p:Project {code: 'APOLLO'})
+CREATE (e)-[:WORKS_ON {role: 'Senior Engineer', allocation: 0.8, since: '2016-06-01'}]->(p);
+
+MATCH (e:Employee {id: 'E050'}), (p:Project {code: 'APOLLO'})
+CREATE (e)-[:WORKS_ON {role: 'Engineer', allocation: 1.0, since: '2019-01-15'}]->(p);
+
+// Atlas Analytics team
+MATCH (e:Employee {id: 'E037'}), (p:Project {code: 'ATLAS'})
+CREATE (e)-[:WORKS_ON {role: 'Data Science Lead', allocation: 0.8, since: '2019-01-01'}]->(p);
+
+MATCH (e:Employee {id: 'E056'}), (p:Project {code: 'ATLAS'})
+CREATE (e)-[:WORKS_ON {role: 'Data Analyst', allocation: 1.0, since: '2020-01-15'}]->(p);
+
+MATCH (e:Employee {id: 'E072'}), (p:Project {code: 'ATLAS'})
+CREATE (e)-[:WORKS_ON {role: 'Junior Data Scientist', allocation: 1.0, since: '2023-06-01'}]->(p);
+
+// Beacon AI team
+MATCH (e:Employee {id: 'E029'}), (p:Project {code: 'BEACON'})
+CREATE (e)-[:WORKS_ON {role: 'ML Lead', allocation: 0.6, since: '2021-06-01'}]->(p);
+
+MATCH (e:Employee {id: 'E038'}), (p:Project {code: 'BEACON'})
+CREATE (e)-[:WORKS_ON {role: 'ML Engineer', allocation: 1.0, since: '2021-06-01'}]->(p);
+
+MATCH (e:Employee {id: 'E032'}), (p:Project {code: 'BEACON'})
+CREATE (e)-[:WORKS_ON {role: 'Architecture Advisor', allocation: 0.2, since: '2021-06-01'}]->(p);
+
+// Catalyst Mobile team
+MATCH (e:Employee {id: 'E031'}), (p:Project {code: 'CATALYST'})
+CREATE (e)-[:WORKS_ON {role: 'Frontend Lead', allocation: 0.7, since: '2020-03-01'}]->(p);
+
+MATCH (e:Employee {id: 'E052'}), (p:Project {code: 'CATALYST'})
+CREATE (e)-[:WORKS_ON {role: 'Engineer', allocation: 1.0, since: '2020-06-01'}]->(p);
+
+MATCH (e:Employee {id: 'E054'}), (p:Project {code: 'CATALYST'})
+CREATE (e)-[:WORKS_ON {role: 'Designer', allocation: 0.8, since: '2020-03-01'}]->(p);
+
+// Genesis Graph (Geode project!)
+MATCH (e:Employee {id: 'E032'}), (p:Project {code: 'GENESIS'})
+CREATE (e)-[:WORKS_ON {role: 'Technical Lead', allocation: 0.3, since: '2024-06-01'}]->(p);
+
+MATCH (e:Employee {id: 'E030'}), (p:Project {code: 'GENESIS'})
+CREATE (e)-[:WORKS_ON {role: 'Backend Engineer', allocation: 0.2, since: '2024-06-01'}]->(p);
+
+MATCH (e:Employee {id: 'E070'}), (p:Project {code: 'GENESIS'})
+CREATE (e)-[:WORKS_ON {role: 'Junior Engineer', allocation: 0.5, since: '2024-07-01'}]->(p);
+
+// Echo Security team
+MATCH (e:Employee {id: 'E022'}), (p:Project {code: 'ECHO'})
+CREATE (e)-[:WORKS_ON {role: 'Infrastructure Lead', allocation: 0.6, since: '2023-01-01'}]->(p);
+
+MATCH (e:Employee {id: 'E053'}), (p:Project {code: 'ECHO'})
+CREATE (e)-[:WORKS_ON {role: 'DevOps Engineer', allocation: 0.8, since: '2023-02-01'}]->(p);
+
+// ============================================================================
+// SECTION 18: RELATIONSHIPS - CUSTOMER ACCOUNTS
+// ============================================================================
+
+// Account ownership
+MATCH (e:Employee {id: 'E039'}), (c:Customer {id: 'C001'})
+CREATE (e)-[:MANAGES_ACCOUNT {since: '2018-01-01'}]->(c);
+
+MATCH (e:Employee {id: 'E039'}), (c:Customer {id: 'C003'})
+CREATE (e)-[:MANAGES_ACCOUNT {since: '2019-03-01'}]->(c);
+
+MATCH (e:Employee {id: 'E040'}), (c:Customer {id: 'C002'})
+CREATE (e)-[:MANAGES_ACCOUNT {since: '2018-06-01'}]->(c);
+
+MATCH (e:Employee {id: 'E040'}), (c:Customer {id: 'C005'})
+CREATE (e)-[:MANAGES_ACCOUNT {since: '2019-09-01'}]->(c);
+
+MATCH (e:Employee {id: 'E025'}), (c:Customer {id: 'C002'})
+CREATE (e)-[:EXECUTIVE_SPONSOR]->(c);
+
+MATCH (e:Employee {id: 'E025'}), (c:Customer {id: 'C005'})
+CREATE (e)-[:EXECUTIVE_SPONSOR]->(c);
+
+MATCH (e:Employee {id: 'E026'}), (c:Customer {id: 'C004'})
+CREATE (e)-[:MANAGES_ACCOUNT {since: '2020-01-01'}]->(c);
+
+MATCH (e:Employee {id: 'E026'}), (c:Customer {id: 'C006'})
+CREATE (e)-[:MANAGES_ACCOUNT {since: '2021-01-01'}]->(c);
+
+MATCH (e:Employee {id: 'E026'}), (c:Customer {id: 'C010'})
+CREATE (e)-[:MANAGES_ACCOUNT {since: '2023-01-01'}]->(c);
+
+// Customer Success assignments
+MATCH (e:Employee {id: 'E058'}), (c:Customer {id: 'C001'})
+CREATE (e)-[:SUCCESS_MANAGER]->(c);
+
+MATCH (e:Employee {id: 'E058'}), (c:Customer {id: 'C003'})
+CREATE (e)-[:SUCCESS_MANAGER]->(c);
+
+MATCH (e:Employee {id: 'E028'}), (c:Customer {id: 'C002'})
+CREATE (e)-[:SUCCESS_MANAGER]->(c);
+
+MATCH (e:Employee {id: 'E028'}), (c:Customer {id: 'C005'})
+CREATE (e)-[:SUCCESS_MANAGER]->(c);
+
+// Customer uses projects
+MATCH (c:Customer {id: 'C001'}), (p:Project {code: 'APOLLO'})
+CREATE (c)-[:USES_PRODUCT {since: '2018-01-01', tier: 'enterprise'}]->(p);
+
+MATCH (c:Customer {id: 'C001'}), (p:Project {code: 'ATLAS'})
+CREATE (c)-[:USES_PRODUCT {since: '2019-06-01', tier: 'enterprise'}]->(p);
+
+MATCH (c:Customer {id: 'C002'}), (p:Project {code: 'APOLLO'})
+CREATE (c)-[:USES_PRODUCT {since: '2017-06-01', tier: 'enterprise'}]->(p);
+
+MATCH (c:Customer {id: 'C002'}), (p:Project {code: 'ECHO'})
+CREATE (c)-[:USES_PRODUCT {since: '2023-03-01', tier: 'enterprise'}]->(p);
+
+MATCH (c:Customer {id: 'C003'}), (p:Project {code: 'APOLLO'})
+CREATE (c)-[:USES_PRODUCT {since: '2019-03-01', tier: 'enterprise'}]->(p);
+
+MATCH (c:Customer {id: 'C004'}), (p:Project {code: 'APOLLO'})
+CREATE (c)-[:USES_PRODUCT {since: '2020-01-01', tier: 'growth'}]->(p);
+
+MATCH (c:Customer {id: 'C004'}), (p:Project {code: 'CATALYST'})
+CREATE (c)-[:USES_PRODUCT {since: '2021-01-01', tier: 'growth'}]->(p);
+
+MATCH (c:Customer {id: 'C005'}), (p:Project {code: 'APOLLO'})
+CREATE (c)-[:USES_PRODUCT {since: '2019-09-01', tier: 'enterprise'}]->(p);
+
+MATCH (c:Customer {id: 'C005'}), (p:Project {code: 'ATLAS'})
+CREATE (c)-[:USES_PRODUCT {since: '2020-03-01', tier: 'enterprise'}]->(p);
+
+MATCH (c:Customer {id: 'C005'}), (p:Project {code: 'BEACON'})
+CREATE (c)-[:USES_PRODUCT {since: '2022-01-01', tier: 'enterprise'}]->(p);
+
+// ============================================================================
+// SECTION 19: RELATIONSHIPS - MENTORING & COLLABORATION
+// ============================================================================
+
+// Mentorship relationships
+MATCH (mentor:Employee {id: 'E032'}), (mentee:Employee {id: 'E030'})
+CREATE (mentor)-[:MENTORS {since: '2016-06-01', focus: 'system design'}]->(mentee);
+
+MATCH (mentor:Employee {id: 'E032'}), (mentee:Employee {id: 'E050'})
+CREATE (mentor)-[:MENTORS {since: '2019-06-01', focus: 'architecture'}]->(mentee);
+
+MATCH (mentor:Employee {id: 'E029'}), (mentee:Employee {id: 'E038'})
+CREATE (mentor)-[:MENTORS {since: '2018-09-01', focus: 'ML systems'}]->(mentee);
+
+MATCH (mentor:Employee {id: 'E037'}), (mentee:Employee {id: 'E072'})
+CREATE (mentor)-[:MENTORS {since: '2023-06-01', focus: 'data science'}]->(mentee);
+
+MATCH (mentor:Employee {id: 'E021'}), (mentee:Employee {id: 'E031'})
+CREATE (mentor)-[:MENTORS {since: '2016-09-01', focus: 'frontend architecture'}]->(mentee);
+
+MATCH (mentor:Employee {id: 'E023'}), (mentee:Employee {id: 'E036'})
+CREATE (mentor)-[:MENTORS {since: '2017-11-01', focus: 'design systems'}]->(mentee);
+
+MATCH (mentor:Employee {id: 'E036'}), (mentee:Employee {id: 'E074'})
+CREATE (mentor)-[:MENTORS {since: '2023-09-01', focus: 'UX design'}]->(mentee);
+
+MATCH (mentor:Employee {id: 'E035'}), (mentee:Employee {id: 'E073'})
+CREATE (mentor)-[:MENTORS {since: '2023-08-01', focus: 'product management'}]->(mentee);
+
+// Cross-functional collaboration
+MATCH (e1:Employee {id: 'E032'}), (e2:Employee {id: 'E029'})
+CREATE (e1)-[:COLLABORATES_WITH {project: 'Beacon AI', since: '2021-06-01'}]->(e2);
+
+MATCH (e1:Employee {id: 'E031'}), (e2:Employee {id: 'E023'})
+CREATE (e1)-[:COLLABORATES_WITH {project: 'Design System', since: '2018-01-01'}]->(e2);
+
+MATCH (e1:Employee {id: 'E037'}), (e2:Employee {id: 'E020'})
+CREATE (e1)-[:COLLABORATES_WITH {project: 'Data Pipeline', since: '2019-06-01'}]->(e2);
+
+MATCH (e1:Employee {id: 'E024'}), (e2:Employee {id: 'E021'})
+CREATE (e1)-[:COLLABORATES_WITH {project: 'Product Features', since: '2017-06-01'}]->(e2);
+
+MATCH (e1:Employee {id: 'E025'}), (e2:Employee {id: 'E028'})
+CREATE (e1)-[:COLLABORATES_WITH {project: 'Enterprise Accounts', since: '2018-01-01'}]->(e2);
+
+// ============================================================================
+// SECTION 20: RELATIONSHIPS - EMPLOYEE LOCATIONS
+// ============================================================================
+
+// San Francisco
+MATCH (e:Employee {id: 'E001'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E002'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E004'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E005'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E010'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E011'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E015'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E020'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E021'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E029'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E032'}), (l:Location {name: 'San Francisco HQ'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+// New York
+MATCH (e:Employee {id: 'E003'}), (l:Location {name: 'New York Office'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E012'}), (l:Location {name: 'New York Office'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E025'}), (l:Location {name: 'New York Office'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E026'}), (l:Location {name: 'New York Office'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E039'}), (l:Location {name: 'New York Office'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E040'}), (l:Location {name: 'New York Office'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+// London
+MATCH (e:Employee {id: 'E013'}), (l:Location {name: 'London Office'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E027'}), (l:Location {name: 'London Office'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+MATCH (e:Employee {id: 'E057'}), (l:Location {name: 'London Office'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+// Tokyo
+MATCH (e:Employee {id: 'E051'}), (l:Location {name: 'Tokyo Office'})
+CREATE (e)-[:BASED_IN {primary: true}]->(l);
+
+// ============================================================================
+// SECTION 21: VERIFICATION QUERIES
+// ============================================================================
+
+// Count nodes by label (individual queries for compatibility)
+MATCH (n:Employee) RETURN 'Employee' AS label, count(n) AS count;
+MATCH (n:Department) RETURN 'Department' AS label, count(n) AS count;
+MATCH (n:Skill) RETURN 'Skill' AS label, count(n) AS count;
+MATCH (n:Project) RETURN 'Project' AS label, count(n) AS count;
+MATCH (n:Customer) RETURN 'Customer' AS label, count(n) AS count;
+MATCH (n:Location) RETURN 'Location' AS label, count(n) AS count;
+
+// Total node count
+MATCH (n) RETURN count(*) AS total_nodes;
+
+// Total relationship count
+MATCH ()-[r]->() RETURN count(r) AS total_relationships;
+
+// Sample employees with their departments
+MATCH (e:Employee)-[:BELONGS_TO]->(d:Department)
+RETURN e.name, e.title, d.name AS department
+LIMIT 10;
+
+// Sample mentor relationships
+MATCH (mentor:Employee)-[:MENTORS]->(mentee:Employee)
+RETURN mentor.name AS mentor, mentee.name AS mentee
+LIMIT 5;
+
+// ============================================================================
+// GRAPH COMPLETE - READY FOR VSCODE EXPLORATION
+// ============================================================================
+//
+// Summary:
+//   Locations: 6
+//   Departments: 10
+//   Skills: 40
+//   Employees: 41 (including 1 former)
+//   Projects: 9
+//   Customers: 11 (including 1 churned)
+//
+// Relationship Types:
+//   HEADQUARTERED_IN, BELONGS_TO, LEADS, REPORTS_TO, HAS_SKILL,
+//   WORKS_ON, MANAGES_ACCOUNT, EXECUTIVE_SPONSOR, SUCCESS_MANAGER,
+//   USES_PRODUCT, MENTORS, COLLABORATES_WITH, BASED_IN
+//
+// To explore in VSCode:
+//   - Use the Schema Explorer to browse labels and relationships
+//   - Run queries like: MATCH (e:Employee)-[:REPORTS_TO*]->(ceo) RETURN e, ceo
+//   - Explore the mentoring network: MATCH (m)-[:MENTORS]->(e) RETURN m, e
+//   - Find skill gaps: MATCH (s:Skill) WHERE NOT EXISTS {MATCH ()-[:HAS_SKILL]->(s)} RETURN s
+//
+// ============================================================================

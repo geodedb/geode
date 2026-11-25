@@ -1,0 +1,90 @@
+#!/bin/bash
+set -e
+
+GEODE_USER="geode"
+GEODE_GROUP="geode"
+DATA_DIR="/var/lib/geode"
+LOG_DIR="/var/log/geode"
+CONFIG_DIR="/etc/geode"
+
+case "$1" in
+    configure)
+        # Create geode group if it doesn't exist
+        if ! getent group "$GEODE_GROUP" > /dev/null 2>&1; then
+            groupadd --system "$GEODE_GROUP"
+        fi
+
+        # Create geode user if it doesn't exist
+        if ! getent passwd "$GEODE_USER" > /dev/null 2>&1; then
+            useradd --system --gid "$GEODE_GROUP" --shell /usr/sbin/nologin \
+                --home-dir "$DATA_DIR" --no-create-home \
+                --comment "Geode Graph Database" "$GEODE_USER"
+        fi
+
+        # Create required directories
+        mkdir -p "$DATA_DIR" "$LOG_DIR" "$CONFIG_DIR"
+
+        # Set ownership and permissions
+        chown -R "$GEODE_USER:$GEODE_GROUP" "$DATA_DIR"
+        chown -R "$GEODE_USER:$GEODE_GROUP" "$LOG_DIR"
+        chmod 750 "$DATA_DIR"
+        chmod 750 "$LOG_DIR"
+        chmod 755 "$CONFIG_DIR"
+
+        # Install default config if not present
+        if [ ! -f "$CONFIG_DIR/geode.conf" ]; then
+            cat > "$CONFIG_DIR/geode.conf" << 'EOF'
+# Geode Graph Database Configuration
+# See: https://github.com/geode-db/geode
+
+[server]
+listen = 0.0.0.0:3141
+data_dir = /var/lib/geode
+
+[security]
+# tls_cert = /etc/geode/server.crt
+# tls_key = /etc/geode/server.key
+
+[logging]
+level = info
+dir = /var/log/geode
+EOF
+            chown root:$GEODE_GROUP "$CONFIG_DIR/geode.conf"
+            chmod 640 "$CONFIG_DIR/geode.conf"
+        fi
+
+        # Reload systemd to pick up new service file
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload
+        fi
+
+        # Enable the service (but don't start on fresh install - user should configure first)
+        if [ -d /run/systemd/system ]; then
+            systemctl enable geode.service || true
+        fi
+
+        echo ""
+        echo "Geode Graph Database has been installed."
+        echo ""
+        echo "To start the service:"
+        echo "  sudo systemctl start geode"
+        echo ""
+        echo "To check status:"
+        echo "  sudo systemctl status geode"
+        echo ""
+        echo "Configuration file: $CONFIG_DIR/geode.conf"
+        echo "Data directory: $DATA_DIR"
+        echo "Log directory: $LOG_DIR"
+        echo ""
+        ;;
+
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+
+    *)
+        echo "postinst called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

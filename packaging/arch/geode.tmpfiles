@@ -1,0 +1,3 @@
+# Create Geode directories with proper ownership
+d /var/lib/geode 0750 geode geode -
+d /var/log/geode 0750 geode geode -

@@ -1,0 +1,25 @@
+#!/bin/bash
+set -e
+
+case "$1" in
+    install|upgrade)
+        # Check for running service before upgrade
+        if [ "$1" = "upgrade" ]; then
+            if [ -d /run/systemd/system ]; then
+                if systemctl is-active --quiet geode.service; then
+                    echo "Geode service is running, will be restarted after upgrade."
+                fi
+            fi
+        fi
+        ;;
+
+    abort-upgrade)
+        ;;
+
+    *)
+        echo "preinst called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

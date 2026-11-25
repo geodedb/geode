@@ -1,0 +1,70 @@
+#!/bin/bash
+set -e
+
+GEODE_USER="geode"
+GEODE_GROUP="geode"
+DATA_DIR="/var/lib/geode"
+LOG_DIR="/var/log/geode"
+CONFIG_DIR="/etc/geode"
+
+case "$1" in
+    remove)
+        # Disable the service
+        if [ -d /run/systemd/system ]; then
+            systemctl disable geode.service || true
+            systemctl daemon-reload || true
+        fi
+        ;;
+
+    purge)
+        # Disable the service
+        if [ -d /run/systemd/system ]; then
+            systemctl disable geode.service || true
+            systemctl daemon-reload || true
+        fi
+
+        # Remove configuration
+        rm -rf "$CONFIG_DIR"
+
+        # Optionally remove data (commented out for safety)
+        # To fully purge data, uncomment the following:
+        # rm -rf "$DATA_DIR"
+        # rm -rf "$LOG_DIR"
+
+        # Remove user and group
+        if getent passwd "$GEODE_USER" > /dev/null 2>&1; then
+            userdel "$GEODE_USER" || true
+        fi
+
+        if getent group "$GEODE_GROUP" > /dev/null 2>&1; then
+            groupdel "$GEODE_GROUP" || true
+        fi
+
+        echo ""
+        echo "Geode has been purged."
+        echo "Note: Data directory ($DATA_DIR) was preserved."
+        echo "Remove manually if no longer needed: sudo rm -rf $DATA_DIR $LOG_DIR"
+        echo ""
+        ;;
+
+    upgrade)
+        # Restart service after upgrade completes
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+            if systemctl is-enabled --quiet geode.service; then
+                echo "Restarting Geode service after upgrade..."
+                systemctl restart geode.service || true
+            fi
+        fi
+        ;;
+
+    failed-upgrade|abort-install|abort-upgrade|disappear)
+        ;;
+
+    *)
+        echo "postrm called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

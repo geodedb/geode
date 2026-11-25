@@ -1,0 +1,16 @@
+Package: geode
+Version: 0.16.0
+Section: database
+Priority: optional
+Architecture: amd64
+Depends: libc6 (>= 2.17), libssl3 | libssl1.1
+Maintainer: Geode Team <team@geode-db.io>
+Homepage: https://github.com/geode-db/geode
+Description: Geode Graph Database
+ Geode is an enterprise-ready graph database with industry-leading
+ compliance and performance. Features include:
+  - 98.6% ISO/IEC 39075:2024 GQL compliance
+  - Transparent Data Encryption (TDE)
+  - Row-Level Security (RLS)
+  - Vector search with HNSW indexing
+  - QUIC+TLS transport
