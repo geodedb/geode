@@ -563,7 +563,8 @@ fn executeBulkSimpleCreate(
     if (graph_store.getGlobalAdapter()) |precheck_adapter| {
         for (kvs) |kv| {
             precheck_adapter.checkPropertyEntryWritable(kv.key, kv.value) catch |err| {
-                const info = proto_util.mapError(err);
+                var error_message_buffer: [192]u8 = undefined;
+                const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                 return;
             };
@@ -594,7 +595,8 @@ fn executeBulkSimpleCreate(
             adapter,
             query_graph_name,
         ) catch |err| {
-            const info = proto_util.mapError(err);
+            var error_message_buffer: [192]u8 = undefined;
+            const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
             try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
             return;
         };
@@ -622,7 +624,8 @@ fn executeBulkSimpleCreate(
             .result = .{},
         } };
         _ = coord.submit(&op) catch |err| {
-            const info = proto_util.mapError(err);
+            var error_message_buffer: [192]u8 = undefined;
+            const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
             try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
             return;
         };
@@ -654,7 +657,8 @@ fn executeBulkSimpleCreate(
         );
         _ = node_id_res catch |err| {
             graph_store.releaseGraphLock(lock_handle);
-            const info = proto_util.mapError(err);
+            var error_message_buffer: [192]u8 = undefined;
+            const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
             try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
             return;
         };
@@ -789,7 +793,8 @@ fn executeBulkMatchCreateEdge(
             adapter,
             query_graph_name,
         ) catch |err| {
-            const info = proto_util.mapError(err);
+            var error_message_buffer: [192]u8 = undefined;
+            const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
             try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
             return;
         };
@@ -807,7 +812,8 @@ fn executeBulkMatchCreateEdge(
             .result = .{},
         } };
         const result_id = coord.submit(&op) catch |err| {
-            const info = proto_util.mapError(err);
+            var error_message_buffer: [192]u8 = undefined;
+            const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
             try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
             return;
         };
@@ -913,7 +919,8 @@ fn executeBulkMatchCreateEdge(
                     return;
                 },
                 else => {
-                    const info = proto_util.mapError(err);
+                    var error_message_buffer: [192]u8 = undefined;
+                    const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                     try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                     return;
                 },
@@ -1054,7 +1061,8 @@ fn executeBulkMatchMergeEdge(
     // Phase 2: apply the deduped MERGE under the endpoint shard locks.
     if (group_commit.isEnabled()) {
         const coord = group_commit.getOrStartCoordinator(graph_store.global_allocator(), adapter, query_graph_name) catch |err| {
-            const info = proto_util.mapError(err);
+            var error_message_buffer: [192]u8 = undefined;
+            const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
             try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
             return;
         };
@@ -1067,7 +1075,8 @@ fn executeBulkMatchMergeEdge(
             .result = .{},
         } };
         _ = coord.submit(&op) catch |err| {
-            const info = proto_util.mapError(err);
+            var error_message_buffer: [192]u8 = undefined;
+            const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
             try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
             return;
         };
@@ -1088,7 +1097,8 @@ fn executeBulkMatchMergeEdge(
                 return;
             },
             else => {
-                const info = proto_util.mapError(err);
+                var error_message_buffer: [192]u8 = undefined;
+                const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                 return;
             },
@@ -1246,12 +1256,14 @@ fn executeBulkSimpleMerge(
     // ENG-3922(a): the dimension guard, before any store mutation. See
     // `checkBulkVectorDims` for why a VectorF32 can get here at all.
     checkBulkVectorDims(query_graph_name, spec.label, merge_kvs) catch |err| {
-        const info = proto_util.mapError(err);
+        var error_message_buffer: [192]u8 = undefined;
+        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
         return;
     };
     checkBulkVectorDims(query_graph_name, spec.label, kvs) catch |err| {
-        const info = proto_util.mapError(err);
+        var error_message_buffer: [192]u8 = undefined;
+        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
         return;
     };
@@ -1300,7 +1312,8 @@ fn executeBulkSimpleMerge(
         } else |err| switch (err) {
             error.MergeCandidateMissing => {},
             else => {
-                const info = proto_util.mapError(err);
+                var error_message_buffer: [192]u8 = undefined;
+                const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                 return;
             },
@@ -1321,7 +1334,8 @@ fn executeBulkSimpleMerge(
                 adapter,
                 query_graph_name,
             ) catch |err| {
-                const info = proto_util.mapError(err);
+                var error_message_buffer: [192]u8 = undefined;
+                const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                 return;
             };
@@ -1345,7 +1359,8 @@ fn executeBulkSimpleMerge(
                     .apply_on_match = spec.apply_on_match,
                 } };
             merged_node_id = coord.submit(&op) catch |err| {
-                const info = proto_util.mapError(err);
+                var error_message_buffer: [192]u8 = undefined;
+                const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                 return;
             };
@@ -1370,7 +1385,8 @@ fn executeBulkSimpleMerge(
                 spec.apply_on_match,
             );
             const merge_result = node_id_res catch |err| {
-                const info = proto_util.mapError(err);
+                var error_message_buffer: [192]u8 = undefined;
+                const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                 return;
             };
@@ -1410,7 +1426,8 @@ fn executeBulkSimpleMerge(
             );
             const merge_result = node_id_res catch |err| {
                 graph_store.releaseGraphLock(lock_handle);
-                const info = proto_util.mapError(err);
+                var error_message_buffer: [192]u8 = undefined;
+                const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                 return;
             };
@@ -1581,12 +1598,14 @@ fn executeBatchSimpleMerge(
         // ENG-3922(a): guard every statement BEFORE a single op is submitted,
         // so a refusal leaves the whole batch unapplied.
         checkBulkVectorDims(query_graph_name, spec.label, merge_kvs) catch |err| {
-            const info = proto_util.mapError(err);
+            var error_message_buffer: [192]u8 = undefined;
+            const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
             try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
             return true;
         };
         checkBulkVectorDims(query_graph_name, spec.label, kvs) catch |err| {
-            const info = proto_util.mapError(err);
+            var error_message_buffer: [192]u8 = undefined;
+            const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
             try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
             return true;
         };
@@ -1625,7 +1644,8 @@ fn executeBatchSimpleMerge(
         adapter,
         query_graph_name,
     ) catch |err| {
-        const info = proto_util.mapError(err);
+        var error_message_buffer: [192]u8 = undefined;
+        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
         return true;
     };
@@ -1717,7 +1737,8 @@ fn executeBatchSimpleMerge(
 
     const reportable_err: ?anyerror = if (submit_err) |se| se else first_op_err;
     if (reportable_err) |e| {
-        const info = proto_util.mapError(e);
+        var error_message_buffer: [192]u8 = undefined;
+        const info = proto_util.mapErrorWithBuffer(e, &error_message_buffer);
         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
         return true;
     }
@@ -2177,7 +2198,8 @@ pub fn decodeBufferedMessageForTest(
 /// message carries (the code the statement form answers), owned by
 /// `allocator`: `sendQuicMessage` frees the message it sends.
 fn txnEndErrorOwned(allocator: std.mem.Allocator, err: anyerror) !schema.Error {
-    const info = proto_util.mapError(err);
+    var error_message_buffer: [192]u8 = undefined;
+    const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
     const code = try allocator.dupe(u8, info.code);
     errdefer allocator.free(code);
     const message = try allocator.dupe(u8, info.message);
@@ -2296,7 +2318,8 @@ fn sendSinglePageExecutionResultBatched(
 /// SONNY-2729: the RLS post-filter could not run and withheld every row;
 /// the request is answered with its error instead of the rows.
 fn sendPostFilterError(allocator: std.mem.Allocator, stream: *quic_transport.QuicStream, err: anyerror) !void {
-    const info = proto_util.mapError(err);
+    var error_message_buffer: [192]u8 = undefined;
+    const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
     try sendExecuteError(allocator, stream, info.code, info.message, &.{}, &.{});
 }
 
@@ -6434,7 +6457,7 @@ fn parseAlterUserSetPassword(query: []const u8) ?struct { username: []const u8, 
 /// Delegates to `PasswordPolicy.validate` — the single shared implementation
 /// that the offline `geode user` CLI and the GEODE_ADMIN_PASSWORD seed path
 /// also use, so all three entry points agree. See docs/@BUGS_731.md bug 4.
-fn validatePasswordFallback(password: []const u8) ?[]const u8 {
+fn validatePasswordFallback(password: []const u8) ?geode_auth.PasswordPolicy.Violation {
     return geode_auth.PasswordPolicy.geodeSecure().validate(password);
 }
 
@@ -6461,32 +6484,10 @@ fn handleAlterUserSetPassword(
         return;
     }
 
-    // Validate password against SecurityManager policy BEFORE updating the
-    // in-memory store.  Previously, user_mgmt accepted any password (no policy
-    // validation), then sm.updatePassword silently failed when the password
-    // didn't meet policy — so the change never persisted and reverted on restart.
-    if (state.security_manager) |sm| {
-        sm.validatePassword(new_password) catch |err| {
-            const msg = switch (err) {
-                error.PasswordTooShort => "Password too short (minimum 20 characters)",
-                error.PasswordTooLong => "Password too long (maximum 256 characters)",
-                error.PasswordMissingUppercase => "Password must contain at least one uppercase letter",
-                error.PasswordMissingLowercase => "Password must contain at least one lowercase letter",
-                error.PasswordMissingDigit => "Password must contain at least one digit",
-                error.PasswordContainsSpaces => "Password must not contain spaces",
-                error.PasswordNotPassphrase => "Password must be a passphrase with at least 3 words",
-                else => "Password does not meet security policy requirements",
-            };
-            try sendExecuteError(gpa, stream, "28P01", msg, &.{}, &.{});
-            return;
-        };
-    } else {
-        // SECURITY (S4): When SecurityManager is null, enforce the same password
-        // policy as geodeSecure() to prevent bypassing password requirements.
-        if (validatePasswordFallback(new_password)) |msg| {
-            try sendExecuteError(gpa, stream, "28P01", msg, &.{}, &.{});
-            return;
-        }
+    const password_policy = if (state.security_manager) |sm| sm.password_policy else geode_auth.PasswordPolicy.geodeSecure();
+    if (password_policy.validate(new_password)) |reason| {
+        try sendExecuteError(gpa, stream, "28P01", reason.message(), &.{}, &.{});
+        return;
     }
 
     user_mgmt.updateUserPassword(gpa, username, new_password) catch |err| {
@@ -7387,7 +7388,8 @@ fn handleClientMessage(
                 // it reports a rollback that could not undo every change.
                 const incomplete = verdict != .refuse and state.takeRollbackIncomplete();
                 if (verdict != .rollback or incomplete) {
-                    const info = proto_util.mapError(if (incomplete) error.RollbackIncomplete else if (verdict == .commit) error.TransactionRolledBack else error.TransactionAborted);
+                    var error_message_buffer: [192]u8 = undefined;
+                    const info = proto_util.mapErrorWithBuffer(if (incomplete) error.RollbackIncomplete else if (verdict == .commit) error.TransactionRolledBack else error.TransactionAborted, &error_message_buffer);
                     try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                     return;
                 }
@@ -7397,7 +7399,8 @@ fn handleClientMessage(
             // supplies (42P02 otherwise), checked before any path runs it: the
             // write fast paths below evaluated a missing one as null.
             execution.checkProgramParams(&parse_result.program, bindings.names, bindings.values) catch |err| {
-                const info = proto_util.mapError(err);
+                var error_message_buffer: [192]u8 = undefined;
+                const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                 return;
             };
@@ -7886,7 +7889,8 @@ fn handleClientMessage(
                 // above and the HELLO do.
                 const batch_principal: ?*const @TypeOf(principal_for_request) = if (state.authenticated_role != null) &principal_for_request else null;
                 execution.session_graph.requireWritable(batch_principal, catalog, query_graph_name) catch |err| {
-                    const info = proto_util.mapError(err);
+                    var error_message_buffer: [192]u8 = undefined;
+                    const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                     try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                     return;
                 };
@@ -7926,7 +7930,8 @@ fn handleClientMessage(
                 // path the regular executor uses (mapError → sendExecuteError)
                 // instead of swallowing it or propagating it up the stack.
                 const fast_count_tenant: ?[]const u8 = geode.tenancy.resolveTenantFilter(exec_context.tenant_id) catch |err| {
-                    const info = proto_util.mapError(err);
+                    var error_message_buffer: [192]u8 = undefined;
+                    const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                     try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                     return;
                 };
@@ -8238,7 +8243,8 @@ fn handleClientMessage(
                             // DROP GRAPH IF EXISTS of a missing one: no lock
                             // to take.
                             if (!stmt_plan.lock_graph_may_be_missing) {
-                                const info = proto_util.mapError(err);
+                                var error_message_buffer: [192]u8 = undefined;
+                                const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                                 return;
                             }
@@ -8259,7 +8265,8 @@ fn handleClientMessage(
                             read_session.?.store(),
                         );
                     } else |err| {
-                        const info = proto_util.mapError(err);
+                        var error_message_buffer: [192]u8 = undefined;
+                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
                     }
@@ -8465,7 +8472,8 @@ fn handleClientMessage(
                     // validation (it also declines a statement that writes now).
                     execution.validateProgramShapes(&parse_result.program, exec_context) catch |err| {
                         failed_in_txn = true;
-                        const info = proto_util.mapError(err);
+                        var error_message_buffer: [192]u8 = undefined;
+                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
                     };
@@ -8481,7 +8489,8 @@ fn handleClientMessage(
                             true,
                         ) catch |err| {
                             failed_in_txn = true;
-                            const info = proto_util.mapError(err);
+                            var error_message_buffer: [192]u8 = undefined;
+                            const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                             try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                             return;
                         }) |planned| {
@@ -8494,7 +8503,8 @@ fn handleClientMessage(
                             // request still holds its write lock.
                             geode.graph_storage_adapter.settleThreadSessionTxn() catch |err| {
                                 failed_in_txn = true;
-                                const info = proto_util.mapError(err);
+                                var error_message_buffer: [192]u8 = undefined;
+                                const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                                 return;
                             };
@@ -8555,14 +8565,16 @@ fn handleClientMessage(
 
                     var exec_result = execution.executeStatementWithContext(gpa, target_stmt.*, exec_context) catch |err| {
                         failed_in_txn = true;
-                        const info = proto_util.mapError(err);
+                        var error_message_buffer: [192]u8 = undefined;
+                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
                     };
                     defer exec_result.deinit(gpa);
                     geode.graph_storage_adapter.settleThreadSessionTxn() catch |err| {
                         failed_in_txn = true;
-                        const info = proto_util.mapError(err);
+                        var error_message_buffer: [192]u8 = undefined;
+                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
                     };
@@ -8665,7 +8677,8 @@ fn handleClientMessage(
                                     // scan fails with fails its transaction.
                                     failed_in_txn = true;
                                     if (!geode.eval.isResourceLimitError(err)) return err;
-                                    const info = proto_util.mapError(err);
+                                    var error_message_buffer: [192]u8 = undefined;
+                                    const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                                     try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                                     return;
                                 };
@@ -8705,7 +8718,8 @@ fn handleClientMessage(
                                         // SONNY-3348 (round 19, m2): and it fails
                                         // its transaction, as the executor's do.
                                         failed_in_txn = true;
-                                        const info = proto_util.mapError(err);
+                                        var error_message_buffer: [192]u8 = undefined;
+                                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                                         active_stream.deinit();
                                         return;
@@ -8807,7 +8821,8 @@ fn handleClientMessage(
                     const first_stream_execute_start_ns = monoNsFromHandler();
                     var exec_result = execution.executeProgramWithContext(gpa, &parse_result.program, exec_context) catch |err| {
                         failed_in_txn = true;
-                        const info = proto_util.mapError(err);
+                        var error_message_buffer: [192]u8 = undefined;
+                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
                     };
@@ -8823,7 +8838,8 @@ fn handleClientMessage(
                     // SONNY-3027: see the .profile arm.
                     geode.graph_storage_adapter.settleThreadSessionTxn() catch |err| {
                         failed_in_txn = true;
-                        const info = proto_util.mapError(err);
+                        var error_message_buffer: [192]u8 = undefined;
+                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
                     };
@@ -9030,7 +9046,8 @@ fn handleClientMessage(
                     // into ends the stream with its SQLSTATE, not a final
                     // page that reads as a complete answer.
                     if (geode.eval.isResourceLimitError(err)) {
-                        const info = proto_util.mapError(err);
+                        var error_message_buffer: [192]u8 = undefined;
+                        const info = proto_util.mapErrorWithBuffer(err, &error_message_buffer);
                         var lim_resp = try buildErrorResponse(pa, info.code, info.message, &.{}, &.{});
                         _ = &lim_resp;
                         state.resetResult();

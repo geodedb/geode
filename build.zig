@@ -12542,6 +12542,25 @@ pub fn build(b: *std.Build) void {
     const sonny6291_step = b.step("test-sonny6291-auth-procedures", "Run SONNY-6291 authenticated procedure refusal, profile authorization and missing-user regressions");
     sonny6291_step.dependOn(&run_sonny6291_tests.step);
 
+    const sonny6331_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6331_password_policy.zig"), .target = target, .optimize = optimize });
+    sonny6331_test_mod.addImport("geode", root_mod);
+    sonny6331_test_mod.link_libc = true;
+    const sonny6331_tests = b.addTest(.{ .root_module = sonny6331_test_mod });
+    const run_sonny6331_tests = b.addRunArtifact(sonny6331_tests);
+    shardDep(test_step, &run_sonny6331_tests.step, 0, test_shard_loads, test_shard_index);
+    const sonny6331_step = b.step("test-sonny6331-password-policy", "Run SONNY-6331 actual executor password-policy regressions");
+    sonny6331_step.dependOn(&run_sonny6331_tests.step);
+
+    const sonny6331_transport_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6331_password_transport.zig"), .target = target, .optimize = optimize });
+    sonny6331_transport_mod.link_libc = true;
+    sonny6331_transport_mod.addImport("dsn_credentials", b.createModule(.{ .root_source_file = b.path("src/cli/dsn_credentials.zig"), .target = target, .optimize = optimize }));
+    const sonny6331_transport_tests = b.addTest(.{ .root_module = sonny6331_transport_mod });
+    const run_sonny6331_transport_tests = b.addRunArtifact(sonny6331_transport_tests);
+    run_sonny6331_transport_tests.step.dependOn(&install_geode_exe.step);
+    shardDep(test_step, &run_sonny6331_transport_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny6331_transport_step = b.step("test-sonny6331-password-transport", "Run SONNY-6331 actual password policy diagnostics, generated credentials and encoded DSN authentication");
+    sonny6331_transport_step.dependOn(&run_sonny6331_transport_tests.step);
+
     const sonny6292_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6292_custom_role_refusal.zig"), .target = target, .optimize = optimize });
     sonny6292_test_mod.addImport("geode", root_mod);
     sonny6292_test_mod.addImport("auth_graph_manager", auth_graph_manager_mod);
