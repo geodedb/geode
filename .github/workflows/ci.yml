@@ -82,7 +82,7 @@ jobs:
     # Schedule runs and the extra manual lanes are reported here only: their
     # commit already carries the push run's status, which GitLab gates on.
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.lanes == 'none')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
     - name: Report running to GitLab
@@ -106,7 +106,7 @@ jobs:
   zig-format:
     # ci-catalog zig-format component: every pipeline.
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
     - &checkout
@@ -132,8 +132,8 @@ jobs:
   hook-env-regression:
     # SONNY-4778. GitLab: python:3.15-slim-bookworm, every pipeline.
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-    container: python:3.15-slim-bookworm@sha256:96599df822d0e1c6bb700014a05c7f3c8cabc6e0f7ff3c4f9f69cee033b4b5d9
+    runs-on: ubuntu-26.04
+    container: python:3.15-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c
     timeout-minutes: 15
     steps:
     - name: Install git
@@ -148,8 +148,8 @@ jobs:
   # ---------------------------------------------------------------------------
   governance:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-    container: python:3.15-slim@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+    runs-on: ubuntu-26.04
+    container: python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
     timeout-minutes: 30
     env:
       BRANCH: ${{ github.ref_type == 'branch' }}
@@ -275,7 +275,7 @@ jobs:
     # golang:1.27.3-alpine as on GitLab). GitLab: MR and default branch.
     if: github.event_name != 'schedule' && (github.ref_type == 'branch')
     needs: [deps-linux]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
     - *checkout
@@ -318,7 +318,7 @@ jobs:
   governance-match-ops-campaign:
     if: github.event_name != 'schedule' && (github.ref_type == 'branch')
     needs: [deps-linux]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
     - &free-disk
@@ -389,7 +389,7 @@ jobs:
   # ---------------------------------------------------------------------------
   deps-linux:
     if: github.event_name != 'schedule' || vars.GEODE_PERF_GATES_LANE == '1' || vars.GEODE_COVERAGE_LANE == '1'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
     - *checkout
@@ -409,7 +409,7 @@ jobs:
     # ("capacity constraints"), which must not fail or cancel the gating
     # status of an otherwise green run.
     if: github.event_name != 'schedule'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     continue-on-error: true
     steps:
@@ -427,7 +427,7 @@ jobs:
     # REQ-0008. GitLab: MR + default branch (blocking), tags (allow_failure).
     if: github.event_name != 'schedule'
     needs: [deps-linux, zig-format]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 360
     continue-on-error: ${{ github.ref_type == 'tag' }}
     strategy:
@@ -465,7 +465,7 @@ jobs:
     # GAP-0219. GitLab: MR + any branch pipeline (blocking), tags (allow_failure).
     if: github.event_name != 'schedule'
     needs: [deps-linux, zig-format]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 360
     continue-on-error: ${{ github.ref_type == 'tag' }}
     strategy:
@@ -496,7 +496,7 @@ jobs:
     # Every release target compiles (ReleaseSafe). GitLab: MR, default branch, tags.
     if: github.event_name != 'schedule'
     needs: [deps-linux, zig-format]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -570,7 +570,7 @@ jobs:
     # Native macOS Debug tests. GitLab: MR, default branch, tags; allow_failure.
     if: github.event_name != 'schedule'
     needs: [deps-macos, zig-format]
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 120
     continue-on-error: true
     strategy:
@@ -623,7 +623,7 @@ jobs:
     # ReleaseFast). GitLab: schedule pipelines only.
     if: (github.event_name == 'schedule' && vars.GEODE_PERF_GATES_LANE == '1') || (github.event_name == 'workflow_dispatch' && (inputs.lanes == 'perf-gates' || inputs.lanes == 'all'))
     needs: [deps-linux]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 180
     env:
       GEODE_PERF_GATES: enforce
@@ -670,7 +670,7 @@ jobs:
     # REQ-0009 / GAP-0244. GitLab: MR, default branch, tags; allow_failure.
     if: github.event_name != 'schedule'
     needs: [deps-linux, zig-format]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     continue-on-error: true
     steps:
@@ -711,7 +711,7 @@ jobs:
     # GitLab: MR and default branch. Compares a Go loadtest report against the
     # baseline when one exists; CI runners do not run the Go loadtest.
     if: github.event_name != 'schedule' && (github.ref_type == 'branch')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
     - *checkout
@@ -732,7 +732,7 @@ jobs:
     # GAP-0287. GitLab: MR and default branch; blocking.
     if: github.event_name != 'schedule' && (github.ref_type == 'branch')
     needs: [deps-linux, zig-format]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
     - *free-disk
@@ -759,7 +759,7 @@ jobs:
     # comparison is advisory (cross-host against a frozen baseline).
     if: github.event_name != 'schedule' && (github.ref_type == 'branch')
     needs: [deps-linux, zig-format]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 120
     continue-on-error: true
     steps:
@@ -811,7 +811,7 @@ jobs:
     # GAP-0167: geodetestlab GQL compliance spec. GitLab: MR and default branch.
     if: github.event_name != 'schedule' && (github.ref_type == 'branch')
     needs: [deps-linux, zig-format]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
     - *free-disk
@@ -860,7 +860,7 @@ jobs:
     # GitLab: default branch (not tags) and MR.
     if: github.event_name != 'schedule' && (github.ref_type == 'branch')
     needs: [deps-linux, zig-format]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
     - *free-disk
@@ -897,7 +897,7 @@ jobs:
   test-code-coverage:
     if: (github.event_name == 'schedule' && vars.GEODE_COVERAGE_LANE == '1') || (github.event_name == 'workflow_dispatch' && (inputs.lanes == 'coverage' || inputs.lanes == 'all'))
     needs: [deps-linux]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 360
     continue-on-error: true
     strategy:
@@ -950,7 +950,7 @@ jobs:
   test-code-coverage-report:
     if: ${{ !cancelled() && needs.test-code-coverage.result != 'skipped' }}
     needs: [test-code-coverage]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     continue-on-error: true
     permissions:
@@ -987,7 +987,7 @@ jobs:
   # ---------------------------------------------------------------------------
   security-secrets:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
     - *checkout
@@ -999,7 +999,7 @@ jobs:
 
   security-trivy:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
     - *checkout
@@ -1019,7 +1019,7 @@ jobs:
   zig-version-tag-check:
     # ci-catalog zig-version-tag-check component: tags only.
     if: github.event_name != 'schedule' && (github.ref_type == 'tag')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
     - *checkout
@@ -1059,7 +1059,7 @@ jobs:
     - security-secrets
     - security-trivy
     - zig-version-tag-check
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
     - name: Summarize and report to GitLab
