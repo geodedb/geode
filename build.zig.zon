@@ -994,7 +994,7 @@
 
         // FIPS crypto seam — OpenSSL FIPS 140-3 backend (used when -Dfips=true).
         // outage interim — repin to git+https#v0.1.1 when GitLab is restored.
-        .fips = .{ .url = "git+https://gitlab.com/devnw/zig/fips.git?ref=v0.1.3#f7395a3bab363d75b651be0775f43dd037c14a9c", .hash = "fips-0.1.3-1wf3natvCACgXCcDLw4o0KwZtrNNpXyyRp1hNIA9oi2m", .lazy = true },
+        .fips = .{ .url = "git+https://gitlab.com/devnw/zig/fips.git?ref=v0.1.4#b28d7f1d4ea0f0cb7e00d5bdbf3e4c788b1e02fd", .hash = "fips-0.1.4-1wf3nXbXCgB1B18pFjHT6l3wK5O09--Ig9DGon7IpzyD", .lazy = true },
     },
 
     .paths = .{
