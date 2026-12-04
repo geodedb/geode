@@ -54,6 +54,7 @@ pub const cdcDiagnosticsAnswer = storage_dispatch.cdcDiagnosticsAnswer;
 pub const cdcControlAnswer = storage_dispatch.cdcControlAnswer;
 pub const CdcActor = storage_dispatch.CdcActor;
 pub const auditCdcFrameRefusal = storage_dispatch.auditCdcFrameRefusal;
+pub const cdcTenancyRefusal = storage_dispatch.cdcTenancyRefusal;
 
 // ==================== Main Dispatch Entry Point ====================
 

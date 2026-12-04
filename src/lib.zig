@@ -862,6 +862,8 @@ pub const util_feature_flags = @import("feature_flags");
 // set the process flag and integration tests can exercise resolveTenantFilter
 // directly (the two tenant-filter entry points delegate to it).
 pub const tenancy = @import("execution/tenancy.zig");
+// SONNY-7102: the server-verified HELLO tenant binding.
+pub const tenant_binding = @import("security/tenant_binding.zig");
 // CANARY: REQ=REQ-LSP-SCHEMA-PROVIDER-001; FEATURE="LspPermissionAwareCompletion"; ASPECT=LibExportSchemaChangeNotifier; STATUS=TESTED; TEST=src/cli/lsp/schema_provider_test.zig; OWNER=lsp; UPDATED=2026-05-14
 // Re-export schema_change_notifier so the LSP SchemaProvider can reach it via
 // the `geode` named module. Registering it as a separate build module would

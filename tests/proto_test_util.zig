@@ -1946,6 +1946,39 @@ pub const GrpcProtoClient = struct {
         };
     }
 
+    /// gRPC HELLO naming a tenant (null: none). SONNY-7102.
+    pub fn helloWithTenant(
+        self: *GrpcProtoClient,
+        allocator: std.mem.Allocator,
+        username: []const u8,
+        password: []const u8,
+        tenant: ?[]const u8,
+    ) !HelloResult {
+        const resp = try grpc_query_transport.helloOn(
+            allocator,
+            self.stream,
+            try self.stream_ids.take(),
+            .{ .username = username, .password = password, .tenant_id = tenant },
+            .{},
+        );
+        defer {
+            var resp_copy = resp;
+            resp_copy.deinit(allocator);
+        }
+        grpc_query_transport.drainUnaryStream(allocator, self.stream, .{});
+        const session_id = try allocator.dupe(u8, resp.session_id);
+        if (self.session_id.len > 0) allocator.free(self.session_id);
+        self.session_id = try allocator.dupe(u8, resp.session_id);
+        var caps = try allocator.alloc([]const u8, resp.capabilities.items.len);
+        for (resp.capabilities.items, 0..) |cap, i| caps[i] = try allocator.dupe(u8, cap);
+        return .{
+            .success = resp.success,
+            .session_id = session_id,
+            .error_message = try allocator.dupe(u8, resp.error_message),
+            .capabilities = caps,
+        };
+    }
+
     /// gRPC HELLO carrying a graph binding — mirrors QuicProtoClient.helloWithGraph
     /// for transport-parity tests. Connects with username/password and requests the
     /// named graph in the HelloRequest.

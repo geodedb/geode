@@ -9973,6 +9973,47 @@ pub fn build(b: *std.Build) void {
     const sonny1326_step = b.step("test-sonny1326-expression-tenancy", "Run SONNY-1326 regression (shortestPath(), COUNT{}, EXISTS{} and pattern comprehensions are tenant-scoped, fail-closed under strict tenancy)");
     sonny1326_step.dependOn(&run_sonny1326_tests.step);
 
+    // SONNY-7102: the Lanning tenancy rows. A HELLO's tenant is server-verified
+    // against the principal's tenant-binding grants (GAP-0818; real
+    // `geode serve --strict-tenancy`, QUIC and gRPC); strict tenancy is the
+    // production default and a runtime tenant create turns it on (real
+    // servers); knn() fails closed without a scope and CDC is refused under
+    // strict tenancy (in-process, the SONNY-6338 harness).
+    {
+        const sonny7102_binding_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny7102_tenant_binding.zig"), .target = target, .optimize = optimize });
+        sonny7102_binding_mod.link_libc = true;
+        sonny7102_binding_mod.addImport("geode", root_mod);
+        sonny7102_binding_mod.addImport("schema", schema_mod);
+        sonny7102_binding_mod.addImport("protobuf", protobuf_mod);
+        sonny7102_binding_mod.addImport("transport/quic", transport_quic_mod);
+        const sonny7102_binding_tests = b.addTest(.{ .root_module = sonny7102_binding_mod });
+        spawnsBuiltGeode(sonny7102_binding_tests);
+        const run_sonny7102_binding = b.addRunArtifact(sonny7102_binding_tests);
+        shardDep(test_step, &run_sonny7102_binding.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-sonny7102-tenant-binding", "Run SONNY-7102 / GAP-0818 regression (under strict tenancy a HELLO's tenant is bound only as the principal's tenant-binding grants allow, over QUIC and gRPC against a real geode serve: a one-tenant user is bound to it unasked and refused any other, a user with no grant is refused any tenant, a '*' service principal binds whichever tenant it names until revoked, the admin selects only a registered tenant; grants are durable, admin-only, and go with DROP USER)").dependOn(&run_sonny7102_binding.step);
+
+        const sonny7102_strict_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny7102_strict_default.zig"), .target = target, .optimize = optimize });
+        sonny7102_strict_mod.link_libc = true;
+        sonny7102_strict_mod.addImport("geode", root_mod);
+        sonny7102_strict_mod.addImport("schema", schema_mod);
+        sonny7102_strict_mod.addImport("protobuf", protobuf_mod);
+        sonny7102_strict_mod.addImport("transport/quic", transport_quic_mod);
+        const sonny7102_strict_tests = b.addTest(.{ .root_module = sonny7102_strict_mod });
+        spawnsBuiltGeode(sonny7102_strict_tests);
+        const run_sonny7102_strict = b.addRunArtifact(sonny7102_strict_tests);
+        shardDep(test_step, &run_sonny7102_strict.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-sonny7102-strict-default", "Run SONNY-7102 regression (strict tenancy is the production default: a real geode serve with GEODE_ENV=production refuses an unscoped read unless GEODE_PERMISSIVE_TENANCY=1; a tenant created at runtime makes a permissive server strict at once)").dependOn(&run_sonny7102_strict.step);
+
+        const sonny7102_scope_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny7102_tenant_scope_fail_closed.zig"), .target = target, .optimize = optimize });
+        sonny7102_scope_mod.addImport("geode", root_mod);
+        sonny7102_scope_mod.addImport("rls", rls_mod);
+        sonny7102_scope_mod.addImport("rls_types", rls_types_mod);
+        const sonny7102_scope_tests = b.addTest(.{ .root_module = sonny7102_scope_mod });
+        const run_sonny7102_scope = b.addRunArtifact(sonny7102_scope_tests);
+        shardDep(test_step, &run_sonny7102_scope.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-sonny7102-tenant-scope-fail-closed", "Run SONNY-7102 regression (under strict tenancy knn() with no tenant scope is refused on the scan and vector-index paths, and every CALL cdc.*, starting the CDC engine and the CDC_DIAGNOSTICS / CDC_CONTROL frames are refused 42501: CDC is not tenant-scoped)").dependOn(&run_sonny7102_scope.step);
+    }
+
     // SONNY-1330: parallel UNION arm thread safety. `tryParallelUnion` runs a
     // full query per arm on its own `std.Thread`; the hydrate-on-miss cache
     // accessors INSERT (and past the cap EVICT) into the process-wide bounded

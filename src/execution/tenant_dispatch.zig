@@ -28,6 +28,14 @@
 ///                                                          to_tenant, action, reason
 ///     (SONNY-2693: re-tags the `default` edges between two nodes of one
 ///     tenant and reports every other edge whose tags disagree)
+///   - geode.tenant.grant(username, scope)         → YIELD username, scope, granted
+///   - geode.tenant.revoke(username, scope)        → YIELD username, scope, revoked
+///   - geode.tenant.grants([username])             → YIELD username, scope
+///     (SONNY-7102 / GAP-0818: tenant-binding grants. `scope` is a tenant id
+///     or '*' (any tenant). Under strict tenancy a session's HELLO tenant is
+///     bound only as its principal's grants allow — see
+///     src/security/tenant_binding.zig. Durable in the tenant registry,
+///     admin_tenant only, every grant and revoke audited.)
 ///
 /// Wiring (the load-bearing integrations):
 ///   - create / create-with-parent registers the tenant in the DURABLE
@@ -94,7 +102,10 @@ pub fn execute(
     const is_drop = std.mem.eql(u8, proc_name, "geode.tenant.drop");
     const is_set_quota = std.mem.eql(u8, proc_name, "geode.tenant.set_quota");
     const is_backfill = std.mem.eql(u8, proc_name, "geode.tenant.backfill_edge_tags");
-    if (!(is_create or is_list or is_show or is_drop or is_set_quota or is_backfill)) return null;
+    const is_grant = std.mem.eql(u8, proc_name, "geode.tenant.grant");
+    const is_revoke = std.mem.eql(u8, proc_name, "geode.tenant.revoke");
+    const is_grants = std.mem.eql(u8, proc_name, "geode.tenant.grants");
+    if (!(is_create or is_list or is_show or is_drop or is_set_quota or is_backfill or is_grant or is_revoke or is_grants)) return null;
 
     // ── Authorization gate (fail-closed): admin_tenant on every op. ──────────
     try requireAdminTenant(allocator, context, proc_name);
@@ -107,9 +118,11 @@ pub fn execute(
     // caller the gate error name (ClusterNotLeader / ClusterWriteNotReplicable)
     // reaches the wire unmasked. Reads (list/show) stay open.
     // CANARY: REQ=REQ-DIST-CLUSTER-FAILCLOSED-UNREPLICATED; FEATURE="DistributedCluster"; ASPECT=GateTenantOps; STATUS=TESTED; TEST=tests/test_cluster_replicable_mutations.zig; OWNER=distributed; UPDATED=2026-06-10
-    if (is_create or is_drop or is_set_quota) try cluster_mod.gateUnreplicatedWrite();
+    if (is_create or is_drop or is_set_quota or is_grant or is_revoke) try cluster_mod.gateUnreplicatedWrite();
 
     if (is_create) return try handleCreate(allocator, call_stmt);
+    if (is_grant or is_revoke) return try handleBindingChange(allocator, call_stmt, context, is_grant);
+    if (is_grants) return try handleGrants(allocator, call_stmt);
     if (is_list) return try handleList(allocator, call_stmt);
     if (is_show) return try handleShow(allocator, call_stmt);
     if (is_drop) return try handleDrop(allocator, call_stmt, context);
@@ -343,6 +356,10 @@ fn handleCreate(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure) !Exe
         });
         return err;
     };
+    // SONNY-7102: the deployment is multi-tenant from now on; strict
+    // tenancy turns on now (when the server armed it at startup), not at
+    // the next restart.
+    _ = tenancy.noteTenantCreated(tenant_id);
 
     const columns = try allocator.alloc([]const u8, 3);
     columns[0] = try allocator.dupe(u8, "tenant_id");
@@ -357,6 +374,109 @@ fn handleCreate(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure) !Exe
     const result = ExecutionResult{
         .columns = columns,
         .rows = rows,
+        .flags = std.ArrayList([]const u8).empty,
+        .owns_value_memory = true,
+    };
+    return try maybeYield(allocator, result, call_stmt);
+}
+
+// CANARY: REQ=REQ-SONNY-7102-TENANT-BINDING-GRANTS; FEATURE="TenantBinding"; ASPECT=GrantProcedures; STATUS=TESTED; TEST=tests/test_sonny7102_tenant_binding.zig; OWNER=security; UPDATED=2026-12-04
+/// SONNY-7102: `geode.tenant.grant(username, scope)` /
+/// `geode.tenant.revoke(username, scope)` → 1 row (username, scope,
+/// granted|revoked). The user must exist for a grant. Every call, success or
+/// failure, is an audit event (action TENANT_BINDING_GRANT / _REVOKE).
+fn handleBindingChange(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: ExecutionContext, grant: bool) !ExecutionResult {
+    const a = try args(call_stmt);
+    if (a.len != 2) return error.InvalidArgs;
+    const username = try literalString(a[0]);
+    const scope = try literalString(a[1]);
+    const action = if (grant) "TENANT_BINDING_GRANT" else "TENANT_BINDING_REVOKE";
+
+    const changed = bindingChange(allocator, username, scope, grant) catch |err| {
+        auditBindingChange(allocator, action, context, username, scope, @errorName(err));
+        return err;
+    };
+    auditBindingChange(allocator, action, context, username, scope, null);
+
+    const columns = try allocator.alloc([]const u8, 3);
+    columns[0] = try allocator.dupe(u8, "username");
+    columns[1] = try allocator.dupe(u8, "scope");
+    columns[2] = try allocator.dupe(u8, if (grant) "granted" else "revoked");
+    const rows = try allocator.alloc([]Value, 1);
+    rows[0] = try allocator.alloc(Value, 3);
+    rows[0][0] = Value{ .Str = try allocator.dupe(u8, username) };
+    rows[0][1] = Value{ .Str = try allocator.dupe(u8, scope) };
+    rows[0][2] = Value{ .Bool = changed };
+    const result = ExecutionResult{
+        .columns = columns,
+        .rows = rows,
+        .flags = std.ArrayList([]const u8).empty,
+        .owns_value_memory = true,
+    };
+    return try maybeYield(allocator, result, call_stmt);
+}
+
+fn bindingChange(allocator: std.mem.Allocator, username: []const u8, scope: []const u8, grant: bool) !bool {
+    const reg = try resolveRegistry();
+    if (!grant) return reg.revokeBinding(username, scope);
+    // A grant names an existing user: a grant made for a name no user holds
+    // yet would be inherited by whoever is created under it.
+    const user = try user_mgmt.getUserSummary(allocator, username) orelse return error.UserNotFound;
+    user.deinit(allocator);
+    return reg.grantBinding(username, scope);
+}
+
+fn auditBindingChange(allocator: std.mem.Allocator, action: []const u8, context: ExecutionContext, username: []const u8, scope: []const u8, failure: ?[]const u8) void {
+    const audit_mod = @import("../security/audit.zig");
+    var buf: [512]u8 = undefined;
+    const shown = scope[0..@min(scope.len, 256)];
+    const details = if (failure) |f|
+        std.fmt.bufPrint(&buf, "scope={s} error={s}", .{ shown, f }) catch "scope=?"
+    else
+        std.fmt.bufPrint(&buf, "scope={s}", .{shown}) catch "scope=?";
+    audit_mod.logSecurityGraphEvent(allocator, .{
+        .event_type = .configuration_change,
+        .action = action,
+        .user_id = if (context.principal) |p| (p.user_id orelse 0) else 0,
+        .username = context.user orelse "",
+        .target_username = username[0..@min(username.len, 256)],
+        .details = details,
+        .result_failure = failure != null,
+    });
+}
+
+/// SONNY-7102: `geode.tenant.grants([username])` → one row per grant
+/// (username, scope), sorted; all users' without an argument.
+fn handleGrants(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure) !ExecutionResult {
+    const a = try args(call_stmt);
+    if (a.len > 1) return error.InvalidArgs;
+    const only: ?[]const u8 = if (a.len == 1) try literalString(a[0]) else null;
+
+    const reg = try resolveRegistry();
+    const grants = try reg.listBindings(allocator);
+    defer tenant_registry.TenantRegistry.freeGrants(allocator, grants);
+
+    var rows_list = std.ArrayList([]Value).empty;
+    errdefer {
+        for (rows_list.items) |row| {
+            for (row) |v| freeValue(allocator, v);
+            allocator.free(row);
+        }
+        rows_list.deinit(allocator);
+    }
+    for (grants) |g| {
+        if (only) |u| if (!std.mem.eql(u8, u, g.username)) continue;
+        const row = try allocator.alloc(Value, 2);
+        row[0] = Value{ .Str = try allocator.dupe(u8, g.username) };
+        row[1] = Value{ .Str = try allocator.dupe(u8, g.scope) };
+        try rows_list.append(allocator, row);
+    }
+    const columns = try allocator.alloc([]const u8, 2);
+    columns[0] = try allocator.dupe(u8, "username");
+    columns[1] = try allocator.dupe(u8, "scope");
+    const result = ExecutionResult{
+        .columns = columns,
+        .rows = try rows_list.toOwnedSlice(allocator),
         .flags = std.ArrayList([]const u8).empty,
         .owns_value_memory = true,
     };

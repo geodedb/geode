@@ -43,9 +43,10 @@ const expected_rows = [_]ExpectedRow{
     .{ .name = "explain_policy", .value = "true" },
     .{ .name = "sonny_profile_version", .value = "1" },
     .{ .name = "read_only_covers_admin_ddl", .value = "true" }, // SONNY-2751
-    .{ .name = "strict_tenancy_production_default", .value = "false" },
-    .{ .name = "tenant_scope_fail_closed", .value = "false" },
-    .{ .name = "tenant_binding_server_verified", .value = "false" },
+    // SONNY-7102: the three tenancy rows were "false".
+    .{ .name = "strict_tenancy_production_default", .value = "true" },
+    .{ .name = "tenant_scope_fail_closed", .value = "true" },
+    .{ .name = "tenant_binding_server_verified", .value = "true" },
     .{ .name = "fts_strict_tenancy", .value = "false" },
     // SONNY-7103: was "false"; fts_multi_graph: per-graph fulltext indexes.
     .{ .name = "fts_multi_graph", .value = "true" },

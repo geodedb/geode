@@ -99,7 +99,24 @@ const Server = struct {
         var handle = try util.spawnServer(allocator, &.{ geode_test_bin.geode_exe, "serve", "--listen", addr, "--data-dir", data_dir }, extra_env);
         errdefer handle.deinit();
         try util.waitForServerReady(allocator, addr, 30000);
-        return .{ .handle = handle, .data_dir = data_dir, .addr = addr };
+        var server: Server = .{ .handle = handle, .data_dir = data_dir, .addr = addr };
+        // SONNY-7102: under strict tenancy a HELLO's tenant is bound only as
+        // the user's tenant-binding grants allow; the fixture's admin binds
+        // the test's (unregistered) tenants through the any-tenant grant.
+        for (extra_env) |kv| {
+            if (!std.mem.eql(u8, kv, "GEODE_STRICT_TENANCY=1")) continue;
+            var c = try server.connect(null);
+            defer c.deinit();
+            const grant = try std.fmt.allocPrint(allocator, "CALL geode.tenant.grant('{s}', '*')", .{util.defaultUsername()});
+            defer allocator.free(grant);
+            var res = try c.executeAndCollect(allocator, grant, util.emptyParams(), 10);
+            defer res.deinit(allocator);
+            if (res.error_code) |code| {
+                std.debug.print("tenant grant refused: {s}\n", .{code});
+                return error.SetupFailed;
+            }
+        }
+        return server;
     }
 
     fn stop(self: *Server) void {

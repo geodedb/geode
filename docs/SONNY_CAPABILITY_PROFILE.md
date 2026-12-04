@@ -76,9 +76,9 @@ the 36 profile additions are appended.
 | 23 | `explain_policy` | `true` | security/policy |
 | 24 | `sonny_profile_version` | `1` | execution/profile |
 | 25 | `read_only_covers_admin_ddl` | `true` | execution/security |
-| 26 | `strict_tenancy_production_default` | `false` | security/tenancy |
-| 27 | `tenant_scope_fail_closed` | `false` | security/tenancy |
-| 28 | `tenant_binding_server_verified` | `false` | transport/security |
+| 26 | `strict_tenancy_production_default` | `true` | security/tenancy |
+| 27 | `tenant_scope_fail_closed` | `true` | security/tenancy |
+| 28 | `tenant_binding_server_verified` | `true` | transport/security |
 | 29 | `fts_strict_tenancy` | `false` | retrieval/FTS |
 | 30 | `fts_multi_graph` | `true` | retrieval/FTS |
 | 31 | `knn_row_visibility` | `false` | vector/security |
@@ -167,6 +167,36 @@ deterministic, attributable path traversal.
 `tenant_binding_server_verified`, `fts_strict_tenancy`,
 `knn_row_visibility`, and `graph_procedure_tenancy` collectively prevent a
 missing or client-invented tenant scope from widening retrieval.
+
+Since SONNY-7102 three of them are true:
+
+- `strict_tenancy_production_default`: strict tenancy is on by default when
+  the server runs in production mode (`GEODE_ENV=production`), and a tenant
+  created at runtime (`CALL geode.tenant.create`) turns it on immediately.
+  A release build without `GEODE_ENV=production` is not production mode for
+  this purpose (release binaries are also the single-tenant distribution and
+  run the CI test aggregate). `GEODE_PERMISSIVE_TENANCY=1` is the explicit,
+  logged opt-out. Evidence: `zig build test-sonny7102-strict-default`.
+- `tenant_scope_fail_closed`: every read surface refuses a request with no
+  concrete tenant scope under strict tenancy (MATCH, planned reads, FTS,
+  `CALL algo.*`, knn() on the scan and vector-index paths), and change data
+  capture, which carries no tenant scope, is refused outright under strict
+  tenancy (every `cdc.*` procedure, engine start, the CDC frames; 42501).
+  Evidence: `zig build test-sonny7102-tenant-scope-fail-closed`.
+- `tenant_binding_server_verified` (GAP-0818): under strict tenancy a
+  session's HELLO tenant (QUIC and gRPC) is bound only as the authenticated
+  principal's tenant-binding grants allow. Grants are durable, admin_tenant
+  only and audited: `CALL geode.tenant.grant(user, scope)`,
+  `geode.tenant.revoke(user, scope)`, `geode.tenant.grants([user])`; a scope
+  is a tenant id or `'*'` (any tenant: a service principal such as Lanning's,
+  which opens one connection per tenant). A user with one granted tenant is
+  bound to it without naming it; a claim no grant covers refuses the HELLO;
+  an Admin without a grant selects only a registered tenant, by naming it,
+  and the selection is audited. Evidence:
+  `zig build test-sonny7102-tenant-binding`.
+
+`cdc_tenant_bound` stays false: refusing CDC under strict tenancy is not a
+tenant-bound change stream.
 
 ### Read-only execution
 

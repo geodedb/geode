@@ -933,6 +933,11 @@ fn handleUserDelete(allocator: std.mem.Allocator, proc_name: []const u8, call_st
     // SONNY-6614 / SONNY-6619: and SecurityManager's copy of the user,
     // removed entirely (it kept the dropped user, its secret and codes).
     if (g_sm_hooks.remove_user_fn) |f| f(g_sm_hooks.ctx, username);
+    // SONNY-7102: and its tenant-binding grants (a user made again under the
+    // name binds no tenant it was not granted).
+    if (@import("../security/tenant_registry.zig").getGlobalRegistry()) |reg| {
+        _ = reg.revokeAllBindings(username) catch |err| log.err("geode.auth.user_delete: the user's tenant-binding grants could not be removed; revoke them with geode.tenant.revoke", &.{ Attr.string("user", username), Attr.string("error", @errorName(err)) });
+    }
     const columns = try allocator.alloc([]const u8, 2);
     columns[0] = try allocator.dupe(u8, "status");
     columns[1] = try allocator.dupe(u8, "username");

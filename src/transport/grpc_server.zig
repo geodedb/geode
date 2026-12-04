@@ -2545,7 +2545,13 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
         // sessions count against `federation@<peer ip>`.
         var fed_buf: [96]u8 = undefined;
         const fed_principal = principalFor(&fed_buf, .federation, req.username, peer_ip);
-        const session_id = store.createSessionAs(fed_principal, req.username, "", .ReadWrite, req.tenant_id, null, false, 0) catch |err| return helloSessionRefused(allocator, caps, err);
+        const fed_bind = try bindGrpcTenant(allocator, caps, req.username, false, true, req.tenant_id);
+        const fed_tenant = switch (fed_bind) {
+            .refused => |bytes| return bytes,
+            .tenant => |t| t,
+        };
+        defer if (fed_tenant) |t| allocator.free(t);
+        const session_id = store.createSessionAs(fed_principal, req.username, "", .ReadWrite, fed_tenant, null, false, 0) catch |err| return helloSessionRefused(allocator, caps, err);
         const resp = schema.HelloResponse{
             .success = true,
             .session_id = session_id,
@@ -2749,7 +2755,13 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
             }
         }
 
-        const session_id = store.createSession(req.username, req.password, auth_result.role, req.tenant_id, resolved_graph, auth_result.password_reset_required, auth_result.auth_version) catch |err| return helloSessionRefused(allocator, caps, err);
+        const auth_bind = try bindGrpcTenant(allocator, caps, req.username, auth_result.role == .Admin, false, req.tenant_id);
+        const auth_tenant = switch (auth_bind) {
+            .refused => |bytes| return bytes,
+            .tenant => |t| t,
+        };
+        defer if (auth_tenant) |t| allocator.free(t);
+        const session_id = store.createSession(req.username, req.password, auth_result.role, auth_tenant, resolved_graph, auth_result.password_reset_required, auth_result.auth_version) catch |err| return helloSessionRefused(allocator, caps, err);
         // GAP-0284, SONNY-6334: the FLE role the HELLO named, validated as
         // QUIC does, kept on the session (its requests install it), never
         // on the Handshake's thread.
@@ -2854,7 +2866,13 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
     // `anonymous@<peer ip>`, not the principal "" every client shared.
     var anon_buf: [96]u8 = undefined;
     const anon_principal = principalFor(&anon_buf, .anonymous, "", peer_ip);
-    const session_id = store.createSessionAs(anon_principal, "", "", null, req.tenant_id, noauth_resolved_graph, false, 0) catch |err| return helloSessionRefused(allocator, caps, err);
+    const anon_bind = try bindGrpcTenant(allocator, caps, null, false, false, req.tenant_id);
+    const anon_tenant = switch (anon_bind) {
+        .refused => |bytes| return bytes,
+        .tenant => |t| t,
+    };
+    defer if (anon_tenant) |t| allocator.free(t);
+    const session_id = store.createSessionAs(anon_principal, "", "", null, anon_tenant, noauth_resolved_graph, false, 0) catch |err| return helloSessionRefused(allocator, caps, err);
     store.setSessionFleRole(session_id, req.role) catch |err| return helloSessionRefused(allocator, caps, err);
     const resp = schema.HelloResponse{
         .success = true,
@@ -2864,6 +2882,32 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
         .graph = noauth_resolved_graph,
     };
     return encodeMessage(allocator, resp);
+}
+
+// CANARY: REQ=REQ-SONNY-7102-TENANT-BINDING; FEATURE="TenantBinding"; ASPECT=GrpcHandshake; STATUS=TESTED; TEST=tests/test_sonny7102_tenant_binding.zig; OWNER=security; UPDATED=2026-12-04
+/// SONNY-7102 / GAP-0818: the tenant a Handshake binds, decided by the server
+/// from the principal's tenant-binding grants (as QUIC HELLO does), or a
+/// refusal answer. The returned tenant is owned by `allocator`.
+const GrpcTenantBind = union(enum) { tenant: ?[]u8, refused: []u8 };
+fn bindGrpcTenant(allocator: std.mem.Allocator, caps: anytype, principal: ?[]const u8, is_admin: bool, trusted_peer: bool, claimed: ?[]const u8) !GrpcTenantBind {
+    const bound = geode.tenant_binding.bindSessionTenant(allocator, .{
+        .principal = principal,
+        .is_admin = is_admin,
+        .trusted_peer = trusted_peer,
+        .claimed = claimed,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.TenantBindingRefused, error.TenantBindingUnverified => {
+            const resp = schema.HelloResponse{
+                .success = false,
+                .session_id = "",
+                .error_message = geode.tenant_binding.refusalMessage(err),
+                .capabilities = caps,
+            };
+            return .{ .refused = try encodeMessage(allocator, resp) };
+        },
+    };
+    return .{ .tenant = bound };
 }
 
 /// SONNY-1229 (GEO-UP-002): the session's tenant binding, as HELLO recorded it —
@@ -4576,7 +4620,8 @@ const CdcReply = union(enum) {
 
 fn cdcRefusal(session_id: []const u8, allocator: std.mem.Allocator) !?execution.CdcRefusal {
     return switch (try authorizeAdminSession(session_id, allocator)) {
-        .ok => null,
+        // SONNY-7102: CDC is not tenant-scoped; refused under strict tenancy.
+        .ok => execution.cdcTenancyRefusal(),
         .missing, .invalidated => .unauthenticated,
         .forbidden => .not_admin,
     };
@@ -4601,6 +4646,7 @@ fn cdcRefusalGrpcStatus(refusal: execution.CdcRefusal) u8 {
     return switch (refusal) {
         .unauthenticated => 16, // UNAUTHENTICATED
         .not_admin => 7, // PERMISSION_DENIED
+        .strict_tenancy => 7, // PERMISSION_DENIED (42501, as QUIC)
     };
 }
 

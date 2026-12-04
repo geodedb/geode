@@ -299,9 +299,33 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         // on the read-only list (tenant, FLE, TDE, CDC mutators), as it
         // refuses data and schema changes.
         .{ .name = "read_only_covers_admin_ddl", .value = .{ .boolean = true } },
-        .{ .name = "strict_tenancy_production_default", .value = .{ .boolean = false } },
-        .{ .name = "tenant_scope_fail_closed", .value = .{ .boolean = false } },
-        .{ .name = "tenant_binding_server_verified", .value = .{ .boolean = false } },
+        // SONNY-7102: flipped to `true` once strict tenancy became the
+        // default in production mode (GEODE_ENV=production; a release build
+        // alone does not count, see `tenancy.resolveEffectiveStrictTenancyForPosture`;
+        // GEODE_PERMISSIVE_TENANCY=1 is the loud opt-out) and a tenant created
+        // at runtime turns it on at once (`tenancy.noteTenantCreated`).
+        // Evidence: `zig build test-sonny7102-strict-default`.
+        .{ .name = "strict_tenancy_production_default", .value = .{ .boolean = true } },
+        // SONNY-7102: flipped to `true` once CDC, the one read surface with no
+        // tenant scope, is refused under strict tenancy (every `cdc.*`
+        // procedure, engine start, the CDC_DIAGNOSTICS / CDC_CONTROL frames)
+        // beside MATCH, planned reads, FTS, `CALL algo.*` and knn(), which
+        // `tenancy.resolveTenantFilter` already fails closed; knn() with no
+        // scope now has a scan-path and an index-path test.
+        // Evidence: `zig build test-sonny7102-tenant-scope-fail-closed`
+        // (+ `test-gap0840-strict-tenancy`, `test-sonny1326-expression-tenancy`).
+        .{ .name = "tenant_scope_fail_closed", .value = .{ .boolean = true } },
+        // SONNY-7102 / GAP-0818: flipped to `true` once QUIC HELLO and the
+        // gRPC Handshake stopped copying the client's tenant id: under strict
+        // tenancy the server binds a tenant only as the authenticated
+        // principal's durable tenant-binding grants allow
+        // (`security/tenant_binding.zig`, `CALL geode.tenant.grant`): one
+        // granted tenant is derived unasked, a '*' grant (a service
+        // principal) binds any tenant it names, an Admin selects only a
+        // registered tenant, explicitly and audited; anything else refuses
+        // the HELLO.
+        // Evidence: `zig build test-sonny7102-tenant-binding`.
+        .{ .name = "tenant_binding_server_verified", .value = .{ .boolean = true } },
         .{ .name = "fts_strict_tenancy", .value = .{ .boolean = false } },
         // SONNY-7103 (ENG-4652): flipped to `true` once a fulltext index
         // became its graph's own: CREATE INDEX ... USING fulltext builds it

@@ -60,6 +60,7 @@ const fle_catalog = @import("../schema/fle_catalog.zig");
 const fle_annotations = @import("../schema/annotations.zig");
 const fle_integration = @import("../fle_integration.zig");
 const cluster_mod = @import("../distributed/cluster.zig");
+const tenancy = @import("tenancy.zig");
 const graph_storage_adapter = @import("../storage/graph_storage_adapter.zig");
 const txn_undo_log = @import("../txn_undo_log.zig");
 const fle_migration = @import("fle_migration.zig");
@@ -145,6 +146,8 @@ fn cdcEngineAllocator() std.mem.Allocator {
 /// Start the process's CDC engine unless it runs (`CALL cdc.enable()` and
 /// GEODE_CDC_ENABLE at startup).
 pub fn enableCdc() !void {
+    // SONNY-7102: not under strict tenancy (see `refuseCdcUnderStrictTenancy`).
+    try refuseCdcUnderStrictTenancy();
     global_cdc_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer global_cdc_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     if (global_cdc_engine != null) return;
@@ -162,11 +165,14 @@ pub fn enableCdc() !void {
 pub const CdcRefusal = enum {
     unauthenticated,
     not_admin,
+    /// SONNY-7102: strict tenancy is effective and CDC is not tenant-scoped.
+    strict_tenancy,
 
     pub fn sqlstate(self: CdcRefusal) []const u8 {
         return switch (self) {
             .unauthenticated => "28000",
             .not_admin => "42501",
+            .strict_tenancy => "42501",
         };
     }
 
@@ -174,9 +180,29 @@ pub const CdcRefusal = enum {
         return switch (self) {
             .unauthenticated => "Authentication required",
             .not_admin => "Permission denied: Admin role required for CDC diagnostics and control",
+            .strict_tenancy => "CDC refused under strict tenancy: change events are not tenant-scoped (SONNY-7102)",
         };
     }
 };
+
+// CANARY: REQ=REQ-SONNY-7102-CDC-STRICT-REFUSED; FEATURE="CDCProcedures"; ASPECT=RefusedUnderStrictTenancy; STATUS=TESTED; TEST=tests/test_sonny7102_tenant_scope_fail_closed.zig; OWNER=security; UPDATED=2026-12-04
+/// SONNY-7102: change data capture carries no tenant scope: the engine's
+/// events, counters and malformed-record snapshots are the whole process's,
+/// and nothing filters them by the session's tenant (no write path feeds the
+/// engine yet either, SONNY-6572). Under strict tenancy, where every other
+/// read surface fails closed without a tenant scope (`tenancy.resolveTenantFilter`),
+/// CDC is refused outright until it is tenant-scoped: every `cdc.*`
+/// procedure (`executeCdc`), starting the engine (`enableCdc`, so also
+/// GEODE_CDC_ENABLE at startup) and the CDC_DIAGNOSTICS / CDC_CONTROL
+/// frames on both transports (`cdcTenancyRefusal`).
+pub fn refuseCdcUnderStrictTenancy() error{CdcRefusedStrictTenancy}!void {
+    if (tenancy.isStrictTenancy()) return error.CdcRefusedStrictTenancy;
+}
+
+/// SONNY-7102: the frame refusal both transports apply after the Admin check.
+pub fn cdcTenancyRefusal() ?CdcRefusal {
+    return if (tenancy.isStrictTenancy()) .strict_tenancy else null;
+}
 
 /// SONNY-6561: the CDC_DIAGNOSTICS answer for an authorized caller, the one
 /// both transports send (the QUIC handler read a `ServerState` field nothing
@@ -235,6 +261,7 @@ pub fn auditCdcFrameRefusal(allocator: std.mem.Allocator, frame: []const u8, act
         .details = switch (refusal) {
             .unauthenticated => "CDC administration denied: unauthenticated",
             .not_admin => "CDC administration denied: admin role required",
+            .strict_tenancy => "CDC administration denied: strict tenancy (CDC is not tenant-scoped)",
         },
         .result_failure = true,
     });
@@ -982,6 +1009,8 @@ pub fn executeCdc(
     proc_name: []const u8,
     call_stmt: ast.CallProcedure,
 ) !?ExecutionResult {
+    // SONNY-7102: no CDC procedure under strict tenancy.
+    if (isCdcProcedure(proc_name)) try refuseCdcUnderStrictTenancy();
     if (cdc_refused.get(proc_name)) |reason| {
         setCdcRefusal(proc_name, reason);
         return error.CdcNotImplemented;
