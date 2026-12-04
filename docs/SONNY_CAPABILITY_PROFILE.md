@@ -89,7 +89,7 @@ the 36 profile additions are appended.
 | 36 | `vector_index_generations` | `false` | vector/index |
 | 37 | `vector_generation_rollback` | `false` | vector/index |
 | 38 | `vector_build_bounded` | `false` | vector/index |
-| 39 | `vector_index_restart_rebuild` | `false` | vector/index |
+| 39 | `vector_index_restart_rebuild` | `true` | vector/index |
 | 40 | `bulk_vector_index_maintenance` | `false` | vector/index |
 | 41 | `bulk_create_fts_maintenance` | `false` | retrieval/FTS |
 | 42 | `bulk_delete_batch` | `false` | execution/storage |
@@ -142,7 +142,12 @@ graph's node (`zig build test-sonny7103-fts-multi-graph`).
 `vector_generation_rollback`, `vector_build_bounded`,
 `vector_index_restart_rebuild`, and `bulk_vector_index_maintenance` cover
 selection, authorization, deletion, lifecycle, bounded construction, restart,
-and ingest maintenance. `knn_filtered_ann_pushdown` is optional and gated, but
+and ingest maintenance. `vector_index_restart_rebuild` is true (ENG-4649): an
+HNSW index is rebuilt after a restart from its catalog row with its persisted
+metric and the durable engine's nodes, and answers `knn()` for every stored node
+over QUIC and gRPC (`zig build test-advanced-index-restart`,
+`test-sonny6595-vector-write-paths`). The rebuild is lazy and unbounded, which
+`vector_build_bounded` (false) covers. `knn_filtered_ann_pushdown` is optional and gated, but
 its false value still requires a security-safe, recall-budgeted alternative;
 an arbitrary scan fallback is not automatically acceptable.
 
