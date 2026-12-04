@@ -302,7 +302,14 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         .{ .name = "strict_tenancy_production_default", .value = .{ .boolean = false } },
         .{ .name = "tenant_scope_fail_closed", .value = .{ .boolean = false } },
         .{ .name = "tenant_binding_server_verified", .value = .{ .boolean = false } },
-        .{ .name = "fts_strict_tenancy", .value = .{ .boolean = false } },
+        // ENG-4651: geode.fts.search / phrase / proximity (the only full-text
+        // read surface) resolve the session's tenant scope before touching the
+        // index; strict tenancy with no scope is refused (TenantScopeRequired,
+        // 42501), and every hit passes the tenant + RLS row filter
+        // (`fts_dispatch.zig` resolveHandlerScope / filterAuthorizedHits).
+        // Graph isolation is the separate `fts_multi_graph` row (still false).
+        // Evidence: `zig build test-fts-authorization`.
+        .{ .name = "fts_strict_tenancy", .value = .{ .boolean = true } },
         // SONNY-7103 (ENG-4652): flipped to `true` once a fulltext index
         // became its graph's own: CREATE INDEX ... USING fulltext builds it
         // in the session's graph, `geode.fts.*` and DROP INDEX work on (and
@@ -312,7 +319,15 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         // Evidence: `zig build test-sonny7103-fts-multi-graph` +
         // `test-sonny2790-fts-graph-lock` + `test-sonny6294-drop-index-rules`.
         .{ .name = "fts_multi_graph", .value = .{ .boolean = true } },
-        .{ .name = "knn_row_visibility", .value = .{ .boolean = false } },
+        // ENG-4651 (SONNY-2692 / SONNY-2820): knn() filters every candidate
+        // through the session's graph, hierarchy-aware tenant and RLS row
+        // visibility (`eval.zig` KnnScanScope) on the scan path and the HNSW
+        // index path, nodes and edges, before truncating to k, so a hidden row
+        // is never returned and never takes one of the k slots. Filtering
+        // inside HNSW is the separate `knn_filtered_ann_pushdown` row.
+        // Evidence: `zig build test-sonny2692-knn-rls` +
+        // `test-sonny6338-tenant-visibility-consistency`.
+        .{ .name = "knn_row_visibility", .value = .{ .boolean = true } },
         // SONNY-7103 (ENG-4649): flipped to `true` once every HNSW hit is
         // re-checked against the store as it holds the node NOW (it exists,
         // is visible, carries the index's label and a vector the query can

@@ -46,10 +46,14 @@ const expected_rows = [_]ExpectedRow{
     .{ .name = "strict_tenancy_production_default", .value = "false" },
     .{ .name = "tenant_scope_fail_closed", .value = "false" },
     .{ .name = "tenant_binding_server_verified", .value = "false" },
-    .{ .name = "fts_strict_tenancy", .value = "false" },
+    // ENG-4651: was "false"; geode.fts.* fails closed under strict tenancy and
+    // filters hits by tenant + RLS (test-fts-authorization).
+    .{ .name = "fts_strict_tenancy", .value = "true" },
     // SONNY-7103: was "false"; fts_multi_graph: per-graph fulltext indexes.
     .{ .name = "fts_multi_graph", .value = "true" },
-    .{ .name = "knn_row_visibility", .value = "false" },
+    // ENG-4651: was "false"; knn() applies graph, tenant and RLS row visibility
+    // before truncating to k (test-sonny2692-knn-rls).
+    .{ .name = "knn_row_visibility", .value = "true" },
     // SONNY-7103: was "false"; knn_delete_liveness: HNSW hits re-checked live.
     .{ .name = "knn_delete_liveness", .value = "true" },
     .{ .name = "knn_filtered_ann_pushdown", .value = "false" },

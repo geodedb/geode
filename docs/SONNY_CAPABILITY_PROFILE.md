@@ -79,9 +79,9 @@ the 36 profile additions are appended.
 | 26 | `strict_tenancy_production_default` | `false` | security/tenancy |
 | 27 | `tenant_scope_fail_closed` | `false` | security/tenancy |
 | 28 | `tenant_binding_server_verified` | `false` | transport/security |
-| 29 | `fts_strict_tenancy` | `false` | retrieval/FTS |
+| 29 | `fts_strict_tenancy` | `true` | retrieval/FTS |
 | 30 | `fts_multi_graph` | `true` | retrieval/FTS |
-| 31 | `knn_row_visibility` | `false` | vector/security |
+| 31 | `knn_row_visibility` | `true` | vector/security |
 | 32 | `knn_delete_liveness` | `true` | vector/index |
 | 33 | `knn_filtered_ann_pushdown` | `false` | vector/security |
 | 34 | `graph_procedure_tenancy` | `true` | graph/security |
@@ -167,6 +167,21 @@ deterministic, attributable path traversal.
 `tenant_binding_server_verified`, `fts_strict_tenancy`,
 `knn_row_visibility`, and `graph_procedure_tenancy` collectively prevent a
 missing or client-invented tenant scope from widening retrieval.
+
+`fts_strict_tenancy` is true (ENG-4651): `geode.fts.search`, `phrase`, and
+`proximity` resolve the session's tenant scope before reading the index, refuse
+strict tenancy with no scope (42501), and pass every hit through the tenant and
+RLS row filter (`zig build test-fts-authorization`). `knn_row_visibility` is
+true (ENG-4651): `knn()` applies the session's graph, hierarchy-aware tenant,
+and RLS row visibility to every candidate on the scan and HNSW paths before it
+truncates to k, so a hidden row never takes a k slot
+(`zig build test-sonny2692-knn-rls`,
+`test-sonny6338-tenant-visibility-consistency`). The other tenancy rows stay
+false: strict tenancy is not tied to production mode
+(`strict_tenancy_production_default`), CDC is not tenant-scoped
+(`tenant_scope_fail_closed`), and HELLO/Handshake still take the client's
+tenant id rather than deriving it from the verified principal (GAP-0818,
+`tenant_binding_server_verified`).
 
 ### Read-only execution
 
