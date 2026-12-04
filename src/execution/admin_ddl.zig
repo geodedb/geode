@@ -388,7 +388,15 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         .{ .name = "vector_index_generations", .value = .{ .boolean = false } },
         .{ .name = "vector_generation_rollback", .value = .{ .boolean = false } },
         .{ .name = "vector_build_bounded", .value = .{ .boolean = false } },
-        .{ .name = "vector_index_restart_rebuild", .value = .{ .boolean = false } },
+        // ENG-4649: an HNSW index comes back after a restart (SIGKILL or
+        // checkpointed SIGTERM) from its persisted catalog row, with its
+        // persisted metric, repopulated from the durable engine rather than the
+        // empty resident cache, and answers knn() for every stored node over
+        // QUIC and gRPC (lazy rebuild on first knn(), `statement_dispatcher.zig`).
+        // Bounding that build is the separate `vector_build_bounded` row.
+        // Evidence: `zig build test-advanced-index-restart` +
+        // `test-sonny6595-vector-write-paths`.
+        .{ .name = "vector_index_restart_rebuild", .value = .{ .boolean = true } },
         .{ .name = "bulk_vector_index_maintenance", .value = .{ .boolean = false } },
         .{ .name = "bulk_create_fts_maintenance", .value = .{ .boolean = false } },
         .{ .name = "bulk_delete_batch", .value = .{ .boolean = false } },
