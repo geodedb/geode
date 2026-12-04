@@ -853,6 +853,9 @@ pub const meta_dispatch = @import("execution/meta_dispatch.zig");
 // drive executeTde("tde.encrypt_page", ...) directly, and util/feature_flags so it
 // can flip the TDE feature flag deterministically without mutating real env.
 pub const storage_dispatch = @import("execution/storage_dispatch.zig");
+// SONNY-7111: the tenant-bound CDC stream and its capture.
+pub const cdc_tenant_stream = @import("streaming/cdc_tenant_stream.zig");
+pub const cdc_capture = @import("execution/cdc_capture.zig");
 // SONNY-6340: re-export audit_dispatch so the regression test drives the
 // audit.* procedure handlers directly.
 pub const audit_dispatch = @import("execution/audit_dispatch.zig");

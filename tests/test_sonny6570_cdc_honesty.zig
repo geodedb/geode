@@ -94,18 +94,25 @@ const all_procedures = [_][]const u8{
     "cdc.get_change_status",        "cdc.configure_change_stream", "cdc.set_retention_policy",
     "cdc.cleanup_expired_events",   "cdc.get_telemetry_metrics",   "cdc.get_performance_alerts",
     "cdc.stop",                     "cdc.start",
+    // SONNY-7111: the tenant-bound consumer's resume token.
+                      "cdc.subscribe",
 };
 
 /// The procedures that cannot answer truthfully while change capture is not
 /// implemented: they report captured events, rates and latencies the engine
 /// does not have, or configure what the engine does not use.
+/// SONNY-7111: `cdc.get_events` reads the tenant-bound change stream now
+/// (tests/test_sonny7111_cdc_tenant_binding.zig).
 const refused_procedures = [_][]const u8{
-    "cdc.get_events",               "cdc.pause",                   "cdc.resume",
-    "cdc.set_guardrail",            "cdc.get_watermark",           "cdc.get_pending_events",
-    "cdc.configure_adaptive_flush", "cdc.get_flush_metrics",       "cdc.get_malformed_records",
-    "cdc.get_corruption_analysis",  "cdc.get_ordered_events",      "cdc.check_duplicates",
-    "cdc.get_change_status",        "cdc.configure_change_stream", "cdc.set_retention_policy",
-    "cdc.cleanup_expired_events",   "cdc.get_telemetry_metrics",   "cdc.get_performance_alerts",
+    "cdc.pause",                   "cdc.resume",
+    "cdc.set_guardrail",           "cdc.get_watermark",
+    "cdc.get_pending_events",      "cdc.configure_adaptive_flush",
+    "cdc.get_flush_metrics",       "cdc.get_malformed_records",
+    "cdc.get_corruption_analysis", "cdc.get_ordered_events",
+    "cdc.check_duplicates",        "cdc.get_change_status",
+    "cdc.configure_change_stream", "cdc.set_retention_policy",
+    "cdc.cleanup_expired_events",  "cdc.get_telemetry_metrics",
+    "cdc.get_performance_alerts",
 };
 
 /// A call with arguments the procedure accepts (set_guardrail validated
@@ -511,7 +518,8 @@ fn checkTruthful(a: std.mem.Allocator, srv: *const Server, t: Transport) !void {
     }
     // Nothing to reset, start or stop: refused, not "reset_complete" /
     // "started" / "stopped".
-    for ([_][]const u8{ "CALL cdc.reset_guardrails()", "CALL cdc.start()", "CALL cdc.stop()" }) |q| {
+    // SONNY-7111: and no change stream to read.
+    for ([_][]const u8{ "CALL cdc.reset_guardrails()", "CALL cdc.start()", "CALL cdc.stop()", "CALL cdc.get_events()", "CALL cdc.subscribe()" }) |q| {
         var r = try run(a, srv, t, .admin, q);
         defer r.deinit(a);
         try expectSqlstate(a, t, q, &r, "55000");

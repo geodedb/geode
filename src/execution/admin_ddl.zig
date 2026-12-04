@@ -388,7 +388,17 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         .{ .name = "weighted_path_raw_property", .value = .{ .boolean = false } },
         .{ .name = "temporal_traversal_predicates", .value = .{ .boolean = false } },
         .{ .name = "cdc_ordered_resumable", .value = .{ .boolean = false } },
-        .{ .name = "cdc_tenant_bound", .value = .{ .boolean = false } },
+        // SONNY-7111: flipped to `true` once CDC became tenant-bound:
+        // committed changes are captured from the statement / transaction
+        // undo record with the tenant tag of the node or edge they changed
+        // (`execution/cdc_capture.zig`, staged until COMMIT, dropped on
+        // ROLLBACK), and a consumer (`CALL cdc.subscribe()`,
+        // `CALL cdc.get_events()`, `CALL cdc.status()`) reads only its
+        // session's verified tenant's events; naming another tenant's stream
+        // is refused 42501, and under strict tenancy so is a session with no
+        // tenant and the process-wide CDC control / diagnostics.
+        // Evidence: `zig build test-sonny7111-cdc-tenant-binding`.
+        .{ .name = "cdc_tenant_bound", .value = .{ .boolean = true } },
         .{ .name = "cdc_backpressure_dlq_observable", .value = .{ .boolean = false } },
         .{ .name = "federation_authorization_preserved", .value = .{ .boolean = false } },
         .{ .name = "federation_deterministic_topk", .value = .{ .boolean = false } },

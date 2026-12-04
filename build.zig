@@ -10011,7 +10011,23 @@ pub fn build(b: *std.Build) void {
         const sonny7102_scope_tests = b.addTest(.{ .root_module = sonny7102_scope_mod });
         const run_sonny7102_scope = b.addRunArtifact(sonny7102_scope_tests);
         shardDep(test_step, &run_sonny7102_scope.step, 1, test_shard_loads, test_shard_index);
-        b.step("test-sonny7102-tenant-scope-fail-closed", "Run SONNY-7102 regression (under strict tenancy knn() with no tenant scope is refused on the scan and vector-index paths, and every CALL cdc.*, starting the CDC engine and the CDC_DIAGNOSTICS / CDC_CONTROL frames are refused 42501: CDC is not tenant-scoped)").dependOn(&run_sonny7102_scope.step);
+        b.step("test-sonny7102-tenant-scope-fail-closed", "Run SONNY-7102 regression (under strict tenancy knn() with no tenant scope is refused on the scan and vector-index paths, and, since SONNY-7111 made CDC tenant-bound, a CDC consumer with no tenant, the process-wide CALL cdc.* control and diagnostics and the CDC_DIAGNOSTICS / CDC_CONTROL frames are refused 42501)").dependOn(&run_sonny7102_scope.step);
+
+        // SONNY-7111: CDC is tenant-bound. Against a real `geode serve
+        // --strict-tenancy` with GEODE_CDC_ENABLE=1, two tenants' consumers
+        // each read only their own tenant's committed change events; naming
+        // another tenant's stream, or having no bound tenant, is refused 42501.
+        const sonny7111_cdc_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny7111_cdc_tenant_binding.zig"), .target = target, .optimize = optimize });
+        sonny7111_cdc_mod.link_libc = true;
+        sonny7111_cdc_mod.addImport("geode", root_mod);
+        sonny7111_cdc_mod.addImport("schema", schema_mod);
+        sonny7111_cdc_mod.addImport("protobuf", protobuf_mod);
+        sonny7111_cdc_mod.addImport("transport/quic", transport_quic_mod);
+        const sonny7111_cdc_tests = b.addTest(.{ .root_module = sonny7111_cdc_mod });
+        spawnsBuiltGeode(sonny7111_cdc_tests);
+        const run_sonny7111_cdc = b.addRunArtifact(sonny7111_cdc_tests);
+        shardDep(test_step, &run_sonny7111_cdc.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-sonny7111-cdc-tenant-binding", "Run SONNY-7111 regression (CDC is tenant-bound: against a real geode serve --strict-tenancy with GEODE_CDC_ENABLE=1, CALL cdc.subscribe() / cdc.get_events() are bound to the session's verified tenant, each tenant's consumer reads only its own tenant's committed change events and every event names its tenant; naming another tenant's stream or having no bound tenant is refused 42501; the process-wide CDC control and diagnostics stay refused under strict tenancy)").dependOn(&run_sonny7111_cdc.step);
     }
 
     // SONNY-1330: parallel UNION arm thread safety. `tryParallelUnion` runs a

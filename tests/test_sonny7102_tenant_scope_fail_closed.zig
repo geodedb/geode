@@ -8,11 +8,13 @@
 //
 //   * no test pinned knn() with no tenant scope under strict tenancy, on the
 //     scan path or the vector-index path;
-//   * change data capture is not tenant-scoped at all (its events, counters
-//     and malformed-record snapshots are the whole process's). Under strict
-//     tenancy it is now refused: every `CALL cdc.*`, starting the engine,
-//     and the CDC_DIAGNOSTICS / CDC_CONTROL frames (`cdcTenancyRefusal`, the
-//     check both transports make after the Admin check).
+//   * change data capture was not tenant-scoped at all. SONNY-7111 made it
+//     tenant-bound (tests/test_sonny7111_cdc_tenant_binding.zig); under
+//     strict tenancy what stays refused is a CDC consumer with no tenant,
+//     and the process-wide surface: the engine's control and diagnostics
+//     procedures and the CDC_DIAGNOSTICS / CDC_CONTROL frames
+//     (`cdcTenancyRefusal`, the check both transports make after the Admin
+//     check).
 const std = @import("std");
 const testing = std.testing;
 const geode = @import("geode");
@@ -58,7 +60,7 @@ test "SONNY-7102 knn() with no tenant scope under strict tenancy is refused (vec
     try checkKnnUnscoped(true);
 }
 
-test "SONNY-7102 every CALL cdc.* is refused under strict tenancy, and answers without it" {
+test "SONNY-7102 / SONNY-7111 under strict tenancy CALL cdc.* is refused unscoped, and the process-wide ones always" {
     var h = try Harness.init(testing.allocator, false);
     defer h.deinit();
     // CDC administration is Admin only (SONNY-6570): run as the admin.
@@ -70,24 +72,40 @@ test "SONNY-7102 every CALL cdc.* is refused under strict tenancy, and answers w
 
     tenancy.setStrictTenancy(true);
     defer tenancy.setStrictTenancy(false);
-    const procs = [_][]const u8{
-        "CALL cdc.status()",
+    // Process-wide control and diagnostics: refused, scoped or not.
+    const process_wide = [_][]const u8{
         "CALL cdc.enable()",
-        "CALL cdc.get_events()",
+        "CALL cdc.disable()",
         "CALL cdc.export_diagnostics()",
         "CALL cdc.reset_guardrails()",
+        "CALL cdc.get_watermark()",
     };
-    for (procs) |q| {
-        // Unscoped and tenant-scoped sessions alike: CDC is not tenant-scoped.
+    for (process_wide) |q| {
         try testing.expectError(error.CdcRefusedStrictTenancy, h.run(null, q));
         try testing.expectError(error.CdcRefusedStrictTenancy, h.run(th.P, q));
     }
+    // SONNY-7111: the tenant-bound consumers: refused with no tenant; a
+    // tenant-scoped session is answered (no engine here: 55000, or the
+    // status of none).
+    const tenant_bound = [_][]const u8{
+        "CALL cdc.status()",
+        "CALL cdc.subscribe()",
+        "CALL cdc.get_events()",
+    };
+    for (tenant_bound) |q| try testing.expectError(error.CdcRefusedStrictTenancy, h.run(null, q));
+    _ = try h.run(th.P, "CALL cdc.status()");
+    try testing.expectError(error.CdcNotEnabled, h.run(th.P, "CALL cdc.get_events()"));
+    // Naming another tenant's stream is refused.
+    try testing.expectError(error.CdcCrossTenant, h.run(th.P, "CALL cdc.subscribe('" ++ th.U ++ "')"));
 }
 
-test "SONNY-7102 starting the CDC engine is refused under strict tenancy" {
+test "SONNY-7102 / SONNY-7111 the process-wide CDC refusal holds under strict tenancy only" {
+    // SONNY-7111: starting the engine (GEODE_CDC_ENABLE) is no longer
+    // refused, its capture being tenant-bound; `CALL cdc.enable()` from a
+    // session still is (above).
+    try storage_dispatch.refuseCdcUnderStrictTenancy();
     tenancy.setStrictTenancy(true);
     defer tenancy.setStrictTenancy(false);
-    try testing.expectError(error.CdcRefusedStrictTenancy, storage_dispatch.enableCdc());
     try testing.expectError(error.CdcRefusedStrictTenancy, storage_dispatch.refuseCdcUnderStrictTenancy());
 }
 

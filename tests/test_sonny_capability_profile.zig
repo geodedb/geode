@@ -78,7 +78,7 @@ const expected_rows = [_]ExpectedRow{
     .{ .name = "weighted_path_raw_property", .value = "false" },
     .{ .name = "temporal_traversal_predicates", .value = "false" },
     .{ .name = "cdc_ordered_resumable", .value = "false" },
-    .{ .name = "cdc_tenant_bound", .value = "false" },
+    .{ .name = "cdc_tenant_bound", .value = "true" }, // SONNY-7111: was "false"
     .{ .name = "cdc_backpressure_dlq_observable", .value = "false" },
     .{ .name = "federation_authorization_preserved", .value = "false" },
     .{ .name = "federation_deterministic_topk", .value = "false" },

@@ -104,7 +104,7 @@ the 36 profile additions are appended.
 | 51 | `weighted_path_raw_property` | `false` | graph/traversal |
 | 52 | `temporal_traversal_predicates` | `false` | graph/traversal |
 | 53 | `cdc_ordered_resumable` | `false` | streaming/CDC |
-| 54 | `cdc_tenant_bound` | `false` | streaming/CDC |
+| 54 | `cdc_tenant_bound` | `true` | streaming/CDC |
 | 55 | `cdc_backpressure_dlq_observable` | `false` | streaming/CDC |
 | 56 | `federation_authorization_preserved` | `false` | distributed/federation |
 | 57 | `federation_deterministic_topk` | `false` | distributed/federation |
@@ -180,8 +180,9 @@ Since SONNY-7102 three of them are true:
 - `tenant_scope_fail_closed`: every read surface refuses a request with no
   concrete tenant scope under strict tenancy (MATCH, planned reads, FTS,
   `CALL algo.*`, knn() on the scan and vector-index paths), and change data
-  capture, which carries no tenant scope, is refused outright under strict
-  tenancy (every `cdc.*` procedure, engine start, the CDC frames; 42501).
+  capture is tenant-bound since SONNY-7111 (below): under strict tenancy a
+  CDC consumer with no tenant is refused, as are the process-wide CDC
+  control and diagnostics (42501).
   Evidence: `zig build test-sonny7102-tenant-scope-fail-closed`.
 - `tenant_binding_server_verified` (GAP-0818): under strict tenancy a
   session's HELLO tenant (QUIC and gRPC) is bound only as the authenticated
@@ -195,8 +196,7 @@ Since SONNY-7102 three of them are true:
   and the selection is audited. Evidence:
   `zig build test-sonny7102-tenant-binding`.
 
-`cdc_tenant_bound` stays false: refusing CDC under strict tenancy is not a
-tenant-bound change stream.
+`cdc_tenant_bound` is true since SONNY-7111 (see CDC below).
 
 ### Read-only execution
 
@@ -213,7 +213,41 @@ changes.
 `cdc_ordered_resumable`, `cdc_tenant_bound`, and
 `cdc_backpressure_dlq_observable` require an ordered tenant/graph-bound stream,
 resumable checkpoints, and observable bounded backpressure/dead-letter
-behavior. All three remain false.
+behavior.
+
+`cdc_tenant_bound` is true since SONNY-7111:
+
+- Capture: while the CDC engine runs (`GEODE_CDC_ENABLE=1`, which now starts
+  it under strict tenancy too, or `CALL cdc.enable()` in permissive mode), a
+  statement's committed changes are taken from its undo record (every
+  graph-store write records itself there, on every executor) and turned into
+  change events: one `insert` per node or edge created, one `update` per
+  node or edge otherwise changed, one `delete` per node or edge deleted. Each
+  event carries its tenant (the tenant tag of the node or edge, never the
+  session's claim) and its graph. Inside an explicit transaction the events
+  wait for COMMIT; ROLLBACK drops them and ROLLBACK TO SAVEPOINT drops those
+  it undid. The newest `GEODE_CDC_STREAM_RETAIN` events (100000) are kept.
+- Consumers are bound to the session's verified tenant (the tenant
+  `tenant_binding_server_verified` bound at HELLO):
+  `CALL cdc.subscribe()` yields the session's `tenant` and a `resume_token`;
+  `CALL cdc.get_events([since [, tenant]])` yields `sequence`, `tenant`,
+  `graph`, `change_type`, `entity_type`, `entity_id`, `timestamp` for the
+  session's tenant only; `CALL cdc.status()` counts the session's tenant's
+  events. Naming another tenant's stream is refused 42501
+  (`CdcCrossTenant`). Under strict tenancy a session with no tenant is
+  refused 42501 (fail closed), and so are the process-wide CDC control and
+  diagnostics (`cdc.enable` / `disable` / `start` / `stop` /
+  `reset_guardrails`, `cdc.export_diagnostics`, `cdc.get_guardrail_status`,
+  the CDC_DIAGNOSTICS / CDC_CONTROL frames) and the `cdc.*` procedures that
+  are not implemented. CDC stays Admin only (SONNY-6570). In permissive mode
+  an unscoped session reads every tenant's events, as an unscoped MATCH
+  reads every tenant's rows.
+- Not covered: the engine's sinks do not receive the tenant events (none
+  can be configured from a session), and changes not made by a statement
+  (a backup restore, a replica applying the leader's log) are not captured.
+- Evidence: `zig build test-sonny7111-cdc-tenant-binding`.
+
+`cdc_ordered_resumable` and `cdc_backpressure_dlq_observable` remain false.
 
 ### Federation
 

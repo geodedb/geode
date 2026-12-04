@@ -8152,7 +8152,12 @@ fn handleClientMessage(
             // stopped the batch part-way after the engine write). With any
             // FLE field configured, or the FLE catalog unavailable, every
             // write fast path declines and the executor encrypts the write.
-            const fle_fast_paths_ok = !geode.fle_integration.hasEncryptedFields();
+            // CANARY: REQ=REQ-SONNY-7111-CDC-TENANT-BOUND; FEATURE="CDC Engine"; ASPECT=QuicFastPathDecline; STATUS=TESTED; TEST=tests/test_sonny7111_cdc_tenant_binding.zig; OWNER=transport; UPDATED=2026-12-04
+            // SONNY-7111: the write fast paths skip the statement undo
+            // record, which change capture reads (`cdc_capture`): while the
+            // CDC engine captures, every write fast path declines and the
+            // executor records (and so captures) the write.
+            const fle_fast_paths_ok = !geode.fle_integration.hasEncryptedFields() and !geode.cdc_capture.isCapturing();
             const key_resolved_writes_ok = is_mutation and fle_fast_paths_ok and keyResolvedWriteFastPathServes(state, &exec_context);
             // CANARY: REQ=REQ-SONNY-2846-UNIQUE-ENFORCEMENT; FEATURE="ConstraintEnforcement"; ASPECT=QuicFastPathDecline; STATUS=TESTED; TEST=tests/test_sonny2846_unique_fast_paths_wire.zig; OWNER=transport; UPDATED=2026-11-11
             // SONNY-2846: the node-writing fast paths (simple CREATE, bulk
