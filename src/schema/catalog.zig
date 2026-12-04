@@ -45,6 +45,15 @@ pub const IndexInfo = struct {
     // row that applies to every graph: one the engine-global catalog wrote
     // before rows carried a graph, or an implicit auto-index.
     graph: []const u8 = ENGINE_WIDE_GRAPH,
+    // CANARY: REQ=REQ-SONNY-7103-EMBEDDING-SPACE-PINNING; FEATURE="SchemaCatalog"; ASPECT=DimensionField; STATUS=TESTED; TEST=tests/test_sonny7103_embedding_space_pinning.zig; OWNER=catalog; UPDATED=2026-12-04
+    // SONNY-7103: the embedding dimension of a vector index: declared at
+    // CREATE INDEX (`WITH (dimension = N)`), taken from the vectors the index
+    // covers when it is created, or pinned by its first vector and recorded
+    // then (`Catalog.pinVectorIndexDimension`). 0 = not pinned yet. Every
+    // write path refuses a vector of another dimension. Persisted in the
+    // DIMENSION_TRAILER_MAGIC trailer; a row read from a file without it is 0
+    // and is pinned from its existing vectors on first use.
+    dimension: u16 = 0,
 };
 
 // CANARY: REQ=REQ-SONNY-1319-GRAPH-SCOPED-CATALOG; FEATURE="SchemaCatalog"; ASPECT=GraphScope; STATUS=TESTED; TEST=tests/test_sonny1319_graph_scoped_catalog.zig; OWNER=catalog; UPDATED=2026-11-11
@@ -93,6 +102,19 @@ fn graphScopedKey(allocator: std.mem.Allocator, graph: []const u8, label: []cons
 /// the engine-global catalog) loads every row as ENGINE_WIDE_GRAPH, and an
 /// older reader stops after the constraint records and ignores it.
 const GRAPH_TRAILER_MAGIC = "GSC1";
+
+// CANARY: REQ=REQ-SONNY-7103-EMBEDDING-SPACE-PINNING; FEATURE="SchemaCatalog"; ASPECT=DimensionTrailer; STATUS=TESTED; TEST=tests/test_sonny7103_embedding_space_pinning.zig; OWNER=catalog; UPDATED=2026-12-04
+/// SONNY-7103: trailer after the graph trailer carrying each index row's
+/// `dimension` (u16 little-endian) in record order. A file without it (written
+/// before SONNY-7103) loads every row with dimension 0; a reader older than
+/// SONNY-7103 stops after the graph trailer and ignores it, so the file stays
+/// readable by the release before (with the pins derived from data, as then).
+const DIMENSION_TRAILER_MAGIC = "GSD1";
+
+/// SONNY-7103: is `index_type` a vector (HNSW) index's catalog type?
+pub fn isVectorIndexType(index_type: []const u8) bool {
+    return std.mem.eql(u8, index_type, "vector") or std.mem.eql(u8, index_type, "vector_f32");
+}
 
 // CANARY: REQ=REQ-ADVANCED-INDEX-RESTART-REBUILD; FEATURE="SchemaCatalog"; ASPECT=VectorMetricPersistence; STATUS=TESTED; TEST=tests/test_advanced_index_restart.zig; OWNER=catalog; UPDATED=2026-08-25
 /// On-disk separator between an index's type and its optional metric.
@@ -378,12 +400,19 @@ pub const Catalog = struct {
         var trailer = try std.ArrayList(u8).initCapacity(self.allocator, 64);
         defer trailer.deinit(self.allocator);
         try trailer.appendSlice(self.allocator, GRAPH_TRAILER_MAGIC);
+        // SONNY-7103: each index row's dimension, in record order.
+        var dim_trailer = try std.ArrayList(u8).initCapacity(self.allocator, 64);
+        defer dim_trailer.deinit(self.allocator);
+        try dim_trailer.appendSlice(self.allocator, DIMENSION_TRAILER_MAGIC);
 
         // Write indexes
         var index_iter = self.indexes.iterator();
         while (index_iter.next()) |entry| {
             const index_info = entry.value_ptr.*;
             try appendLenPrefixed(self.allocator, &trailer, index_info.graph);
+            var dim_buf: [2]u8 = undefined;
+            std.mem.writeInt(u16, &dim_buf, index_info.dimension, .little);
+            try dim_trailer.appendSlice(self.allocator, &dim_buf);
 
             // Write index name
             var name_len_buf: [4]u8 = undefined;
@@ -464,6 +493,7 @@ pub const Catalog = struct {
         }
 
         try buffer.appendSlice(self.allocator, trailer.items);
+        try buffer.appendSlice(self.allocator, dim_trailer.items);
 
         // Encrypt and write to file
         try tde.writeEncryptedFile(self.allocator, catalog_path, buffer.items);
@@ -713,6 +743,18 @@ pub const Catalog = struct {
             if (magic_len != magic.len or !std.mem.eql(u8, &magic, GRAPH_TRAILER_MAGIC)) return error.InvalidCatalogFile;
             for (pending_indexes.items) |*info| info.graph = try readLenPrefixed(self.allocator, &reader);
             for (pending_constraints.items) |*info| info.graph = try readLenPrefixed(self.allocator, &reader);
+
+            // SONNY-7103: the dimension trailer, when the file has one.
+            var dim_magic: [DIMENSION_TRAILER_MAGIC.len]u8 = undefined;
+            const dim_magic_len = try reader.readSliceShort(&dim_magic);
+            if (dim_magic_len != 0) {
+                if (dim_magic_len != dim_magic.len or !std.mem.eql(u8, &dim_magic, DIMENSION_TRAILER_MAGIC)) return error.InvalidCatalogFile;
+                for (pending_indexes.items) |*info| {
+                    var dim_buf: [2]u8 = undefined;
+                    if ((try reader.readSliceShort(&dim_buf)) < 2) return error.InvalidCatalogFile;
+                    info.dimension = std.mem.readInt(u16, &dim_buf, .little);
+                }
+            }
         }
 
         for (pending_indexes.items) |info| {
@@ -1143,6 +1185,7 @@ pub const Catalog = struct {
             .columns = owned_cols,
             .metric = owned_metric,
             .graph = owned_graph,
+            .dimension = info.dimension, // SONNY-7103
         };
 
         try self.indexes.put(scoped_key, owned_info);
@@ -1152,6 +1195,39 @@ pub const Catalog = struct {
             // exactly the memory we still own instead of leaving the map holding
             // dangling pointers.
             _ = self.indexes.remove(scoped_key);
+            return err;
+        };
+    }
+
+    // CANARY: REQ=REQ-SONNY-7103-EMBEDDING-SPACE-PINNING; FEATURE="SchemaCatalog"; ASPECT=PinPersisted; STATUS=TESTED; TEST=tests/test_sonny7103_embedding_space_pinning.zig; OWNER=catalog; UPDATED=2026-12-04
+    /// SONNY-7103: record `dim` as the dimension of the vector index rows of
+    /// `graph` ("" = engine-wide rows) over (`label`, `property`) that record
+    /// none yet, and persist. A row that already records a dimension keeps
+    /// it: a pin is set once, and only DROP INDEX clears it. If the save
+    /// fails the rows are put back to 0 and the error returned (the in-memory
+    /// pin still holds for this process; the next pin attempt saves again).
+    pub fn pinVectorIndexDimension(self: *Catalog, graph: []const u8, label: []const u8, property: []const u8, dim: u16) !void {
+        if (dim == 0) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rwlock.lockUncancelable(io);
+        defer self.rwlock.unlock(io);
+        var pinned: [8]*IndexInfo = undefined;
+        var n: usize = 0;
+        var it = self.indexes.valueIterator();
+        while (it.next()) |row| {
+            if (!isVectorIndexType(row.index_type)) continue;
+            if (row.dimension != 0) continue;
+            if (!std.mem.eql(u8, row.graph, graph)) continue;
+            if (!std.mem.eql(u8, row.table_name, label)) continue;
+            if (row.columns.len != 1 or !std.mem.eql(u8, row.columns[0], property)) continue;
+            if (n == pinned.len) break;
+            row.dimension = dim;
+            pinned[n] = row;
+            n += 1;
+        }
+        if (n == 0) return;
+        self.save() catch |err| {
+            for (pinned[0..n]) |row| row.dimension = 0;
             return err;
         };
     }

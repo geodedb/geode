@@ -3464,6 +3464,9 @@ fn evalVectorKnn(allocator: std.mem.Allocator, args: []*ast.Expr, env: Env) Eval
     // O(store) authority scan before it is ever used.
     var index_consulted = false;
     if (index_manager.getGlobalIndexManager()) |manager| {
+        // SONNY-7103: a vector index on the property whose stored vectors
+        // are of more than one dimension (none pinned) answers no query.
+        if (manager.vectorDimAmbiguousForProperty(knn_graph, property_name)) return error.VectorIndexDimensionAmbiguous;
         if (try manager.findAdvancedVectorIndexForPropertyInGraphAlloc(allocator, knn_graph, property_name)) |index_name| {
             defer allocator.free(index_name);
             index_consulted = true;
@@ -3473,8 +3476,17 @@ fn evalVectorKnn(allocator: std.mem.Allocator, args: []*ast.Expr, env: Env) Eval
             if (manager.vectorIndexMetric(index_name)) |index_metric| {
                 if (index_metric != metric) return error.VectorMetricMismatch;
             }
+            // CANARY: REQ=REQ-SONNY-7103-EMBEDDING-SPACE-PINNING; FEATURE="VectorKnn"; ASPECT=QueryDimensionPinned; STATUS=TESTED; TEST=tests/test_sonny7103_embedding_pin_wire.zig; OWNER=eval; UPDATED=2026-12-04
+            // SONNY-7103: an index whose stored vectors are of more than one
+            // dimension (none pinned) answers no query, by index or scan.
+            const pin = try manager.vectorDimPin(index_name);
             if (advancedVectorIndexIsAuthoritative(allocator, manager, index_name, property_name)) {
-                if (try knnFromVectorIndex(allocator, manager, index_name, query_vec.vector, k, metric)) |ranked| return ranked;
+                // SONNY-7103: a query vector from another embedding space than
+                // the index's pinned one is refused (22000). With the index
+                // empty (every vector deleted) it fell through to the scan and
+                // answered nothing, silently.
+                if (pin != 0 and pin != query_vec.vector.dim) return error.VectorDimensionMismatch;
+                if (try knnFromVectorIndex(allocator, manager, index_name, property_name, query_vec.vector, k, metric)) |ranked| return ranked;
             }
         }
     }
@@ -3526,6 +3538,7 @@ fn knnFromVectorIndex(
     allocator: std.mem.Allocator,
     manager: *index_manager.IndexManager,
     index_name: []const u8,
+    property_name: []const u8,
     query_vec: vector_types.VectorF32,
     k: usize,
     metric: VectorMetric,
@@ -3533,6 +3546,13 @@ fn knnFromVectorIndex(
     const scope = try currentKnnRowScope(allocator);
     defer scope.deinit();
     const store = graph_store.getGlobalStore(allocator);
+    // SONNY-7103: the label the index is over, copied out of the registry (a
+    // concurrent DROP INDEX frees the manager's own). An index the manager no
+    // longer holds answers nothing: the scan does.
+    const index_label = (manager.advancedIndexLabelAlloc(allocator, index_name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+    }) orelse return null;
+    defer allocator.free(index_label);
 
     var candidates = std.ArrayList(VectorCandidate).empty;
     defer candidates.deinit(allocator);
@@ -3560,8 +3580,20 @@ fn knnFromVectorIndex(
 
         candidates.clearRetainingCapacity();
         for (results) |result| {
-            if (!knnNodeIdVisible(store, scope, result.node_id)) continue;
-            try candidates.append(allocator, .{ .id = result.node_id, .score = result.distance });
+            // SONNY-7103: the row as the store holds it NOW, not as the index
+            // remembers it (`KnnLiveHit`).
+            var live: KnnLiveHit = .{
+                .allocator = allocator,
+                .scope = scope,
+                .label = index_label,
+                .property = property_name,
+                .query_vec = query_vec,
+                .metric = metric,
+            };
+            const keep = store.decideOnTransientNode(result.node_id, &live, KnnLiveHit.decide) orelse false;
+            if (live.failed) |err| return err;
+            if (!keep) continue;
+            try candidates.append(allocator, .{ .id = result.node_id, .score = live.score });
         }
         // Enough visible rows, or nothing more to ask the index for.
         if (candidates.items.len >= k or results.len < fetch or fetch == max_fetch) break;
@@ -3570,6 +3602,51 @@ fn knnFromVectorIndex(
     std.sort.pdq(VectorCandidate, candidates.items, {}, compareVectorCandidates);
     return try vectorCandidatesToList(allocator, candidates.items, k);
 }
+
+// CANARY: REQ=REQ-SONNY-7103-KNN-DELETE-LIVENESS; FEATURE="VectorKnn"; ASPECT=IndexHitLiveness; STATUS=TESTED; TEST=tests/test_sonny7103_knn_delete_liveness.zig; OWNER=eval; UPDATED=2026-12-04
+/// SONNY-7103 (knn_delete_liveness): is a vector index's hit still a row of
+/// that index, as the store holds it now? Decided on a transient copy of the
+/// node (`GraphStore.decideOnTransientNode`; nothing retained, the cache
+/// untouched):
+///
+///   * the node exists (a deleted or DETACH DELETEd node is gone);
+///   * the session may see it (`KnnScanScope.visibleOnCopy`: graph, tenant,
+///     RLS, as before);
+///   * it still carries the index's label;
+///   * it still has the indexed property, as a vector the query can score.
+///
+/// The hit is then scored from the LIVE value, so a property changed since
+/// the index took it is ranked by what it holds, as the scan ranks it.
+///
+/// The index is maintained by every executor and fast-path write, but a
+/// label or property can go by a path that does no index maintenance (a
+/// replicated apply, an undo), and the read path checked only that the node
+/// existed and was visible: such a row kept its slot, and its id, in knn().
+const KnnLiveHit = struct {
+    allocator: std.mem.Allocator,
+    scope: KnnScanScope,
+    label: []const u8,
+    property: []const u8,
+    query_vec: vector_types.VectorF32,
+    metric: VectorMetric,
+    score: f64 = 0,
+    failed: ?EvalError = null,
+
+    fn decide(self: *KnnLiveHit, node: *const graph_store.Node) bool {
+        if (!self.scope.visibleOnCopy(node)) return false;
+        const carries_label = for (node.labels) |l| {
+            if (std.mem.eql(u8, l, self.label)) break true;
+        } else false;
+        if (!carries_label) return false;
+        const prop = node.properties.get(self.property) orelse return false;
+        const score = knnScore(self.allocator, prop, self.query_vec, self.metric) catch |err| {
+            self.failed = err;
+            return false;
+        };
+        self.score = score orelse return false;
+        return true;
+    }
+};
 
 // CANARY: REQ=REQ-GEODE-877-KNN-INDEX-SHADOW; FEATURE="VectorKnn"; ASPECT=UnrelatedIndexMustNotShadowScan; STATUS=TESTED; TEST=tests/test_vector_knn_silent_failures.zig; OWNER=eval; UPDATED=2026-08-29
 /// May the (label, property) index `index_name` answer a property-scoped,

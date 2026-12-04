@@ -339,7 +339,17 @@ fn checkIndexScope(mode: h.Mode) !void {
     try s.execAs(owner, "CREATE (:Doc {s: 'mine', cls: 'public', emb: vectorf32([1.0, 0.0])})");
     try s.execAs(owner, "CREATE (:Doc {s: 'mine2', cls: 'public', emb: vectorf32([-1.0, -0.5])})");
     try s.execAs(null, "CREATE INDEX doc_emb ON Doc (emb) USING vector");
-    try s.execAs(h.tenant_b, "CREATE (:Other {s: 'foreign'})");
+    // SONNY-7103: knn_delete_liveness answers an index hit only while its
+    // node carries the index's label and a vector. For the unscoped session
+    // tenant_b's row is a real row of the index, which it must see. For the
+    // tenant_a session it stays a planted non-row (a tenant_b Doc carrying
+    // `emb` makes the carrier count, which is not tenant-exact, send knn() to
+    // the scan); it must be dropped either way.
+    if (mode == .tenant_scoped) {
+        try s.execAs(h.tenant_b, "CREATE (:Other {s: 'foreign'})");
+    } else {
+        try s.execAs(h.tenant_b, "CREATE (:Doc {s: 'foreign', cls: 'public', emb: vectorf32([0.0, 1.0])})");
+    }
     const store = geode.graph_store.getGlobalStore(testing.allocator);
     const other_graph = try store.createNodeWithGraph(&[_][]const u8{"Other"}, "g2");
     const foreign = try s.idOf("foreign");
@@ -347,7 +357,13 @@ fn checkIndexScope(mode: h.Mode) !void {
     const mine2 = try s.idOf("mine2");
     const manager = geode.index_manager.getGlobalIndexManager() orelse return error.NoIndexManager;
     const near = [_]f32{ 0.0, 1.0 };
-    try manager.insertIntoAdvancedVectorIndex("default\x1fdoc_emb", geode.types.vector.VectorF32.fromSlice(&near), foreign);
+    // SONNY-7103 (knn_delete_liveness): the other graph's planted row is made
+    // a row of an index (Doc, a vector) by the store, with no index
+    // maintenance, so only the graph filter may drop it.
+    try store.addNodeLabel(other_graph, "Doc");
+    try store.removeNodeLabel(other_graph, "Other");
+    try store.setNodeProperty(other_graph, "emb", .{ .ExtValue = .{ .VectorF32 = .{ .dim = 2, .data = &near } } });
+    if (mode == .tenant_scoped) try manager.insertIntoAdvancedVectorIndex("default\x1fdoc_emb", geode.types.vector.VectorF32.fromSlice(&near), foreign);
     try manager.insertIntoAdvancedVectorIndex("default\x1fdoc_emb", geode.types.vector.VectorF32.fromSlice(&near), other_graph);
     try s.restrict("Hidden");
 

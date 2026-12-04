@@ -688,6 +688,9 @@ pub const CreateIndexStatement = struct {
     // executor can validate it for vector/HNSW indexes (other parameters are
     // still accepted and ignored).
     metric: ?[]const u8 = null,
+    // SONNY-7103: `dimension` from the WITH (...) list of a vector index: the
+    // embedding dimension pinned at creation (the executor validates it).
+    dimension: ?i64 = null,
 };
 
 pub const CreateConstraintStatement = struct {

@@ -338,7 +338,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // (42704); both reached clients as 58000 (system error).
         error.IndexNotFound => .{ .code = "42002", .message = "Index does not exist" },
         error.ConstraintNotFound => .{ .code = "42002", .message = "Constraint does not exist in the session's graph" },
-        error.FulltextIndexInDefaultGraph => .{ .code = "0A000", .message = "A fulltext index lives in the default graph: drop it from the default graph (USE GRAPH default; DROP INDEX <name>)" },
+        error.FulltextIndexInDefaultGraph => .{ .code = "0A000", .message = "This fulltext index is engine-wide (written before indexes belonged to a graph) and lives in the default graph: drop it from the default graph (USE GRAPH default; DROP INDEX <name>)" },
         // SONNY-1319: the name is held in another graph by an index whose
         // runtime structure is keyed by name alone (vector and other advanced
         // indexes), so it cannot be created in this graph too.
@@ -378,6 +378,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // GAP-0922: fulltext index requires a text (string) property.
         error.FulltextRequiresTextProperty => .{ .code = "42804", .message = "Fulltext index requires a text (string) property; the indexed property holds only non-string values" },
         // GAP-0918: vector index validation.
+        error.InvalidIndexDimension => .{ .code = "22023", .message = "Invalid vector index dimension: WITH (dimension = N) takes an integer from 1 to 8192, on a vector index only" },
         error.InvalidIndexMetric => .{ .code = "42704", .message = "Unknown vector distance metric (supported: l2, euclidean, cosine, dot_product, inner_product)" },
         // Spec geode-vectorization-and-reranking: knn()'s query metric did not
         // match the metric the target HNSW index was built with. 42704 =
@@ -391,7 +392,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // uses. (The QUIC/gRPC front ends surface parse-stage failures as 42000;
         // this arm covers in-process callers that map the error directly.)
         // CANARY: REQ=REQ-ENG-3906-INDEX-WITH-PARAM-VALIDATION; FEATURE="VectorIndex"; ASPECT=WithParameterValidation; STATUS=TESTED; TEST=tests/test_eng3906_index_with_params.zig; OWNER=index; UPDATED=2026-08-24
-        error.UnknownIndexParameter => .{ .code = "42704", .message = "Unknown index parameter in the WITH clause: a vector index accepts only 'metric'; the HNSW tuning knobs m / ef_construction / ef_search are not implemented" },
+        error.UnknownIndexParameter => .{ .code = "42704", .message = "Unknown index parameter in the WITH clause: a vector index accepts only 'metric' and 'dimension'; the HNSW tuning knobs m / ef_construction / ef_search are not implemented" },
         // UNSUPPORTED-AGGREGATES: an aggregate this engine recognises but does not implement
         // (percentile_cont, percentile_disc, stddev_samp, stddev_pop,
         // collect_list, stdev) used to parse and then evaluate to a silent NULL
@@ -414,6 +415,10 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // an index — an unindexed property enforces homogeneity too — so the
         // message no longer says "indexed".
         error.VectorDimensionMismatch => .{ .code = "22000", .message = "Vector dimension does not match the property's established dimension" },
+        // SONNY-7103: no dimension can be pinned for a vector index whose
+        // stored vectors disagree (CREATE INDEX over them, or a catalog row
+        // written before dimensions were recorded).
+        error.VectorIndexDimensionAmbiguous => .{ .code = "22000", .message = "The vector index's property holds vectors of more than one dimension, so no embedding dimension can be pinned: remove the vectors of the wrong dimension (DROP INDEX first if the index exists), then CREATE INDEX ... USING vector WITH (dimension = N)" },
         // ENG-3910: the right-hand side of IN / NOT IN was neither a LIST nor
         // NULL. It used to fail OPEN (`NOT x IN $scalar` matched every row);
         // it is now refused as a data exception (class 22) so a mis-bound

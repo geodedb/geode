@@ -4,6 +4,26 @@
 
 ### Fixed
 
+- **Fulltext indexes are per graph, knn() never answers a dead row, and a
+  vector index's dimension is recorded (SONNY-7103).** `CREATE INDEX ...
+  USING fulltext`, `geode.fts.*` and `DROP INDEX` work on the session's
+  graph (they used the default graph's index from any session, SONNY-2790):
+  two graphs' same-named indexes are independent and no search answers
+  another graph's node. An HNSW hit is re-checked against the node as the
+  store holds it now (exists, visible, carries the index's label and a
+  vector, ranked by its live value). A vector index's dimension is pinned at
+  `CREATE INDEX` (`WITH (dimension = N)`, or the vectors it covers) or by its
+  first vector and recorded in the catalog (trailer `GSD1`), so after a
+  restart with every vector deleted every write path, the QUIC fast paths
+  and `/*+BATCH*/` included, and knn()'s query vector still refuse another
+  dimension (22000). A pre-upgrade catalog row is pinned from its vectors on
+  first use; one whose vectors disagree refuses writes and knn() with a
+  message naming the fix. SHOW CAPABILITIES: `fts_multi_graph`,
+  `knn_delete_liveness` and `embedding_space_pinning` are true. Regressions:
+  `zig build test-sonny7103-fts-multi-graph`,
+  `test-sonny7103-knn-delete-liveness`,
+  `test-sonny7103-embedding-space-pinning`,
+  `test-sonny7103-embedding-pin-wire`.
 - **A client can tell how many rows a write statement changed
   (SONNY-2822).** The wire protocol had no field for update counts, so a
   driver's RowsAffected() was 0 for `MATCH ... SET`, `DELETE` and a `CREATE`

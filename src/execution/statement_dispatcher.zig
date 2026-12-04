@@ -65,10 +65,11 @@ pub fn runtimeAdvancedIndexTypeFromCatalog(type_name: []const u8) ?index_manager
 ///   * the catalog is the source of truth for which (label, property) pairs
 ///     are indexed, and it is already loaded by the time any write runs.
 ///
-/// The DIMENSION is not persisted anywhere; `IndexManager.seedVectorDim`
-/// derives it from the first vector already committed under the pair, which
-/// keeps the on-disk catalog format unchanged and cannot pin a dimension no
-/// stored vector has.
+/// SONNY-7103: the DIMENSION is the catalog row's (`IndexInfo.dimension`),
+/// declared at CREATE INDEX or pinned by the index's first vector and
+/// persisted then. A row that records none (written before dimensions were
+/// persisted) is pinned from the vectors it already covers
+/// (`IndexManager.seedVectorDimPin`), and that pin is persisted.
 ///
 /// Idempotent and cheap after the first call: `registerVectorDimValidation`
 /// returns immediately for a name it already holds.
@@ -88,12 +89,14 @@ pub fn armVectorDimGuard(
     var names = std.ArrayList([]const u8).empty;
     var row_labels = std.ArrayList([]const u8).empty;
     var row_graphs = std.ArrayList([]const u8).empty;
+    var row_dims = std.ArrayList(u16).empty;
     defer {
         for (names.items) |n| allocator.free(n);
         names.deinit(allocator);
         row_labels.deinit(allocator);
         for (row_graphs.items) |g| allocator.free(g);
         row_graphs.deinit(allocator);
+        row_dims.deinit(allocator);
     }
     {
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -114,6 +117,7 @@ pub fn armVectorDimGuard(
             try names.ensureUnusedCapacity(allocator, 1);
             try row_labels.ensureUnusedCapacity(allocator, 1);
             try row_graphs.ensureUnusedCapacity(allocator, 1);
+            try row_dims.ensureUnusedCapacity(allocator, 1);
             // SONNY-6703: the pin of an index of one graph is that graph's.
             const key = try index_manager.runtimeKey(allocator, info.graph, info.name);
             errdefer allocator.free(key);
@@ -121,6 +125,7 @@ pub fn armVectorDimGuard(
             names.appendAssumeCapacity(key);
             row_graphs.appendAssumeCapacity(graph_copy);
             row_labels.appendAssumeCapacity(label);
+            row_dims.appendAssumeCapacity(info.dimension); // SONNY-7103
         }
     }
     if (names.items.len == 0) return;
@@ -129,8 +134,8 @@ pub fn armVectorDimGuard(
     // caller's (the write path's per-request arena). See
     // ensureAdvancedVectorIndexForProperty below.
     const manager = try index_manager.ensureGlobalIndexManager(std.heap.smp_allocator);
-    for (names.items, row_labels.items, row_graphs.items) |name, label, row_graph| {
-        try manager.registerVectorDimValidationInGraph(name, row_graph, label, property);
+    for (names.items, row_labels.items, row_graphs.items, row_dims.items) |name, label, row_graph, dim| {
+        try manager.registerVectorDimValidationInGraph(name, row_graph, label, property, dim);
     }
 }
 
@@ -198,7 +203,7 @@ pub fn ensureAdvancedVectorIndexForPropertyInGraph(allocator: std.mem.Allocator,
 
     // Find the catalog row BEFORE touching the index manager, so a property
     // with no recorded vector index never causes one to be created.
-    const Row = struct { name: []u8, label: []u8, metric: ?[]u8, graph: []u8 };
+    const Row = struct { name: []u8, label: []u8, metric: ?[]u8, graph: []u8, dimension: u16 };
     const info: Row = blk: {
         const io = std.Io.Threaded.global_single_threaded.io();
         catalog.rwlock.lockSharedUncancelable(io);
@@ -222,7 +227,7 @@ pub fn ensureAdvancedVectorIndexForPropertyInGraph(allocator: std.mem.Allocator,
         const metric: ?[]u8 = if (candidate.metric) |m| try allocator.dupe(u8, m) else null;
         errdefer if (metric) |m| allocator.free(m);
         const row_graph = try allocator.dupe(u8, candidate.graph);
-        break :blk .{ .name = name, .label = label, .metric = metric, .graph = row_graph };
+        break :blk .{ .name = name, .label = label, .metric = metric, .graph = row_graph, .dimension = candidate.dimension };
     };
     defer {
         allocator.free(info.name);
@@ -249,7 +254,9 @@ pub fn ensureAdvancedVectorIndexForPropertyInGraph(allocator: std.mem.Allocator,
     // Same order as ensureAdvancedRuntimeIndex: arm the dimension guard, create
     // the (empty, dimension-0) wrapper with the RECORDED metric, register the
     // property mapping, then populate from the store.
-    try manager.registerVectorDimValidationInGraph(key, info.graph, info.label, property);
+    try manager.registerVectorDimValidationInGraph(key, info.graph, info.label, property, info.dimension);
+    // SONNY-7103: a row that records no dimension is pinned from its vectors.
+    try manager.seedVectorDimPin(key);
     try manager.createAdvancedVectorIndex(key, 0, toRuntimeVectorMetric(info.metric));
     try manager.registerAdvancedPropertyIndexInGraph(key, info.graph, info.label, property, .vector_f32);
     // Run inline rather than through `queueOrRunAdvancedIndexBackfill`: the
@@ -313,6 +320,7 @@ pub fn ensureAdvancedRuntimeIndex(
     properties: [][]const u8,
     index_type: ast.IndexType,
     metric: ?[]const u8,
+    dimension: u16,
 ) !void {
     // CANARY: REQ=REQ-GAP-0918-VECTOR-INDEX-VALIDATION; FEATURE="VectorIndex"; ASPECT=DimValidationRegistration; STATUS=TESTED; TEST=tests/test_gap0918_vector_validation.zig; OWNER=index; UPDATED=2026-07-10
     // GAP-0918: register vector-indexed (label, property) pairs for the
@@ -331,7 +339,8 @@ pub fn ensureAdvancedRuntimeIndex(
     defer if (per_graph) allocator.free(runtime_key);
     if (per_graph and properties.len == 1) {
         const manager = try index_manager.ensureGlobalIndexManager(std.heap.smp_allocator);
-        try manager.registerVectorDimValidationInGraph(runtime_key, index_graph, label, properties[0]);
+        // SONNY-7103: the dimension CREATE INDEX recorded in the catalog row.
+        try manager.registerVectorDimValidationInGraph(runtime_key, index_graph, label, properties[0], dimension);
     }
 
     const runtime_type = toRuntimeAdvancedIndexType(index_type) orelse return;

@@ -183,6 +183,17 @@ pub fn checkPropertyWritableScoped(
             },
             else => {},
         }
+        // SONNY-7103: a numeric list or a VECTOR_I32 is held to the
+        // property's INDEXED pin (and, where an index covers the pair, to
+        // the statement's other vectors), ahead of the first write.
+        if (property_mutation.indexedOnlyVectorDim(value)) |dim| {
+            try statement_dispatcher.armVectorDimGuard(allocator, labels, key);
+            if (index_manager.ensureGlobalIndexManagerForDimGuard()) |mgr| {
+                if (try mgr.checkIndexedVectorDimensionForWrite(currentGraphName(), labels, key, dim)) {
+                    if (scratch) |sc| try sc.noteAndCheck(labels, key, dim);
+                }
+            }
+        }
     }
 
     const adapter = graph_store.getGlobalAdapter() orelse return;

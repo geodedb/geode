@@ -46,6 +46,10 @@ const match_operations = @import("match_operations.zig");
 // procedure refused it — a fail-OPEN hole in the strict-tenancy contract.
 const tenancy = @import("tenancy.zig");
 
+// SONNY-7103 (fts_multi_graph): every `geode.fts.*` procedure works on the
+// session's graph: its fulltext index, its catalog rows and its nodes.
+const session_graph = @import("session_graph.zig");
+
 // Task 3 (geode-vectorization-and-reranking ingestion invariant): CALL
 // geode.fts.rebuild backfill procedure + cluster fail-closed gate (mirrors
 // ts_dispatch.zig's import of the same gate for geode.ts.insert).
@@ -101,10 +105,10 @@ pub fn execute(
 /// SONNY-6335: a fulltext index over an FLE-encrypted field (one made before
 /// CREATE INDEX refused them) holds ciphertext tokens: a search over it is
 /// refused (0A000) instead of silently matching nothing.
-fn refuseEncryptedFulltext(allocator: std.mem.Allocator, context: ExecutionContext, index_name: []const u8) !void {
+fn refuseEncryptedFulltext(allocator: std.mem.Allocator, context: ExecutionContext, graph: []const u8, index_name: []const u8) !void {
     const fle_integration = @import("../fle_integration.zig");
     if (!fle_integration.hasEncryptedFields()) return;
-    const rows = try context.catalog.listIndexesForGraph(allocator, graph_store.DEFAULT_GRAPH_NAME);
+    const rows = try context.catalog.listIndexesForGraph(allocator, graph);
     defer allocator.free(rows);
     for (rows) |row| {
         if (!std.mem.eql(u8, row.name, index_name)) continue;
@@ -126,7 +130,8 @@ fn handleFtsSearch(
     if (args.len < 2 or args.len > 3) return error.InvalidArgs;
 
     const index_name = try literalString(args[0]);
-    try refuseEncryptedFulltext(allocator, context, index_name); // SONNY-6335
+    const graph = ftsGraph(context); // SONNY-7103
+    try refuseEncryptedFulltext(allocator, context, graph, index_name); // SONNY-6335
     const query_text = try literalString(args[1]);
 
     var max_results: usize = DEFAULT_MAX_RESULTS;
@@ -144,13 +149,12 @@ fn handleFtsSearch(
     // tenant-scoped procedures use.
     const filter_tenant = try resolveHandlerScope(context);
 
-    // Resolve the named fulltext facade on the DEFAULT graph (mirrors the
-    // resolver the prior scalar function used; the in-process / CLI graph has no
-    // per-context graph dimension here). A missing adapter, graph, or index is a
-    // hard failure so the client gets a clear error, not a silent empty set.
-    const adapter = graph_store.getGlobalAdapter() orelse return error.Unsupported;
-    const facade = adapter.getFulltextIndexNamed(graph_store.DEFAULT_GRAPH_NAME, index_name) orelse
-        return error.Unsupported;
+    // SONNY-7103: resolve the named fulltext facade on the SESSION's graph
+    // (it was always the default graph's, SONNY-2790): an index of that name
+    // in another graph is another index and is never read here. A missing
+    // adapter, graph, or index is a hard failure so the client gets a clear
+    // error, not a silent empty set.
+    const facade = try resolveFacade(graph, index_name);
 
     // FullTextIndex.search(query, max) → []SearchResult{ doc_id, score }.
     // OWNERSHIP: the facade allocates the returned slice with its OWN stored
@@ -169,7 +173,7 @@ fn handleFtsSearch(
     // CANARY: REQ=REQ-FTS-ROW-VISIBILITY-001; FEATURE="FullText"; ASPECT=SearchRowFilter; STATUS=TESTED; TEST=tests/test_fts_authorization.zig; OWNER=security; UPDATED=2026-08-28
     var label_arena = std.heap.ArenaAllocator.init(allocator);
     defer label_arena.deinit();
-    var authorized = try filterAuthorizedHits(allocator, hits, filter_tenant, try indexLabels(label_arena.allocator(), context, index_name));
+    var authorized = try filterAuthorizedHits(allocator, graph, hits, filter_tenant, try indexLabels(label_arena.allocator(), context, graph, index_name));
     defer authorized.deinit(allocator);
 
     // Build the (node, score) binding table. Column names are dupe'd so they own
@@ -224,7 +228,8 @@ fn handleFtsPhrase(
     if (args.len < 2 or args.len > 3) return error.InvalidArgs;
 
     const index_name = try literalString(args[0]);
-    try refuseEncryptedFulltext(allocator, context, index_name); // SONNY-6335
+    const graph = ftsGraph(context); // SONNY-7103
+    try refuseEncryptedFulltext(allocator, context, graph, index_name); // SONNY-6335
     const phrase_text = try literalString(args[1]);
 
     var max_results: usize = DEFAULT_MAX_RESULTS;
@@ -238,7 +243,7 @@ fn handleFtsPhrase(
     // SONNY-1318 review m-3: refuse before the index read (see handleFtsSearch).
     const filter_tenant = try resolveHandlerScope(context);
 
-    const facade = try resolveFacade(index_name);
+    const facade = try resolveFacade(graph, index_name);
     const hits = facade.phraseSearch(phrase_text, max_results) catch return error.Unsupported;
     defer facade.allocator.free(hits);
 
@@ -248,7 +253,7 @@ fn handleFtsPhrase(
     // CANARY: REQ=REQ-FTS-ROW-VISIBILITY-001; FEATURE="FullText"; ASPECT=PhraseRowFilter; STATUS=TESTED; TEST=tests/test_fts_authorization.zig; OWNER=security; UPDATED=2026-08-28
     var label_arena = std.heap.ArenaAllocator.init(allocator);
     defer label_arena.deinit();
-    var authorized = try filterAuthorizedHits(allocator, hits, filter_tenant, try indexLabels(label_arena.allocator(), context, index_name));
+    var authorized = try filterAuthorizedHits(allocator, graph, hits, filter_tenant, try indexLabels(label_arena.allocator(), context, graph, index_name));
     defer authorized.deinit(allocator);
 
     return try buildNodeScoreResult(allocator, call_stmt, authorized.items);
@@ -275,7 +280,8 @@ fn handleFtsProximity(
     if (args.len < 3 or args.len > 4) return error.InvalidArgs;
 
     const index_name = try literalString(args[0]);
-    try refuseEncryptedFulltext(allocator, context, index_name); // SONNY-6335
+    const graph = ftsGraph(context); // SONNY-7103
+    try refuseEncryptedFulltext(allocator, context, graph, index_name); // SONNY-6335
     const query_text = try literalString(args[1]);
 
     if (args[2].* != .Int) return error.TypeMismatch;
@@ -294,7 +300,7 @@ fn handleFtsProximity(
     // SONNY-1318 review m-3: refuse before the index read (see handleFtsSearch).
     const filter_tenant = try resolveHandlerScope(context);
 
-    const facade = try resolveFacade(index_name);
+    const facade = try resolveFacade(graph, index_name);
     const hits = facade.proximitySearch(query_text, distance, max_results) catch |err| switch (err) {
         error.TooFewTerms => return error.InvalidArgs,
         else => return error.Unsupported,
@@ -307,7 +313,7 @@ fn handleFtsProximity(
     // CANARY: REQ=REQ-FTS-ROW-VISIBILITY-001; FEATURE="FullText"; ASPECT=ProximityRowFilter; STATUS=TESTED; TEST=tests/test_fts_authorization.zig; OWNER=security; UPDATED=2026-08-28
     var label_arena = std.heap.ArenaAllocator.init(allocator);
     defer label_arena.deinit();
-    var authorized = try filterAuthorizedHits(allocator, hits, filter_tenant, try indexLabels(label_arena.allocator(), context, index_name));
+    var authorized = try filterAuthorizedHits(allocator, graph, hits, filter_tenant, try indexLabels(label_arena.allocator(), context, graph, index_name));
     defer authorized.deinit(allocator);
 
     return try buildNodeScoreResult(allocator, call_stmt, authorized.items);
@@ -330,11 +336,21 @@ fn resolveHandlerScope(context: ExecutionContext) tenancy.TenancyError!?[]const 
     return tenancy.resolveTenantFilter(context.tenant_id);
 }
 
-/// Resolve the named fulltext facade on the DEFAULT graph (same resolver and
-/// failure contract as `handleFtsSearch`).
-fn resolveFacade(index_name: []const u8) !*fulltext.FullTextIndex {
+// CANARY: REQ=REQ-SONNY-7103-FTS-MULTI-GRAPH; FEATURE="FullText"; ASPECT=SessionGraphProcedures; STATUS=TESTED; TEST=tests/test_sonny7103_fts_multi_graph.zig; OWNER=fts; UPDATED=2026-12-04
+/// SONNY-7103: the graph every `geode.fts.*` procedure works on: the
+/// session's (after its USE GRAPH). It was the default graph whatever the
+/// session's (SONNY-2790), so a tenant isolated by graph searched, and two
+/// graphs' same-named indexes were, one index.
+fn ftsGraph(context: ExecutionContext) []const u8 {
+    return session_graph.current(context);
+}
+
+/// Resolve the named fulltext facade on `graph` (same resolver and failure
+/// contract as `handleFtsSearch`). Each graph's fulltext engines live in its
+/// own `ManagedGraph`, so a same-named index of another graph is never found.
+fn resolveFacade(graph: []const u8, index_name: []const u8) !*fulltext.FullTextIndex {
     const adapter = graph_store.getGlobalAdapter() orelse return error.Unsupported;
-    return adapter.getFulltextIndexNamed(graph_store.DEFAULT_GRAPH_NAME, index_name) orelse
+    return adapter.getFulltextIndexNamed(graph, index_name) orelse
         error.Unsupported;
 }
 
@@ -381,10 +397,11 @@ fn handleFtsRebuild(
     // CANARY: REQ=REQ-DIST-CLUSTER-FAILCLOSED-UNREPLICATED; FEATURE="DistributedCluster"; ASPECT=GateFtsRebuild; STATUS=TESTED; TEST=tests/test_cluster_replicable_mutations.zig; OWNER=distributed; UPDATED=2026-08-28
     try cluster_mod.gateUnreplicatedWrite();
 
+    // SONNY-7103: the session graph's index, rebuilt from that graph's nodes.
     const nodes_indexed = try fts_index_ops.rebuildFulltextIndex(
         allocator,
         context.catalog,
-        graph_store.DEFAULT_GRAPH_NAME,
+        ftsGraph(context),
         index_name,
     );
 
@@ -441,6 +458,7 @@ fn handleFtsRebuild(
 /// touched here.
 fn filterAuthorizedHits(
     allocator: std.mem.Allocator,
+    graph: []const u8,
     hits: []const fulltext.FullTextIndex.SearchResult,
     filter_tenant: ?[]const u8,
     index_labels: []const []const u8,
@@ -472,6 +490,13 @@ fn filterAuthorizedHits(
         const node = resident_node orelse
             (try store.nodes.getOrHydrate(hit.doc_id)) orelse continue;
 
+        // CANARY: REQ=REQ-SONNY-7103-FTS-MULTI-GRAPH; FEATURE="FullText"; ASPECT=HitInSearchedGraph; STATUS=TESTED; TEST=tests/test_sonny7103_fts_multi_graph.zig; OWNER=fts; UPDATED=2026-12-04
+        // SONNY-7103: a hit is a node of the searched graph or nothing. A
+        // graph's engine indexes only its own nodes, so this never drops a
+        // hit it should keep: it is the isolation guarantee stated where the
+        // rows leave the engine, not left to how each write path picks its
+        // graph.
+        if (!std.mem.eql(u8, node.graph_name, graph)) continue;
         // SONNY-6421: a node that no longer carries the index's label is not
         // in the index, whatever postings it left: the engine cannot take a
         // document out, and a label can go by a path that does no index
@@ -496,10 +521,10 @@ fn carriesAnyLabel(node_labels: []const []const u8, wanted: []const []const u8) 
 /// `FOR (n:Label)`, else the fulltext label registry), copied into
 /// `allocator`. Empty when neither knows the index; the search then filters
 /// by visibility only, as before.
-fn indexLabels(allocator: std.mem.Allocator, context: ExecutionContext, index_name: []const u8) ![]const []const u8 {
+fn indexLabels(allocator: std.mem.Allocator, context: ExecutionContext, graph: []const u8, index_name: []const u8) ![]const []const u8 {
     var out: std.ArrayListUnmanaged([]const u8) = .empty;
     {
-        const rows = try context.catalog.listIndexesForGraph(allocator, graph_store.DEFAULT_GRAPH_NAME);
+        const rows = try context.catalog.listIndexesForGraph(allocator, graph);
         defer allocator.free(rows);
         for (rows) |row| {
             if (!std.mem.eql(u8, row.name, index_name)) continue;
@@ -508,7 +533,7 @@ fn indexLabels(allocator: std.mem.Allocator, context: ExecutionContext, index_na
     }
     if (out.items.len == 0) {
         const adapter = graph_store.getGlobalAdapter() orelse return out.toOwnedSlice(allocator);
-        const mg = adapter.lookupManagedGraph(graph_store.DEFAULT_GRAPH_NAME) catch return out.toOwnedSlice(allocator);
+        const mg = adapter.lookupManagedGraph(graph) catch return out.toOwnedSlice(allocator);
         for (try mg.snapshotFtsLabelIndex(allocator)) |entry| {
             if (std.mem.eql(u8, entry.name, index_name)) try out.append(allocator, entry.label);
         }

@@ -80,12 +80,12 @@ the 36 profile additions are appended.
 | 27 | `tenant_scope_fail_closed` | `false` | security/tenancy |
 | 28 | `tenant_binding_server_verified` | `false` | transport/security |
 | 29 | `fts_strict_tenancy` | `false` | retrieval/FTS |
-| 30 | `fts_multi_graph` | `false` | retrieval/FTS |
+| 30 | `fts_multi_graph` | `true` | retrieval/FTS |
 | 31 | `knn_row_visibility` | `false` | vector/security |
-| 32 | `knn_delete_liveness` | `false` | vector/index |
+| 32 | `knn_delete_liveness` | `true` | vector/index |
 | 33 | `knn_filtered_ann_pushdown` | `false` | vector/security |
 | 34 | `graph_procedure_tenancy` | `true` | graph/security |
-| 35 | `embedding_space_pinning` | `false` | vector/index |
+| 35 | `embedding_space_pinning` | `true` | vector/index |
 | 36 | `vector_index_generations` | `false` | vector/index |
 | 37 | `vector_generation_rollback` | `false` | vector/index |
 | 38 | `vector_build_bounded` | `false` | vector/index |
@@ -130,6 +130,11 @@ surface, row authorization, graph isolation, rebuild, and ingest-maintenance
 contract. A true search row alone does not satisfy the profile while the new
 isolation and maintenance rows remain false.
 
+`fts_multi_graph` is true since SONNY-7103: a fulltext index is its graph's
+own (created, searched, rebuilt and dropped in the session's graph), two
+graphs' same-named indexes are independent, and no search answers another
+graph's node (`zig build test-sonny7103-fts-multi-graph`).
+
 ### HNSW and KNN
 
 `vector_knn`, `knn_metric_validation`, `knn_row_visibility`,
@@ -140,6 +145,12 @@ selection, authorization, deletion, lifecycle, bounded construction, restart,
 and ingest maintenance. `knn_filtered_ann_pushdown` is optional and gated, but
 its false value still requires a security-safe, recall-budgeted alternative;
 an arbitrary scan fallback is not automatically acceptable.
+
+`knn_delete_liveness` is true since SONNY-7103: every HNSW hit is re-checked
+against the node as the store holds it now (it exists, is visible, carries the
+index's label and a vector, ranked by its live value), so a deleted,
+unlabelled or devectored node is never answered, on the index and scan paths,
+before and after a restart (`zig build test-sonny7103-knn-delete-liveness`).
 
 ### Graph procedures and traversal
 
@@ -189,9 +200,18 @@ EXPLAIN/PROFILE support (`docs/DISTRIBUTED_QUERY_COORDINATION.md:10`).
 
 ### Metric and dimension pinning
 
-`knn_metric_validation` is currently true. `embedding_space_pinning` remains
-false until dimension and metric identity are persisted and enforced for each
-embedding space across index generations and restart.
+`knn_metric_validation` and `embedding_space_pinning` are true. Since
+SONNY-7103 a vector index's dimension is pinned at `CREATE INDEX` (declared
+`WITH (dimension = N)`, else taken from the vectors it covers) or by its first
+vector, recorded in its catalog row beside the metric, and re-armed from the
+row after a restart: every write path (executor CREATE, MERGE, SET, UNWIND, the
+QUIC fast paths and `/*+BATCH*/` bulk MERGE) and knn()'s query vector refuse
+another dimension (22000), even with every vector deleted. A row from a catalog
+written before SONNY-7103 records no dimension; it is pinned from the index's
+existing vectors on first use (a write or a knn()) and the pin is recorded.
+Index generations are a separate, still-false row (`vector_index_generations`).
+Evidence: `zig build test-sonny7103-embedding-space-pinning`,
+`test-sonny7103-embedding-pin-wire`.
 
 ## Immutable requirement inventory
 

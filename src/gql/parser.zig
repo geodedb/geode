@@ -6701,6 +6701,9 @@ pub const Parser = struct {
         // outside this fix's blast radius).
         // CANARY: REQ=REQ-ENG-3906-INDEX-WITH-PARAM-VALIDATION; FEATURE="VectorIndex"; ASPECT=WithParameterValidation; STATUS=TESTED; TEST=tests/test_eng3906_index_with_params.zig; OWNER=index; UPDATED=2026-08-24
         var index_metric: ?[]const u8 = null;
+        // SONNY-7103: `dimension` (or `dimensions`), the embedding dimension
+        // a vector index pins at creation; validated by the executor.
+        var index_dimension: ?i64 = null;
         if (self.cur.kind == .WITH) {
             self.advance();
             if (self.cur.kind == .l_paren) {
@@ -6721,6 +6724,7 @@ pub const Parser = struct {
 
                     const value_kind = self.cur.kind;
                     const value_lexeme = self.cur.lexeme;
+                    const dimension_key = vector_typed_index and (std.ascii.eqlIgnoreCase(param_key, "dimension") or std.ascii.eqlIgnoreCase(param_key, "dimensions"));
                     switch (value_kind) {
                         .string_lit,
                         .identifier,
@@ -6730,19 +6734,33 @@ pub const Parser = struct {
                         .TRUE,
                         .FALSE,
                         => self.advance(),
-                        else => break :pairs,
+                        else => {
+                            // SONNY-7103: a dimension this cannot read (`-3`,
+                            // a parameter) is refused by the executor, not
+                            // skipped by the recovery below.
+                            if (dimension_key) index_dimension = 0;
+                            break :pairs;
+                        },
                     }
 
                     if (std.ascii.eqlIgnoreCase(param_key, "metric")) {
                         if (value_kind == .string_lit or value_kind == .identifier or value_kind == .quoted_identifier) {
                             index_metric = value_lexeme;
                         }
+                    } else if (dimension_key) {
+                        // CANARY: REQ=REQ-SONNY-7103-EMBEDDING-SPACE-PINNING; FEATURE="VectorIndex"; ASPECT=DeclaredDimension; STATUS=TESTED; TEST=tests/test_sonny7103_embedding_space_pinning.zig; OWNER=index; UPDATED=2026-12-04
+                        // A non-integer is recorded as 0, which the executor
+                        // refuses with the out-of-range values.
+                        index_dimension = if (value_kind == .integer_lit)
+                            (std.fmt.parseInt(i64, value_lexeme, 10) catch 0)
+                        else
+                            0;
                     } else if (vector_typed_index) {
                         self.last_error = std.fmt.allocPrint(
                             self.arena.allocator(),
-                            "unknown index parameter '{s}' in the WITH clause: a vector index accepts only 'metric' (l2, euclidean, cosine, dot, dot_product, inner_product); the HNSW tuning knobs m / ef_construction / ef_search are not implemented",
+                            "unknown index parameter '{s}' in the WITH clause: a vector index accepts only 'metric' (l2, euclidean, cosine, dot, dot_product, inner_product) and 'dimension'; the HNSW tuning knobs m / ef_construction / ef_search are not implemented",
                             .{param_key},
-                        ) catch "unknown index parameter in the WITH clause: a vector index accepts only 'metric'";
+                        ) catch "unknown index parameter in the WITH clause: a vector index accepts only 'metric' and 'dimension'";
                         return error.UnknownIndexParameter;
                     }
 
@@ -6814,6 +6832,7 @@ pub const Parser = struct {
             .properties = try properties.toOwnedSlice(self.arena.allocator()),
             .if_not_exists = if_not_exists,
             .metric = index_metric,
+            .dimension = index_dimension,
         } };
     }
 
