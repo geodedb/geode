@@ -69,12 +69,12 @@ fi
 DEB_SNAPSHOT="https://snapshot.debian.org/archive/debian/20260826T203905Z/pool/main/o/openssl"
 DEB_VERSION="3.5.7-1~deb13u2"
 
-# Alpine v3.22, OpenSSL 3.5.9-r2 (3.5.8-r0 and 3.5.9-r0 were removed from the mirror; cross-build 404s,
+# Alpine v3.22, OpenSSL 3.5.10-r0 (3.5.8-r0, 3.5.9-r0 and 3.5.9-r2 were removed from the mirror; cross-build 404s,
 # GitLab job 17097029064 and GitHub job 139418568534). Alpine keeps only the newest build per branch and has no
 # snapshot archive, so this pin rots whenever a rebuild lands: bump APK_VERSION and the six sha256s below. `openssl-dev` carries headers + link symlinks;
 # `libssl3`/`libcrypto3` carry the runtime objects.
 APK_MIRROR="https://dl-cdn.alpinelinux.org/alpine/v3.22/main"
-APK_VERSION="3.5.9-r2"
+APK_VERSION="3.5.10-r0"
 
 # sha256 of each fetched artifact, keyed "<target>:<filename>".
 declare -A CHECKSUMS=(
@@ -82,12 +82,12 @@ declare -A CHECKSUMS=(
     ["x86_64-linux-gnu:libssl3t64_${DEB_VERSION}_amd64.deb"]="916f7f40b34a06e6ebfaefcdab331bff458328411da672598f126a760472467d"
     ["aarch64-linux-gnu:libssl-dev_${DEB_VERSION}_arm64.deb"]="b81910e8728fab596158c8384d6aa101c8249c1769eb2d33c73643b2be7a0bcf"
     ["aarch64-linux-gnu:libssl3t64_${DEB_VERSION}_arm64.deb"]="ec131326aa9fa9ec934eca386bc7991f328fe383eaefd3e43bd8901a9199c5ae"
-    ["x86_64-linux-musl:openssl-dev-${APK_VERSION}.apk"]="06262df9730a14154bde19b50beaa4f5d32c8733d258ae7c67cafebb7948a8b0"
-    ["x86_64-linux-musl:libssl3-${APK_VERSION}.apk"]="678f241a05f34858762790eac31599def62e3963702d13c62b0aa4720681fea1"
-    ["x86_64-linux-musl:libcrypto3-${APK_VERSION}.apk"]="931ac2f8cd696a47221b6317f650eb5e0ed5bf8f04d34ae7b9573027801d3544"
-    ["aarch64-linux-musl:openssl-dev-${APK_VERSION}.apk"]="5252ea38a84d4d18f128eb2d12d01ebb2fd0882b96f4e6b5493c17d0ca5ae9ba"
-    ["aarch64-linux-musl:libssl3-${APK_VERSION}.apk"]="7c8f76f087ef0cd74c15c1f64d575fd4e28e05c5db3a6343859b9d098676cb2d"
-    ["aarch64-linux-musl:libcrypto3-${APK_VERSION}.apk"]="36392036421de3d71fc815ed771e9c2291bc45c7a336e9651e9dd87d408dee99"
+    ["x86_64-linux-musl:openssl-dev-${APK_VERSION}.apk"]="cef8bd414bbf8921f193984493affaf18d2b5ae588382acf5c704bcd9f207494"
+    ["x86_64-linux-musl:libssl3-${APK_VERSION}.apk"]="15d086380f44305b1d40ebed3baeaa27985a7db03045dc0c0e3f586baac71da6"
+    ["x86_64-linux-musl:libcrypto3-${APK_VERSION}.apk"]="762d658b351f5854816a2586af41b0f260797359208c29bf211aabf592829ae9"
+    ["aarch64-linux-musl:openssl-dev-${APK_VERSION}.apk"]="5deb44f9839386730f68a6aa3f9002eaca819cf7b490b2ce014c15dface8d0ba"
+    ["aarch64-linux-musl:libssl3-${APK_VERSION}.apk"]="2a45d4a4023329815c6fc1c4a18ad59584f00b9cd82a8d64b90519b1034ab399"
+    ["aarch64-linux-musl:libcrypto3-${APK_VERSION}.apk"]="a22ab2d4e0413ea6ac2d2050b84c7ac609b581d1ecdb3abbc86a350c5fc37c64"
 )
 
 case "$TARGET" in
