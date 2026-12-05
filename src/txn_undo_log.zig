@@ -388,6 +388,7 @@ pub const UndoLog = struct {
     /// fails the COMMIT.
     pub fn commit(self: *UndoLog, store: ?*graph_store.GraphStore) error{TxnCommitRecordFailed}!void {
         try markDurableCommit();
+        notifyCdcTxnCommitted(threadTxn()); // SONNY-7111
         if (store) |s| {
             self.flushPendingRebuilds(s);
         } else {
@@ -409,11 +410,22 @@ pub const UndoLog = struct {
     /// to avoid blocking other connections during the O(N) index population scan.
     pub fn commitDeferRebuilds(self: *UndoLog) error{TxnCommitRecordFailed}!void {
         try markDurableCommit(); // SONNY-2979: as in `commit`
+        notifyCdcTxnCommitted(threadTxn()); // SONNY-7111
         self.discardTxn(threadTxn());
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         t_txn_state = .{};
         if (self.entries.items.len == 0) self.active = false;
+    }
+
+    /// SONNY-7111: how many undo entries the calling thread's transaction
+    /// holds (0 outside one): a statement's position in it.
+    pub fn threadTxnEntryCount(self: *UndoLog) usize {
+        const txn = threadTxn();
+        if (txn == 0) return 0;
+        self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        return self.countOwnLocked(txn);
     }
 
     /// SONNY-3028: has the calling thread's transaction recorded any change?
@@ -433,6 +445,7 @@ pub const UndoLog = struct {
     /// whose session went away with no store to undo it on. 0 is none.
     pub fn discardTxn(self: *UndoLog, txn_id: u64) void {
         if (txn_id == 0) return;
+        notifyCdcTxnTruncated(txn_id, 0); // SONNY-7111: uncommitted events go too
         self.purgeEntriesForTxn(txn_id);
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -586,7 +599,8 @@ pub const UndoLog = struct {
             self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
             return error.SavepointNotFound;
         };
-        const later = self.countOwnLocked(txn_id) -| self.savepoints.items[idx].own_count;
+        const keep = self.savepoints.items[idx].own_count;
+        const later = self.countOwnLocked(txn_id) -| keep;
         var undo_now = self.takeNewestOwnLocked(txn_id, later) catch |err| {
             self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
             return err;
@@ -595,6 +609,7 @@ pub const UndoLog = struct {
         self.dropSavepointsLocked(txn_id, idx + 1);
         self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
 
+        notifyCdcTxnTruncated(txn_id, keep); // SONNY-7111
         try self.undoAndFree(store, undo_now.items);
     }
 
@@ -765,6 +780,7 @@ pub const UndoLog = struct {
         if (self.entries.items.len == 0) self.active = false;
         self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
 
+        notifyCdcTxnTruncated(txn_id, 0); // SONNY-7111
         // SONNY-3348 (round 19, m3): the transaction is over either way.
         defer t_txn_state = .{};
         // SONNY-2979: then its undo is committed in the engine and the
@@ -796,6 +812,7 @@ pub const UndoLog = struct {
         if (self.entries.items.len == 0) self.active = false;
         self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
 
+        notifyCdcTxnTruncated(txn_id, 0); // SONNY-7111
         // SONNY-3381: the indexes kept beside the store, after the undo.
         const store = graph_store.getGlobalStore(self.allocator);
         var repair = IndexRepair.init(self.allocator);
@@ -1236,6 +1253,43 @@ var index_repair_hook: std.atomic.Value(?IndexRepairHook) = .init(null);
 
 pub fn setIndexRepairHook(hook: ?IndexRepairHook) void {
     index_repair_hook.store(hook, .release);
+}
+
+// CANARY: REQ=REQ-SONNY-7111-CDC-TENANT-BOUND; FEATURE="CDC Engine"; ASPECT=CommitHooks; STATUS=TESTED; TEST=tests/test_sonny7111_cdc_tenant_binding.zig; OWNER=streaming; UPDATED=2026-12-04
+/// SONNY-7111: change capture's view of commits. Installed by the executor
+/// (`execution/cdc_capture.zig`) once the CDC engine is enabled.
+///   * `statement_committed`: an outermost statement succeeded with these
+///     changes (its undo record, oldest first): committed when `txn_id` is
+///     0, else part of transaction `txn_id`, whose undo log held `txn_pos`
+///     of its entries before them. Called under the statement's graph lock.
+///   * `txn_committed`: transaction `txn_id` committed (its COMMITTED record
+///     is written).
+///   * `txn_truncated`: transaction `txn_id` undid, or forgot, its changes
+///     from undo position `keep_pos` on (0: all of them).
+pub const CdcHooks = struct {
+    statement_committed: *const fn (store: ?*graph_store.GraphStore, entries: []const UndoEntry, txn_id: u64, txn_pos: usize) void,
+    txn_committed: *const fn (txn_id: u64) void,
+    txn_truncated: *const fn (txn_id: u64, keep_pos: usize) void,
+};
+
+var cdc_hooks: std.atomic.Value(?*const CdcHooks) = .init(null);
+
+pub fn setCdcHooks(hooks: ?*const CdcHooks) void {
+    cdc_hooks.store(hooks, .release);
+}
+
+pub fn cdcHooks() ?*const CdcHooks {
+    return cdc_hooks.load(.acquire);
+}
+
+fn notifyCdcTxnCommitted(txn_id: u64) void {
+    if (txn_id == 0) return;
+    if (cdcHooks()) |h| h.txn_committed(txn_id);
+}
+
+fn notifyCdcTxnTruncated(txn_id: u64, keep_pos: usize) void {
+    if (txn_id == 0) return;
+    if (cdcHooks()) |h| h.txn_truncated(txn_id, keep_pos);
 }
 
 // Global undo log instance for CLI mode

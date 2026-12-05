@@ -33,6 +33,7 @@ pub const cdcDiagnosticsAnswer = procedure_registry.cdcDiagnosticsAnswer;
 pub const cdcControlAnswer = procedure_registry.cdcControlAnswer;
 pub const CdcActor = procedure_registry.CdcActor;
 pub const auditCdcFrameRefusal = procedure_registry.auditCdcFrameRefusal;
+pub const cdcTenancyRefusal = procedure_registry.cdcTenancyRefusal;
 
 /// Execute CALL subquery statement
 /// Executes the subquery statement (Query, Call, Create, etc.) with context

@@ -60,8 +60,10 @@ const fle_catalog = @import("../schema/fle_catalog.zig");
 const fle_annotations = @import("../schema/annotations.zig");
 const fle_integration = @import("../fle_integration.zig");
 const cluster_mod = @import("../distributed/cluster.zig");
+const tenancy = @import("tenancy.zig");
 const graph_storage_adapter = @import("../storage/graph_storage_adapter.zig");
 const txn_undo_log = @import("../txn_undo_log.zig");
+const cdc_capture = @import("cdc_capture.zig");
 const fle_migration = @import("fle_migration.zig");
 const schema = @import("schema");
 
@@ -143,16 +145,24 @@ fn cdcEngineAllocator() std.mem.Allocator {
 }
 
 /// Start the process's CDC engine unless it runs (`CALL cdc.enable()` and
-/// GEODE_CDC_ENABLE at startup).
+/// GEODE_CDC_ENABLE at startup), and with it change capture into the
+/// tenant-bound stream (SONNY-7111, `cdc_capture`).
+///
+/// SONNY-7111: GEODE_CDC_ENABLE starts it under strict tenancy too: the
+/// operator's switch, and the captured events are tenant-bound. `CALL
+/// cdc.enable()` from a session is process-wide control, refused under
+/// strict tenancy by `executeCdc`.
 pub fn enableCdc() !void {
     global_cdc_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer global_cdc_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     if (global_cdc_engine != null) return;
+    _ = cdc_capture.stream() catch return error.CdcStartupFailed;
     global_cdc_engine = cdc_mod.startCDC(cdcEngineAllocator(), .{
         .enabled = true,
         .batch_size = 100,
         .flush_interval_ms = 1000,
     }) catch return error.CdcStartupFailed;
+    cdc_capture.setCapturing(true);
 }
 
 // CANARY: REQ=REQ-SONNY-6561-CDC-WIRE-PARITY; FEATURE="CDCControlProtocol"; ASPECT=SharedAnswers; STATUS=TESTED; TEST=tests/test_sonny6561_cdc_transport_parity.zig; OWNER=cdc; UPDATED=2026-11-14
@@ -162,11 +172,15 @@ pub fn enableCdc() !void {
 pub const CdcRefusal = enum {
     unauthenticated,
     not_admin,
+    /// SONNY-7102 / SONNY-7111: strict tenancy is effective, and the frames
+    /// are process-wide CDC diagnostics and control (every tenant's).
+    strict_tenancy,
 
     pub fn sqlstate(self: CdcRefusal) []const u8 {
         return switch (self) {
             .unauthenticated => "28000",
             .not_admin => "42501",
+            .strict_tenancy => "42501",
         };
     }
 
@@ -174,9 +188,29 @@ pub const CdcRefusal = enum {
         return switch (self) {
             .unauthenticated => "Authentication required",
             .not_admin => "Permission denied: Admin role required for CDC diagnostics and control",
+            .strict_tenancy => "CDC diagnostics and control are process-wide (every tenant's) and refused under strict tenancy; a tenant reads its own change events with CALL cdc.subscribe() / CALL cdc.get_events() (SONNY-7111)",
         };
     }
 };
+
+// CANARY: REQ=REQ-SONNY-7102-CDC-STRICT-REFUSED; FEATURE="CDCProcedures"; ASPECT=RefusedUnderStrictTenancy; STATUS=TESTED; TEST=tests/test_sonny7102_tenant_scope_fail_closed.zig; OWNER=security; UPDATED=2026-12-04
+/// SONNY-7102, narrowed by SONNY-7111: under strict tenancy the
+/// process-wide CDC surface is refused: the engine's control (`cdc.enable`,
+/// `disable`, `start`, `stop`, `reset_guardrails`), its diagnostics
+/// (`cdc.export_diagnostics`, `get_guardrail_status`: every tenant's
+/// counters and malformed-record snapshots), every `cdc.*` procedure not
+/// implemented, and the CDC_DIAGNOSTICS / CDC_CONTROL frames on both
+/// transports (`cdcTenancyRefusal`). One tenant may not stop, reset or
+/// inspect every tenant's capture. The tenant-bound procedures
+/// (`isTenantBoundCdcProcedure`) answer, for the session's tenant only.
+pub fn refuseCdcUnderStrictTenancy() error{CdcRefusedStrictTenancy}!void {
+    if (tenancy.isStrictTenancy()) return error.CdcRefusedStrictTenancy;
+}
+
+/// SONNY-7102: the frame refusal both transports apply after the Admin check.
+pub fn cdcTenancyRefusal() ?CdcRefusal {
+    return if (tenancy.isStrictTenancy()) .strict_tenancy else null;
+}
 
 /// SONNY-6561: the CDC_DIAGNOSTICS answer for an authorized caller, the one
 /// both transports send (the QUIC handler read a `ServerState` field nothing
@@ -235,6 +269,7 @@ pub fn auditCdcFrameRefusal(allocator: std.mem.Allocator, frame: []const u8, act
         .details = switch (refusal) {
             .unauthenticated => "CDC administration denied: unauthenticated",
             .not_admin => "CDC administration denied: admin role required",
+            .strict_tenancy => "CDC administration denied: strict tenancy (CDC is not tenant-scoped)",
         },
         .result_failure = true,
     });
@@ -889,7 +924,6 @@ const CdcHandler = *const fn (std.mem.Allocator, ast.CallProcedure) anyerror!Exe
 const cdc_table = std.StaticStringMap(CdcHandler).initComptime(.{
     .{ "cdc.enable", handleCdcEnable },
     .{ "cdc.disable", handleCdcDisable },
-    .{ "cdc.status", handleCdcStatus },
     .{ "cdc.export_diagnostics", handleCdcExportDiagnostics },
     .{ "cdc.get_guardrail_status", handleCdcGetGuardrailStatus },
     .{ "cdc.reset_guardrails", handleCdcResetGuardrails },
@@ -905,7 +939,6 @@ const cdc_table = std.StaticStringMap(CdcHandler).initComptime(.{
 // SONNY-6570: these were STATUS=TESTED against a geodetestlab spec while
 // they answered invented data; they are not implemented (refused 0A000)
 // until change capture is (SONNY-6572).
-// CANARY: REQ=REQ-CDC-PROC-005; FEATURE="CDCProcedures"; ASPECT=GetEvents; STATUS=STUB; OWNER=cdc; UPDATED=2026-11-15
 // CANARY: REQ=REQ-CDC-PROC-006; FEATURE="CDCProcedures"; ASPECT=Pause; STATUS=STUB; OWNER=cdc; UPDATED=2026-11-15
 // CANARY: REQ=REQ-CDC-PROC-007; FEATURE="CDCProcedures"; ASPECT=Resume; STATUS=STUB; OWNER=cdc; UPDATED=2026-11-15
 // CANARY: REQ=REQ-CDC-PROC-008; FEATURE="CDCProcedures"; ASPECT=SetGuardrail; STATUS=STUB; OWNER=cdc; UPDATED=2026-11-15
@@ -924,7 +957,6 @@ const cdc_table = std.StaticStringMap(CdcHandler).initComptime(.{
 // CANARY: REQ=REQ-CDC-PROC-023; FEATURE="CDCProcedures"; ASPECT=GetTelemetryMetrics; STATUS=STUB; OWNER=cdc; UPDATED=2026-11-15
 // CANARY: REQ=REQ-CDC-PROC-024; FEATURE="CDCProcedures"; ASPECT=GetPerformanceAlerts; STATUS=STUB; OWNER=cdc; UPDATED=2026-11-15
 const cdc_refused = std.StaticStringMap([]const u8).initComptime(.{
-    .{ "cdc.get_events", "no change is captured, so there are no change events to return" },
     .{ "cdc.get_ordered_events", "no change is captured, so there are no change events to order" },
     .{ "cdc.get_pending_events", "no change is captured, so no change event is pending" },
     .{ "cdc.check_duplicates", "no change is captured, so there are no change events to check for duplicates" },
@@ -976,12 +1008,28 @@ pub fn isAuditedCdcChange(proc_name: []const u8) bool {
     return cdc_mutating_set.has(proc_name);
 }
 
+/// SONNY-7111: the CDC procedures bound to the session's tenant: they read
+/// the tenant-bound stream (`cdc_capture`) for the session's verified
+/// tenant only, and answer under strict tenancy.
+pub fn isTenantBoundCdcProcedure(proc_name: []const u8) bool {
+    return std.mem.eql(u8, proc_name, "cdc.subscribe") or
+        std.mem.eql(u8, proc_name, "cdc.get_events") or
+        std.mem.eql(u8, proc_name, "cdc.status");
+}
+
 /// Execute a CDC procedure. Returns null if not recognized.
 pub fn executeCdc(
     allocator: std.mem.Allocator,
     proc_name: []const u8,
     call_stmt: ast.CallProcedure,
+    context: execution.ExecutionContext,
 ) !?ExecutionResult {
+    // SONNY-7102 / SONNY-7111: under strict tenancy only the tenant-bound
+    // procedures answer; the process-wide CDC surface is refused.
+    if (isCdcProcedure(proc_name) and !isTenantBoundCdcProcedure(proc_name)) try refuseCdcUnderStrictTenancy();
+    if (std.mem.eql(u8, proc_name, "cdc.subscribe")) return try handleCdcSubscribe(allocator, call_stmt, context);
+    if (std.mem.eql(u8, proc_name, "cdc.get_events")) return try handleCdcGetEvents(allocator, call_stmt, context);
+    if (std.mem.eql(u8, proc_name, "cdc.status")) return try handleCdcStatus(allocator, call_stmt, context);
     if (cdc_refused.get(proc_name)) |reason| {
         setCdcRefusal(proc_name, reason);
         return error.CdcNotImplemented;
@@ -1019,11 +1067,18 @@ fn handleCdcDisable(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror
         cdcEngineAllocator().destroy(engine);
         global_cdc_engine = null;
     }
+    // SONNY-7111: capture stops and the retained change events go.
+    cdc_capture.setCapturing(false);
+    if (cdc_capture.streamIfPresent()) |st| st.clear();
     return oneRow(allocator, &.{ "status", "final_statistics" }, &.{ Value{ .Str = "disabled" }, Value{ .Str = "CDC disabled successfully" } });
 }
 
-fn handleCdcStatus(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror!ExecutionResult {
-    // CANARY: REQ=REQ-CDC-PROC-003; FEATURE="CDCProcedures"; ASPECT=Status; STATUS=TESTED; TEST=tests/test_sonny6570_cdc_honesty.zig; OWNER=cdc; UPDATED=2026-11-15
+fn handleCdcStatus(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: execution.ExecutionContext) anyerror!ExecutionResult {
+    // CANARY: REQ=REQ-CDC-PROC-003; FEATURE="CDCProcedures"; ASPECT=Status; STATUS=TESTED; TEST=tests/test_sonny6570_cdc_honesty.zig; OWNER=cdc; UPDATED=2026-12-04
+    // SONNY-7111: under strict tenancy, or for a session bound to a tenant,
+    // event_count is that tenant's retained change events; otherwise (a
+    // permissive, unscoped session) every tenant's.
+    const scope = try cdcSessionScope(call_stmt, context, 0);
     global_cdc_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer global_cdc_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
 
@@ -1036,9 +1091,159 @@ fn handleCdcStatus(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror!
         const status = cdc_mod.getCDCStatus(engine);
         enabled = true;
         streaming = status.is_running;
-        event_count = @intCast(status.total_events);
+        if (cdc_capture.streamIfPresent()) |st| event_count = @intCast(st.countFor(scope.tenant));
     }
     return oneRow(allocator, &.{ "enabled", "streaming", "event_count" }, &.{ Value{ .Bool = enabled }, Value{ .Bool = streaming }, Value{ .Int = event_count } });
+}
+
+// CANARY: REQ=REQ-SONNY-7111-CDC-TENANT-BOUND; FEATURE="CDCProcedures"; ASPECT=SessionTenantBinding; STATUS=TESTED; TEST=tests/test_sonny7111_cdc_tenant_binding.zig; OWNER=security; UPDATED=2026-12-04
+/// SONNY-7111: the tenant whose change events a CDC consumer may read: the
+/// session's verified tenant (QUIC HELLO / gRPC Handshake bound it,
+/// `tenant_binding`), never one the call names.
+///   * A session bound to a concrete tenant reads that tenant's events. A
+///     call naming another tenant (`tenant_arg`) is refused
+///     (`error.CdcCrossTenant`, 42501), in either mode.
+///   * Under strict tenancy a session with no concrete tenant is refused
+///     (`error.CdcRefusedStrictTenancy`, 42501): fail closed.
+///   * In permissive mode an unscoped session reads every tenant's events,
+///     or the one tenant it names (as an unscoped MATCH reads every tenant).
+const CdcScope = struct { tenant: ?[]const u8 };
+
+fn cdcSessionScope(call_stmt: ast.CallProcedure, context: execution.ExecutionContext, tenant_arg: usize) !CdcScope {
+    const named: ?[]const u8 = if (tenant_arg == 0) null else try cdcStringArg(call_stmt, tenant_arg - 1);
+    const session: ?[]const u8 = if (context.tenant_id) |t| (if (tenancy.isConcreteScope(t)) t else null) else null;
+    if (session) |t| {
+        if (named) |n| if (!std.mem.eql(u8, n, t)) {
+            log.warn("CDC: a session named another tenant's change stream; refused", &.{ Attr.string("session_tenant", t), Attr.string("named_tenant", n[0..@min(n.len, 256)]) });
+            return error.CdcCrossTenant;
+        };
+        return .{ .tenant = t };
+    }
+    if (tenancy.isStrictTenancy()) return error.CdcRefusedStrictTenancy;
+    return .{ .tenant = named };
+}
+
+fn cdcArgs(call_stmt: ast.CallProcedure) []const *ast.Expr {
+    return if (call_stmt.procedure == .Call) call_stmt.procedure.Call.args else &.{};
+}
+
+/// Argument `i` as a string: null when absent or NULL.
+fn cdcStringArg(call_stmt: ast.CallProcedure, i: usize) !?[]const u8 {
+    const a = cdcArgs(call_stmt);
+    if (i >= a.len) return null;
+    return switch (a[i].*) {
+        .String => |s| s,
+        .Null => null,
+        else => error.TypeMismatch,
+    };
+}
+
+/// Argument `i` as a non-negative integer: `default` when absent or NULL.
+fn cdcIntArg(call_stmt: ast.CallProcedure, i: usize, default: u64) !u64 {
+    const a = cdcArgs(call_stmt);
+    if (i >= a.len) return default;
+    return switch (a[i].*) {
+        .Int => |n| if (n < 0) error.InvalidArgs else @intCast(n),
+        .Null => default,
+        else => error.TypeMismatch,
+    };
+}
+
+/// The running engine's tenant-bound stream, or `error.CdcNotEnabled`.
+fn cdcStreamForRead() !*cdc_capture.Stream {
+    global_cdc_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    defer global_cdc_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+    if (global_cdc_engine == null) return error.CdcNotEnabled;
+    return cdc_capture.streamIfPresent() orelse error.CdcNotEnabled;
+}
+
+/// SONNY-7111: `CALL cdc.subscribe([tenant])` → tenant, resume_token. Binds a
+/// consumer to the session's tenant (`cdcSessionScope`) and returns the
+/// sequence to read from (`cdc.get_events(resume_token)`) for the changes
+/// committed after it. A subscription keeps no server state: every read is
+/// bound to the reading session's tenant again.
+fn handleCdcSubscribe(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: execution.ExecutionContext) !ExecutionResult {
+    if (cdcArgs(call_stmt).len > 1) return error.InvalidArgs;
+    const scope = try cdcSessionScope(call_stmt, context, 1);
+    const st = try cdcStreamForRead();
+    const token = st.resumeToken();
+    const tenant_value: Value = if (scope.tenant) |t| Value{ .Str = try allocator.dupe(u8, t) } else .Null;
+    errdefer if (scope.tenant != null) allocator.free(tenant_value.Str);
+    const columns = try allocator.alloc([]const u8, 2);
+    var made: usize = 0;
+    errdefer {
+        for (columns[0..made]) |c| allocator.free(c);
+        allocator.free(columns);
+    }
+    for ([_][]const u8{ "tenant", "resume_token" }, 0..) |n, i| {
+        columns[i] = try allocator.dupe(u8, n);
+        made += 1;
+    }
+    const rows = try allocator.alloc([]Value, 1);
+    errdefer allocator.free(rows);
+    rows[0] = try allocator.alloc(Value, 2);
+    rows[0][0] = tenant_value;
+    rows[0][1] = Value{ .Int = @intCast(token) };
+    return .{ .columns = columns, .rows = rows, .flags = std.ArrayList([]const u8).empty, .owns_value_memory = true };
+}
+
+const cdc_get_events_max_rows: usize = 10_000;
+
+/// SONNY-7111: `CALL cdc.get_events([since [, tenant]])` → sequence, tenant,
+/// graph, change_type, entity_type, entity_id, timestamp: the retained
+/// change events of the session's tenant (`cdcSessionScope`) with sequence
+/// >= `since` (0: from the oldest retained), oldest first, at most 10000 per
+/// call (read on from the last sequence + 1).
+fn handleCdcGetEvents(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: execution.ExecutionContext) !ExecutionResult {
+    // CANARY: REQ=REQ-CDC-PROC-005; FEATURE="CDCProcedures"; ASPECT=GetEvents; STATUS=TESTED; TEST=tests/test_sonny7111_cdc_tenant_binding.zig; OWNER=cdc; UPDATED=2026-12-04
+    if (cdcArgs(call_stmt).len > 2) return error.InvalidArgs;
+    const scope = try cdcSessionScope(call_stmt, context, 2);
+    const since = try cdcIntArg(call_stmt, 0, 0);
+    const st = try cdcStreamForRead();
+    const events = try st.read(allocator, scope.tenant, since, cdc_get_events_max_rows);
+    defer cdc_capture.freeEvents(allocator, events);
+
+    const names = [_][]const u8{ "sequence", "tenant", "graph", "change_type", "entity_type", "entity_id", "timestamp" };
+    const columns = try allocator.alloc([]const u8, names.len);
+    var made_cols: usize = 0;
+    errdefer {
+        for (columns[0..made_cols]) |c| allocator.free(c);
+        allocator.free(columns);
+    }
+    for (names, 0..) |n, i| {
+        columns[i] = try allocator.dupe(u8, n);
+        made_cols += 1;
+    }
+    const rows = try allocator.alloc([]Value, events.len);
+    var made_rows: usize = 0;
+    errdefer {
+        for (rows[0..made_rows]) |row| {
+            for (row[1..5]) |v| allocator.free(v.Str);
+            allocator.free(row);
+        }
+        allocator.free(rows);
+    }
+    for (events, 0..) |e, i| {
+        const row = try allocator.alloc(Value, names.len);
+        errdefer allocator.free(row);
+        var strs: [4][]const u8 = undefined;
+        var made_strs: usize = 0;
+        errdefer for (strs[0..made_strs]) |x| allocator.free(x);
+        for ([_][]const u8{ e.tenant, e.graph, e.change_type.name(), e.entity_type.name() }) |text| {
+            strs[made_strs] = try allocator.dupe(u8, text);
+            made_strs += 1;
+        }
+        row[0] = Value{ .Int = @intCast(e.sequence) };
+        row[1] = Value{ .Str = strs[0] };
+        row[2] = Value{ .Str = strs[1] };
+        row[3] = Value{ .Str = strs[2] };
+        row[4] = Value{ .Str = strs[3] };
+        row[5] = Value{ .Int = @bitCast(e.entity_id) };
+        row[6] = Value{ .Int = e.timestamp_ms };
+        rows[i] = row;
+        made_rows += 1;
+    }
+    return .{ .columns = columns, .rows = rows, .flags = std.ArrayList([]const u8).empty, .owns_value_memory = true };
 }
 
 fn handleCdcExportDiagnostics(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror!ExecutionResult {
@@ -1100,6 +1305,7 @@ fn handleCdcStop(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror!Ex
     const engine = global_cdc_engine orelse return error.CdcNotEnabled;
     const final_event_count: i64 = @intCast(engine.total_events);
     engine.stop();
+    cdc_capture.setCapturing(false); // SONNY-7111
     return oneRow(allocator, &.{ "status", "final_event_count" }, &.{ Value{ .Str = "stopped" }, Value{ .Int = final_event_count } });
 }
 
@@ -1121,6 +1327,7 @@ fn handleCdcStart(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror!E
         // lying to the client.
         else => return err,
     };
+    cdc_capture.setCapturing(true); // SONNY-7111
     return oneRow(allocator, &.{ "status", "event_count" }, &.{ Value{ .Str = "started" }, Value{ .Int = @intCast(engine.total_events) } });
 }
 

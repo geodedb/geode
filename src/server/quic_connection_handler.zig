@@ -6845,10 +6845,12 @@ fn cdcFrameRefusal(gpa: std.mem.Allocator, state: *ServerState) !?execution.CdcR
         .ok => {},
         .missing, .invalidated => return .unauthenticated,
     }
-    if (!user_mgmt.isAuthEnabled()) return null;
-    const role = state.authenticated_role orelse return .not_admin;
-    if (state.authenticated_user == null or @as(user_mgmt.Role, @enumFromInt(role)) != .Admin) return .not_admin;
-    return null;
+    if (user_mgmt.isAuthEnabled()) {
+        const role = state.authenticated_role orelse return .not_admin;
+        if (state.authenticated_user == null or @as(user_mgmt.Role, @enumFromInt(role)) != .Admin) return .not_admin;
+    }
+    // SONNY-7102: CDC is not tenant-scoped; refused under strict tenancy.
+    return execution.cdcTenancyRefusal();
 }
 
 fn validateSessionAuth(gpa: std.mem.Allocator, state: *ServerState) !SessionAuthStatus {
@@ -7219,7 +7221,9 @@ fn handleClientMessage(
 
             // GAP-0490: Federation inter-node authentication via cluster token — fast-path
             // Must be checked BEFORE normal user auth to allow federation when auth is enabled.
+            var hello_federation_peer = false;
             if (validateFederationAuth(hello_req.username, hello_req.password)) {
+                hello_federation_peer = true;
                 log.info("Federation node authenticated via cluster token", &.{
                     Attr.string("client", hello_req.client_name),
                 });
@@ -7299,14 +7303,39 @@ fn handleClientMessage(
                 state.authenticated_password = null;
             }
 
-            if (hello_req.tenant_id) |tenant| {
-                if (state.session_config == null) {
+            // CANARY: REQ=REQ-SONNY-7102-TENANT-BINDING; FEATURE="TenantBinding"; ASPECT=QuicHello; STATUS=TESTED; TEST=tests/test_sonny7102_tenant_binding.zig; OWNER=security; UPDATED=2026-12-04
+            // SONNY-7102 / GAP-0818: the session's tenant is decided by the
+            // server from the authenticated principal's tenant-binding grants
+            // (`tenant_binding.bindSessionTenant`), not copied from the
+            // client; under strict tenancy a tenant the principal may not
+            // bind refuses the HELLO.
+            {
+                const hello_is_admin = if (state.authenticated_role) |r| @as(user_mgmt.Role, @enumFromInt(r)) == .Admin else false;
+                const bound = geode.tenant_binding.bindSessionTenant(gpa, .{
+                    .principal = if (user_mgmt.isAuthEnabled()) state.authenticated_user else null,
+                    .is_admin = hello_is_admin,
+                    .trusted_peer = hello_federation_peer,
+                    .claimed = hello_req.tenant_id,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    error.TenantBindingRefused, error.TenantBindingUnverified => {
+                        const resp = schema.QuicServerMessage{ .hello = .{
+                            .success = false,
+                            .session_id = try gpa.dupe(u8, ""),
+                            .error_message = try gpa.dupe(u8, geode.tenant_binding.refusalMessage(err)),
+                            .capabilities = caps,
+                        } };
+                        try sendQuicMessage(gpa, stream, resp);
+                        return;
+                    },
+                };
+                if (state.session_config) |*cfg| {
+                    if (cfg.tenant_id) |old| gpa.free(old);
+                    cfg.tenant_id = bound;
+                } else if (bound) |tenant| {
                     state.session_config = geode.server_state.SessionConfiguration.init(gpa);
+                    state.session_config.?.tenant_id = tenant;
                 }
-                if (state.session_config.?.tenant_id) |old| {
-                    gpa.free(old);
-                }
-                state.session_config.?.tenant_id = try gpa.dupe(u8, tenant);
             }
 
             // GAP-0271: the FLE role from the HELLO request, validated
@@ -8123,7 +8152,12 @@ fn handleClientMessage(
             // stopped the batch part-way after the engine write). With any
             // FLE field configured, or the FLE catalog unavailable, every
             // write fast path declines and the executor encrypts the write.
-            const fle_fast_paths_ok = !geode.fle_integration.hasEncryptedFields();
+            // CANARY: REQ=REQ-SONNY-7111-CDC-TENANT-BOUND; FEATURE="CDC Engine"; ASPECT=QuicFastPathDecline; STATUS=TESTED; TEST=tests/test_sonny7111_cdc_tenant_binding.zig; OWNER=transport; UPDATED=2026-12-04
+            // SONNY-7111: the write fast paths skip the statement undo
+            // record, which change capture reads (`cdc_capture`): while the
+            // CDC engine captures, every write fast path declines and the
+            // executor records (and so captures) the write.
+            const fle_fast_paths_ok = !geode.fle_integration.hasEncryptedFields() and !geode.cdc_capture.isCapturing();
             const key_resolved_writes_ok = is_mutation and fle_fast_paths_ok and keyResolvedWriteFastPathServes(state, &exec_context);
             // CANARY: REQ=REQ-SONNY-2846-UNIQUE-ENFORCEMENT; FEATURE="ConstraintEnforcement"; ASPECT=QuicFastPathDecline; STATUS=TESTED; TEST=tests/test_sonny2846_unique_fast_paths_wire.zig; OWNER=transport; UPDATED=2026-11-11
             // SONNY-2846: the node-writing fast paths (simple CREATE, bulk

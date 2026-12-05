@@ -54,6 +54,7 @@ pub const cdcDiagnosticsAnswer = storage_dispatch.cdcDiagnosticsAnswer;
 pub const cdcControlAnswer = storage_dispatch.cdcControlAnswer;
 pub const CdcActor = storage_dispatch.CdcActor;
 pub const auditCdcFrameRefusal = storage_dispatch.auditCdcFrameRefusal;
+pub const cdcTenancyRefusal = storage_dispatch.cdcTenancyRefusal;
 
 // ==================== Main Dispatch Entry Point ====================
 
@@ -184,7 +185,7 @@ pub fn executeCallProcedure(allocator: std.mem.Allocator, call_stmt: ast.CallPro
             .username = context.user orelse "",
             .user_id = if (context.principal) |p| (p.user_id orelse 0) else 0,
         };
-        const cdc_result = storage_dispatch.executeCdc(allocator, proc_name, call_stmt) catch |err| {
+        const cdc_result = storage_dispatch.executeCdc(allocator, proc_name, call_stmt, context) catch |err| {
             if (audited) storage_dispatch.auditCdcChange(allocator, proc_name, actor, "", @errorName(err));
             return err;
         };

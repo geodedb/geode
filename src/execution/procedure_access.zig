@@ -82,6 +82,8 @@ pub const read_only_procedure_names = [_][]const u8{
     // still need admin_tenant (tenant_dispatch.requireAdminTenant).
     "geode.tenant.list",
     "geode.tenant.show",
+    // SONNY-7102: the tenant-binding grant listing only reads the registry.
+    "geode.tenant.grants",
     "geode.rls.list_deny_policies",
     "geode.rls.policy_count",
     // CANARY: REQ=REQ-GQL-FTS-PROC-001; FEATURE="CALL geode.fts.search YIELD node,score"; ASPECT=ReadOnlyClassification; STATUS=TESTED; TEST=tests/test_fts_e2e.zig; OWNER=index; UPDATED=2026-05-31
@@ -103,6 +105,8 @@ pub const read_only_procedure_names = [_][]const u8{
     "cdc.status",
     "cdc.export_diagnostics",
     "cdc.get_events",
+    // SONNY-7111: a tenant-bound consumer's resume token; reads the stream.
+    "cdc.subscribe",
     "cdc.get_guardrail_status",
     "cdc.get_watermark",
     "cdc.get_pending_events",

@@ -453,14 +453,21 @@ pub fn finishSucceeded(owns: bool) error{ OutOfMemory, StatementUndoIncomplete }
     // its record cannot join the transaction and it is undone instead).
     const counts = t_own.counts;
     if (t_own.entries.items.len == 0 or !txn_undo_log.threadInTxn()) {
+        // SONNY-7111: committed; change capture sees it.
+        if (t_own.entries.items.len > 0) if (txn_undo_log.cdcHooks()) |h| h.statement_committed(t_own.store, t_own.entries.items, 0, 0);
         discardAll();
         update_counts.noteCommitted(counts);
         return;
     }
-    txn_undo_log.getGlobalUndoLog(allocator).adoptStatementEntries(t_own.entries.items) catch |err| {
+    const undo_log = txn_undo_log.getGlobalUndoLog(allocator);
+    const cdc_hooks = txn_undo_log.cdcHooks();
+    const txn_pos = if (cdc_hooks != null) undo_log.threadTxnEntryCount() else 0;
+    undo_log.adoptStatementEntries(t_own.entries.items) catch |err| {
         if (!replay()) return error.StatementUndoIncomplete;
         return err;
     };
+    // SONNY-7111: change capture holds its events until the COMMIT.
+    if (cdc_hooks) |h| h.statement_committed(t_own.store, t_own.entries.items, txn_undo_log.currentThreadTxnId(), txn_pos);
     discardAll();
     update_counts.noteCommitted(counts);
 }

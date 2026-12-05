@@ -68,6 +68,24 @@ pub const RegistryError = error{
     TenantReserved,
     /// SONNY-6567 (4): the parent is being dropped (`markDropping`).
     TenantDropping,
+    /// SONNY-7102: a tenant-binding grant names a user name the registry
+    /// cannot store (empty, too long, or a character outside the id set).
+    InvalidUsername,
+    /// SONNY-7102: a tenant-binding grant's scope is neither a valid,
+    /// concrete tenant id nor `ANY_TENANT` ("default" is no tenant).
+    InvalidBindingScope,
+};
+
+/// SONNY-7102: the binding scope that lets a principal bind any tenant it
+/// names (a trusted service principal that serves many tenants, such as
+/// Lanning's one service user per deployment). It is an explicit grant an
+/// administrator makes, never a default.
+pub const ANY_TENANT = "*";
+
+/// SONNY-7102: one tenant-binding grant (`username` may bind `scope`).
+pub const BindingGrant = struct {
+    username: []const u8,
+    scope: []const u8,
 };
 
 /// One persisted tenant record. `quota` is optional: a null quota means the
@@ -93,6 +111,10 @@ pub const TenantRegistry = struct {
     mu: std.Io.Mutex,
     /// Owned copy of `{data_dir}/tenants` (null => in-memory only / non-durable).
     dir_path: ?[]const u8,
+    /// SONNY-7102: tenant-binding grants, user name -> the scopes (tenant ids
+    /// or `ANY_TENANT`) that user's sessions may bind. Persisted beside the
+    /// registry in `{data_dir}/tenants/bindings.jsonl`. Guarded by `mu`.
+    bindings: std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)),
 
     pub fn init(allocator: std.mem.Allocator) TenantRegistry {
         return .{
@@ -100,6 +122,7 @@ pub const TenantRegistry = struct {
             .tenants = .empty,
             .mu = .init,
             .dir_path = null,
+            .bindings = .empty,
         };
     }
 
@@ -126,6 +149,7 @@ pub const TenantRegistry = struct {
             };
             self.dir_path = dir_path;
             try self.hydrate();
+            try self.hydrateBindings();
         } else {
             log.warn("tenant_registry.non_durable_no_data_dir", &.{});
         }
@@ -138,6 +162,13 @@ pub const TenantRegistry = struct {
             self.freeRecord(entry.value_ptr);
         }
         self.tenants.deinit(self.allocator);
+        var bit = self.bindings.iterator();
+        while (bit.next()) |entry| {
+            for (entry.value_ptr.items) |scope| self.allocator.free(scope);
+            entry.value_ptr.deinit(self.allocator);
+            self.allocator.free(entry.key_ptr.*);
+        }
+        self.bindings.deinit(self.allocator);
         if (self.dir_path) |dp| self.allocator.free(dp);
     }
 
@@ -396,6 +427,210 @@ pub const TenantRegistry = struct {
         return copy;
     }
 
+    // ── Tenant-binding grants (SONNY-7102, GAP-0818) ───────────────────────
+
+    // CANARY: REQ=REQ-SONNY-7102-TENANT-BINDING-GRANTS; FEATURE="TenantBinding"; ASPECT=DurableGrants; STATUS=TESTED; TEST=tests/test_sonny7102_tenant_binding.zig; OWNER=security; UPDATED=2026-12-04
+    /// SONNY-7102: is `scope` a scope a binding grant may name? A concrete
+    /// tenant id (not the "default" sentinel, which is no tenant) or
+    /// `ANY_TENANT`.
+    pub fn validBindingScope(scope: []const u8) bool {
+        if (std.mem.eql(u8, scope, ANY_TENANT)) return true;
+        if (std.mem.eql(u8, scope, DEFAULT_TENANT_ID)) return false;
+        return validId(scope);
+    }
+
+    /// SONNY-7102: grant `username`'s sessions the right to bind `scope` (a
+    /// tenant id, or `ANY_TENANT`). Written to the file before it returns, or
+    /// not granted and an error. Returns false when the grant was already
+    /// held (nothing changes).
+    pub fn grantBinding(self: *TenantRegistry, username: []const u8, scope: []const u8) !bool {
+        if (!validId(username)) return RegistryError.InvalidUsername;
+        if (!validBindingScope(scope)) return RegistryError.InvalidBindingScope;
+
+        self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+
+        if (self.bindings.getPtr(username)) |scopes| {
+            for (scopes.items) |held| if (std.mem.eql(u8, held, scope)) return false;
+        }
+        const owned_scope = try self.allocator.dupe(u8, scope);
+        var scope_owned = true;
+        errdefer if (scope_owned) self.allocator.free(owned_scope);
+
+        const gop = try self.bindings.getOrPut(self.allocator, username);
+        const new_user = !gop.found_existing;
+        if (new_user) {
+            gop.key_ptr.* = self.allocator.dupe(u8, username) catch |err| {
+                self.bindings.removeByPtr(gop.key_ptr);
+                return err;
+            };
+            gop.value_ptr.* = .empty;
+        }
+        gop.value_ptr.append(self.allocator, owned_scope) catch |err| {
+            if (new_user) self.dropBindingUser(username);
+            return err;
+        };
+        scope_owned = false;
+
+        self.persistBindings() catch |err| {
+            self.logPersistFailed("grant_binding", scope, err);
+            self.removeBindingLocked(username, scope);
+            return err;
+        };
+        return true;
+    }
+
+    /// SONNY-7102: take `scope` back from `username`. Written to the file
+    /// before it returns, or not revoked and an error. Returns false when
+    /// the grant was not held.
+    pub fn revokeBinding(self: *TenantRegistry, username: []const u8, scope: []const u8) !bool {
+        self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+
+        const scopes = self.bindings.getPtr(username) orelse return false;
+        var found = false;
+        for (scopes.items) |held| found = found or std.mem.eql(u8, held, scope);
+        if (!found) return false;
+        // Reserve the slot a failed write puts the grant back into.
+        const restore_scope = try self.allocator.dupe(u8, scope);
+        var restore_owned = true;
+        defer if (restore_owned) self.allocator.free(restore_scope);
+        const restore_user = try self.allocator.dupe(u8, username);
+        var restore_user_owned = true;
+        defer if (restore_user_owned) self.allocator.free(restore_user);
+
+        self.removeBindingLocked(username, scope);
+        self.persistBindings() catch |err| {
+            self.logPersistFailed("revoke_binding", scope, err);
+            const gop = self.bindings.getOrPut(self.allocator, restore_user) catch return err;
+            if (!gop.found_existing) {
+                gop.value_ptr.* = .empty;
+                restore_user_owned = false;
+            }
+            gop.value_ptr.append(self.allocator, restore_scope) catch return err;
+            restore_owned = false;
+            return err;
+        };
+        return true;
+    }
+
+    /// SONNY-7102: take every grant `username` holds back (DROP USER: a user
+    /// made again under the name holds none). Returns how many were held.
+    pub fn revokeAllBindings(self: *TenantRegistry, username: []const u8) !usize {
+        self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+
+        const entry = self.bindings.fetchRemove(username) orelse return 0;
+        self.persistBindings() catch |err| {
+            self.logPersistFailed("revoke_all_bindings", username, err);
+            self.bindings.putAssumeCapacity(entry.key, entry.value);
+            return err;
+        };
+        var scopes = entry.value;
+        const n = scopes.items.len;
+        for (scopes.items) |scope| self.allocator.free(scope);
+        scopes.deinit(self.allocator);
+        self.allocator.free(entry.key);
+        return n;
+    }
+
+    /// SONNY-7102: the scopes `username` holds, copied with `caller_allocator`
+    /// (free with `freeScopes`). Empty for a user with none.
+    pub fn bindingsFor(self: *TenantRegistry, caller_allocator: std.mem.Allocator, username: []const u8) ![][]const u8 {
+        self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+
+        const scopes = self.bindings.get(username) orelse return caller_allocator.alloc([]const u8, 0);
+        const out = try caller_allocator.alloc([]const u8, scopes.items.len);
+        var made: usize = 0;
+        errdefer {
+            for (out[0..made]) |scope| caller_allocator.free(scope);
+            caller_allocator.free(out);
+        }
+        for (scopes.items) |scope| {
+            out[made] = try caller_allocator.dupe(u8, scope);
+            made += 1;
+        }
+        return out;
+    }
+
+    pub fn freeScopes(caller_allocator: std.mem.Allocator, scopes: []const []const u8) void {
+        for (scopes) |scope| caller_allocator.free(scope);
+        caller_allocator.free(scopes);
+    }
+
+    /// SONNY-7102: every grant (sorted by user name, then scope), copied with
+    /// `caller_allocator` (free with `freeGrants`).
+    pub fn listBindings(self: *TenantRegistry, caller_allocator: std.mem.Allocator) ![]BindingGrant {
+        self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+
+        var total: usize = 0;
+        var cit = self.bindings.valueIterator();
+        while (cit.next()) |scopes| total += scopes.items.len;
+        const out = try caller_allocator.alloc(BindingGrant, total);
+        var made: usize = 0;
+        errdefer {
+            for (out[0..made]) |g| {
+                caller_allocator.free(g.username);
+                caller_allocator.free(g.scope);
+            }
+            caller_allocator.free(out);
+        }
+        var it = self.bindings.iterator();
+        while (it.next()) |entry| {
+            for (entry.value_ptr.items) |scope| {
+                const user_copy = try caller_allocator.dupe(u8, entry.key_ptr.*);
+                const scope_copy = caller_allocator.dupe(u8, scope) catch |err| {
+                    caller_allocator.free(user_copy);
+                    return err;
+                };
+                out[made] = .{ .username = user_copy, .scope = scope_copy };
+                made += 1;
+            }
+        }
+        std.mem.sort(BindingGrant, out, {}, grantLessThan);
+        return out;
+    }
+
+    fn grantLessThan(_: void, a: BindingGrant, b: BindingGrant) bool {
+        return switch (std.mem.order(u8, a.username, b.username)) {
+            .lt => true,
+            .gt => false,
+            .eq => std.mem.order(u8, a.scope, b.scope) == .lt,
+        };
+    }
+
+    pub fn freeGrants(caller_allocator: std.mem.Allocator, grants: []BindingGrant) void {
+        for (grants) |g| {
+            caller_allocator.free(g.username);
+            caller_allocator.free(g.scope);
+        }
+        caller_allocator.free(grants);
+    }
+
+    /// Remove one scope from a user's grants (and the user when it held only
+    /// that one). Caller holds `mu`.
+    fn removeBindingLocked(self: *TenantRegistry, username: []const u8, scope: []const u8) void {
+        const scopes = self.bindings.getPtr(username) orelse return;
+        for (scopes.items, 0..) |held, i| {
+            if (std.mem.eql(u8, held, scope)) {
+                self.allocator.free(scopes.orderedRemove(i));
+                break;
+            }
+        }
+        if (scopes.items.len == 0) self.dropBindingUser(username);
+    }
+
+    /// Remove a user's (empty) grant list entry. Caller holds `mu`.
+    fn dropBindingUser(self: *TenantRegistry, username: []const u8) void {
+        const entry = self.bindings.fetchRemove(username) orelse return;
+        var scopes = entry.value;
+        for (scopes.items) |scope| self.allocator.free(scope);
+        scopes.deinit(self.allocator);
+        self.allocator.free(entry.key);
+    }
+
     // ── Persistence ───────────────────────────────────────────────────────
 
     /// Atomically rewrite the on-disk registry from the in-memory map. No-op
@@ -547,6 +782,108 @@ pub const TenantRegistry = struct {
 
         if (hydrated > 0) {
             log.info("tenant_registry.hydrated", &.{Attr.int("count", @intCast(hydrated))});
+        }
+    }
+
+    /// SONNY-7102: atomically rewrite `{dir}/bindings.jsonl` (one
+    /// `{"username":...,"scope":...}` per grant) from the in-memory map. Both
+    /// strings passed `validId` / `validBindingScope`, so neither needs JSON
+    /// escaping. No-op when non-durable. Caller must hold `mu`.
+    fn persistBindings(self: *TenantRegistry) !void {
+        const dir_path = self.dir_path orelse return;
+
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        defer aw.deinit();
+        const w = &aw.writer;
+        var it = self.bindings.iterator();
+        while (it.next()) |entry| {
+            for (entry.value_ptr.items) |scope| {
+                try w.print("{{\"username\":\"{s}\",\"scope\":\"{s}\"}}\n", .{ entry.key_ptr.*, scope });
+            }
+        }
+
+        const tmp_path = try std.fmt.allocPrint(self.allocator, "{s}/bindings.jsonl.tmp", .{dir_path});
+        defer self.allocator.free(tmp_path);
+        const final_path = try std.fmt.allocPrint(self.allocator, "{s}/bindings.jsonl", .{dir_path});
+        defer self.allocator.free(final_path);
+
+        const io = registryIo();
+        {
+            const f = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+            defer f.close(io);
+            try f.writeStreamingAll(io, aw.written());
+            // error-policy: C — as `persist`: the fsync before the rename is
+            // the durability point; callers log and undo a failed write.
+            try f.sync(io);
+        }
+        try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), final_path, io);
+    }
+
+    /// SONNY-7102: load the persisted binding grants. A missing file is no
+    /// grants; an unreadable file or a line that is not a valid grant is an
+    /// error (as SONNY-6346 / SONNY-6348 treat the registry file): a grant
+    /// silently lost would refuse a principal's sessions, one silently kept
+    /// after a damaged revoke would admit them.
+    fn hydrateBindings(self: *TenantRegistry) !void {
+        const dir_path = self.dir_path orelse return;
+        const final_path = try std.fmt.allocPrint(self.allocator, "{s}/bindings.jsonl", .{dir_path});
+        defer self.allocator.free(final_path);
+
+        const data = std.Io.Dir.cwd().readFileAlloc(
+            registryIo(),
+            final_path,
+            self.allocator,
+            std.Io.Limit.limited(16 * 1024 * 1024),
+        ) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => {
+                log.err("tenant_registry.bindings_read_failed", &.{Attr.string("error", @errorName(err))});
+                return error.TenantRegistryUnavailable;
+            },
+        };
+        defer self.allocator.free(data);
+
+        var line_no: usize = 0;
+        var line_it = std.mem.splitScalar(u8, data, '\n');
+        while (line_it.next()) |line| {
+            line_no += 1;
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len == 0) continue;
+            const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{}) catch |err| {
+                return corruptLine(line_no, @errorName(err));
+            };
+            defer parsed.deinit();
+            const obj = switch (parsed.value) {
+                .object => |o| o,
+                else => return corruptLine(line_no, "binding is not a JSON object"),
+            };
+            const user = switch (obj.get("username") orelse return corruptLine(line_no, "binding has no username")) {
+                .string => |u| u,
+                else => return corruptLine(line_no, "binding username is not a string"),
+            };
+            const scope = switch (obj.get("scope") orelse return corruptLine(line_no, "binding has no scope")) {
+                .string => |sc| sc,
+                else => return corruptLine(line_no, "binding scope is not a string"),
+            };
+            if (!validId(user)) return corruptLine(line_no, "binding username is not valid");
+            if (!validBindingScope(scope)) return corruptLine(line_no, "binding scope is not valid");
+
+            const gop = try self.bindings.getOrPut(self.allocator, user);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = self.allocator.dupe(u8, user) catch |err| {
+                    self.bindings.removeByPtr(gop.key_ptr);
+                    return err;
+                };
+                gop.value_ptr.* = .empty;
+            }
+            for (gop.value_ptr.items) |held| {
+                if (std.mem.eql(u8, held, scope)) return corruptLine(line_no, "binding repeats an earlier line");
+            }
+            const owned_scope = try self.allocator.dupe(u8, scope);
+            gop.value_ptr.append(self.allocator, owned_scope) catch |err| {
+                self.allocator.free(owned_scope);
+                return err;
+            };
         }
     }
 

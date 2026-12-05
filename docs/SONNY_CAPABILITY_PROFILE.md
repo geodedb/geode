@@ -76,9 +76,9 @@ the 36 profile additions are appended.
 | 23 | `explain_policy` | `true` | security/policy |
 | 24 | `sonny_profile_version` | `1` | execution/profile |
 | 25 | `read_only_covers_admin_ddl` | `true` | execution/security |
-| 26 | `strict_tenancy_production_default` | `false` | security/tenancy |
-| 27 | `tenant_scope_fail_closed` | `false` | security/tenancy |
-| 28 | `tenant_binding_server_verified` | `false` | transport/security |
+| 26 | `strict_tenancy_production_default` | `true` | security/tenancy |
+| 27 | `tenant_scope_fail_closed` | `true` | security/tenancy |
+| 28 | `tenant_binding_server_verified` | `true` | transport/security |
 | 29 | `fts_strict_tenancy` | `false` | retrieval/FTS |
 | 30 | `fts_multi_graph` | `true` | retrieval/FTS |
 | 31 | `knn_row_visibility` | `false` | vector/security |
@@ -104,7 +104,7 @@ the 36 profile additions are appended.
 | 51 | `weighted_path_raw_property` | `false` | graph/traversal |
 | 52 | `temporal_traversal_predicates` | `false` | graph/traversal |
 | 53 | `cdc_ordered_resumable` | `false` | streaming/CDC |
-| 54 | `cdc_tenant_bound` | `false` | streaming/CDC |
+| 54 | `cdc_tenant_bound` | `true` | streaming/CDC |
 | 55 | `cdc_backpressure_dlq_observable` | `false` | streaming/CDC |
 | 56 | `federation_authorization_preserved` | `false` | distributed/federation |
 | 57 | `federation_deterministic_topk` | `false` | distributed/federation |
@@ -168,6 +168,36 @@ deterministic, attributable path traversal.
 `knn_row_visibility`, and `graph_procedure_tenancy` collectively prevent a
 missing or client-invented tenant scope from widening retrieval.
 
+Since SONNY-7102 three of them are true:
+
+- `strict_tenancy_production_default`: strict tenancy is on by default when
+  the server runs in production mode (`GEODE_ENV=production`), and a tenant
+  created at runtime (`CALL geode.tenant.create`) turns it on immediately.
+  A release build without `GEODE_ENV=production` is not production mode for
+  this purpose (release binaries are also the single-tenant distribution and
+  run the CI test aggregate). `GEODE_PERMISSIVE_TENANCY=1` is the explicit,
+  logged opt-out. Evidence: `zig build test-sonny7102-strict-default`.
+- `tenant_scope_fail_closed`: every read surface refuses a request with no
+  concrete tenant scope under strict tenancy (MATCH, planned reads, FTS,
+  `CALL algo.*`, knn() on the scan and vector-index paths), and change data
+  capture is tenant-bound since SONNY-7111 (below): under strict tenancy a
+  CDC consumer with no tenant is refused, as are the process-wide CDC
+  control and diagnostics (42501).
+  Evidence: `zig build test-sonny7102-tenant-scope-fail-closed`.
+- `tenant_binding_server_verified` (GAP-0818): under strict tenancy a
+  session's HELLO tenant (QUIC and gRPC) is bound only as the authenticated
+  principal's tenant-binding grants allow. Grants are durable, admin_tenant
+  only and audited: `CALL geode.tenant.grant(user, scope)`,
+  `geode.tenant.revoke(user, scope)`, `geode.tenant.grants([user])`; a scope
+  is a tenant id or `'*'` (any tenant: a service principal such as Lanning's,
+  which opens one connection per tenant). A user with one granted tenant is
+  bound to it without naming it; a claim no grant covers refuses the HELLO;
+  an Admin without a grant selects only a registered tenant, by naming it,
+  and the selection is audited. Evidence:
+  `zig build test-sonny7102-tenant-binding`.
+
+`cdc_tenant_bound` is true since SONNY-7111 (see CDC below).
+
 ### Read-only execution
 
 `read_only_execute` records the existing read-only execution surface.
@@ -183,7 +213,41 @@ changes.
 `cdc_ordered_resumable`, `cdc_tenant_bound`, and
 `cdc_backpressure_dlq_observable` require an ordered tenant/graph-bound stream,
 resumable checkpoints, and observable bounded backpressure/dead-letter
-behavior. All three remain false.
+behavior.
+
+`cdc_tenant_bound` is true since SONNY-7111:
+
+- Capture: while the CDC engine runs (`GEODE_CDC_ENABLE=1`, which now starts
+  it under strict tenancy too, or `CALL cdc.enable()` in permissive mode), a
+  statement's committed changes are taken from its undo record (every
+  graph-store write records itself there, on every executor) and turned into
+  change events: one `insert` per node or edge created, one `update` per
+  node or edge otherwise changed, one `delete` per node or edge deleted. Each
+  event carries its tenant (the tenant tag of the node or edge, never the
+  session's claim) and its graph. Inside an explicit transaction the events
+  wait for COMMIT; ROLLBACK drops them and ROLLBACK TO SAVEPOINT drops those
+  it undid. The newest `GEODE_CDC_STREAM_RETAIN` events (100000) are kept.
+- Consumers are bound to the session's verified tenant (the tenant
+  `tenant_binding_server_verified` bound at HELLO):
+  `CALL cdc.subscribe()` yields the session's `tenant` and a `resume_token`;
+  `CALL cdc.get_events([since [, tenant]])` yields `sequence`, `tenant`,
+  `graph`, `change_type`, `entity_type`, `entity_id`, `timestamp` for the
+  session's tenant only; `CALL cdc.status()` counts the session's tenant's
+  events. Naming another tenant's stream is refused 42501
+  (`CdcCrossTenant`). Under strict tenancy a session with no tenant is
+  refused 42501 (fail closed), and so are the process-wide CDC control and
+  diagnostics (`cdc.enable` / `disable` / `start` / `stop` /
+  `reset_guardrails`, `cdc.export_diagnostics`, `cdc.get_guardrail_status`,
+  the CDC_DIAGNOSTICS / CDC_CONTROL frames) and the `cdc.*` procedures that
+  are not implemented. CDC stays Admin only (SONNY-6570). In permissive mode
+  an unscoped session reads every tenant's events, as an unscoped MATCH
+  reads every tenant's rows.
+- Not covered: the engine's sinks do not receive the tenant events (none
+  can be configured from a session), and changes not made by a statement
+  (a backup restore, a replica applying the leader's log) are not captured.
+- Evidence: `zig build test-sonny7111-cdc-tenant-binding`.
+
+`cdc_ordered_resumable` and `cdc_backpressure_dlq_observable` remain false.
 
 ### Federation
 

@@ -853,6 +853,9 @@ pub const meta_dispatch = @import("execution/meta_dispatch.zig");
 // drive executeTde("tde.encrypt_page", ...) directly, and util/feature_flags so it
 // can flip the TDE feature flag deterministically without mutating real env.
 pub const storage_dispatch = @import("execution/storage_dispatch.zig");
+// SONNY-7111: the tenant-bound CDC stream and its capture.
+pub const cdc_tenant_stream = @import("streaming/cdc_tenant_stream.zig");
+pub const cdc_capture = @import("execution/cdc_capture.zig");
 // SONNY-6340: re-export audit_dispatch so the regression test drives the
 // audit.* procedure handlers directly.
 pub const audit_dispatch = @import("execution/audit_dispatch.zig");
@@ -862,6 +865,8 @@ pub const util_feature_flags = @import("feature_flags");
 // set the process flag and integration tests can exercise resolveTenantFilter
 // directly (the two tenant-filter entry points delegate to it).
 pub const tenancy = @import("execution/tenancy.zig");
+// SONNY-7102: the server-verified HELLO tenant binding.
+pub const tenant_binding = @import("security/tenant_binding.zig");
 // CANARY: REQ=REQ-LSP-SCHEMA-PROVIDER-001; FEATURE="LspPermissionAwareCompletion"; ASPECT=LibExportSchemaChangeNotifier; STATUS=TESTED; TEST=src/cli/lsp/schema_provider_test.zig; OWNER=lsp; UPDATED=2026-05-14
 // Re-export schema_change_notifier so the LSP SchemaProvider can reach it via
 // the `geode` named module. Registering it as a separate build module would

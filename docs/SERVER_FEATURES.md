@@ -582,12 +582,28 @@ result success or failure); a CDC_CONTROL frame writes one with action
 |---|---|
 | `cdc.enable()` | Starts the engine (idempotent). `status = 'enabled'`. |
 | `cdc.disable()` | Stops and frees the engine (idempotent). `status = 'disabled'`. |
-| `cdc.status()` | `enabled` (an engine exists), `streaming` (it runs), `event_count` (its captured-event counter: 0, since nothing is captured). |
+| `cdc.status()` | `enabled` (an engine exists), `streaming` (it runs), `event_count` (the retained change events the session may read: its tenant's, or every tenant's for an unscoped session in permissive mode; SONNY-7111). |
+| `cdc.subscribe([tenant])` | SONNY-7111: binds a consumer to the session's verified tenant: `tenant`, `resume_token` (the sequence the next committed change will get). Naming another tenant is refused 42501. 55000 when CDC is not enabled. |
+| `cdc.get_events([since [, tenant]])` | SONNY-7111: the retained change events of the session's tenant with `sequence >= since`, oldest first, at most 10000 per call: `sequence`, `tenant`, `graph`, `change_type` (`insert` / `update` / `delete`), `entity_type` (`node` / `edge`), `entity_id`, `timestamp` (ms). Naming another tenant is refused 42501. 55000 when CDC is not enabled. |
 | `cdc.export_diagnostics()` | `event_count`, `malformed_count`, `last_seq_id` (the last sequence number assigned; 0 when none). The full engine diagnostics are the CDC_DIAGNOSTICS frame. |
 | `cdc.get_guardrail_status()` | `current_epoch` (the guardrail epoch), `warn_threshold` / `abort_threshold` (the engine's malformed-record ratios, `GEODE_CDC_MALFORMED_WARN_PCT` / `_ABORT_PCT`, default 0.05 / 0.50; null with no engine), `pending_events` (buffered events: 0). |
 | `cdc.reset_guardrails()` | Clears the guardrail latches; `new_epoch` is the epoch after. 55000 when CDC is not enabled. |
 | `cdc.stop()` / `cdc.start()` | Stop / start the engine's worker; 55000 when CDC is not enabled. |
-| `cdc.get_events`, `get_ordered_events`, `get_pending_events`, `check_duplicates`, `get_change_status`, `get_watermark`, `get_flush_metrics`, `get_telemetry_metrics`, `get_performance_alerts`, `get_malformed_records`, `get_corruption_analysis`, `pause`, `resume`, `set_guardrail`, `configure_adaptive_flush`, `configure_change_stream`, `set_retention_policy`, `cleanup_expired_events` | **0A000** (feature not supported): the message names the procedure, "change capture is not implemented (see SONNY-6572)" and why. Before SONNY-6570 these returned an invented event, fixed rows or fixed numbers, or changed nothing and reported success. |
+| `cdc.get_ordered_events`, `get_pending_events`, `check_duplicates`, `get_change_status`, `get_watermark`, `get_flush_metrics`, `get_telemetry_metrics`, `get_performance_alerts`, `get_malformed_records`, `get_corruption_analysis`, `pause`, `resume`, `set_guardrail`, `configure_adaptive_flush`, `configure_change_stream`, `set_retention_policy`, `cleanup_expired_events` | **0A000** (feature not supported): the message names the procedure, "change capture is not implemented (see SONNY-6572)" and why. Before SONNY-6570 these returned an invented event, fixed rows or fixed numbers, or changed nothing and reported success. |
+
+**Change capture and tenancy (SONNY-7111).** While the engine runs, every
+statement's committed changes are captured from its undo record (inside a
+transaction at COMMIT; a ROLLBACK, or ROLLBACK TO SAVEPOINT, drops the changes
+it undid) into a tenant-bound stream of the newest `GEODE_CDC_STREAM_RETAIN`
+events (100000). Each event carries the tenant tag of the node or edge it
+changed. While CDC captures, the QUIC write fast paths (which skip the undo
+record) decline and the executor serves the write. A consumer reads only its
+session's tenant's events. Under strict tenancy a session with no tenant is
+refused (42501), and so are the process-wide procedures (`enable`, `disable`,
+`start`, `stop`, `reset_guardrails`, `export_diagnostics`,
+`get_guardrail_status`, the refused ones above) and the CDC_DIAGNOSTICS /
+CDC_CONTROL frames: one tenant may not stop or inspect every tenant's capture.
+`GEODE_CDC_ENABLE=1` starts the engine under strict tenancy too.
 
 The gRPC service serves the CDC frames under the names `src/proto/geode.proto`
 declares, `/geode.GeodeService/GetCdcDiagnostics` and

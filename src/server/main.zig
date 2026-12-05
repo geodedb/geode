@@ -1267,8 +1267,13 @@ fn tuneServerMalloc() void {
 // pure resolver in `tenancy.zig`, applies it, and logs the reason honestly.
 fn applyEffectiveStrictTenancy(gpa: std.mem.Allocator, explicit_strict: bool, multi_tenant: bool) void {
     const permissive_override = envBool(gpa, "GEODE_PERMISSIVE_TENANCY", false);
-    const decision = geode.tenancy.resolveEffectiveStrictTenancy(explicit_strict, multi_tenant, permissive_override);
+    // SONNY-7102: production mode (GEODE_ENV=production) makes strict the
+    // default, and a tenant created at runtime turns it on (unless the
+    // operator opted out with GEODE_PERMISSIVE_TENANCY=1).
+    const production = geode.tenancy.isProductionEnv(posixGetenv("GEODE_ENV"));
+    const decision = geode.tenancy.resolveEffectiveStrictTenancyForPosture(explicit_strict, production, multi_tenant, permissive_override);
     geode.tenancy.setStrictTenancy(decision.strict);
+    geode.tenancy.setAutoStrictOnTenantCreate(!permissive_override);
     switch (decision.reason) {
         .explicit_strict => {}, // already logged where the explicit flag was applied
         .single_tenant_permissive => {}, // single-tenant: legacy behaviour, no noise
@@ -1276,8 +1281,12 @@ fn applyEffectiveStrictTenancy(gpa: std.mem.Allocator, explicit_strict: bool, mu
             "SECURITY: multi-tenant deployment detected (>=1 non-default tenant registered) — strict tenancy AUTO-ENABLED (GAP-0848). Tenant-scoped operations with no concrete tenant scope (unset/empty/\"default\") will be REJECTED. To force the legacy permissive behaviour, set GEODE_PERMISSIVE_TENANCY=1.",
             &.{},
         ),
+        .auto_strict_production => log.warn(
+            "SECURITY: production mode (GEODE_ENV=production) — strict tenancy ENABLED by default (SONNY-7102). Tenant-scoped operations with no concrete tenant scope (unset/empty/\"default\") will be REJECTED, and a HELLO's tenant is bound only as the principal's tenant-binding grants allow. A genuinely single-tenant production deployment can opt out with GEODE_PERMISSIVE_TENANCY=1.",
+            &.{},
+        ),
         .explicit_permissive_override => log.warn(
-            "SECURITY: multi-tenant deployment detected but GEODE_PERMISSIVE_TENANCY=1 is set — strict tenancy DISABLED. A tenant-scoped operation with no concrete tenant scope will read ALL tenants' data (cross-tenant leak). Remove GEODE_PERMISSIVE_TENANCY or enable --strict-tenancy to close this.",
+            "SECURITY: multi-tenant or production deployment but GEODE_PERMISSIVE_TENANCY=1 is set — strict tenancy DISABLED. A tenant-scoped operation with no concrete tenant scope will read ALL tenants' data (cross-tenant leak), and a HELLO's tenant is not verified. Remove GEODE_PERMISSIVE_TENANCY or enable --strict-tenancy to close this.",
             &.{},
         ),
     }
