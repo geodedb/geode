@@ -436,8 +436,29 @@ pub fn ensureCatalogInstance(allocator: std.mem.Allocator) !*catalog_mod.Catalog
     };
     // GAP-0203: Atomic store ensures other threads see the fully-initialized instance
     @atomicStore(?*catalog_mod.Catalog, &global_catalog_instance, instance, .release);
+    // SONNY-7103: a vector index's dimension pin is recorded in its row.
+    index_manager.vector_dim_pin_hook = &persistVectorDimPin;
     reportIndexesOverEncryptedFields(allocator, instance);
     return instance;
+}
+
+// CANARY: REQ=REQ-SONNY-7103-EMBEDDING-SPACE-PINNING; FEATURE="VectorIndex"; ASPECT=PinPersisted; STATUS=TESTED; TEST=tests/test_sonny7103_embedding_space_pinning.zig; OWNER=index; UPDATED=2026-12-04
+/// SONNY-7103: `index_manager.vector_dim_pin_hook`: record a vector index's
+/// newly established dimension in its catalog row. A failed save is logged:
+/// the in-memory pin still guards this process, and the next pin attempt
+/// (the first write or knn() after a restart re-derives it from the stored
+/// vectors) saves again.
+fn persistVectorDimPin(graph: []const u8, label: []const u8, property: []const u8, dim: u16) void {
+    const catalog = getCatalogInstanceIfPresent() orelse return;
+    catalog.pinVectorIndexDimension(graph, label, property, dim) catch |err| {
+        log.warn("vector index dimension pin could not be recorded in the catalog", &.{
+            Attr.string("graph", graph),
+            Attr.string("label", label),
+            Attr.string("property", property),
+            Attr.uint("dimension", dim),
+            Attr.string("error", @errorName(err)),
+        });
+    };
 }
 
 // CANARY: REQ=REQ-SONNY-6720-DROP-GRAPH-CATALOG; FEATURE="SchemaCatalog"; ASPECT=LoadRemovesOrphanRows; STATUS=TESTED; TEST=tests/test_sonny6720_drop_graph_catalog.zig; OWNER=catalog; UPDATED=2026-11-17
@@ -633,6 +654,9 @@ pub const encryptEdgePropertyIfNeeded = fle_hooks_mod.encryptEdgePropertyIfNeede
 // CANARY: REQ=REQ-M10-CONSTANTS-001; FEATURE="CodeQuality"; ASPECT=MAGIC_NUMBERS; STATUS=EXEMPT; OWNER=core; UPDATED=2025-10-17
 // Execution limits and validation thresholds
 const MAX_COLUMNS_PER_RESULT = 1_000_000; // Maximum columns in ExecutionResult (memory safety validation)
+/// SONNY-7103: the largest dimension a vector index takes
+/// (`IndexManager.createAdvancedVectorIndex`).
+const MAX_VECTOR_INDEX_DIMENSION = 8192;
 
 // Binding for MATCH variables (node/edge references)
 pub const Binding = union(enum) {
@@ -885,6 +909,8 @@ pub const ExecutionError = error{
     // runtime structure is keyed by name alone.
     IndexNameInUseByOtherGraph,
     IncompatibleIndexDataType,
+    // SONNY-7103: `WITH (dimension = N)` outside 1..8192 (or not an integer).
+    InvalidIndexDimension,
     GraphNotFound,
     // GAP-0871: GQL BACKUP/RESTORE statements are intentionally unsupported —
     // the supported surface is the engine-backed CLI (`geode backup create` /
@@ -2769,13 +2795,17 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             if (ci.unique) return error.UniqueIndexNotSupported;
             // CANARY: REQ=REQ-SONNY-2803-GRAPH-DDL-GATE; FEATURE="GraphRBACEnforcement"; ASPECT=IndexDDL; STATUS=TESTED; TEST=tests/test_sonny2803_graph_ddl_gate.zig; OWNER=security; UPDATED=2026-09-26
             // SONNY-2803: schema on the graph the index DDL runs on (the
-            // session's; a fulltext index lives in the default graph,
-            // SONNY-2790), before the IF NOT EXISTS lookup.
+            // session's; SONNY-7103: a fulltext index too, which lived in the
+            // default graph, SONNY-2790), before the IF NOT EXISTS lookup.
             // SONNY-3030: and on the database.
             // CANARY: REQ=REQ-SONNY-1319-GRAPH-SCOPED-CATALOG; FEATURE="SchemaCatalog"; ASPECT=CreateIndexGraph; STATUS=TESTED; TEST=tests/test_sonny1319_graph_scoped_catalog.zig; OWNER=catalog; UPDATED=2026-11-11
             // SONNY-1319: the index belongs to that graph's catalog: IF NOT
             // EXISTS asks about it, and the row records it.
-            const index_graph = if (ci.index_type == .fulltext) graph_store.DEFAULT_GRAPH_NAME else session_graph.current(context);
+            // CANARY: REQ=REQ-SONNY-7103-FTS-MULTI-GRAPH; FEATURE="FullText"; ASPECT=CreateInSessionGraph; STATUS=TESTED; TEST=tests/test_sonny7103_fts_multi_graph.zig; OWNER=fts; UPDATED=2026-12-04
+            // SONNY-7103: a fulltext index is the session graph's, built from
+            // its nodes in its own engine, and named independently of every
+            // other graph's (the catalog keys fulltext rows by graph and name).
+            const index_graph = session_graph.current(context);
             try session_graph.authorizeCatalogSchemaChange(context, index_graph);
             // CANARY: REQ=REQ-SONNY-6335-NO-INDEX-ON-ENCRYPTED-FIELD; FEATURE="FieldLevelEncryption"; ASPECT=CreateIndexRefused; STATUS=TESTED; TEST=tests/test_sonny6335_fle_identity_and_indexes.zig; OWNER=security; UPDATED=2026-11-12
             // SONNY-6335: no index of any type over an FLE-encrypted field:
@@ -2827,6 +2857,37 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                 }
             }
 
+            // CANARY: REQ=REQ-SONNY-7103-EMBEDDING-SPACE-PINNING; FEATURE="VectorIndex"; ASPECT=PinAtCreate; STATUS=TESTED; TEST=tests/test_sonny7103_embedding_space_pinning.zig; OWNER=index; UPDATED=2026-12-04
+            // SONNY-7103: the embedding dimension is pinned at creation and
+            // recorded in the catalog row: the declared one
+            // (`WITH (dimension = N)`), which the vectors the index would
+            // cover must all have, else the dimension of those vectors. With
+            // neither, the index's first vector pins it (and the pin is
+            // recorded then). It was learned from the first stored vector and
+            // recorded nowhere, so a restart after every vector was deleted
+            // accepted any dimension.
+            var index_dimension: u16 = 0;
+            if (ci.index_type == .vector or ci.index_type == .vector_f32) {
+                if (ci.dimension) |d| {
+                    if (d < 1 or d > MAX_VECTOR_INDEX_DIMENSION) return error.InvalidIndexDimension;
+                    index_dimension = @intCast(d);
+                }
+                if (ci.properties.len == 1) {
+                    const manager = try index_manager.ensureGlobalIndexManager(std.heap.smp_allocator);
+                    const existing = try manager.committedVectorDims(index_graph, ci.label, ci.properties[0]);
+                    // Vectors of more than one dimension: none can be the
+                    // pin, declared or not (the first found was taken).
+                    if (existing.mixed) return error.VectorIndexDimensionAmbiguous;
+                    if (index_dimension == 0) {
+                        index_dimension = existing.first;
+                    } else if (existing.first != 0 and (existing.first != index_dimension or existing.mixed)) {
+                        return error.VectorDimensionMismatch;
+                    }
+                }
+            } else if (ci.dimension != null) {
+                return error.InvalidIndexDimension;
+            }
+
             if (ci.index_type == .vector or ci.index_type == .vector_f32) {
                 for (ci.properties) |prop| {
                     const is_text_field = std.mem.eql(u8, prop, "name") or
@@ -2849,7 +2910,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             // property BEFORE writing the catalog row, so a rejected index
             // never appears in SHOW INDEXES.
             if (ci.index_type == .fulltext) {
-                fts_index_ops.validateTextProperty(graph_store.DEFAULT_GRAPH_NAME, ci.label, ci.properties) catch |err| switch (err) {
+                fts_index_ops.validateTextProperty(index_graph, ci.label, ci.properties) catch |err| switch (err) {
                     fts_index_ops.Error.FulltextRequiresTextProperty => return error.FulltextRequiresTextProperty,
                     else => return err,
                 };
@@ -2880,6 +2941,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                 // Only vector indexes have one; everything else stays null.
                 .metric = if (ci.index_type == .vector or ci.index_type == .vector_f32) ci.metric else null,
                 .graph = index_graph,
+                .dimension = index_dimension, // SONNY-7103
             };
 
             // SONNY-1319: IndexNameInUseByOtherGraph is not swallowed by IF
@@ -2927,14 +2989,11 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             // just built lazily on first use instead of under the write lock.
 
             // A4a: fulltext index → create the NAMED fts-storage engine and
-            // backfill existing matching nodes. Routes through the current graph
-            // (CLI/server default = "default"). The catalog row above is the SHOW
-            // source of truth; this adds the real backing engine + documents.
+            // backfill existing matching nodes. The catalog row above is the
+            // SHOW source of truth; this adds the real backing engine +
+            // documents. SONNY-7103: in the session's graph (index_graph).
             if (ci.index_type == .fulltext) {
-                // CREATE INDEX carries no per-statement graph in this context;
-                // target the default graph (same default the CRUD paths use when
-                // no graph is bound — graph_store DEFAULT_GRAPH_NAME = "default").
-                const target_graph = graph_store.DEFAULT_GRAPH_NAME;
+                const target_graph = index_graph;
                 fts_index_ops.createFulltextIndex(allocator, target_graph, index_name, ci.label, ci.properties) catch |err| switch (err) {
                     // Adapter already had the engine but catalog accepted the row
                     // (e.g. a prior DROP that left the on-disk dir): treat an
@@ -2954,7 +3013,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                 };
             }
 
-            try statement_dispatcher.ensureAdvancedRuntimeIndex(allocator, index_graph, index_name, ci.label, ci.properties, ci.index_type, ci.metric);
+            try statement_dispatcher.ensureAdvancedRuntimeIndex(allocator, index_graph, index_name, ci.label, ci.properties, ci.index_type, ci.metric, index_dimension);
 
             return ExecutionResult{
                 .columns = try allocator.alloc([]const u8, 0),
@@ -3099,9 +3158,10 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             try cluster_mod.gateUnreplicatedWrite();
             // CANARY: REQ=REQ-SONNY-1319-GRAPH-SCOPED-CATALOG; FEATURE="SchemaCatalog"; ASPECT=DropIndexGraph; STATUS=TESTED; TEST=tests/test_sonny1319_graph_scoped_catalog.zig; OWNER=catalog; UPDATED=2026-11-11
             // SONNY-1319: DROP INDEX drops an index of the session's graph's
-            // catalog: its own, an engine-wide one, or a fulltext one (those
-            // live in the default graph, SONNY-2790). It used to drop the
-            // first index of that name in ANY graph.
+            // catalog: its own or an engine-wide one. It used to drop the
+            // first index of that name in ANY graph. SONNY-7103: a fulltext
+            // index is the graph's own too (it was the default graph's,
+            // SONNY-2790), so another graph's same-named one is never dropped.
             // SONNY-2803: schema on the session's graph before the index is
             // looked up; SONNY-3030: and on the database.
             const drop_graph = session_graph.current(context);
@@ -3133,9 +3193,8 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                 fulltext: bool = false,
 
                 /// The rows DROP INDEX drops: those of the best scope (the
-                /// graph's own rows, else engine-wide rows, else a fulltext
-                /// row of the default graph). Caller holds the catalog lock;
-                /// the keys borrow the catalog's memory.
+                /// graph's own rows, else engine-wide rows). Caller holds the
+                /// catalog lock; the keys borrow the catalog's memory.
                 fn find(self: *@This(), a: std.mem.Allocator, c: *catalog_mod.Catalog, name: []const u8, graph: []const u8) !void {
                     self.keys.clearRetainingCapacity();
                     self.rank = 0;
@@ -3148,8 +3207,6 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                             3
                         else if (info.graph.len == 0)
                             2
-                        else if (std.mem.eql(u8, info.index_type, "fulltext") and std.mem.eql(u8, info.graph, graph_store.DEFAULT_GRAPH_NAME))
-                            1
                         else
                             0;
                         if (rank == 0 or rank < self.rank) continue;
@@ -3159,7 +3216,9 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                             self.fulltext = false;
                         }
                         try self.keys.append(a, entry.key_ptr.*);
-                        if (std.mem.eql(u8, info.index_type, "fulltext")) self.fulltext = true;
+                        // SONNY-7103: only an engine-wide fulltext row (whose
+                        // engine lives in the default graph) needs default.
+                        if (rank == 2 and std.mem.eql(u8, info.index_type, "fulltext")) self.fulltext = true;
                     }
                 }
 
@@ -3188,13 +3247,15 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                 try found.find(allocator, cat, index_name, drop_graph);
             }
 
-            // CANARY: REQ=REQ-SONNY-6294-DROP-INDEX-RULES; FEATURE="SchemaCatalog"; ASPECT=FulltextDropInDefault; STATUS=TESTED; TEST=tests/test_sonny6294_drop_index_rules.zig; OWNER=catalog; UPDATED=2026-11-11
+            // CANARY: REQ=REQ-SONNY-6294-DROP-INDEX-RULES; FEATURE="SchemaCatalog"; ASPECT=FulltextDropInDefault; STATUS=TESTED; TEST=tests/test_sonny6294_drop_index_rules.zig; OWNER=catalog; UPDATED=2026-12-04
             // SONNY-6294: DROP INDEX runs under the session graph's write
-            // lock (query_traits). A fulltext index's engine, facade cache and
-            // label registry live in the default graph and its writers
-            // maintain them under default's lock, so dropping one from
-            // another graph's session would change default under the wrong
-            // lock: refused (0A000); `USE GRAPH default; DROP INDEX <name>`.
+            // lock (query_traits). SONNY-7103: a fulltext index is the
+            // graph's own and is dropped from it. Only an ENGINE-WIDE
+            // fulltext row (written before rows carried a graph) has its
+            // engine, facade cache and label registry in the default graph,
+            // maintained under default's lock, so dropping one from another
+            // graph's session would change default under the wrong lock:
+            // refused (0A000); `USE GRAPH default; DROP INDEX <name>`.
             if (found.fulltext and !std.mem.eql(u8, drop_graph, graph_store.DEFAULT_GRAPH_NAME)) {
                 return error.FulltextIndexInDefaultGraph;
             }
@@ -3214,7 +3275,9 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                     // missing engine via if_exists=true; a fulltext catalog row
                     // can outlive its engine if FTS init soft-failed at CREATE.
                     if (std.mem.eql(u8, removed.value.index_type, "fulltext")) {
-                        const target_graph = graph_store.DEFAULT_GRAPH_NAME;
+                        // SONNY-7103: the row's graph; an engine-wide row's
+                        // engine is the default graph's.
+                        const target_graph = if (removed.value.graph.len > 0) removed.value.graph else graph_store.DEFAULT_GRAPH_NAME;
                         fts_index_ops.dropFulltextIndex(target_graph, removed.value.name, true) catch |err| {
                             log.warn("DROP INDEX: fulltext engine drop failed", &.{
                                 Attr.string("index", removed.value.name),

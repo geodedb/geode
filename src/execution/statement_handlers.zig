@@ -1685,8 +1685,9 @@ pub fn executeExplainPolicy(allocator: std.mem.Allocator, ep: ast.ExplainPolicyS
                     .read_only => .read,
                     .mutating => .write,
                 };
-                const g = if (procedure_access.isDefaultGraphProcedure(proc)) graph_store.DEFAULT_GRAPH_NAME else start_graph;
-                try addAsk(allocator, &asks, .{ .action = action, .graph = g, .procedure = proc_name.? });
+                // SONNY-7103: every procedure runs on the session's graph,
+                // the fulltext ones included.
+                try addAsk(allocator, &asks, .{ .action = action, .graph = start_graph, .procedure = proc_name.? });
             },
             .Subquery => {},
         },
@@ -1697,7 +1698,9 @@ pub fn executeExplainPolicy(allocator: std.mem.Allocator, ep: ast.ExplainPolicyS
         .CreateGraph => |cg| try addSchemaAsks(allocator, &asks, cg.name),
         .DropGraph => |dg| try addSchemaAsks(allocator, &asks, dg.name),
         .CreateIndex => |ci| {
-            try addSchemaAsks(allocator, &asks, if (ci.index_type == .fulltext) graph_store.DEFAULT_GRAPH_NAME else start_graph);
+            // SONNY-7103: a fulltext index is the session graph's, as any.
+            _ = ci;
+            try addSchemaAsks(allocator, &asks, start_graph);
             try addAsk(allocator, &asks, .{ .action = .schema, .graph = "*", .everywhere = true });
         },
         .DropIndex => {

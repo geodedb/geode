@@ -14017,7 +14017,7 @@ pub fn build(b: *std.Build) void {
     const sonny6368_tests = b.addTest(.{ .root_module = sonny6368_test_mod });
     const run_sonny6368_tests = b.addRunArtifact(sonny6368_tests);
     shardDep(test_step, &run_sonny6368_tests.step, 1, test_shard_loads, test_shard_index);
-    const sonny6368_step = b.step("test-sonny6368-index-maintenance", "Run SONNY-6368 regression (a repeated SET target answers 22G0M; geode.fts.rebuild from another graph rebuilds the default graph's index; a live SET n:L and a committed REMOVE n.prop maintain the full-text and vector indexes; vector maintenance covers every label; an undo repair colliding with a running fulltext rebuild runs after it; gRPC in process)");
+    const sonny6368_step = b.step("test-sonny6368-index-maintenance", "Run SONNY-6368 regression (a repeated SET target answers 22G0M; geode.fts.rebuild from another graph rebuilds that graph's index (SONNY-7103); a live SET n:L and a committed REMOVE n.prop maintain the full-text and vector indexes; vector maintenance covers every label; an undo repair colliding with a running fulltext rebuild runs after it; gRPC in process)");
     sonny6368_step.dependOn(&run_sonny6368_tests.step);
 
     const sonny3125_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny3125_shared_node_set.zig"), .target = target, .optimize = optimize });
@@ -14033,6 +14033,64 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_sonny3125_tests.step, 1, test_shard_loads, test_shard_index);
     const sonny3125_step = b.step("test-sonny3125-shared-node-set", "Run SONNY-3125 regression (a SET reading a node that N matched rows share is applied N times: hop, two-hop, multi-chain; gRPC in process)");
     sonny3125_step.dependOn(&run_sonny3125_tests.step);
+
+    // SONNY-7103: the fts_multi_graph, knn_delete_liveness and
+    // embedding_space_pinning capability rows' evidence (real gRPC handlers
+    // in process, a persisted store, in-process restarts).
+    const sonny7103_fts_multi_graph_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny7103_fts_multi_graph.zig"), .target = target, .optimize = optimize });
+    sonny7103_fts_multi_graph_test_mod.link_libc = true;
+    sonny7103_fts_multi_graph_test_mod.addImport("geode", root_mod);
+    sonny7103_fts_multi_graph_test_mod.addImport("schema", schema_mod);
+    sonny7103_fts_multi_graph_test_mod.addImport("protobuf", protobuf_mod);
+    sonny7103_fts_multi_graph_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    sonny7103_fts_multi_graph_test_mod.addImport("logging", logging_mod);
+    sonny7103_fts_multi_graph_test_mod.addImport("transport/quic", transport_quic_mod);
+    const sonny7103_fts_multi_graph_tests = b.addTest(.{ .root_module = sonny7103_fts_multi_graph_test_mod });
+    const run_sonny7103_fts_multi_graph_tests = b.addRunArtifact(sonny7103_fts_multi_graph_tests);
+    shardDep(test_step, &run_sonny7103_fts_multi_graph_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny7103_fts_multi_graph_step = b.step("test-sonny7103-fts-multi-graph", "Run SONNY-7103 fts_multi_graph regression (a fulltext index is its graph's own: same-named indexes in two graphs are independent for CREATE, search, phrase, proximity, rebuild and DROP; geode.fts.* run on and lock the session's graph; no search answers another graph's node, even one in its engine; all of it after a restart, for writes after it too; gRPC in process)");
+    sonny7103_fts_multi_graph_step.dependOn(&run_sonny7103_fts_multi_graph_tests.step);
+    const sonny7103_knn_delete_liveness_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny7103_knn_delete_liveness.zig"), .target = target, .optimize = optimize });
+    sonny7103_knn_delete_liveness_test_mod.link_libc = true;
+    sonny7103_knn_delete_liveness_test_mod.addImport("geode", root_mod);
+    sonny7103_knn_delete_liveness_test_mod.addImport("schema", schema_mod);
+    sonny7103_knn_delete_liveness_test_mod.addImport("protobuf", protobuf_mod);
+    sonny7103_knn_delete_liveness_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    sonny7103_knn_delete_liveness_test_mod.addImport("logging", logging_mod);
+    sonny7103_knn_delete_liveness_test_mod.addImport("transport/quic", transport_quic_mod);
+    const sonny7103_knn_delete_liveness_tests = b.addTest(.{ .root_module = sonny7103_knn_delete_liveness_test_mod });
+    const run_sonny7103_knn_delete_liveness_tests = b.addRunArtifact(sonny7103_knn_delete_liveness_tests);
+    shardDep(test_step, &run_sonny7103_knn_delete_liveness_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny7103_knn_delete_liveness_step = b.step("test-sonny7103-knn-delete-liveness", "Run SONNY-7103 knn_delete_liveness regression (on the HNSW path knn() never answers a node that was deleted, DETACH DELETEd, lost the index's label, or lost or changed its vector, by GQL or by a store change with no index maintenance as a replicated apply or undo makes; a replaced vector ranks by its live value; before and after a restart; gRPC in process)");
+    sonny7103_knn_delete_liveness_step.dependOn(&run_sonny7103_knn_delete_liveness_tests.step);
+    const sonny7103_embedding_space_pinning_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny7103_embedding_space_pinning.zig"), .target = target, .optimize = optimize });
+    sonny7103_embedding_space_pinning_test_mod.link_libc = true;
+    sonny7103_embedding_space_pinning_test_mod.addImport("geode", root_mod);
+    sonny7103_embedding_space_pinning_test_mod.addImport("schema", schema_mod);
+    sonny7103_embedding_space_pinning_test_mod.addImport("protobuf", protobuf_mod);
+    sonny7103_embedding_space_pinning_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    sonny7103_embedding_space_pinning_test_mod.addImport("logging", logging_mod);
+    sonny7103_embedding_space_pinning_test_mod.addImport("transport/quic", transport_quic_mod);
+    const sonny7103_embedding_space_pinning_tests = b.addTest(.{ .root_module = sonny7103_embedding_space_pinning_test_mod });
+    const run_sonny7103_embedding_space_pinning_tests = b.addRunArtifact(sonny7103_embedding_space_pinning_tests);
+    shardDep(test_step, &run_sonny7103_embedding_space_pinning_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny7103_embedding_space_pinning_step = b.step("test-sonny7103-embedding-space-pinning", "Run SONNY-7103 embedding_space_pinning regression (a vector index's dimension is declared or pinned at CREATE INDEX or by its first vector and recorded in the catalog; it survives a restart with every vector deleted; CREATE, MERGE, SET, SET =, SET +=, UNWIND and list-literal writes refuse another dimension; a pre-upgrade catalog row is pinned from its vectors on first use, and one whose vectors disagree refuses writes and knn(); gRPC in process)");
+    sonny7103_embedding_space_pinning_step.dependOn(&run_sonny7103_embedding_space_pinning_tests.step);
+    // SONNY-7103: the embedding_space_pinning wire matrix (a real server,
+    // QUIC and gRPC, the fast paths and /*+BATCH*/ bulk MERGE, a SIGKILL and
+    // a checkpointed restart).
+    const sonny7103_embedding_pin_wire_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny7103_embedding_pin_wire.zig"), .target = target, .optimize = optimize });
+    sonny7103_embedding_pin_wire_test_mod.link_libc = true;
+    sonny7103_embedding_pin_wire_test_mod.addImport("geode", root_mod);
+    sonny7103_embedding_pin_wire_test_mod.addImport("protobuf", protobuf_mod);
+    sonny7103_embedding_pin_wire_test_mod.addImport("schema", schema_mod);
+    sonny7103_embedding_pin_wire_test_mod.addImport("transport/quic", transport_quic_mod);
+    const sonny7103_embedding_pin_wire_tests = b.addTest(.{ .root_module = sonny7103_embedding_pin_wire_test_mod });
+    const run_sonny7103_embedding_pin_wire_tests = b.addRunArtifact(sonny7103_embedding_pin_wire_tests);
+    spawnsBuiltGeode(sonny7103_embedding_pin_wire_tests);
+    shardDep(test_step, &run_sonny7103_embedding_pin_wire_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny7103_embedding_pin_wire_step = b.step("test-sonny7103-embedding-pin-wire", "Run SONNY-7103 embedding_space_pinning wire matrix against a real server with QUIC and plaintext gRPC listeners: an index pinned by its first vector (since deleted) and one declared WITH (dimension = N) that never held a vector refuse a wrong-dimension vector (22000, nothing stored) and accept the pinned one on every write path (executor and fast-path CREATE, fast-path MERGE ON CREATE SET and SET, executor MERGE, /*+BATCH*/ bulk MERGE, MATCH ... SET, UNWIND ... CREATE), and knn() refuses a wrong-dimension query vector, before a restart, after a SIGKILL and after a checkpointed restart");
+    sonny7103_embedding_pin_wire_step.dependOn(&run_sonny7103_embedding_pin_wire_tests.step);
 
     // SONNY-6704 / SONNY-6705: a one-hop pattern naming one variable at both ends
     // matches only a loop; SET a = b copies a node's properties and refuses a
@@ -14319,7 +14377,7 @@ pub fn build(b: *std.Build) void {
     const sonny2790_tests = b.addTest(.{ .root_module = sonny2790_test_mod });
     const run_sonny2790_tests = b.addRunArtifact(sonny2790_tests);
     shardDep(test_step, &run_sonny2790_tests.step, 1, test_shard_loads, test_shard_index);
-    const sonny2790_step = b.step("test-sonny2790-fts-graph-lock", "Run SONNY-2790 regression (CREATE/DROP INDEX USING fulltext and geode.fts.* take the default graph's lock from any session; a request that also changes another graph is refused)");
+    const sonny2790_step = b.step("test-sonny2790-fts-graph-lock", "Run SONNY-2790 regression, revised by SONNY-7103 (CREATE/DROP INDEX USING fulltext and geode.fts.* run on and take the session graph's lock; a request that changes one graph and then works on another graph's index is refused)");
     sonny2790_step.dependOn(&run_sonny2790_tests.step);
 
     // SONNY-2744: a matching deny-effect GPS policy refuses what a builtin role,

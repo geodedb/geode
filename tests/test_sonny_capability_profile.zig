@@ -47,15 +47,18 @@ const expected_rows = [_]ExpectedRow{
     .{ .name = "tenant_scope_fail_closed", .value = "false" },
     .{ .name = "tenant_binding_server_verified", .value = "false" },
     .{ .name = "fts_strict_tenancy", .value = "false" },
-    .{ .name = "fts_multi_graph", .value = "false" },
+    // SONNY-7103: was "false"; fts_multi_graph: per-graph fulltext indexes.
+    .{ .name = "fts_multi_graph", .value = "true" },
     .{ .name = "knn_row_visibility", .value = "false" },
-    .{ .name = "knn_delete_liveness", .value = "false" },
+    // SONNY-7103: was "false"; knn_delete_liveness: HNSW hits re-checked live.
+    .{ .name = "knn_delete_liveness", .value = "true" },
     .{ .name = "knn_filtered_ann_pushdown", .value = "false" },
     // SONNY-1326: was "false"; the engine now advertises graph_procedure_tenancy
     // because the expression path (shortestPath()/COUNT{}/EXISTS{}/pattern
     // comprehensions) is tenant-scoped and fail-closed alongside CALL algo.*.
     .{ .name = "graph_procedure_tenancy", .value = "true" },
-    .{ .name = "embedding_space_pinning", .value = "false" },
+    // SONNY-7103: was "false"; embedding_space_pinning: dimension recorded in the catalog.
+    .{ .name = "embedding_space_pinning", .value = "true" },
     .{ .name = "vector_index_generations", .value = "false" },
     .{ .name = "vector_generation_rollback", .value = "false" },
     .{ .name = "vector_build_bounded", .value = "false" },

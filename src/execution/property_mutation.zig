@@ -17,6 +17,29 @@ const jsonb = @import("../types/jsonb.zig");
 
 const Value = value_types.Value;
 
+// CANARY: REQ=REQ-SONNY-7103-EMBEDDING-SPACE-PINNING; FEATURE="VectorIndex"; ASPECT=ListVectorPin; STATUS=TESTED; TEST=tests/test_sonny7103_embedding_space_pinning.zig; OWNER=index; UPDATED=2026-12-04
+/// SONNY-7103: the dimension of a value a vector index takes as a vector but
+/// the unindexed dimension guard does not judge: a non-empty list of numbers
+/// (the index and knn() coerce it, geode#877 (a)) or a VECTOR_I32. Null for
+/// anything else, a VECTOR_F32 included (it has the full guard).
+pub fn indexedOnlyVectorDim(value: Value) ?u16 {
+    return switch (value) {
+        .ExtValue => |ev| switch (ev) {
+            .VectorI32 => |v| v.dim,
+            else => null,
+        },
+        .List => |items| blk: {
+            if (items.len == 0 or items.len > std.math.maxInt(u16)) break :blk null;
+            for (items) |item| switch (item) {
+                .Int, .SmallInt, .BigInt, .Real, .Double, .Decimal => {},
+                else => break :blk null,
+            };
+            break :blk @intCast(items.len);
+        },
+        else => null,
+    };
+}
+
 /// SONNY-2769: at any scale. `pow *= 10` overflowed past scale 38 and aborted
 /// the server (`SET n.m = {a: <a scale-40 decimal>}`), and a value between -1
 /// and 0 was stored without its sign (-0.5 as 0.5).
@@ -421,6 +444,15 @@ pub fn setNodePropertyFromValue(
         },
         else => {},
     }
+    // SONNY-7103: a value an index takes as a vector (a numeric list, a
+    // VECTOR_I32) is held to the property's INDEXED pin too.
+    if (indexedOnlyVectorDim(value)) |dim| {
+        const statement_dispatcher = @import("statement_dispatcher.zig");
+        try statement_dispatcher.armVectorDimGuard(allocator, labels, key);
+        if (index_manager.ensureGlobalIndexManagerForDimGuard()) |mgr| {
+            _ = try mgr.checkIndexedVectorDimensionForWrite(node_graph, labels, key, dim);
+        }
+    }
 
     const prop_value = switch (value) {
         .Str => |s| blk: {
@@ -485,6 +517,7 @@ pub fn setNodePropertyFromValue(
             },
             else => {},
         }
+        if (indexedOnlyVectorDim(value)) |dim| _ = mgr.adoptIndexedVectorDimensionInGraph(node_graph, labels, key, dim); // SONNY-7103
     }
 
     // CANARY: REQ=REQ-SONNY-6368-EVERY-LABEL; FEATURE="VectorIndex"; ASPECT=WriteChokepointEveryLabel; STATUS=TESTED; TEST=tests/test_sonny6368_index_maintenance.zig; OWNER=engine; UPDATED=2026-11-12

@@ -6,10 +6,10 @@
 //      22G0M, "data exception - multiple assignments to a graph element
 //      property" (ISO/IEC 39075:2024 13.3 General Rule 7 a), IA017). It
 //      answered 22G03 (invalid value type).
-//   2. `CALL geode.fts.rebuild` from a session on another graph rebuilds the
-//      default graph's index, where every fulltext index lives
-//      (SONNY-2790, docs/FULLTEXT_SEARCH.md "Graph scope"); it leaves the
-//      session's graph alone.
+//   2. `CALL geode.fts.rebuild` from a session on another graph rebuilds
+//      that graph's index (SONNY-7103; it rebuilt the default graph's, where
+//      every fulltext index lived, SONNY-2790), and leaves the default
+//      graph's same-named index alone.
 //   3. A live `SET n:L` puts the node into L's full-text and vector indexes.
 //      It did neither, so the node was found by neither search.
 //   4. A committed `REMOVE n.prop` takes the removed text out of the
@@ -61,7 +61,7 @@ test "SONNY-6368: a SET clause assigning one property twice answers 22G0M" {
     try expectRows(ga, s, "refused", "MATCH (t:T6368) RETURN t", 0);
 }
 
-test "SONNY-6368: geode.fts.rebuild from a session on another graph rebuilds the default graph's index" {
+test "SONNY-6368/SONNY-7103: geode.fts.rebuild from a session on another graph rebuilds that graph's index" {
     var f: fx.Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -75,8 +75,12 @@ test "SONNY-6368: geode.fts.rebuild from a session on another graph rebuilds the
     try runs(ga, g, "USE GRAPH g2");
     try runs(ga, g, "CREATE (:R6368 {body: 'hazel three'})");
 
+    // g2 has no index of that name: the default graph's is not g2's.
+    const r = try sa.runOn(ga, g, "CALL geode.fts.rebuild('r6368')");
+    try testing.expect(r.failed());
+    try runs(ga, g, "CREATE INDEX r6368 FOR (n:R6368) ON (n.body) USING fulltext");
     try expectRows(ga, g, "rebuild from g2", "CALL geode.fts.rebuild('r6368')", 1);
-    try expectRows(ga, g, "rebuild from g2", "CALL geode.fts.search('r6368', 'hazel')", 2);
+    try expectRows(ga, g, "rebuild from g2", "CALL geode.fts.search('r6368', 'hazel')", 1);
     try expectRows(ga, d, "rebuild from g2", "CALL geode.fts.search('r6368', 'hazel')", 2);
     try expectRows(ga, g, "g2 untouched", "MATCH (n:R6368) RETURN n", 1);
 }

@@ -303,9 +303,26 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         .{ .name = "tenant_scope_fail_closed", .value = .{ .boolean = false } },
         .{ .name = "tenant_binding_server_verified", .value = .{ .boolean = false } },
         .{ .name = "fts_strict_tenancy", .value = .{ .boolean = false } },
-        .{ .name = "fts_multi_graph", .value = .{ .boolean = false } },
+        // SONNY-7103 (ENG-4652): flipped to `true` once a fulltext index
+        // became its graph's own: CREATE INDEX ... USING fulltext builds it
+        // in the session's graph, `geode.fts.*` and DROP INDEX work on (and
+        // lock) the session graph's index, same-named indexes in two graphs
+        // are independent, and no search answers another graph's node (the
+        // hit is dropped where rows leave the engine), across a restart.
+        // Evidence: `zig build test-sonny7103-fts-multi-graph` +
+        // `test-sonny2790-fts-graph-lock` + `test-sonny6294-drop-index-rules`.
+        .{ .name = "fts_multi_graph", .value = .{ .boolean = true } },
         .{ .name = "knn_row_visibility", .value = .{ .boolean = false } },
-        .{ .name = "knn_delete_liveness", .value = .{ .boolean = false } },
+        // SONNY-7103 (ENG-4649): flipped to `true` once every HNSW hit is
+        // re-checked against the store as it holds the node NOW (it exists,
+        // is visible, carries the index's label and a vector the query can
+        // score, ranked by its live value), so a node deleted, unlabelled or
+        // devectored by any path, an unmaintained one (replicated apply,
+        // undo) included, is never answered; the scan reads live rows.
+        // Before and after a restart.
+        // Evidence: `zig build test-sonny7103-knn-delete-liveness` +
+        // `test-sonny2692-knn-rls`.
+        .{ .name = "knn_delete_liveness", .value = .{ .boolean = true } },
         .{ .name = "knn_filtered_ann_pushdown", .value = .{ .boolean = false } },
         // SONNY-1326 (GEO-UP-005): flipped to `true` once the EXPRESSION path
         // (`graph_algorithms.zig`: shortestPath(), COUNT{}, EXISTS{}, pattern
@@ -316,7 +333,19 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         // Evidence: `zig build test-sonny1326-expression-tenancy` +
         // `test-sonny1318-procedure-tenancy`.
         .{ .name = "graph_procedure_tenancy", .value = .{ .boolean = true } },
-        .{ .name = "embedding_space_pinning", .value = .{ .boolean = false } },
+        // SONNY-7103 (ENG-4649): flipped to `true` once a vector index's
+        // dimension is pinned at CREATE INDEX (`WITH (dimension = N)`, or
+        // the vectors it covers) or by its first vector, recorded in the
+        // catalog row (`IndexInfo.dimension`, the GSD1 trailer) and re-armed
+        // from it after a restart, so every write path (executor CREATE /
+        // MERGE / SET / UNWIND, the QUIC fast paths, /*+BATCH*/ bulk MERGE)
+        // and knn()'s query vector refuse another dimension (22000), with
+        // every vector deleted too. A pre-upgrade row is pinned from its
+        // vectors on first use and the pin recorded. The metric was already
+        // persisted (ADVANCED-INDEX-RESTART).
+        // Evidence: `zig build test-sonny7103-embedding-space-pinning` +
+        // `test-sonny7103-embedding-pin-wire` + `test-eng3912`.
+        .{ .name = "embedding_space_pinning", .value = .{ .boolean = true } },
         .{ .name = "vector_index_generations", .value = .{ .boolean = false } },
         .{ .name = "vector_generation_rollback", .value = .{ .boolean = false } },
         .{ .name = "vector_build_bounded", .value = .{ .boolean = false } },

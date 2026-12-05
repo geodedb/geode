@@ -1329,10 +1329,17 @@ fn checkBulkVectorDims(
     kvs: []const geode.graph_storage_adapter.StorageAdapter.PropKV,
 ) !void {
     for (kvs) |kv| {
-        const dim = bulkPropVectorDim(kv.value) orelse continue;
-        try execution.statement_dispatcher.armVectorDimGuard(allocator, labels, kv.key);
-        const mgr = geode.index_manager.ensureGlobalIndexManagerForDimGuard() orelse return;
-        try mgr.checkVectorDimensionForWriteInGraph(graph, labels, kv.key, dim);
+        if (bulkPropVectorDim(kv.value)) |dim| {
+            try execution.statement_dispatcher.armVectorDimGuard(allocator, labels, kv.key);
+            const mgr = geode.index_manager.ensureGlobalIndexManagerForDimGuard() orelse return;
+            try mgr.checkVectorDimensionForWriteInGraph(graph, labels, kv.key, dim);
+        } else if (geode.index_manager.propertyValueVectorDim(kv.value)) |dim| {
+            // SONNY-7103: a numeric list (or VECTOR_I32) an index takes as a
+            // vector is held to the property's indexed pin.
+            try execution.statement_dispatcher.armVectorDimGuard(allocator, labels, kv.key);
+            const mgr = geode.index_manager.ensureGlobalIndexManagerForDimGuard() orelse return;
+            _ = try mgr.checkIndexedVectorDimensionForWrite(graph, labels, kv.key, dim);
+        }
     }
 }
 
@@ -1346,8 +1353,11 @@ fn adoptBulkVectorDims(
 ) void {
     const mgr = geode.index_manager.getGlobalIndexManager() orelse return;
     for (kvs) |kv| {
-        const dim = bulkPropVectorDim(kv.value) orelse continue;
-        mgr.adoptVectorDimensionInGraph(graph, labels, kv.key, dim);
+        if (bulkPropVectorDim(kv.value)) |dim| {
+            mgr.adoptVectorDimensionInGraph(graph, labels, kv.key, dim);
+        } else if (geode.index_manager.propertyValueVectorDim(kv.value)) |dim| {
+            _ = mgr.adoptIndexedVectorDimensionInGraph(graph, labels, kv.key, dim); // SONNY-7103
+        }
     }
 }
 

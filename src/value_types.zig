@@ -123,6 +123,12 @@ pub const EvalError = error{
     // InvalidArgs so it can carry its own GQLSTATE (42704) in proto_util.
     // CANARY: REQ=REQ-VECTOR-KNN-METRIC-VALIDATE-001; FEATURE="VectorIndex"; ASPECT=QueryMetricMatchesIndex; STATUS=TESTED; TEST=tests/test_knn_metric_mismatch.zig; OWNER=index; UPDATED=2026-08-28
     VectorMetricMismatch,
+    // SONNY-7103: knn()'s query vector is not of the dimension the target
+    // vector index is pinned to (GQLSTATE 22000, as a write of one is).
+    VectorDimensionMismatch,
+    // SONNY-7103: the target vector index holds vectors of more than one
+    // dimension and records none (a pre-SONNY-7103 catalog): no pin.
+    VectorIndexDimensionAmbiguous,
     // ENG-3922(b): a vector literal with more than 65535 elements — the u16
     // `dim` cap. It needs its own identity because the generic `TypeMismatch` it
     // used to be laundered into maps to the 58000 system-error class, telling

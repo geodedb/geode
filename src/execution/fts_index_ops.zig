@@ -47,6 +47,18 @@ pub const Error = error{
     IndexNotFound,
 };
 
+// CANARY: REQ=REQ-SONNY-7103-FTS-MULTI-GRAPH; FEATURE="FullText"; ASPECT=RowGraphScope; STATUS=TESTED; TEST=tests/test_sonny7103_fts_multi_graph.zig; OWNER=fts; UPDATED=2026-12-04
+/// SONNY-7103: is the fulltext catalog row of `row_graph` an index of
+/// `graph`? Its own graph's, and an engine-wide row (written before rows
+/// carried a graph, SONNY-1319) only in the default graph, where every
+/// fulltext engine lived until SONNY-7103. `catalog_mod.rowInGraph` puts an
+/// engine-wide row in every graph, which for a fulltext row would resolve
+/// another graph's index name to the default graph's label and properties.
+pub fn fulltextRowInGraph(row_graph: []const u8, graph: []const u8) bool {
+    if (row_graph.len == 0) return std.mem.eql(u8, graph, graph_store.DEFAULT_GRAPH_NAME);
+    return std.mem.eql(u8, row_graph, graph);
+}
+
 /// Create a NAMED fulltext index on `graph_name` for label `label` over the
 /// string-valued properties in `properties`, then backfill existing matching
 /// nodes. `allocator` is a scratch allocator for the backfill document buffers.
@@ -198,6 +210,9 @@ pub fn rebuildFulltextIndex(
             while (it.next()) |info| {
                 if (!std.mem.eql(u8, info.name, index_name)) continue;
                 if (!std.mem.startsWith(u8, info.index_type, "fulltext")) continue;
+                // SONNY-7103: this graph's row; another graph's same-named
+                // index has its own label and properties.
+                if (!fulltextRowInGraph(info.graph, graph_name)) continue;
                 try dupeSpec(allocator, info.table_name, info.columns, &label, &properties);
                 owns_fallback_strings = true;
                 break :resolve;
@@ -713,7 +728,7 @@ fn armLabelRegistry(
         var it = catalog.indexes.valueIterator();
         while (it.next()) |info| {
             if (!std.mem.startsWith(u8, info.index_type, "fulltext")) continue;
-            if (!catalog_mod.rowInGraph(info.graph, graph_name)) continue;
+            if (!fulltextRowInGraph(info.graph, graph_name)) continue; // SONNY-7103
             var row: Row = .{ .name = undefined, .label = undefined, .properties = undefined };
             dupeSpec(a, info.table_name, info.columns, &row.label, &row.properties) catch return;
             row.name = a.dupe(u8, info.name) catch return;

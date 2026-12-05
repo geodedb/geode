@@ -152,10 +152,12 @@ is not guaranteed for all letters. This applies equally to `search`, `phrase`,
 DROP INDEX <name>;
 ```
 
-Drops the fulltext index, from a session on the default graph (from
-another graph: `USE GRAPH default; DROP INDEX <name>`; a bare `DROP INDEX`
-there is refused with 0A000, SONNY-6294). The server stays alive during the
-drop: the
+Drops the session graph's fulltext index of that name; a same-named index
+in another graph stays (SONNY-7103). Only an engine-wide fulltext row, which
+a catalog written before indexes belonged to a graph holds, lives in the
+default graph: drop it with `USE GRAPH default; DROP INDEX <name>` (from
+another graph it is refused with 0A000, SONNY-6294). The server stays alive
+during the drop: the
 `fts-storage` 0.1.1 single-writer thread-check fix
 (`EngineConfig.single_writer_thread_check`) makes a cross-worker-thread `DROP`
 safe.
@@ -233,18 +235,18 @@ Regression for every path above, over QUIC and gRPC, with and without TDE,
 right after the write and after SIGKILL and SIGTERM restarts:
 `zig build test-sonny6591-fts-write-paths`.
 
-> **Graph scope:** `CALL geode.fts.*` operates on the default graph — a node
-> bulk-MERGE'd into a non-default graph is maintained into *that* graph's own
-> fulltext index, which `geode.fts.search`/`phrase`/`proximity`/`rebuild`
-> cannot currently query.
->
-> By design, `CREATE INDEX ... USING fulltext` and every `CALL geode.fts.*`
-> run on the default graph, whatever the session's graph (SONNY-2790). The
-> server takes the default graph's lock for them. A request that also
-> changes another graph is refused (0A000); send it on its own. `DROP INDEX`
-> runs on the session's graph and takes its lock (SONNY-6294), so a
-> fulltext index is dropped from the default graph:
-> `USE GRAPH default; DROP INDEX <name>`.
+> **Graph scope (SONNY-7103):** a fulltext index is its graph's own.
+> `CREATE INDEX ... USING fulltext` builds it in the session's graph (after
+> its `USE GRAPH`) from that graph's nodes, `CALL geode.fts.search` /
+> `phrase` / `proximity` / `rebuild` and `DROP INDEX` work on the session
+> graph's index, and the server takes that graph's lock for them. Two graphs
+> may each hold an index of one name; they are independent. A graph with no
+> index of the name refuses the call, whatever another graph holds, and no
+> search answers a node of another graph. Writes are maintained into the
+> writing node's graph's index. All of it survives a restart. Until
+> SONNY-7103 every fulltext index lived in the default graph (SONNY-2790); a
+> catalog row of that era (`graph` empty, engine-wide) stays the default
+> graph's. Regression: `zig build test-sonny7103-fts-multi-graph`.
 
 ### Recovery: `CALL geode.fts.rebuild`
 

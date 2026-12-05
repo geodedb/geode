@@ -136,11 +136,11 @@ pub fn executeCallProcedure(allocator: std.mem.Allocator, call_stmt: ast.CallPro
             .read_only => .read,
             .mutating => .write,
         };
-        // SONNY-2753: and no deny scoped to the graph the procedure runs on
-        // (the default graph for the fulltext procedures, SONNY-2790). A
-        // deny scoped to one graph used to match every procedure, on every
-        // graph.
-        const proc_graph = if (procedure_access.isDefaultGraphProcedure(call_stmt)) graph_store.DEFAULT_GRAPH_NAME else session_graph.current(context);
+        // SONNY-2753: and no deny scoped to the graph the procedure runs on.
+        // A deny scoped to one graph used to match every procedure, on every
+        // graph. SONNY-7103: the fulltext procedures run on the session's
+        // graph too (they ran on the default graph, SONNY-2790).
+        const proc_graph = session_graph.current(context);
         if (!try gps.procedurePermitted(allocator, princ, action_for_gate, proc_name, proc_graph)) return error.Unauthorized;
     }
 

@@ -182,12 +182,19 @@ pub const IndexManager = struct {
         /// under this (label, property) yet.
         dim: u16,
         /// ENG-3912(d): whether the one-shot "derive the pin from already
-        /// committed data" pass has run for this entry. The pin is not
-        /// persisted anywhere, so after a restart the entry comes back with
-        /// `dim = 0`; without this the FIRST write after a restart would
-        /// establish whatever dimension it happened to carry and the guard
-        /// would silently invert (mixed dimensions accepted).
+        /// committed data" pass has run for this entry. Without this the FIRST
+        /// write after a restart would establish whatever dimension it
+        /// happened to carry and the guard would silently invert (mixed
+        /// dimensions accepted). SONNY-7103: an indexed pin is now recorded in
+        /// the catalog row and comes back with it (`seed_attempted` true); the
+        /// pass serves a row that records none (written before SONNY-7103).
         seed_attempted: bool = false,
+        /// SONNY-7103: that pass found vectors of more than one dimension
+        /// under the index (a catalog row written before SONNY-7103 records
+        /// none, and a path that judged no dimension stored them): no pin
+        /// can be chosen safely, so the index refuses every vector write and
+        /// knn() (`VectorIndexDimensionAmbiguous`) until it is dropped.
+        ambiguous: bool = false,
     };
 
     pub const IndexType = enum {
@@ -1536,19 +1543,35 @@ pub const IndexManager = struct {
         label: []const u8,
         property: []const u8,
     ) !void {
-        return self.registerVectorDimValidationInGraph(index_name, "", label, property);
+        return self.registerVectorDimValidationInGraph(index_name, "", label, property, 0);
     }
 
+    // CANARY: REQ=REQ-SONNY-7103-EMBEDDING-SPACE-PINNING; FEATURE="VectorIndex"; ASPECT=PinFromCatalog; STATUS=TESTED; TEST=tests/test_sonny7103_embedding_space_pinning.zig; OWNER=index; UPDATED=2026-12-04
     /// SONNY-6703: `registerVectorDimValidation` for an index of one graph
     /// (`graph` non-empty): its pin applies to writes in that graph only.
+    ///
+    /// SONNY-7103: `pinned_dim` is the dimension the catalog row records
+    /// (`IndexInfo.dimension`: declared at CREATE INDEX, or pinned by the
+    /// index's first vector and persisted then), 0 when it records none. A
+    /// recorded dimension is the pin, whatever the store holds: it survives a
+    /// restart, and the deletion of every vector, which the dimension derived
+    /// from stored data (`seedVectorDim`) did not. An entry already held is
+    /// given a recorded dimension it lacks.
     pub fn registerVectorDimValidationInGraph(
         self: *IndexManager,
         index_name: []const u8,
         graph: []const u8,
         label: []const u8,
         property: []const u8,
+        pinned_dim: u16,
     ) !void {
-        if (self.vector_dim_registry.contains(index_name)) return;
+        if (self.vector_dim_registry.getPtr(index_name)) |existing| {
+            if (pinned_dim != 0 and existing.dim == 0) {
+                existing.dim = pinned_dim;
+                existing.seed_attempted = true;
+            }
+            return;
+        }
         const owned_key = try self.allocator.dupe(u8, index_name);
         errdefer self.allocator.free(owned_key);
         const owned_label = try self.allocator.dupe(u8, label);
@@ -1561,9 +1584,44 @@ pub const IndexManager = struct {
             .label = owned_label,
             .property = owned_prop,
             .graph = owned_graph,
-            .dim = 0,
-            .seed_attempted = false,
+            .dim = pinned_dim,
+            .seed_attempted = pinned_dim != 0,
         });
+    }
+
+    /// SONNY-7103: establish the pin of the registered index `index_name`
+    /// from data already committed, if it has none and has not tried yet
+    /// (`seedVectorDim`, which persists what it finds). For an index whose
+    /// catalog row records no dimension (one created before dimensions were
+    /// persisted): its pin is taken from its existing vectors on the first
+    /// touch after the upgrade, a write's or a knn()'s.
+    pub fn seedVectorDimPin(self: *IndexManager, index_name: []const u8) !void {
+        const meta = self.vector_dim_registry.getPtr(index_name) orelse return;
+        if (meta.dim == 0 and !meta.seed_attempted) try self.seedVectorDim(meta);
+    }
+
+    /// SONNY-7103: is a vector index on `property` serving `graph` marked
+    /// ambiguous (its stored vectors disagree; no pin)? knn() over the
+    /// property is refused then, whichever path would answer it.
+    pub fn vectorDimAmbiguousForProperty(self: *IndexManager, graph: []const u8, property: []const u8) bool {
+        var iter = self.vector_dim_registry.iterator();
+        while (iter.next()) |entry| {
+            const meta = entry.value_ptr;
+            if (!meta.ambiguous) continue;
+            if (!std.mem.eql(u8, meta.property, property)) continue;
+            if (!dimEntryServesGraph(meta, graph)) continue;
+            return true;
+        }
+        return false;
+    }
+
+    /// SONNY-7103: the pin of the registered index `index_name` (0: none),
+    /// or `error.VectorIndexDimensionAmbiguous` when its stored vectors are
+    /// of more than one dimension and none could be pinned.
+    pub fn vectorDimPin(self: *IndexManager, index_name: []const u8) error{VectorIndexDimensionAmbiguous}!u16 {
+        const meta = self.vector_dim_registry.get(index_name) orelse return 0;
+        if (meta.ambiguous) return error.VectorIndexDimensionAmbiguous;
+        return meta.dim;
     }
 
     // CANARY: REQ=REQ-ENG-3912-VECTOR-DIM-LIFECYCLE; FEATURE="VectorIndex"; ASPECT=DimRegistryFollowsCatalog; STATUS=TESTED; TEST=tests/test_eng3912_dim_pinning.zig; OWNER=index; UPDATED=2026-08-25
@@ -1668,18 +1726,7 @@ pub const IndexManager = struct {
         dim: u16,
         exclude_node_id: ?u64,
     ) !void {
-        var indexed = false;
-        var iter = self.vector_dim_registry.iterator();
-        while (iter.next()) |entry| {
-            const meta = entry.value_ptr;
-            if (!matchesLabelProperty(meta, labels, property)) continue;
-            if (!dimEntryServesGraph(meta, graph)) continue;
-            indexed = true;
-            if (meta.dim == 0 and !meta.seed_attempted) try self.seedVectorDim(meta);
-            if (meta.dim == 0) continue;
-            if (meta.dim != dim) return error.VectorDimensionMismatch;
-        }
-        if (indexed) return;
+        if (try self.checkIndexedVectorDimensionForWrite(graph, labels, property, dim)) return;
 
         const graph_name = graph orelse return;
         for (labels) |label| {
@@ -1792,6 +1839,32 @@ pub const IndexManager = struct {
         return try self.scanCommittedVectorDimExcluding(graph, label, property, null);
     }
 
+    /// SONNY-7103: the dimensions of the vectors committed under (`label`,
+    /// `property`) in `graph`: the first one found (0: none) and whether any
+    /// other differs. CREATE INDEX ... USING vector pins its dimension from
+    /// them, and refuses a declared dimension they do not all have.
+    pub fn committedVectorDims(
+        self: *IndexManager,
+        graph: []const u8,
+        label: []const u8,
+        property: []const u8,
+    ) !struct { first: u16, mixed: bool } {
+        const store = graph_store.getGlobalStore(self.allocator);
+        const ids = store.getNodesByLabel(graph, label) orelse return .{ .first = 0, .mixed = false };
+        var first: u16 = 0;
+        for (ids) |node_id| {
+            const node = (try store.nodes.getOrHydratePtr(node_id)) orelse continue;
+            const prop = node.properties.get(property) orelse continue;
+            const d = vectorDimOfPropertyValue(prop) orelse continue;
+            if (first == 0) {
+                first = d;
+            } else if (d != first) {
+                return .{ .first = first, .mixed = true };
+            }
+        }
+        return .{ .first = first, .mixed = false };
+    }
+
     /// `scanCommittedVectorDim`, skipping `exclude_node_id` — the row a
     /// pending overwrite replaces must not establish the dimension the
     /// overwrite is judged against.
@@ -1897,6 +1970,65 @@ pub const IndexManager = struct {
     /// graph's committed data, so when the graph is dropped the data — and the
     /// pin's justification — is gone; keeping it would refuse a perfectly valid
     /// write to a freshly re-created graph of the same name.
+    // CANARY: REQ=REQ-SONNY-7103-EMBEDDING-SPACE-PINNING; FEATURE="VectorIndex"; ASPECT=IndexedPinCheck; STATUS=TESTED; TEST=tests/test_sonny7103_embedding_space_pinning.zig; OWNER=index; UPDATED=2026-12-04
+    /// The INDEXED half of `checkVectorDimensionForWriteInGraphExcluding`:
+    /// refuse `dim` when a vector index on (`labels`, `property`) serving
+    /// `graph` is pinned to another dimension. True when such an index
+    /// exists (its pin is then the whole answer).
+    ///
+    /// SONNY-7103: called on its own for a value an index takes as a vector
+    /// but the unindexed guard never judged (a numeric list, a VECTORI32):
+    /// a list `[1.0, 2.0]` written to a property indexed at dimension 3 was
+    /// stored, and indexed, as a second embedding space.
+    pub fn checkIndexedVectorDimensionForWrite(
+        self: *IndexManager,
+        graph: ?[]const u8,
+        labels: []const []const u8,
+        property: []const u8,
+        dim: u16,
+    ) !bool {
+        var indexed = false;
+        var iter = self.vector_dim_registry.iterator();
+        while (iter.next()) |entry| {
+            const meta = entry.value_ptr;
+            if (!matchesLabelProperty(meta, labels, property)) continue;
+            if (!dimEntryServesGraph(meta, graph)) continue;
+            indexed = true;
+            if (meta.dim == 0 and !meta.seed_attempted) try self.seedVectorDim(meta);
+            if (meta.ambiguous) return error.VectorIndexDimensionAmbiguous; // SONNY-7103
+            if (meta.dim == 0) continue;
+            if (meta.dim != dim) return error.VectorDimensionMismatch;
+        }
+        return indexed;
+    }
+
+    /// The INDEXED half of `adoptVectorDimensionInGraph`; true when a vector
+    /// index on the pair serves `graph`. SONNY-7103: a numeric list or a
+    /// VECTORI32 an index takes as a vector pins it as a VECTOR_F32 does.
+    pub fn adoptIndexedVectorDimensionInGraph(
+        self: *IndexManager,
+        graph: ?[]const u8,
+        labels: []const []const u8,
+        property: []const u8,
+        dim: u16,
+    ) bool {
+        if (dim == 0) return false;
+        var indexed = false;
+        var iter = self.vector_dim_registry.iterator();
+        while (iter.next()) |entry| {
+            const meta = entry.value_ptr;
+            if (!matchesLabelProperty(meta, labels, property)) continue;
+            if (!dimEntryServesGraph(meta, graph)) continue;
+            indexed = true;
+            if (meta.dim == 0 and !meta.ambiguous) {
+                meta.dim = dim;
+                meta.seed_attempted = true;
+                persistVectorDimPin(meta); // SONNY-7103
+            }
+        }
+        return indexed;
+    }
+
     /// SONNY-6703: DROP GRAPH: tear down the vector indexes of `graph` (their
     /// wrappers, property rows and dimension pins). An index of another graph,
     /// or an engine-wide one, is not the graph's and stays.
@@ -1978,19 +2110,7 @@ pub const IndexManager = struct {
         dim: u16,
     ) void {
         if (dim == 0) return;
-        var indexed = false;
-        var iter = self.vector_dim_registry.iterator();
-        while (iter.next()) |entry| {
-            const meta = entry.value_ptr;
-            if (!matchesLabelProperty(meta, labels, property)) continue;
-            if (!dimEntryServesGraph(meta, graph)) continue;
-            indexed = true;
-            if (meta.dim == 0) {
-                meta.dim = dim;
-                meta.seed_attempted = true;
-            }
-        }
-        if (indexed) return;
+        if (self.adoptIndexedVectorDimensionInGraph(graph, labels, property, dim)) return;
 
         const graph_name = graph orelse return;
         for (labels) |label| {
@@ -2018,6 +2138,13 @@ pub const IndexManager = struct {
         // label+property with NO graph filter, so it is seeded from every
         // graph. The per-graph (unindexed) pins seed through
         // `scanCommittedVectorDim` instead, against their own graph only.
+        // SONNY-7103: every vector is read, not just the first: the pin is
+        // recorded for good, so it is taken only from vectors that agree. An
+        // index over vectors of more than one dimension (stored before
+        // SONNY-7103 by a path that judged none) is marked ambiguous and
+        // refuses writes and knn() with a message that says how to recover.
+        var first: u16 = 0;
+        var other: u16 = 0;
         for (graph_names) |graph_name| {
             // SONNY-6703: an index of one graph pins from that graph only.
             if (meta.graph) |own| if (!std.mem.eql(u8, own, graph_name)) continue;
@@ -2025,11 +2152,27 @@ pub const IndexManager = struct {
             for (ids) |node_id| {
                 const node = (try store.nodes.getOrHydratePtr(node_id)) orelse continue;
                 const prop = node.properties.get(meta.property) orelse continue;
-                if (vectorDimOfPropertyValue(prop)) |stored_dim| {
-                    meta.dim = stored_dim;
-                    return;
+                const stored_dim = vectorDimOfPropertyValue(prop) orelse continue;
+                if (first == 0) {
+                    first = stored_dim;
+                } else if (stored_dim != first) {
+                    other = stored_dim;
+                    break;
                 }
             }
+            if (other != 0) break;
+        }
+        if (other != 0) {
+            meta.ambiguous = true;
+            std.log.scoped(.index_manager).warn(
+                "vector index on ({s}).{s} holds vectors of dimension {d} and {d} and records none (catalog written before SONNY-7103): writes and knn() on it are refused; DROP INDEX, remove the vectors of the wrong dimension, and CREATE INDEX ... WITH (dimension = N)",
+                .{ meta.label, meta.property, first, other },
+            );
+            return;
+        }
+        if (first != 0) {
+            meta.dim = first;
+            persistVectorDimPin(meta); // SONNY-7103
         }
     }
 
@@ -3186,6 +3329,12 @@ fn vectorFromPropertyValue(allocator: std.mem.Allocator, prop: graph_store.Prope
 
 /// ENG-3912: the dimension of a stored vector property, or null when the
 /// property does not hold a vector.
+/// SONNY-7103: the dimension an index takes a stored value as (a VECTOR_F32,
+/// a VECTOR_I32 or a numeric list), or null for a value it does not index.
+pub fn propertyValueVectorDim(prop: graph_store.PropertyValue) ?u16 {
+    return vectorDimOfPropertyValue(prop);
+}
+
 fn vectorDimOfPropertyValue(prop: graph_store.PropertyValue) ?u16 {
     const ext = switch (prop) {
         .ExtValue => |value| value,
@@ -3200,6 +3349,24 @@ fn vectorDimOfPropertyValue(prop: graph_store.PropertyValue) ?u16 {
         .List => |items| numericExtListDim(items),
         else => null,
     };
+}
+
+// CANARY: REQ=REQ-SONNY-7103-EMBEDDING-SPACE-PINNING; FEATURE="VectorIndex"; ASPECT=PinPersisted; STATUS=TESTED; TEST=tests/test_sonny7103_embedding_space_pinning.zig; OWNER=index; UPDATED=2026-12-04
+/// SONNY-7103: records a vector index's newly established dimension pin in
+/// the schema catalog (`IndexInfo.dimension`), so it survives a restart and
+/// the deletion of every vector. Installed by the execution layer
+/// (`execution.ensureCatalogInstance`), which owns the catalog; null in a
+/// process with no catalog. Called with the index's graph ("" for an
+/// engine-wide index), label and property, after the pin is set in memory,
+/// with no lock of this manager held. The callee takes the catalog lock
+/// (tier 2) and may be called with a graph lock held (tier 1), never with
+/// the catalog lock held.
+pub var vector_dim_pin_hook: ?*const fn (graph: []const u8, label: []const u8, property: []const u8, dim: u16) void = null;
+
+fn persistVectorDimPin(meta: *const IndexManager.VectorDimEntry) void {
+    const hook = vector_dim_pin_hook orelse return;
+    if (meta.dim == 0) return;
+    hook(meta.graph orelse "", meta.label, meta.property, meta.dim);
 }
 
 /// SONNY-6703: the runtime key of the advanced index `name` of `graph`:

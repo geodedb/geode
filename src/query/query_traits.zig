@@ -2,7 +2,6 @@ const std = @import("std");
 const ast = @import("../gql/ast.zig");
 const procedure_access = @import("../execution/procedure_access.zig");
 const write_walk = @import("../execution/write_walk.zig");
-const graph_store = @import("../graph_store.zig");
 
 pub const QueryKind = enum { rows, explain, profile };
 pub const UnionMode = enum { none, all, distinct, intersect, except };
@@ -758,19 +757,19 @@ fn moveTo(current: []const u8, target: GraphTarget, home_graph: []const u8) []co
 /// statements run on more than one graph, and `start_graph` when there are
 /// none.
 ///
-/// SONNY-2790: fulltext search is default-graph-only by design
-/// (docs/FULLTEXT_SEARCH.md, "Graph scope"). CREATE INDEX ... USING fulltext
-/// and CALL geode.fts.* run on `default` whatever the current graph, and so
-/// count as statements on `default`: the handlers lock `default` for them.
-/// They used to lock the session's graph while reading and writing the
-/// default graph's nodes and fulltext engine.
+/// SONNY-7103: CREATE INDEX ... USING fulltext and CALL geode.fts.* run on
+/// the current graph, whose fulltext index they create, read or rebuild, and
+/// count as statements on it. Until SONNY-7103 fulltext search was
+/// default-graph-only (SONNY-2790) and they counted as statements on
+/// `default`.
 ///
 /// SONNY-6294: DROP INDEX counts as a statement on the current graph, as
 /// constraint DDL and CREATE INDEX of other types do: the index it drops is
 /// that graph's (or an engine-wide one). It counted as one on `default`
 /// (the index might be fulltext), so in graph g it ran beside g's writers
-/// and blocked default's. The executor refuses to drop a fulltext index
-/// from a session on another graph (`USE GRAPH default; DROP INDEX i`).
+/// and blocked default's. The executor refuses to drop an engine-wide
+/// fulltext row (one a catalog written before SONNY-1319 holds, whose engine
+/// lives in `default`) from a session on another graph.
 ///
 /// The handlers used to lock the session graph whatever the program selected,
 /// so `USE GRAPH g2; MERGE (:K {id: 1})` wrote g2 holding another graph's
@@ -936,19 +935,15 @@ const DataGraphWalk = struct {
             // `default` locked `default` and freed g under its lock holders.
             .CreateGraph => |cg| return self.noteOn(cg.name),
             .DropGraph => |dg| return self.noteOn(dg.name),
-            .CreateIndex => |ci| {
-                const on = if (ci.index_type == .fulltext) graph_store.DEFAULT_GRAPH_NAME else self.current;
-                return self.note(on);
-            },
+            // SONNY-7103: a fulltext index is the graph's own, as every other
+            // index is: CREATE INDEX ... USING fulltext runs on the current
+            // graph (it ran on `default` whatever the graph, SONNY-2790).
+            .CreateIndex => return self.note(self.current),
             // CANARY: REQ=REQ-SONNY-6294-DROP-INDEX-RULES; FEATURE="SchemaCatalog"; ASPECT=DropIndexSessionGraphLock; STATUS=TESTED; TEST=tests/test_sonny6294_drop_index_rules.zig; OWNER=catalog; UPDATED=2026-11-11
             .DropIndex => return self.note(self.current),
-            .Call => |call| {
-                const on = switch (call) {
-                    .Procedure => |proc| if (procedure_access.isDefaultGraphProcedure(proc)) graph_store.DEFAULT_GRAPH_NAME else self.current,
-                    .Subquery => self.current,
-                };
-                return self.note(on);
-            },
+            // SONNY-7103: CALL geode.fts.* reads (rebuild: rewrites) the
+            // current graph's fulltext index, so it runs on the current graph.
+            .Call => return self.note(self.current),
             else => return self.note(self.current),
         }
         return true;

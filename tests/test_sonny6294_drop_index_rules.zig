@@ -16,9 +16,11 @@
 //       be a fulltext index, whose engine lives there), so a DROP INDEX in
 //       graph g ran beside g's writers and blocked default's. It now locks
 //       the session's graph, as CREATE INDEX (non-fulltext) and constraint
-//       DDL do. A fulltext index lives in the default graph: dropping one
-//       from another graph's session is refused (0A000; `USE GRAPH default;
-//       DROP INDEX <name>` drops it, under default's lock).
+//       DDL do. SONNY-7103: a fulltext index is the graph's own too: DROP
+//       INDEX in g drops g's, under g's lock, and never default's
+//       same-named one (42002 from g). Only an engine-wide fulltext row (an
+//       old catalog's) lives in default: from another graph its DROP is
+//       refused (0A000).
 //   (3) IndexNotFound and ConstraintNotFound reached clients as 58000
 //       (system error). They are 42002 (invalid reference; 42704 before SONNY-6645).
 //
@@ -418,7 +420,7 @@ fn waitsFor(ga: std.mem.Allocator, session_id: []const u8, graph: []const u8, qu
     return holder.letting_go.load(.acquire);
 }
 
-test "SONNY-6294 (2)+(3): over gRPC, DROP INDEX in a named graph holds that graph's write lock, not default's; fulltext stays in default; not-found is 42002" {
+test "SONNY-6294 (2)+(3): over gRPC, DROP INDEX in a named graph holds that graph's write lock, not default's; a fulltext index is the graph's (SONNY-7103); not-found is 42002" {
     harness.silenceEngineLogs();
     var h = try harness.Harness.init(testing.allocator);
     defer h.deinit();
@@ -456,14 +458,25 @@ test "SONNY-6294 (2)+(3): over gRPC, DROP INDEX in a named graph holds that grap
         return error.DropIndexLockedDefaultGraph;
     }
 
-    // A fulltext index lives in the default graph: from g2 its DROP is
-    // refused (it would change default under g2's lock) and it stays.
-    try expectRuns(ga, s, "CREATE INDEX doc_idx FOR (d:Doc) ON (d.body) USING fulltext");
+    // SONNY-7103: the default graph's fulltext index is not g2's: from g2
+    // DROP INDEX does not find it (42002), and it stays.
+    try expectRuns(ga, s, "USE GRAPH default; CREATE INDEX doc_idx FOR (d:Doc) ON (d.body) USING fulltext");
+    try expectRuns(ga, s, "USE GRAPH g2");
     const adapter = graph_store.getGlobalAdapter().?;
     try testing.expect(adapter.getFulltextIndexNamed(default_graph, "doc_idx") != null);
-    try expectWireCode(ga, s, "DROP INDEX doc_idx", "0A000");
+    try expectWireCode(ga, s, "DROP INDEX doc_idx", "42002");
     try testing.expect(adapter.getFulltextIndexNamed(default_graph, "doc_idx") != null);
-    // From the default graph it drops, under default's lock.
+    // g2's own fulltext index of the same name drops from g2, under g2's
+    // lock, and default's stays.
+    try expectRuns(ga, s, "CREATE INDEX doc_idx FOR (d:Doc) ON (d.body) USING fulltext");
+    try testing.expect(adapter.getFulltextIndexNamed("g2", "doc_idx") != null);
+    if (!try waitsFor(ga, s, "g2", "DROP INDEX doc_idx")) {
+        std.debug.print("DROP INDEX of g2's fulltext index did not wait for g2's lock\n", .{});
+        return error.FulltextDropDidNotLockSessionGraph;
+    }
+    try testing.expect(adapter.getFulltextIndexNamed("g2", "doc_idx") == null);
+    try testing.expect(adapter.getFulltextIndexNamed(default_graph, "doc_idx") != null);
+    // From the default graph its own drops, under default's lock.
     if (!try waitsFor(ga, s, default_graph, "USE GRAPH default; DROP INDEX doc_idx")) {
         std.debug.print("DROP INDEX of a fulltext index did not wait for default's lock\n", .{});
         return error.FulltextDropDidNotLockDefault;
