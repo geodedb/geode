@@ -79,9 +79,9 @@ the 36 profile additions are appended.
 | 26 | `strict_tenancy_production_default` | `true` | security/tenancy |
 | 27 | `tenant_scope_fail_closed` | `true` | security/tenancy |
 | 28 | `tenant_binding_server_verified` | `true` | transport/security |
-| 29 | `fts_strict_tenancy` | `false` | retrieval/FTS |
+| 29 | `fts_strict_tenancy` | `true` | retrieval/FTS |
 | 30 | `fts_multi_graph` | `true` | retrieval/FTS |
-| 31 | `knn_row_visibility` | `false` | vector/security |
+| 31 | `knn_row_visibility` | `true` | vector/security |
 | 32 | `knn_delete_liveness` | `true` | vector/index |
 | 33 | `knn_filtered_ann_pushdown` | `false` | vector/security |
 | 34 | `graph_procedure_tenancy` | `true` | graph/security |
@@ -89,7 +89,7 @@ the 36 profile additions are appended.
 | 36 | `vector_index_generations` | `false` | vector/index |
 | 37 | `vector_generation_rollback` | `false` | vector/index |
 | 38 | `vector_build_bounded` | `false` | vector/index |
-| 39 | `vector_index_restart_rebuild` | `false` | vector/index |
+| 39 | `vector_index_restart_rebuild` | `true` | vector/index |
 | 40 | `bulk_vector_index_maintenance` | `false` | vector/index |
 | 41 | `bulk_create_fts_maintenance` | `false` | retrieval/FTS |
 | 42 | `bulk_delete_batch` | `false` | execution/storage |
@@ -142,7 +142,12 @@ graph's node (`zig build test-sonny7103-fts-multi-graph`).
 `vector_generation_rollback`, `vector_build_bounded`,
 `vector_index_restart_rebuild`, and `bulk_vector_index_maintenance` cover
 selection, authorization, deletion, lifecycle, bounded construction, restart,
-and ingest maintenance. `knn_filtered_ann_pushdown` is optional and gated, but
+and ingest maintenance. `vector_index_restart_rebuild` is true (ENG-4649): an
+HNSW index is rebuilt after a restart from its catalog row with its persisted
+metric and the durable engine's nodes, and answers `knn()` for every stored node
+over QUIC and gRPC (`zig build test-advanced-index-restart`,
+`test-sonny6595-vector-write-paths`). The rebuild is lazy and unbounded, which
+`vector_build_bounded` (false) covers. `knn_filtered_ann_pushdown` is optional and gated, but
 its false value still requires a security-safe, recall-budgeted alternative;
 an arbitrary scan fallback is not automatically acceptable.
 
@@ -197,6 +202,16 @@ Since SONNY-7102 three of them are true:
   `zig build test-sonny7102-tenant-binding`.
 
 `cdc_tenant_bound` is true since SONNY-7111 (see CDC below).
+
+`fts_strict_tenancy` is true (ENG-4651): `geode.fts.search`, `phrase`, and
+`proximity` resolve the session's tenant scope before reading the index, refuse
+strict tenancy with no scope (42501), and pass every hit through the tenant and
+RLS row filter (`zig build test-fts-authorization`). `knn_row_visibility` is
+true (ENG-4651): `knn()` applies the session's graph, hierarchy-aware tenant,
+and RLS row visibility to every candidate on the scan and HNSW paths before it
+truncates to k, so a hidden row never takes a k slot
+(`zig build test-sonny2692-knn-rls`,
+`test-sonny6338-tenant-visibility-consistency`).
 
 ### Read-only execution
 

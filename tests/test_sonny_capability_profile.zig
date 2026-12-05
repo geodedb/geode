@@ -47,10 +47,14 @@ const expected_rows = [_]ExpectedRow{
     .{ .name = "strict_tenancy_production_default", .value = "true" },
     .{ .name = "tenant_scope_fail_closed", .value = "true" },
     .{ .name = "tenant_binding_server_verified", .value = "true" },
-    .{ .name = "fts_strict_tenancy", .value = "false" },
+    // ENG-4651: was "false"; geode.fts.* fails closed under strict tenancy and
+    // filters hits by tenant + RLS (test-fts-authorization).
+    .{ .name = "fts_strict_tenancy", .value = "true" },
     // SONNY-7103: was "false"; fts_multi_graph: per-graph fulltext indexes.
     .{ .name = "fts_multi_graph", .value = "true" },
-    .{ .name = "knn_row_visibility", .value = "false" },
+    // ENG-4651: was "false"; knn() applies graph, tenant and RLS row visibility
+    // before truncating to k (test-sonny2692-knn-rls).
+    .{ .name = "knn_row_visibility", .value = "true" },
     // SONNY-7103: was "false"; knn_delete_liveness: HNSW hits re-checked live.
     .{ .name = "knn_delete_liveness", .value = "true" },
     .{ .name = "knn_filtered_ann_pushdown", .value = "false" },
@@ -63,7 +67,9 @@ const expected_rows = [_]ExpectedRow{
     .{ .name = "vector_index_generations", .value = "false" },
     .{ .name = "vector_generation_rollback", .value = "false" },
     .{ .name = "vector_build_bounded", .value = "false" },
-    .{ .name = "vector_index_restart_rebuild", .value = "false" },
+    // ENG-4649: was "false"; HNSW indexes come back after a restart with their
+    // metric and contents (test-advanced-index-restart, test-sonny6595-vector-write-paths).
+    .{ .name = "vector_index_restart_rebuild", .value = "true" },
     .{ .name = "bulk_vector_index_maintenance", .value = "false" },
     .{ .name = "bulk_create_fts_maintenance", .value = "false" },
     .{ .name = "bulk_delete_batch", .value = "false" },
