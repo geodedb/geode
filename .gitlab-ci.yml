@@ -567,7 +567,7 @@ governance-match-ops-campaign:
 governance-no-page-allocator:
   cache: []  # no Zig build here; see the zig-build-cache note at the top
   extends: .governance-base
-  image: alpine:3.24
+  image: alpine:3.25
   before_script:
     - apk add --no-cache ripgrep
   script:
@@ -1733,7 +1733,7 @@ bench-query-path:
     - if: '$CI_PIPELINE_SOURCE == "api" && $GEODE_COVERAGE_LANE == "1"'
 
 .coverage-lane-image: &coverage-lane-image
-  image: kcov/kcov@sha256:481289ae32e55e5b733019515acd10948a4f76dfed381765577db909664fc603
+  image: kcov/kcov@sha256:3eb522881b4e02bda3509bc492ee50dfee37fc16f6b3ec027594b5370ab12f5e
 
 test-code-coverage:
   # Keep the k8s lane within the same storage budget as the Debug shards.
@@ -1936,7 +1936,7 @@ security-trivy:
   # image's ENTRYPOINT is the `trivy` binary so the runner's `sh -c ...`
   # wrap becomes `trivy sh -c "..."`. Override to empty string.
   image:
-    name: aquasec/trivy:0.76.0
+    name: aquasec/trivy:0.77.0
     entrypoint: [""]
   # The scan skips .zig-cache/ and zig-cache/, so it doesn't need the global
   # zig build cache. Inheriting it (pull-push) restored a multi-GB branch
@@ -1981,7 +1981,7 @@ security-trivy:
 # =============================================================================
 github-verify-gate:
   stage: test
-  image: alpine:3.24
+  image: alpine:3.25
   tags: *dedicated-tags
   cache: []
   needs: []
