@@ -144,18 +144,15 @@ pub fn isPasswordStrong(password: []const u8) bool {
 /// Like `isPasswordStrong`, but returns the operator-facing reason the
 /// password was rejected (or `null` when it is acceptable), so callers can
 /// tell the user *why* instead of just failing.
-pub fn passwordPolicyError(password: []const u8) ?[]const u8 {
+pub fn passwordPolicyError(password: []const u8) ?geode_auth.PasswordPolicy.Violation {
     return geode_auth.PasswordPolicy.geodeSecure().validate(password);
 }
 
 // -- Secure Password Generation --
 
-/// Generate a cryptographically secure random password.
-/// Returns a 32-character hex string (16 random bytes converted to hex).
-pub fn generateSecurePassword() ![32]u8 {
-    var random_bytes: [16]u8 = undefined;
-    try cb.Csprng.bytes(&random_bytes);
-    return std.fmt.bytesToHex(random_bytes, .lower);
+/// Generate an owned policy-compliant random passphrase.
+pub fn generateSecurePassword(allocator: std.mem.Allocator) ![]u8 {
+    return geode_auth.PasswordPolicy.geodeSecure().generate(allocator);
 }
 
 // -- Offline Data Directory Lock (ENG-3921) --
@@ -373,10 +370,11 @@ test "isPasswordStrong accepts the documented recovery passphrase" {
 test "passwordPolicyError explains the rejection" {
     try std.testing.expect(passwordPolicyError("Correct horse battery staple") == null);
     const reason = passwordPolicyError("short") orelse return error.TestUnexpectedResult;
-    try std.testing.expect(std.mem.indexOf(u8, reason, "too short") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reason.message(), "too short") != null);
 }
 
-test "generateSecurePassword returns 32 chars" {
-    const pw = try generateSecurePassword();
-    try std.testing.expectEqual(@as(usize, 32), pw.len);
+test "generateSecurePassword returns an owned policy-compliant passphrase" {
+    const pw = try generateSecurePassword(std.testing.allocator);
+    defer std.testing.allocator.free(pw);
+    try std.testing.expect(geode_auth.PasswordPolicy.geodeSecure().validate(pw) == null);
 }

@@ -358,8 +358,8 @@ pub const PasswordPolicy = struct {
         const min_words_env: ?[:0]const u8 = if (std.c.getenv("GEODE_PASSWORD_MIN_WORDS")) |p| std.mem.span(p) else null;
         const min_words = if (min_words_env) |words_str| blk: {
             const parsed = std.fmt.parseInt(usize, words_str, 10) catch 3;
-            // Enforce minimum of 2 words
-            break :blk if (parsed < 2) 2 else parsed;
+            // Environment configuration may strengthen the documented floor.
+            break :blk if (parsed < 3) 3 else parsed;
         } else 3;
 
         return .{
@@ -377,81 +377,113 @@ pub const PasswordPolicy = struct {
         };
     }
 
-    // CANARY: REQ=REQ-AUTH-POLICY-005; FEATURE="Unified Password Policy Validation"; ASPECT=Security; STATUS=TESTED; TEST=tests/test_bug731_password_policy.zig; OWNER=security; UPDATED=2026-07-31
-    /// Validate a candidate password against this policy.
-    ///
-    /// Returns `null` when the password is acceptable, or a human-readable
-    /// reason when it is not.
-    ///
-    /// This is the SINGLE source of truth for password strength. It used to
-    /// be duplicated: the QUIC handler enforced this policy while the offline
-    /// `geode user` CLI enforced a different, *mutually incompatible* one
-    /// (>=8 chars, must contain a digit). The documented recovery passphrase
-    /// `Correct horse battery staple` was rejected by the CLI for having no
-    /// digit, while a CLI-valid `abc12345` was rejected by the server for
-    /// being too short and not a passphrase. Every entry point now calls
-    /// this. See docs/@BUGS_731.md bug 4.
-    ///
-    /// The message wording is deliberately stable — it is quoted verbatim in
-    /// docs and in operator-facing error output.
-    pub fn validate(self: PasswordPolicy, password: []const u8) ?[]const u8 {
-        if (password.len < self.min_length) return "Password too short (minimum 20 characters)";
-        if (password.len > self.max_length) return "Password too long (maximum 256 characters)";
+    /// A rejection owns its diagnostic bytes. Copies remain valid across other
+    /// validations and threads; no borrowed thread-local formatting buffer.
+    pub const Violation = struct {
+        reason: anyerror,
+        storage: [192]u8,
+        length: usize,
 
-        if (self.require_uppercase) {
-            var found = false;
-            for (password) |c| {
-                if (std.ascii.isUpper(c)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return "Password must contain at least one uppercase letter";
+        pub fn message(self: *const Violation) []const u8 {
+            return self.storage[0..self.length];
         }
+    };
 
-        if (self.require_lowercase) {
-            var found = false;
-            for (password) |c| {
-                if (std.ascii.isLower(c)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return "Password must contain at least one lowercase letter";
-        }
-
-        if (self.require_digit) {
-            var found = false;
-            for (password) |c| {
-                if (std.ascii.isDigit(c)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return "Password must contain at least one digit";
-        }
-
-        if (!self.allow_spaces) {
-            for (password) |c| {
-                if (c == ' ') return "Password must not contain spaces";
-            }
-        }
-
-        if (self.require_passphrase) {
-            var word_count: usize = 0;
-            var in_word = false;
-            for (password) |c| {
-                if (c == ' ') {
-                    in_word = false;
-                } else {
-                    if (!in_word) word_count += 1;
-                    in_word = true;
-                }
-            }
-            if (word_count < self.min_words) return "Password must be a passphrase with at least 3 words";
-        }
-
+    // CANARY: REQ=REQ-AUTH-POLICY-005; FEATURE="Unified Password Policy Validation"; ASPECT=Security; STATUS=TESTED; TEST=tests/test_sonny6331_password_policy.zig; OWNER=security; UPDATED=2026-11-11
+    pub fn validate(self: PasswordPolicy, password: []const u8) ?Violation {
+        self.check(password) catch |err| {
+            var result: Violation = .{ .reason = err, .storage = undefined, .length = 0 };
+            const text = self.describe(err, &result.storage);
+            // Static messages do not point into storage; dynamic ones already do.
+            if (text.ptr != result.storage[0..].ptr) @memcpy(result.storage[0..text.len], text);
+            result.length = text.len;
+            return result;
+        };
         return null;
+    }
+
+    /// The single strength check used by executor, CLI and SecurityManager.
+    pub fn check(self: PasswordPolicy, password: []const u8) !void {
+        if (password.len < self.min_length) return error.PasswordTooShort;
+        if (password.len > self.max_length) return error.PasswordTooLong;
+        var upper = false;
+        var lower = false;
+        var digit = false;
+        var special = false;
+        var words: usize = 0;
+        var in_word = false;
+        for (password) |c| {
+            upper = upper or std.ascii.isUpper(c);
+            lower = lower or std.ascii.isLower(c);
+            digit = digit or std.ascii.isDigit(c);
+            special = special or (!std.ascii.isAlphanumeric(c) and c != ' ');
+            if (c == ' ') {
+                if (!self.allow_spaces) return error.PasswordContainsSpaces;
+                in_word = false;
+            } else {
+                if (!in_word) words += 1;
+                in_word = true;
+            }
+        }
+        if (self.require_uppercase and !upper) return error.PasswordMissingUppercase;
+        if (self.require_lowercase and !lower) return error.PasswordMissingLowercase;
+        if (self.require_digit and !digit) return error.PasswordMissingDigit;
+        if (self.require_special and !special) return error.PasswordMissingSpecial;
+        if (self.require_passphrase and words < self.min_words) return error.PasswordNotPassphrase;
+    }
+
+    /// Format only the rule and configured threshold, never the candidate.
+    /// Callers own the provided buffer until the response has been encoded.
+    pub fn describe(self: PasswordPolicy, err: anyerror, buffer: []u8) []const u8 {
+        return switch (err) {
+            error.PasswordTooShort => std.fmt.bufPrint(buffer, "Password too short (minimum {d} characters)", .{self.min_length}) catch "Password too short",
+            error.PasswordTooLong => std.fmt.bufPrint(buffer, "Password too long (maximum {d} characters)", .{self.max_length}) catch "Password too long",
+            error.PasswordNotPassphrase => std.fmt.bufPrint(buffer, "Password must be a passphrase with at least {d} words", .{self.min_words}) catch "Password must be a passphrase",
+            error.PasswordMissingUppercase => "Password must contain at least one uppercase letter",
+            error.PasswordMissingLowercase => "Password must contain at least one lowercase letter",
+            error.PasswordMissingDigit => "Password must contain at least one digit",
+            error.PasswordMissingSpecial => "Password must contain at least one special character",
+            error.PasswordContainsSpaces => "Password must not contain spaces",
+            else => "Password does not meet security policy requirements",
+        };
+    }
+
+    /// Generate an owned passphrase with at least 252 random bits at the
+    /// default policy, then validate through the same check as explicit input.
+    pub fn generate(self: PasswordPolicy, allocator: std.mem.Allocator) ![]u8 {
+        const words = if (self.require_passphrase) @max(self.min_words, 1) else 1;
+        if (self.min_length > self.max_length or self.max_length > 256 or words > self.max_length or
+            (words > 1 and !self.allow_spaces)) return error.InvalidPasswordPolicy;
+        const separators = words - 1;
+        const random_chars = @max(@max(@as(usize, 64), words), self.min_length -| (separators + 1));
+        const length = 1 + separators + random_chars;
+        if (length > self.max_length) return error.InvalidPasswordPolicy;
+        const output = try allocator.alloc(u8, length);
+        errdefer allocator.free(output);
+        var random: [256]u8 = undefined;
+        try crypto_backend.Csprng.bytes(random[0..random_chars]);
+        const hex = "0123456789abcdef";
+        var offset: usize = 0;
+        var consumed: usize = 0;
+        for (0..words) |word| {
+            if (word > 0) {
+                output[offset] = ' ';
+                offset += 1;
+            } else {
+                output[offset] = 'A';
+                offset += 1;
+            }
+            const count = random_chars / words + @intFromBool(word < random_chars % words);
+            for (0..count) |_| {
+                output[offset] = if (consumed == 0) 'a' else hex[random[consumed] & 15];
+                consumed += 1;
+                offset += 1;
+            }
+        }
+        if (self.require_digit) output[length - 1] = '1';
+        if (self.require_special) output[length - 2] = '!';
+        try self.check(output);
+        return output;
     }
 };
 
@@ -1439,83 +1471,7 @@ pub const SecurityManager = struct {
     }
     // CANARY: REQ=REQ-AUTH-POLICY-003; FEATURE="Enhanced Password Validation"; ASPECT=Security; STATUS=TESTED; TEST=TestCANARY_REQ_AUTH_POLICY_003_PassphraseValidation; OWNER=security; UPDATED=2025-09-30
     pub fn validatePassword(self: *Self, password: []const u8) !void {
-        if (password.len < self.password_policy.min_length) return error.PasswordTooShort;
-        if (password.len > self.password_policy.max_length) return error.PasswordTooLong;
-
-        // Check for spaces if not allowed
-        if (!self.password_policy.allow_spaces) {
-            for (password) |c| {
-                if (c == ' ') return error.PasswordContainsSpaces;
-            }
-        }
-
-        if (self.password_policy.require_uppercase) {
-            var up = false;
-            for (password) |c| {
-                if (std.ascii.isUpper(c)) {
-                    up = true;
-                    break;
-                }
-            }
-            if (!up) return error.PasswordMissingUppercase;
-        }
-        if (self.password_policy.require_lowercase) {
-            var lo = false;
-            for (password) |c| {
-                if (std.ascii.isLower(c)) {
-                    lo = true;
-                    break;
-                }
-            }
-            if (!lo) return error.PasswordMissingLowercase;
-        }
-        if (self.password_policy.require_digit) {
-            var dig = false;
-            for (password) |c| {
-                if (std.ascii.isDigit(c)) {
-                    dig = true;
-                    break;
-                }
-            }
-            if (!dig) return error.PasswordMissingDigit;
-        }
-        if (self.password_policy.require_special) {
-            var sp = false;
-            for (password) |c| {
-                if (!std.ascii.isAlphanumeric(c) and c != ' ') {
-                    sp = true;
-                    break;
-                }
-            }
-            if (!sp) return error.PasswordMissingSpecial;
-        }
-
-        // Passphrase validation
-        if (self.password_policy.require_passphrase) {
-            const word_count = self.countWords(password);
-            if (word_count < self.password_policy.min_words) {
-                return error.PasswordNotPassphrase;
-            }
-        }
-    }
-
-    fn countWords(self: *Self, text: []const u8) usize {
-        _ = self;
-        var word_count: usize = 0;
-        var in_word = false;
-
-        for (text) |c| {
-            if (std.ascii.isAlphanumeric(c)) {
-                if (!in_word) {
-                    word_count += 1;
-                    in_word = true;
-                }
-            } else {
-                in_word = false;
-            }
-        }
-
-        return word_count;
+        return self.password_policy.check(password);
     }
 
     // CANARY: REQ=REQ-AUTH-DEFAULT-001; FEATURE="Default User Creation"; ASPECT=Security; STATUS=TESTED; TEST=TestCANARY_REQ_AUTH_DEFAULT_001_DefaultUser; OWNER=security; UPDATED=2025-09-30

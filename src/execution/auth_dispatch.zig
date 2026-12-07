@@ -67,6 +67,7 @@ const schema_change_notifier = @import("schema_change_notifier.zig");
 const Value = value_types.Value;
 
 const user_mgmt = @import("../security/user_management.zig");
+const PasswordPolicy = @import("geode_auth").PasswordPolicy;
 const mfa_mod = @import("mfa");
 const cluster_mod = @import("../distributed/cluster.zig");
 
@@ -285,17 +286,6 @@ fn buildRecoveryStr(allocator: std.mem.Allocator, codes: [][]u8) ![]u8 {
     return buf;
 }
 
-/// GAP-0154: Check if password contains at least one letter and one digit.
-fn passwordHasLetterAndDigit(password: []const u8) bool {
-    var has_digit = false;
-    var has_alpha = false;
-    for (password) |c| {
-        if (std.ascii.isDigit(c)) has_digit = true;
-        if (std.ascii.isAlphabetic(c)) has_alpha = true;
-    }
-    return has_digit and has_alpha;
-}
-
 fn ensureRolesInit(allocator: std.mem.Allocator) void {
     if (!g_custom_roles_init) {
         g_custom_roles = std.StringHashMap([]const u8).init(allocator);
@@ -476,20 +466,13 @@ fn handleUserCreate(allocator: std.mem.Allocator, _: []const u8, call_stmt: ast.
         if (args.len >= 4 and args[3].* == .String) role_str = args[3].String;
     }
 
-    // GAP-0154: Handle auto-generated passwords from CLI --generate-password flag
-    var generated_pw: [32]u8 = undefined;
-    var actual_password = password;
-    if (std.mem.eql(u8, password, "auto_generated_password_placeholder")) {
-        var random_bytes: [16]u8 = undefined;
-        try crypto_backend.Csprng.bytes(&random_bytes);
-        generated_pw = std.fmt.bytesToHex(random_bytes, .lower);
-        actual_password = &generated_pw;
-    }
-
-    // GAP-0154: Validate password strength (min 8 chars, must contain letter and digit)
-    if (actual_password.len < 8 or !passwordHasLetterAndDigit(actual_password)) {
-        return error.PasswordPolicyViolation;
-    }
+    var generated_pw: ?[]u8 = null;
+    defer if (generated_pw) |owned| allocator.free(owned);
+    const actual_password = if (std.mem.eql(u8, password, "auto_generated_password_placeholder")) blk: {
+        generated_pw = try PasswordPolicy.geodeSecure().generate(allocator);
+        break :blk generated_pw.?;
+    } else password;
+    try PasswordPolicy.geodeSecure().check(actual_password);
 
     const role = user_mgmt.Role.fromString(role_str) orelse .User;
     user_mgmt.createUser(allocator, username, actual_password, email, role, false) catch |err| {
@@ -857,6 +840,7 @@ fn handleUserChangePassword(allocator: std.mem.Allocator, _: []const u8, call_st
         if (args.len >= 2 and args[1].* == .String) old_pw = args[1].String;
         if (args.len >= 3 and args[2].* == .String) new_pw = args[2].String;
     }
+    try PasswordPolicy.geodeSecure().check(new_pw);
     // Verify old password before changing (old_pw used for authentication).
     // Bug 731 (same family) / MULTI_TENANCY_AUDIT_REPORT S6: a FAILED
     // verification used to be logged and then ignored, so the change went
@@ -892,6 +876,7 @@ fn handleUserResetPassword(allocator: std.mem.Allocator, _: []const u8, call_stm
         if (args.len >= 1 and args[0].* == .String) username = args[0].String;
         if (args.len >= 2 and args[1].* == .String) new_pw = args[1].String;
     }
+    try PasswordPolicy.geodeSecure().check(new_pw);
     // Bug 731 (same family): a failed reset used to be swallowed and still
     // reported "Password reset for <user>". This is also the GQL-parser route
     // for `ALTER USER <u> SET PASSWORD` (admin_ddl.executeAlterUser), which the
