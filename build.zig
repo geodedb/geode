@@ -14149,6 +14149,21 @@ pub fn build(b: *std.Build) void {
     const sonny7103_embedding_pin_wire_step = b.step("test-sonny7103-embedding-pin-wire", "Run SONNY-7103 embedding_space_pinning wire matrix against a real server with QUIC and plaintext gRPC listeners: an index pinned by its first vector (since deleted) and one declared WITH (dimension = N) that never held a vector refuse a wrong-dimension vector (22000, nothing stored) and accept the pinned one on every write path (executor and fast-path CREATE, fast-path MERGE ON CREATE SET and SET, executor MERGE, /*+BATCH*/ bulk MERGE, MATCH ... SET, UNWIND ... CREATE), and knn() refuses a wrong-dimension query vector, before a restart, after a SIGKILL and after a checkpointed restart");
     sonny7103_embedding_pin_wire_step.dependOn(&run_sonny7103_embedding_pin_wire_tests.step);
 
+    // SONNY-7109: a SIGKILL right after DETACH DELETE of every node of a
+    // label (a real server, QUIC and gRPC).
+    const sonny7109_wire_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny7109_full_label_delete_crash_wire.zig"), .target = target, .optimize = optimize });
+    sonny7109_wire_test_mod.link_libc = true;
+    sonny7109_wire_test_mod.addImport("geode", root_mod);
+    sonny7109_wire_test_mod.addImport("protobuf", protobuf_mod);
+    sonny7109_wire_test_mod.addImport("schema", schema_mod);
+    sonny7109_wire_test_mod.addImport("transport/quic", transport_quic_mod);
+    const sonny7109_wire_tests = b.addTest(.{ .root_module = sonny7109_wire_test_mod });
+    const run_sonny7109_wire_tests = b.addRunArtifact(sonny7109_wire_tests);
+    spawnsBuiltGeode(sonny7109_wire_tests);
+    shardDep(test_step, &run_sonny7109_wire_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny7109_wire_step = b.step("test-sonny7109-full-label-delete-crash-wire", "Run SONNY-7109 wire regression against a real server with QUIC and plaintext gRPC listeners: nodes are created under a label (one, 300, a vector-indexed one, 40 with edges, and 60 create/delete rounds of a vector-indexed node), every node of the label is DETACH DELETEd, the server is SIGKILLed, and after the restart no read fails with 58000, the counts are the survivors', and a write and the read after it work");
+    sonny7109_wire_step.dependOn(&run_sonny7109_wire_tests.step);
+
     // SONNY-6704 / SONNY-6705: a one-hop pattern naming one variable at both ends
     // matches only a loop; SET a = b copies a node's properties and refuses a
     // non-map value instead of wiping a (real gRPC handlers in process).
@@ -19366,6 +19381,15 @@ pub fn build(b: *std.Build) void {
     // GAP-0910/GAP-0915: unclean-crash recovery — labeled MATCH sees the
     // committed set after reopen; labels()/properties() projections own
     // their memory instead of borrowing node storage pointers.
+    // SONNY-7109: a crash right after a full-label DETACH DELETE.
+    const sonny7109_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny7109_full_label_delete_crash.zig"), .target = target, .optimize = optimize });
+    sonny7109_test_mod.addImport("geode", root_mod);
+    const sonny7109_tests = b.addTest(.{ .root_module = sonny7109_test_mod });
+    const run_sonny7109_tests = b.addRunArtifact(sonny7109_tests);
+    shardDep(test_step, &run_sonny7109_tests.step, 0, test_shard_loads, test_shard_index);
+    const sonny7109_step = b.step("test-sonny7109-full-label-delete-crash", "Run SONNY-7109 regression (a crash right after DETACH DELETE of every node of a label: crash recovery counts the live nodes the replayed pages hold, so hydration does not quarantine the graph)");
+    sonny7109_step.dependOn(&run_sonny7109_tests.step);
+
     const gap0910_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_gap0910_0915_crash_recovery.zig"), .target = target, .optimize = optimize });
     gap0910_test_mod.addImport("geode", root_mod);
     const gap0910_tests = b.addTest(.{ .root_module = gap0910_test_mod });

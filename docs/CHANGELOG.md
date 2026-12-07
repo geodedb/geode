@@ -4,6 +4,20 @@
 
 ### Fixed
 
+- **A server killed after deleting every node under a label restarts with
+  its graph online (SONNY-7109).** A SIGKILL that cut short a checkpoint
+  after it wrote its pages but before its manifest left the deleted nodes'
+  tombstones on disk ahead of the manifest; crash recovery healed the live
+  count from that newer page and kept the deleted nodes counted, so
+  hydration found fewer live records than the manifest and quarantined the
+  graph (58000 DataCorruption). At open, a shard whose WAL tail touched node
+  pages now counts its live records and takes that count when the gap is
+  explained by the replayed pages alone (no more than their tombstones over,
+  their live records under), then checkpoints it; a gap the replay cannot
+  explain is logged and still quarantines the graph. Regressions:
+  `zig build test-sonny7109-full-label-delete-crash`,
+  `test-sonny7109-full-label-delete-crash-wire`; the SONNY-7103 wire test
+  SIGKILLs the server after its deletes again.
 - **Fulltext indexes are per graph, knn() never answers a dead row, and a
   vector index's dimension is recorded (SONNY-7103).** `CREATE INDEX ...
   USING fulltext`, `geode.fts.*` and `DROP INDEX` work on the session's

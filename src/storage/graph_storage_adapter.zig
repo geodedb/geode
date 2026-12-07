@@ -3287,6 +3287,143 @@ fn healSecurityEngineCounters(mg: *ManagedGraph) void {
     }
 }
 
+// CANARY: REQ=REQ-SONNY-7109-FULL-LABEL-DELETE-CRASH; FEATURE="CrashRecovery"; ASPECT=RecoveredNodeCountReconcile; STATUS=TESTED; TEST=tests/test_sonny7109_full_label_delete_crash.zig; OWNER=storage; UPDATED=2026-12-07
+/// SONNY-7109: what `reconcileRecoveredNodeCount` found on one shard.
+pub const RecoveredNodeCount = struct {
+    /// The live-node count graph-storage's recovery healed.
+    healed: u64,
+    /// The live node records in the shard's node store.
+    live: u64,
+    /// Live and tombstoned records on the node pages the WAL replay wrote.
+    replayed_live: u64,
+    replayed_deleted: u64,
+    /// `manifest.node_count` was set to `live`.
+    reconciled: bool,
+};
+
+/// SONNY-7109: put a shard's live-node count right after a crash recovery
+/// whose heal of it cannot be trusted, without hiding lost node pages.
+///
+/// graph-storage persists `manifest.node_count` at a checkpoint and heals it
+/// in recovery by adding, for each node page the WAL replay writes, its live
+/// records after the replay less those of the page on disk before it. That
+/// is exact only while the page on disk is the one the checkpoint counted. A
+/// checkpoint writes its pages first and its manifest last, so a process
+/// killed between the two (the WAL-triggered light checkpoint runs every few
+/// hundred milliseconds under writes) leaves pages on disk NEWER than the
+/// manifest, and so does a dirty-page eviction. A delete made after the last
+/// manifest whose tombstone already reached disk then counts 0, not -1: the
+/// count stays above the live records, and the first-touch hydration
+/// (REQ-GQL-028) and the unlabeled scan (SONNY-2409) take the difference for
+/// lost node pages and quarantine the graph (58000). A create counts 0 the
+/// same way (the count falls below the live records, which no check sees).
+///
+/// So after a recovery that replayed node pages the shard's live records are
+/// counted, and the count is set to them when the difference is one the
+/// replayed pages can explain. Slots are never reused (empty, then live, then
+/// deleted), so a node the checkpoint counted that the replay's
+/// "before" page no longer showed live is a tombstone on a replayed page: the
+/// count can be too high by at most the replayed pages' tombstones, and too
+/// low by at most their live records. A larger gap is not this heal's error
+/// (node pages the replay did not write were lost or zeroed) and is left for
+/// the hydration check to quarantine. With no WAL tail, or no record of the
+/// pages it wrote (graph-storage's capture overflowed), nothing changes.
+///
+/// Runs at open, before anything else reads or writes the engine. The caller
+/// makes a reconciled count durable at once.
+fn reconcileRecoveredNodeCount(shard: *gs.GraphEngine) !?RecoveredNodeCount {
+    if (shard.manifest.last_checkpoint_lsn <= shard.tail_pre_recovery_lsn) return null; // no tail replayed
+    const pages = shard.tail_affected_pages orelse return null;
+    const npp: u64 = shard.node_store.nodes_per_page;
+    const max_id = shard.manifest.next_node_id;
+    var out = RecoveredNodeCount{ .healed = shard.manifest.node_count, .live = 0, .replayed_live = 0, .replayed_deleted = 0, .reconciled = false };
+    var replayed_node_pages: usize = 0;
+    for (pages) |p| {
+        if (p.file_id != .nodes) continue;
+        replayed_node_pages += 1;
+        var slot: u64 = 0;
+        while (slot < npp) : (slot += 1) {
+            const id = p.page_id * npp + slot;
+            if (id >= max_id) break;
+            const rec = (try shard.node_store.getRawSlot(id)) orelse continue;
+            if (gs.node.isDeleted(&rec)) out.replayed_deleted += 1 else out.replayed_live += 1;
+        }
+    }
+    if (replayed_node_pages == 0) return null;
+
+    const Census = struct {
+        live: u64 = 0,
+        fn cb(ctx: *@This(), id: u64, rec: gs.node.NodeRec) void {
+            _ = id;
+            _ = rec;
+            ctx.live += 1;
+        }
+    };
+    var census = Census{};
+    try shard.node_store.scanNodes(max_id, &census, Census.cb);
+    out.live = census.live;
+    if (out.live == out.healed) return out;
+    const explained = if (out.live < out.healed)
+        out.healed - out.live <= out.replayed_deleted
+    else
+        out.live - out.healed <= out.replayed_live;
+    if (!explained) return out;
+    shard.manifest.node_count = out.live;
+    out.reconciled = true;
+    return out;
+}
+
+/// SONNY-7109: `reconcileRecoveredNodeCount` on every shard of a graph just
+/// opened. A shard it cannot count keeps its healed count (the hydration
+/// check decides). A reconciled count is made durable at once (a light
+/// checkpoint of the shard): recovery already wrote the healed one to both
+/// manifest slots, and the next open replays no tail, so it would not be
+/// corrected again. A failure to do so fails the open.
+fn reconcileRecoveredNodeCounts(engine: *gs.ShardedGraphEngine, graph_name: []const u8) !void {
+    for (engine.shards, 0..) |shard, i| {
+        if (shard.read_only) continue;
+        // error-policy: A — a shard that cannot be counted keeps the healed
+        // count; the hydration check judges it as before.
+        const r = reconcileRecoveredNodeCount(shard) catch |err| {
+            slog.warn("could not count a shard's live nodes after crash recovery; its healed count is kept", &.{
+                SAttr.string("graph", graph_name),
+                SAttr.uint("shard", i),
+                SAttr.err("error", err),
+            });
+            continue;
+        } orelse continue;
+        if (r.live == r.healed) continue;
+        if (r.reconciled) {
+            shard.markPersistenceDirty();
+            shard.checkpointLight() catch |err| {
+                slog.err("could not make a shard's reconciled live-node count durable after crash recovery", &.{
+                    SAttr.string("graph", graph_name),
+                    SAttr.uint("shard", i),
+                    SAttr.err("error", err),
+                });
+                return err;
+            };
+            slog.warn("crash recovery's live-node count did not match the node store; set to the live records (a checkpoint was cut short after writing its pages)", &.{
+                SAttr.string("graph", graph_name),
+                SAttr.uint("shard", i),
+                SAttr.uint("healed_count", r.healed),
+                SAttr.uint("live_records", r.live),
+                SAttr.uint("replayed_live", r.replayed_live),
+                SAttr.uint("replayed_deleted", r.replayed_deleted),
+            });
+        } else {
+            slog.warn("crash recovery's live-node count is further from the node store than the replayed pages explain; left for the hydration check", &.{
+                SAttr.string("graph", graph_name),
+                SAttr.uint("shard", i),
+                SAttr.uint("healed_count", r.healed),
+                SAttr.uint("live_records", r.live),
+                SAttr.uint("replayed_live", r.replayed_live),
+                SAttr.uint("replayed_deleted", r.replayed_deleted),
+            });
+        }
+    }
+}
+
 // CANARY: REQ=REQ-SONNY-6384-WAL-LSN-ANCHOR; FEATURE="Auth DDL Persistence"; ASPECT=WalLsnAnchorAtOpen; STATUS=TESTED; TEST=tests/test_sonny6384_offline_change_crash_durability.zig; OWNER=storage; UPDATED=2026-11-12
 /// SONNY-6384: keep each shard WAL's LSN at or past its manifest's
 /// `last_checkpoint_lsn` before anything writes to the graph.
@@ -13505,6 +13642,11 @@ pub const StorageAdapter = struct {
             log.err("failed to anchor the WAL LSNs of graph '{s}' at their last checkpoint: {}", .{ name, err });
             return err;
         };
+        // SONNY-7109: a live-node count the crash recovery healed wrong (a
+        // checkpoint cut short after writing its pages) is set right before
+        // anything reads it; the WAL-replayed page set it needs is freed by
+        // the engine's first derived-index access.
+        try reconcileRecoveredNodeCounts(engine, name);
 
         const mg = try self.allocator.create(ManagedGraph);
         errdefer self.allocator.destroy(mg);
