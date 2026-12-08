@@ -16,12 +16,16 @@
 //     vector, written by the fast-path CREATE; every P node is then deleted.
 //   * Q7103.qemb: an index declared `WITH (dimension = 4)` that never held a
 //     vector.
-// The pins are set, then the server is SIGKILLed; after the restart every P
-// vector is deleted, and then, and again after a SIGTERM (checkpoint) restart
-// with no vector stored, every path writes a vector of the wrong dimension (refused, 22000, nothing
-// stored) and of the pinned one (accepted), and knn() over each property is
-// asked with a query vector of the wrong dimension (refused, 22000) and of
-// the pinned one (answers).
+// The pins are set, every P node is deleted, and the matrix is run once
+// (it ends by deleting every node of both labels); the server is then
+// SIGKILLed right after those deletes (SONNY-7109: such a restart used to
+// quarantine the graph), the matrix is run again, the server is SIGKILLed a
+// second time, run again, and finally stopped with SIGTERM (checkpoint) and
+// run once more. Each run, with no vector stored, writes a vector of the
+// wrong dimension on every path (refused, 22000, nothing stored) and of the
+// pinned one (accepted), and asks knn() over each property with a query
+// vector of the wrong dimension (refused, 22000) and of the pinned one
+// (answers).
 //
 // CANARY: REQ=REQ-SONNY-7103-EMBEDDING-SPACE-PINNING; FEATURE="VectorIndex"; ASPECT=WirePathMatrix; STATUS=TESTED; TEST=tests/test_sonny7103_embedding_pin_wire.zig; OWNER=index; UPDATED=2026-12-04
 
@@ -297,28 +301,38 @@ fn runTransport(allocator: std.mem.Allocator, transport: Transport) !usize {
 
     var run: Run = .{ .allocator = allocator, .transport = transport };
 
-    // Set up, then SIGKILL: the pin the fast-path CREATE established must
+    // Set up, probe, SIGKILL: the pin the fast-path CREATE established must
     // already be in the catalog (it is recorded when it is set, not at a
-    // checkpoint).
+    // checkpoint). The probe ends by DETACH DELETEing every node of each
+    // label, so the SIGKILL lands right after a full-label delete.
     {
         var server = try Server.start(allocator, data_dir, log_path);
         defer server.kill(allocator);
         var client = try Client.connect(allocator, &server, transport);
         defer client.deinit();
         try client.ok(allocator, "CREATE INDEX p7103 ON P7103 (pemb) USING vector WITH (metric = 'l2')", &.{});
-        // The first vector, by the fast-path CREATE, pins 3.
+        // The first vector, by the fast-path CREATE, pins 3; then it goes.
         try client.ok(allocator, "CREATE (:P7103 {key: 'first', pemb: $q})", &.{.{ .name = "q", .text = "[9.0, 9.0, 9.0]" }});
+        try client.ok(allocator, "MATCH (n:P7103) DETACH DELETE n", &.{});
         try client.ok(allocator, "CREATE INDEX q7103 ON Q7103 (qemb) USING vector WITH (metric = 'l2', dimension = 4)", &.{});
+        try run.probe(&client, "before restart", 0);
     }
-    // SIGKILL restart: every P vector goes, then every path is probed (each
-    // space is emptied again after its probe); SIGTERM.
+    // SIGKILL restart (SONNY-7109: the graph must not be quarantined after a
+    // crash that followed a full-label DETACH DELETE): probe; SIGKILL again.
     {
         var server = try Server.start(allocator, data_dir, log_path);
         defer server.kill(allocator);
         var client = try Client.connect(allocator, &server, transport);
         defer client.deinit();
-        try client.ok(allocator, "MATCH (n:P7103) DETACH DELETE n", &.{});
         try run.probe(&client, "SIGKILL, restart", 1);
+    }
+    // Second SIGKILL restart: probe; SIGTERM.
+    {
+        var server = try Server.start(allocator, data_dir, log_path);
+        defer server.kill(allocator);
+        var client = try Client.connect(allocator, &server, transport);
+        defer client.deinit();
+        try run.probe(&client, "2nd SIGKILL", 2);
         try server.stop();
     }
     // Checkpointed restart with no vector stored: probe.
@@ -327,7 +341,7 @@ fn runTransport(allocator: std.mem.Allocator, transport: Transport) !usize {
         defer server.kill(allocator);
         var client = try Client.connect(allocator, &server, transport);
         defer client.deinit();
-        try run.probe(&client, "SIGTERM, restart", 2);
+        try run.probe(&client, "SIGTERM, restart", 3);
     }
     if (run.failed > 0) {
         keep_log = true;
