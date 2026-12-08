@@ -2032,12 +2032,14 @@ github-verify-gate:
         if [ "$state" = completed ]; then
           # The run's own conclusion also counts allow_failure jobs and the
           # best-effort status posts; the report job is the verdict.
+          # GitHub answers 502 for a 100-job page of a large rerun run, so
+          # read the jobs 30 at a time (300 jobs at most).
           verdict=""
-          for page in 1 2 3; do
-            jobs=$(gh_get "${api}/runs/${run_id}/jobs?filter=latest&per_page=100&page=${page}") || { verdict="unreachable"; break; }
+          for page in 1 2 3 4 5 6 7 8 9 10; do
+            jobs=$(gh_get "${api}/runs/${run_id}/jobs?filter=latest&per_page=30&page=${page}") || { verdict="unreachable"; break; }
             verdict=$(printf '%s' "$jobs" | jq -r '[.jobs[] | select(.name == "report")][0].conclusion // empty')
             [ -n "$verdict" ] && break
-            [ "$(printf '%s' "$jobs" | jq '.jobs | length')" -lt 100 ] && { verdict="missing"; break; }
+            [ "$(printf '%s' "$jobs" | jq '.jobs | length')" -lt 30 ] && { verdict="missing"; break; }
           done
           state="completed/${verdict:-missing}"
         fi
