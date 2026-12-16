@@ -1009,6 +1009,14 @@ fn cmdQuery(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !voi
     var use_grpc = false;
     var user: ?[]const u8 = null;
     var password: ?[]const u8 = null;
+    var decoded_dsn_username: ?[]u8 = null;
+    defer if (decoded_dsn_username) |owned| allocator.free(owned);
+    var decoded_dsn_password: ?[]u8 = null;
+    defer if (decoded_dsn_password) |owned| {
+        @import("crypto_backend").secureZero(owned);
+        allocator.free(owned);
+    };
+
     var token: ?[]const u8 = null;
     var query_text: ?[]const u8 = null;
     var timeout_secs: u32 = 30; // Default 30 second timeout (QUIC handshake can be slow)
@@ -1544,8 +1552,14 @@ fn cmdQuery(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !voi
         server = parsed.host_port;
         use_grpc = parsed.use_grpc;
         // DSN credentials override -U/-P flags
-        if (parsed.username) |u| user = u;
-        if (parsed.password) |p| password = p;
+        if (parsed.username) |u| {
+            decoded_dsn_username = try @import("dsn_credentials.zig").decode(allocator, u);
+            user = decoded_dsn_username.?;
+        }
+        if (parsed.password) |p| {
+            decoded_dsn_password = try @import("dsn_credentials.zig").decode(allocator, p);
+            password = decoded_dsn_password.?;
+        }
         // DSN graph path overrides --graph flag; server handles via HELLO (no USE GRAPH prepend)
         if (parsed.graph) |g| {
             graph = g;
@@ -3668,6 +3682,14 @@ fn cmdShell(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !voi
     // Issue #387: Authentication credentials for shell command
     var username: ?[]const u8 = null;
     var password: ?[]const u8 = null;
+    var decoded_dsn_username: ?[]u8 = null;
+    defer if (decoded_dsn_username) |owned| allocator.free(owned);
+    var decoded_dsn_password: ?[]u8 = null;
+    defer if (decoded_dsn_password) |owned| {
+        @import("crypto_backend").secureZero(owned);
+        allocator.free(owned);
+    };
+
     // Issue #417: DSN connection string
     var dsn: ?[]const u8 = null;
     // Graph name from DSN path for HELLO handshake
@@ -3821,8 +3843,14 @@ fn cmdShell(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !voi
             std.debug.print("Warning: gRPC transport is not supported for the shell. Using QUIC transport to {s}\n", .{parsed.host_port});
         }
         // DSN credentials override -U/-P flags
-        if (parsed.username) |u| username = u;
-        if (parsed.password) |p| password = p;
+        if (parsed.username) |u| {
+            decoded_dsn_username = try @import("dsn_credentials.zig").decode(allocator, u);
+            username = decoded_dsn_username.?;
+        }
+        if (parsed.password) |p| {
+            decoded_dsn_password = try @import("dsn_credentials.zig").decode(allocator, p);
+            password = decoded_dsn_password.?;
+        }
         // DSN graph path for HELLO handshake
         if (parsed.graph) |g| graph = g;
     }

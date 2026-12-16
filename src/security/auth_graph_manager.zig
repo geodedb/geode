@@ -1061,8 +1061,8 @@ pub const AuthGraphManager = struct {
         // See docs/@BUGS_731.md bug 4.
         if (password_from_env) {
             if (geode_auth.PasswordPolicy.geodeSecure().validate(password)) |reason| {
-                log.warn("GEODE_ADMIN_PASSWORD/GEODE_DEFAULT_PASSWORD does not meet the server's password policy. The seed is being ACCEPTED for backward compatibility, but the same password would be REJECTED by 'ALTER USER ... SET PASSWORD'. Seed a policy-compliant passphrase (>=20 chars, upper and lower case, >=3 space-separated words) to remove this warning.", &.{
-                    Attr.string("reason", reason),
+                log.warn("GEODE_ADMIN_PASSWORD/GEODE_DEFAULT_PASSWORD does not meet the server's password policy. The seed is being ACCEPTED for backward compatibility, but the same password would be REJECTED by 'ALTER USER ... SET PASSWORD'. Seed a passphrase meeting the configured policy to remove this warning.", &.{
+                    Attr.string("reason", reason.message()),
                 });
             }
         }

@@ -164,13 +164,15 @@ fn hasHelpFlag(argv: [][:0]u8, start_idx: usize) bool {
 }
 
 fn requirePasswordStrong(password: []const u8) bool {
-    return cli_auth.isPasswordStrong(password);
+    if (cli_auth.passwordPolicyError(password)) |reason| {
+        std.debug.print("Error: {s}\n", .{reason.message()});
+        return false;
+    }
+    return true;
 }
 
-/// GAP-0154 FIX: Generate a cryptographically secure random password
-/// Returns a 32-character hex string (16 random bytes converted to hex)
-fn generateSecurePassword() ![32]u8 {
-    return cli_auth.generateSecurePassword();
+fn generateSecurePassword(allocator: std.mem.Allocator) ![]u8 {
+    return cli_auth.generateSecurePassword(allocator);
 }
 
 /// Extract --data-dir from argv (returns null if not found)
@@ -412,7 +414,8 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
         }
 
         // GAP-0154 FIX: Production build password handling
-        var generated_pw: [32]u8 = undefined;
+        var generated_pw: ?[]u8 = null;
+        defer if (generated_pw) |owned| allocator.free(owned);
         const final_password: []const u8 = blk: {
             if (password) |pw| {
                 // Explicit password provided
@@ -421,16 +424,15 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
                     std.process.exit(@intFromEnum(ExitCode.general_error));
                 }
                 if (!requirePasswordStrong(pw)) {
-                    std.debug.print("Error: password does not meet policy requirements (min 8 chars, letters and numbers)\n", .{});
                     std.process.exit(@intFromEnum(ExitCode.general_error));
                 }
                 break :blk pw;
             }
             if (generate_password) {
                 // Generate random password
-                generated_pw = try generateSecurePassword();
-                std.debug.print("Generated password: {s}\n", .{generated_pw});
-                break :blk &generated_pw;
+                generated_pw = try generateSecurePassword(allocator);
+                std.debug.print("Generated password: {s}\n", .{generated_pw.?});
+                break :blk generated_pw.?;
             }
             // All builds require explicit password
             std.debug.print("Error: --password or --generate-password is required\n", .{});
@@ -657,7 +659,6 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
 
         if (new_password) |pw| {
             if (!requirePasswordStrong(pw)) {
-                std.debug.print("Error: password does not meet policy requirements (min 8 chars, letters and numbers)\n", .{});
                 std.process.exit(@intFromEnum(ExitCode.general_error));
             }
         }
@@ -680,7 +681,6 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
             }
             const pw = new_password.?;
             if (!requirePasswordStrong(pw)) {
-                std.debug.print("Error: password does not meet policy requirements (min 8 chars, letters and numbers)\n", .{});
                 std.process.exit(@intFromEnum(ExitCode.general_error));
             }
             const user_id = mgr.next_user_id;
@@ -1012,22 +1012,22 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
             }
         }
         // GAP-0154 FIX: Require explicit new password
-        var generated_pw: [32]u8 = undefined;
+        var generated_pw: ?[]u8 = null;
+        defer if (generated_pw) |owned| allocator.free(owned);
         const final_new: []const u8 = blk: {
             if (new_pw) |pw| {
                 break :blk pw;
             }
             if (generate_password) {
-                generated_pw = try generateSecurePassword();
-                std.debug.print("Generated password: {s}\n", .{generated_pw});
-                break :blk &generated_pw;
+                generated_pw = try generateSecurePassword(allocator);
+                std.debug.print("Generated password: {s}\n", .{generated_pw.?});
+                break :blk generated_pw.?;
             }
             std.debug.print("Error: --new-password is required\n", .{});
             std.debug.print("Use --new-password <password> or --generate-password\n", .{});
             std.process.exit(@intFromEnum(ExitCode.usage_error));
         };
         if (!requirePasswordStrong(final_new)) {
-            std.debug.print("Error: password does not meet policy requirements (min 8 chars, letters and numbers)\n", .{});
             std.process.exit(@intFromEnum(ExitCode.general_error));
         }
         // Verify old password if provided. Bug 731 (adjacent finding): this
@@ -1090,22 +1090,22 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
             }
         }
         // GAP-0154 FIX: Require explicit new password
-        var generated_pw: [32]u8 = undefined;
+        var generated_pw: ?[]u8 = null;
+        defer if (generated_pw) |owned| allocator.free(owned);
         const final_new: []const u8 = blk: {
             if (new_pw) |pw| {
                 break :blk pw;
             }
             if (generate_password) {
-                generated_pw = try generateSecurePassword();
-                std.debug.print("Generated password: {s}\n", .{generated_pw});
-                break :blk &generated_pw;
+                generated_pw = try generateSecurePassword(allocator);
+                std.debug.print("Generated password: {s}\n", .{generated_pw.?});
+                break :blk generated_pw.?;
             }
             std.debug.print("Error: --new-password is required\n", .{});
             std.debug.print("Use --new-password <password> or --generate-password\n", .{});
             std.process.exit(@intFromEnum(ExitCode.usage_error));
         };
         if (!requirePasswordStrong(final_new)) {
-            std.debug.print("Error: password does not meet policy requirements (min 8 chars, letters and numbers)\n", .{});
             std.process.exit(@intFromEnum(ExitCode.general_error));
         }
         // Review-0016 Important-2: `reset-password` is the DOCUMENTED escape
