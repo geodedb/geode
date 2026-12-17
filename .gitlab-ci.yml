@@ -4,14 +4,20 @@
 # =============================================================================
 
 include:
+  - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@v1.64.2
+    inputs:
+      image: registry.devnw.com/platform/ci-catalog/signing@sha256:405efbbaeddf74d176b399ac470d574eb92e548b2d5481f0897c50c559df798c
+  - project: platform/ci-catalog
+    file: /workflow.yml
+    ref: v1.64.2
   # Publish README + docs/*.md to the SUP support portal knowledge base
   # (Confluence space SUPKB) so portal users can read product docs without
   # repo access. Idempotent, default-branch only, never blocks the pipeline.
-  - component: gitlab.com/devnw/ci-catalog/confluence-kb-publish@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/confluence-kb-publish@v1.66.0
     inputs:
       stage: .post
       project_title: Geode
-      tags: [company, dedicated, linux, x86]
+      tags: [company, linux, amd64]
   # Zig code formatting and quality check
   # CI-FIX: pinned to project's Zig version (0.16.0). Previously "0.15.2"
   # which caused Exec-format-error on ARM64 runners because that version
@@ -21,13 +27,13 @@ include:
   # align with apt-publish@v1.24.2 and pick up upstream changes since
   # v1.2.1 (Go 1.26 images, ansible-playbook fixes, runner updates).
   # Spec is unchanged — same inputs accepted.
-  - component: gitlab.com/devnw/ci-catalog/zig-format@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-format@v1.66.0
     inputs:
       zig_version: "0.16.0"
       paths: "src/"
       stage: lint
       allow_failure: false
-      tags: [company, dedicated, linux, x86]
+      tags: [company, linux, amd64]
 
   # APT repository publishing (apt.geodedb.com)
   # 2026-05-03: bumped to v1.24.2, which carries upstream fix d393c881
@@ -51,13 +57,15 @@ include:
   # and reported "0 missing" (v0.8.3, apt-publish job 15433862309: 0 uploads / 56
   # deletes → apt-get install 404). The catalog's append-only sync is itself the
   # race mitigation the override was reaching for.
-  - component: gitlab.com/devnw/ci-catalog/apt-publish@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/apt-publish@v1.66.0
     inputs:
       apt_domain: apt.geodedb.com
       job_suffix: apt-geodedb-com
-      vault_auth_role: codepros-ci
+      vault_addr: https://bao.devnw.com
+      vault_auth_path: gitlab-devnw-jwt
+      vault_auth_role: ci-geode
       vault_mount: devnw
-      vault_secret_path: geode/apt
+      vault_secret_path: ci/geode/geode/apt
       package_path: dist/*.deb
       gpg_key_name: geode.gpg
       # ENG-5008: sign (and therefore the whole apt-publish chain) takes
@@ -65,42 +73,20 @@ include:
       # an unverified .deb can no longer reach apt.geodedb.com.
       sign_needs: verify-packages
       allow_failure: false
-  - component: gitlab.com/devnw/ci-catalog/zig-version-tag-check@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-version-tag-check@v1.66.0
     inputs:
-      tags: [company, dedicated, linux, x86]
+      tags: [company, linux, amd64]
   # NOTE: the FIPS dual-mode parity gate is defined INLINE below as
   # `zig-fips-test-0.16.0` (see the "FIPS dual-mode test" section). The
   # ci-catalog `zig-fips-test@v1.29.0` component was removed because its
   # `image:` field interpolates the pinned tag as `$[[ inputs.zig_version ]]`
   # which the runner receives un-substituted → "invalid reference format" when
-  # pulling registry.gitlab.com/devnw/ci-catalog/zig-fips:$[[ inputs.zig_version ]]
+  # pulling registry.devnw.com/geode/geode/zig-fips:$[[ inputs.zig_version ]]
   # (a hard, blocking failure on every pipeline). The inline job pins the same
   # image the repo's own FIPS jobs already use (zig-fips:0.16.0) and runs the
   # identical `test-fips-seam` dual mode.
 
-# Auto-cancel redundant pipelines on push (non-tag builds only).
-# Stop remaining jobs after a required failure for every pipeline source.
-#
-# A pipeline starts for a tag, a merge request (created or updated), and a
-# push to the default branch. A push to any other branch starts nothing,
-# with or without an open merge request: the merge request pipeline tests
-# that commit. Schedules and manual web/API runs are not pushes and still
-# start (the coverage and enforced-perf-gate lanes depend on them).
-# Contract: scripts/ci/test_workflow_rules.py.
-workflow:
-  auto_cancel:
-    on_job_failure: all
-    on_new_commit: interruptible
-  rules:
-    - if: '$CI_COMMIT_TAG'
-      auto_cancel:
-        on_new_commit: none
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      auto_cancel:
-        on_job_failure: all
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
-      when: never
-    - when: always
+# The shared workflow (included above) owns pipeline creation and auto-cancel.
 
 stages:
   - lint
@@ -128,7 +114,7 @@ stages:
 # pipeline 3090620963. docker:dind jobs add `docker` for the same reason.
 # Never request `aws-spot`: it is carried only by the Spot runner, so it pins
 # a job to Spot instead of making Spot the fallback.
-.dedicated-kvm-tags: &kvm-tags [company, dedicated, kvm, linux, x86]
+.dedicated-kvm-tags: &kvm-tags [container-build, linux, amd64]
 
 default:
   # SRE-173 follow-up (2026-10-14): runners now share an S3 cache, so the
@@ -141,7 +127,7 @@ default:
   after_script:
     - rm -rf .zig-cache/tmp zig-cache/tmp
   # Dedicated hosts first, Spot overflow as the fallback (see above).
-  tags: &dedicated-tags [company, dedicated, linux, x86]
+  tags: &dedicated-tags [company, linux, amd64]
   interruptible: true  # Allow auto-cancel of redundant pipelines on push
   # GLOBAL transient-infra retry: the shared kubernetes runners intermittently
   # fail jobs at POD SETUP with `system failure: etcdserver: leader changed`
@@ -161,9 +147,8 @@ default:
       - scheduler_failure
       - unknown_failure
 
-# Cache only jobs that consume Zig outputs. Publishing and report jobs have
-# no compiler work and must not download or upload compiler archives.
-cache: []
+# Cache only jobs that consume Zig outputs: there is no global or default cache (mr-policy forbids
+# one), so publishing and report jobs never download or upload compiler archives.
 
 .zig-cache-config:
   cache:
@@ -235,29 +220,21 @@ variables:
   ZIG_VERSION: "0.16.0"
   ZIG_GLOBAL_CACHE_DIR: "${CI_PROJECT_DIR}/zig-cache"
   ZIG_LOCAL_CACHE_DIR: "${CI_PROJECT_DIR}/.zig-cache"
-  ZIG_IMAGE: "registry.gitlab.com/devnw/ci-catalog/zig:${ZIG_VERSION}"
+  ZIG_IMAGE: "registry.devnw.com/geode/geode/zig:${ZIG_VERSION}"
   GORELEASER_VERSION: "v2.13.3"
   GEODE_TEST_HARNESS_REF: "ef26959d8a448d47345d8181e51e6dbb0831f855"
-  # Git config for CI authentication
-  GIT_CONFIG_COUNT: 2
-  GIT_CONFIG_KEY_0: "url.https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_FQDN}/.insteadOf"
-  GIT_CONFIG_VALUE_0: "https://gitlab.com/"
-  GIT_CONFIG_KEY_1: "url.https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.com/.insteadOf"
-  GIT_CONFIG_VALUE_1: "git@gitlab.com:"
-  # =============================================================================
-  # Docker Hub Configuration (required for release builds)
-  # Set these as CI/CD variables in GitLab project settings:
-  #   DOCKERHUB_USERNAME - Docker Hub username (e.g., "geodedb")
-  #   DOCKERHUB_TOKEN    - Docker Hub access token (NOT password)
-  # When set, GoReleaser will push images to docker.io/geodedb/geode
-  # Reference: https://goreleaser.com/customization/docker/
-  # =============================================================================
+  # Docker Hub and Homebrew credentials are read from Bao by the release jobs (.bao_release_env).
 
 # Pre-populate Zig package cache from vendored packages to avoid network
 # fetches that can fail with transient GitHub 502 errors.
 # Use vendored package cache if present, otherwise fetch dependencies from network.
 # Checks both legacy (docker/zig-packages) and current (zig-pkg) vendor paths.
 .zig-vendor-cache: &zig-vendor-cache
+  - |
+    # Authenticate git against this GitLab with the job token (replaces the old global GIT_CONFIG_* variables).
+    if command -v git >/dev/null 2>&1; then
+      git config --global "url.https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_FQDN}/.insteadOf" "https://${CI_SERVER_FQDN}/" || true
+    fi
   - |
     mkdir -p "${ZIG_GLOBAL_CACHE_DIR}/p"
     populated=0
@@ -509,6 +486,7 @@ governance-ci-yaml-lint:
       echo "✓ CI YAML lints passed"
 
 governance-cross-gate-status:
+  tags: [container-build, linux, amd64]
   extends: .governance-python
   before_script:
     - apt-get update && apt-get install -y --no-install-recommends make
@@ -565,6 +543,7 @@ governance-match-ops-campaign:
       echo "✓ MATCH and CLI transport parity campaigns passed"
 
 governance-no-page-allocator:
+  tags: [container-build, linux, amd64]
   cache: []  # no Zig build here; see the zig-build-cache note at the top
   extends: .governance-base
   image: alpine:3.24
@@ -618,6 +597,7 @@ governance-release-manifests:
     - if: '$CI_COMMIT_TAG'
 
 governance-docker-healthcheck:
+  tags: [container-build, linux, amd64]
   extends: .governance-python
   before_script:
     - apt-get update && apt-get install -y --no-install-recommends shellcheck
@@ -801,6 +781,7 @@ migration-guard:
 # test-harness-integration (scripts/ci/harness_rerun.py). Pure Python, no
 # build. Runs when the selector, its tests, or the harness CI wiring change.
 harness-rerun-selftest:
+  tags: [container-build, linux, amd64]
   cache: []  # no Zig build here; see the zig-build-cache note at the top
   extends: .governance-python
   rules:
@@ -1114,17 +1095,17 @@ test-macos-unit:
     GIT_CONFIG_COUNT: 3
     GIT_CONFIG_KEY_0: "credential.helper"
     GIT_CONFIG_VALUE_0: ""
-    GIT_CONFIG_KEY_1: "url.https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.com/.insteadOf"
-    GIT_CONFIG_VALUE_1: "https://gitlab.com/"
-    GIT_CONFIG_KEY_2: "url.https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.com/.insteadOf"
-    GIT_CONFIG_VALUE_2: "git+https://gitlab.com/"
+    GIT_CONFIG_KEY_1: "url.https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_FQDN}/.insteadOf"
+    GIT_CONFIG_VALUE_1: "https://${CI_SERVER_FQDN}/"
+    GIT_CONFIG_KEY_2: "url.https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_FQDN}/.insteadOf"
+    GIT_CONFIG_VALUE_2: "git+https://${CI_SERVER_FQDN}/"
   before_script:
     - *zig-cache-writer-before-script
     # Configure git to use CI token for gitlab.com and disable credential storage
     - |
       git config --global credential.helper ""
-      git config --global "url.https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.com/.insteadOf" "https://gitlab.com/"
-      git config --global "url.https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.com/.insteadOf" "git+https://gitlab.com/"
+      git config --global "url.https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_FQDN}/.insteadOf" "https://${CI_SERVER_FQDN}/"
+      git config --global "url.https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_FQDN}/.insteadOf" "git+https://${CI_SERVER_FQDN}/"
     # Install Zig via zvm (https://zig.sh)
     - |
       if ! command -v jq >/dev/null 2>&1; then
@@ -1857,7 +1838,7 @@ test-gql-compliance:
     - source /opt/venv/bin/activate
     - pip install --no-cache-dir pyyaml pytest
     - |
-      HARNESS_URL="https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.com/devnw/codepros/geode/geode-test-harness.git"
+      HARNESS_URL="https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_FQDN}/geode/geode-test-harness.git"
       mkdir -p ../geode-test-harness
       git -C ../geode-test-harness init
       git -C ../geode-test-harness remote remove origin 2>/dev/null || true
@@ -1982,7 +1963,7 @@ security-trivy:
 github-verify-gate:
   stage: test
   image: alpine:3.24
-  tags: *dedicated-tags
+  tags: [container-build, linux, amd64]
   cache: []
   needs: []
   timeout: 8h
@@ -2069,7 +2050,48 @@ github-verify-gate:
 # =============================================================================
 
 # Snapshot release for main branch (non-tag builds)
+# Release credentials come from Bao over the job's GitLab ID token (role ci-geode on the
+# gitlab-devnw-jwt mount, reading ci/geode/geode/*), not from CI/CD variables. Exports
+# DOCKERHUB_USERNAME, DOCKERHUB_TOKEN and HOMEBREW_TAP_TOKEN when readable; each is left unset
+# otherwise, which the jobs already treat as "skip that publish". Values are never echoed.
+.bao_release_env: &bao_release_env
+  - |
+    set +x
+    bao_url="https://bao.devnw.com"
+    bao_get() { # $1 = path below ci/geode/geode, $2 = field
+      if command -v curl >/dev/null 2>&1; then
+        printf 'header = "X-Vault-Token: %s"\n' "$BAO_CI_TOKEN" | curl -fsS -K - "$bao_url/v1/devnw/data/ci/geode/geode/$1" 2>/dev/null
+      else
+        wget -q -O - --header "X-Vault-Token: $BAO_CI_TOKEN" "$bao_url/v1/devnw/data/ci/geode/geode/$1" 2>/dev/null
+      fi | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p" | head -n 1
+    }
+    BAO_CI_TOKEN=""
+    if [ -n "${BAO_ID_TOKEN:-}" ]; then
+      body=$(printf '{"role":"ci-geode","jwt":"%s"}' "$BAO_ID_TOKEN")
+      if command -v curl >/dev/null 2>&1; then
+        resp=$(printf '%s' "$body" | curl -fsS --request POST --data @- "$bao_url/v1/auth/gitlab-devnw-jwt/login" 2>/dev/null || true)
+      else
+        resp=$(printf '%s' "$body" | wget -q -O - --post-file=/dev/stdin --header "Content-Type: application/json" "$bao_url/v1/auth/gitlab-devnw-jwt/login" 2>/dev/null || true)
+      fi
+      BAO_CI_TOKEN=$(printf '%s' "$resp" | sed -n 's/.*"client_token":"\([^"]*\)".*/\1/p' | head -n 1)
+      unset resp body
+    fi
+    if [ -n "$BAO_CI_TOKEN" ]; then
+      DOCKERHUB_USERNAME=$(bao_get dockerhub username); DOCKERHUB_TOKEN=$(bao_get dockerhub token)
+      HOMEBREW_TAP_TOKEN=$(bao_get homebrew github_token)
+      export DOCKERHUB_USERNAME DOCKERHUB_TOKEN HOMEBREW_TAP_TOKEN
+      [ -n "$DOCKERHUB_TOKEN" ] || unset DOCKERHUB_USERNAME DOCKERHUB_TOKEN
+      [ -n "$HOMEBREW_TAP_TOKEN" ] || unset HOMEBREW_TAP_TOKEN
+      BAO_CI_TOKEN=""
+      echo "Bao release credentials: dockerhub=$([ -n "${DOCKERHUB_TOKEN:-}" ] && echo yes || echo no) homebrew=$([ -n "${HOMEBREW_TAP_TOKEN:-}" ] && echo yes || echo no)"
+    else
+      echo "Bao login unavailable on this ref; Docker Hub and Homebrew publishing stay skipped"
+    fi
+
 snapshot:
+  id_tokens:
+    BAO_ID_TOKEN:
+      aud: https://bao.devnw.com
   cache:
     - *zig-build-cache
     - *zig-protoc-cache
@@ -2120,12 +2142,7 @@ snapshot:
   # "Cannot connect to the Docker daemon". `amd64` pins it to Lab Servers.
   # 2026-10-27: `lab` -> `dedicated` (+ `docker`); the lab runners left the
   # company pool. See the pool tag map at the top of this file.
-  tags:
-    - company
-    - dedicated
-    - docker
-    - linux
-    - amd64
+  tags: [container-build, linux, amd64]
   image: docker:latest
   timeout: 2h  # Cross-compilation of 8 targets + packaging takes >1h
   services:
@@ -2178,9 +2195,9 @@ snapshot:
       if command -v docker >/dev/null 2>&1; then for i in $(seq 1 20); do docker info >/dev/null 2>&1 && break; sleep 2; done; fi
       if docker info >/dev/null 2>&1; then
         echo "=== provisioning OpenSSL FIPS provider from ci-catalog zig-fips:${ZIG_VERSION} ==="
-        echo "${CI_JOB_TOKEN}" | docker login -u gitlab-ci-token --password-stdin registry.gitlab.com || true
+        echo "${CI_JOB_TOKEN}" | docker login -u gitlab-ci-token --password-stdin "${CI_REGISTRY}" || true
         docker rm -f "fipsprov-${CI_JOB_ID:-local}" 2>/dev/null || true
-        docker create --name "fipsprov-${CI_JOB_ID:-local}" "registry.gitlab.com/devnw/ci-catalog/zig-fips:${ZIG_VERSION}"
+        docker create --name "fipsprov-${CI_JOB_ID:-local}" "registry.devnw.com/geode/geode/zig-fips:${ZIG_VERSION}"
         docker cp "fipsprov-${CI_JOB_ID:-local}":/usr/local/ssl /usr/local/ssl
         docker rm "fipsprov-${CI_JOB_ID:-local}"
         [ -x /usr/local/ssl/bin/openssl ] && echo "FIPS provider ready at /usr/local/ssl" || { echo "ERROR: FIPS provider extraction failed"; exit 1; }
@@ -2197,6 +2214,7 @@ snapshot:
     # here (zvm install runs earlier in this before_script).
     - *zig-vendor-cache
   script:
+    - *bao_release_env
     - |
       echo "=== Running GoReleaser Snapshot ==="
       echo "CI_REGISTRY_IMAGE: ${CI_REGISTRY_IMAGE}"
@@ -2368,15 +2386,13 @@ dev-image-build:
     expire_in: 1 week
 
 dev-image:
+  id_tokens:
+    BAO_ID_TOKEN:
+      aud: https://bao.devnw.com
   stage: release
   # docker:dind only runs on Linux runners (see the snapshot job note above).
   # Docker-in-Docker requires the privileged AWS runner pool.
-  tags:
-    - company
-    - dedicated
-    - docker
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   image: docker:latest
   services:
     - docker:dind
@@ -2397,6 +2413,7 @@ dev-image:
   before_script:
     - apk add --no-cache curl bash coreutils
   script:
+    - *bao_release_env
     - |
       set -e
       SHA8=$(echo "${CI_COMMIT_SHA}" | cut -c1-8)
@@ -2481,7 +2498,7 @@ zig-fips-test-0.16.0:
   # Zig build + test: dedicated hosts only (`kvm`).
   tags: *kvm-tags
   stage: test
-  image: registry.gitlab.com/devnw/ci-catalog/zig-fips:0.16.0
+  image: registry.devnw.com/geode/geode/zig-fips:0.16.0
   needs: []
   # Read the zig build cache but never save it. Restoring the shared cache
   # plus this job's two FIPS-mode builds leaves too little room to archive
@@ -2522,7 +2539,7 @@ dev-image-build-fips:
     - *zig-protoc-cache
   after_script: *zig-cache-writer-after-script
   stage: release
-  image: registry.gitlab.com/devnw/ci-catalog/zig-fips:0.16.0
+  image: registry.devnw.com/geode/geode/zig-fips:0.16.0
   # FIPS binary build: dedicated hosts only (`kvm`).
   tags: *kvm-tags
   needs: []
@@ -2572,14 +2589,12 @@ dev-image-build-fips:
 # from the ci-catalog zig-fips image (same multi-stage pattern as Dockerfile.release.fips).
 # Tags: dev-fips, main-fips, main-<sha8>-fips.  NEVER 'latest' — releases own that.
 dev-image-fips:
+  id_tokens:
+    BAO_ID_TOKEN:
+      aud: https://bao.devnw.com
   stage: release
   # Docker-in-Docker requires the privileged AWS runner pool.
-  tags:
-    - company
-    - dedicated
-    - docker
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   image: docker:latest
   services:
     - docker:dind
@@ -2600,6 +2615,7 @@ dev-image-fips:
   before_script:
     - apk add --no-cache curl bash coreutils
   script:
+    - *bao_release_env
     - |
       set -e
       if [ ! -f dist/linux-fips-amd64/geode ]; then
@@ -2669,10 +2685,7 @@ verify-packages:
   needs:
     - job: build-release
       artifacts: true
-  tags:
-    - company
-    - k8s
-    - linux
+  tags: [container-build, linux, amd64]
   image: debian:trixie-slim
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v?\d+\.\d+\.\d+(-alpha\.\d+|-beta\.\d+|-rc\.\d+)?$/'
@@ -2731,6 +2744,9 @@ verify-packages:
     expire_in: 1 week
 
 build-release:
+  id_tokens:
+    BAO_ID_TOKEN:
+      aud: https://bao.devnw.com
   cache:
     - *zig-build-cache
     - *zig-protoc-cache
@@ -2779,12 +2795,7 @@ build-release:
   # "Cannot connect to the Docker daemon". `amd64` pins it to Lab Servers.
   # 2026-10-27: `lab` -> `dedicated` (+ `docker`); the lab runners left the
   # company pool. See the pool tag map at the top of this file.
-  tags:
-    - company
-    - dedicated
-    - docker
-    - linux
-    - amd64
+  tags: [container-build, linux, amd64]
   image: docker:latest
   timeout: 2h  # Cross-compilation of 8 targets + packaging takes >1h
   services:
@@ -2837,9 +2848,9 @@ build-release:
       if command -v docker >/dev/null 2>&1; then for i in $(seq 1 20); do docker info >/dev/null 2>&1 && break; sleep 2; done; fi
       if docker info >/dev/null 2>&1; then
         echo "=== provisioning OpenSSL FIPS provider from ci-catalog zig-fips:${ZIG_VERSION} ==="
-        echo "${CI_JOB_TOKEN}" | docker login -u gitlab-ci-token --password-stdin registry.gitlab.com || true
+        echo "${CI_JOB_TOKEN}" | docker login -u gitlab-ci-token --password-stdin "${CI_REGISTRY}" || true
         docker rm -f "fipsprov-${CI_JOB_ID:-local}" 2>/dev/null || true
-        docker create --name "fipsprov-${CI_JOB_ID:-local}" "registry.gitlab.com/devnw/ci-catalog/zig-fips:${ZIG_VERSION}"
+        docker create --name "fipsprov-${CI_JOB_ID:-local}" "registry.devnw.com/geode/geode/zig-fips:${ZIG_VERSION}"
         docker cp "fipsprov-${CI_JOB_ID:-local}":/usr/local/ssl /usr/local/ssl
         docker rm "fipsprov-${CI_JOB_ID:-local}"
         [ -x /usr/local/ssl/bin/openssl ] && echo "FIPS provider ready at /usr/local/ssl" || { echo "ERROR: FIPS provider extraction failed"; exit 1; }
@@ -2856,6 +2867,7 @@ build-release:
     # here (zvm install runs earlier in this before_script).
     - *zig-vendor-cache
   script:
+    - *bao_release_env
     - |
       echo "=== Building Release: ${CI_COMMIT_TAG} ==="
       echo "CI_REGISTRY_IMAGE: ${CI_REGISTRY_IMAGE}"
@@ -3037,11 +3049,8 @@ publish-release:
   # `[company]` alone matched "OVH Dedicated Runners" which is broken
   # (1h server_timeout_running). The `k8s` tag pins to "Company
   # Cluster Runner(s)" — release-cli has no docker:dind requirement.
-  tags:
-    - company
-    - k8s
-    - linux
-  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  tags: [company, linux, amd64]
+  image: registry.devnw.com/geode/geode/release-cli@sha256:3f52d526f48e8d10625c722fa6d6423ee82aadeae1b1aa91f07b62551d96dacf
   needs:
     - job: build-release
       artifacts: true
@@ -3104,7 +3113,7 @@ publish-release:
 
       **macOS (Manual)**
       \`\`\`bash
-      curl -LO "https://gitlab.com/api/v4/projects/devnw%2Fcodepros%2Fgeode%2Fgeode/packages/generic/geode/${VERSION}/geode_${VERSION}_darwin_universal.tar.gz"
+      curl -LO "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/geode/${VERSION}/geode_${VERSION}_darwin_universal.tar.gz"
       tar xzf geode_${VERSION}_darwin_universal.tar.gz
       sudo mv geode /usr/local/bin/
       \`\`\`
@@ -3148,10 +3157,7 @@ publish-packages:
   # `[company]` alone matched "OVH Dedicated Runners" which is broken
   # (1h server_timeout_running). The `k8s` tag pins to "Company
   # Cluster Runner(s)" — curl has no docker:dind requirement.
-  tags:
-    - company
-    - k8s
-    - linux
+  tags: [company, linux, amd64]
   image: curlimages/curl:latest
   needs:
     - build-release
@@ -3264,7 +3270,7 @@ zig-version-tag-check:
 
 # SONNY-4778: tools must not redirect Git operations into this checkout.
 hook-env-regression:
-  tags: *dedicated-tags
+  tags: [container-build, linux, amd64]
   cache: []  # no Zig build here; see the zig-build-cache note at the top
   stage: lint
   rules:
