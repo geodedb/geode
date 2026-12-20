@@ -116,16 +116,15 @@ stages:
 # a job to Spot instead of making Spot the fallback.
 .dedicated-kvm-tags: &kvm-tags [container-build, linux, amd64]
 
+# SRE-173 follow-up (2026-10-14): `.zig-cache/tmp` holds the tests' scratch databases (std.testing.tmpDir), which
+# then got archived and restored by every job until test-zig-unit pods were evicted at the 20Gi ephemeral-storage
+# limit. GitLab's cache has no `exclude`, but after_script runs before the cache is archived, so the jobs that use
+# the zig cache drop the scratch dirs there. This is a per-job after_script, not a `default:` one, because the
+# mr-policy jobs would inherit a default after_script.
+.zig-tmp-cleanup-after-script: &zig-tmp-cleanup-after-script
+  - rm -rf .zig-cache/tmp zig-cache/tmp
+
 default:
-  # SRE-173 follow-up (2026-10-14): runners now share an S3 cache, so the
-  # pull-push zig cache below really round-trips. `.zig-cache/tmp` holds the
-  # tests' scratch databases (std.testing.tmpDir), which then got archived and
-  # restored by every job until test-zig-unit pods were evicted at the 20Gi
-  # ephemeral-storage limit. GitLab's cache has no `exclude`, but after_script
-  # runs before the cache is archived, so drop the scratch dirs here. Jobs
-  # without a bounded writer hook inherit this cleanup.
-  after_script:
-    - rm -rf .zig-cache/tmp zig-cache/tmp
   # Dedicated hosts first, Spot overflow as the fallback (see above).
   tags: &dedicated-tags [company, linux, amd64]
   interruptible: true  # Allow auto-cancel of redundant pipelines on push
@@ -2089,6 +2088,7 @@ github-verify-gate:
     fi
 
 snapshot:
+  after_script: *zig-tmp-cleanup-after-script
   id_tokens:
     BAO_ID_TOKEN:
       aud: https://bao.devnw.com
@@ -2495,6 +2495,7 @@ dev-image:
 #   -Dfips=false : std.crypto shim backend
 #   -Dfips=true  : validated OpenSSL FIPS provider (OPENSSL_CONF + -Dopenssl_path)
 zig-fips-test-0.16.0:
+  after_script: *zig-tmp-cleanup-after-script
   # Zig build + test: dedicated hosts only (`kvm`).
   tags: *kvm-tags
   stage: test
@@ -2744,6 +2745,7 @@ verify-packages:
     expire_in: 1 week
 
 build-release:
+  after_script: *zig-tmp-cleanup-after-script
   id_tokens:
     BAO_ID_TOKEN:
       aud: https://bao.devnw.com
