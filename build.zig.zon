@@ -534,7 +534,7 @@
             // otel v0.1.30); no API change. Pinned to the release commit on MR !53
             // until v0.3.21 is tagged.
             // 2026-11-18: v0.3.21 tagged (976673c, SONNY-6630) — quic v0.1.57.
-            .url = "git+https://gitlab.devnw.com/geode/geode-client-zig.git?ref=release/sonny-6477-v0.3.23#5d97bd123b9354af40be68395653654abde77853",
+            .url = "git+https://gitlab.devnw.com/geode/geode-client-zig.git?ref=v0.3.23#8116f5ec0f2edef96836f56074440715db691d25",
             .hash = "geode_client_zig-0.3.23-8ysbV8rxDQDIWtLVUGDINaNukQ8Z4NdSmyzQ9xgMVKol",
         },
 
