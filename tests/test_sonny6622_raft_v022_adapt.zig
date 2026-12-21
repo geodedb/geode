@@ -595,7 +595,8 @@ test "SONNY-6622: a damaged Raft log refuses startup with a named error and is l
 
     // A real server started as a cluster node on the directory refuses to
     // start and names it (cluster_bootstrap: RaftStorageLogCorrupted, not
-    // InvalidNodeId). `timeout` turns a server that started into exit 124.
+    // InvalidNodeId). Use a single deadline for all output reads, including
+    // on macOS where the restricted child PATH has no GNU timeout.
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
     try env.put("PATH", "/usr/bin:/bin");
@@ -605,8 +606,10 @@ test "SONNY-6622: a damaged Raft log refuses startup with a named error and is l
     try env.put("GEODE_CLUSTER_PORT", "14262");
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } };
     const r = try std.process.run(a, threaded.io(), .{
-        .argv = &.{ "timeout", "60", geode_test_bin.geode_exe, "serve", "--listen", "127.0.0.1:14263", "--data-dir", data_dir },
+        .timeout = timeout.toDeadline(threaded.io()),
+        .argv = &.{ geode_test_bin.geode_exe, "serve", "--listen", "127.0.0.1:14263", "--data-dir", data_dir },
         .environ_map = &env,
     });
     defer a.free(r.stdout);
