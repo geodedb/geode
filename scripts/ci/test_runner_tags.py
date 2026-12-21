@@ -1,14 +1,7 @@
-"""Linux jobs prefer the dedicated runners; Spot is only ever the overflow.
+"""Check runner selection after the gitlab.devnw.com migration.
 
-The runner fleet (devnw/infra/org components/devnw-runners): the OVH, AWS and
-Azure dedicated hosts carry company, dedicated, linux, x86 and kvm; the AWS
-Spot overflow runner carries company, dedicated, linux, x86 and aws-spot but
-not kvm, and polls only every 45 s. A job tagged [company, dedicated, linux,
-x86] is therefore taken by a dedicated host first and by Spot only while the
-dedicated pool is saturated; adding kvm keeps a job off Spot entirely.
-`aws-spot` is carried by the Spot runner alone, so requesting it pins a job
-to Spot. test-zig-release-safe shards pinned that way lost the Docker daemon
-on the 2-vCPU Spot workers four runs in a row (pipeline 3090620963).
+The shared Linux pool runs ordinary jobs. The container-build pool is
+required for heavy and privileged jobs, including Docker-in-Docker.
 """
 
 import re
@@ -16,9 +9,9 @@ import unittest
 from pathlib import Path
 
 CI = Path(__file__).resolve().parents[2] / ".gitlab-ci.yml"
-DEDICATED = "[company, dedicated, linux, x86]"
-KVM = "[company, dedicated, kvm, linux, x86]"
-# Zig compile/test, benchmark and image-build jobs: never on a Spot worker.
+DEDICATED = "[company, linux, amd64]"
+KVM = "[container-build, linux, amd64]"
+# Zig compile/test, benchmark and image-build jobs: use the container-build runner pool.
 HEAVY_JOBS = (
     "test-zig-unit",
     "test-zig-release-safe",
@@ -67,7 +60,14 @@ class RunnerTagTests(unittest.TestCase):
         self.assertIsNotNone(default)
         self.assertRegex(default, rf"(?m)^  tags: &dedicated-tags {re.escape(DEDICATED)}$")
 
-    def test_heavy_jobs_run_on_dedicated_hosts_only(self):
+    def test_docker_builders_require_privileged_linux_runners(self):
+        for name in ("snapshot", "dev-image", "dev-image-fips", "build-release"):
+            with self.subTest(job=name):
+                body = job_body(self.text, name)
+                self.assertIsNotNone(body)
+                self.assertRegex(body, rf"(?m)^  tags: {re.escape(KVM)}$")
+
+    def test_heavy_jobs_require_the_container_build_pool(self):
         for name in HEAVY_JOBS:
             with self.subTest(job=name):
                 body = job_body(self.text, name)

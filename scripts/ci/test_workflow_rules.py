@@ -21,6 +21,13 @@ def workflow_rules():
     and GitLab CI lint validates the complete document.
     """
     text = (Path(__file__).resolve().parents[2] / ".gitlab-ci.yml").read_text()
+    # The public GitHub mirror cannot access the private catalog. Keep a
+    # copy of the pinned workflow block and force a review when its ref changes.
+    assert not re.search(r"^workflow:", text, re.MULTILINE), "local workflow overrides the catalog"
+    pin = re.search(r"(?m)^  - project: platform/ci-catalog\n    file: /workflow.yml\n    ref: (v[0-9.]+)$", text)
+    assert pin, "missing pinned workflow include"
+    text = Path(__file__).with_name(f"workflow-{pin[1]}.yml.fixture").read_text()
+    assert "workflow:\n  auto_cancel:\n    on_job_failure: all" in text
     match = re.search(
         r"^workflow:\n(.*?)(?=^[A-Za-z_.][\w.-]*:\s*$|\Z)",
         text,
@@ -30,7 +37,7 @@ def workflow_rules():
     rules_text = match.group(1).split("  rules:\n", 1)[1]
     rules = []
     for item in re.split(r"^    - ", rules_text, flags=re.MULTILINE)[1:]:
-        condition = re.match(r"if: '([^'\n]+)'", item)
+        condition = re.match(r"if: ([^\n]+)", item)
         when = re.search(r"^(?:      )?when: (\w+)", item, re.MULTILINE)
         rules.append(
             (
@@ -45,6 +52,8 @@ def holds(condition, variables):
     """Evaluate the subset of rule expressions the workflow block uses."""
     for clause in condition.split(" && "):
         clause = clause.strip()
+        if clause.startswith("$CI_COMMIT_TAG =~ /") and clause.endswith("/"):
+            return bool(re.fullmatch(clause.split("/", 1)[1][:-1], variables.get("CI_COMMIT_TAG", "")))
         compare = re.fullmatch(r'(\$\w+) (==|!=) ("[^"]*"|\$\w+)', clause)
         if compare:
             left = variables.get(compare.group(1)[1:])
@@ -101,6 +110,9 @@ class WorkflowRuleTests(unittest.TestCase):
                 CI_COMMIT_BRANCH=DEFAULT_BRANCH,
             )
         )
+
+    def test_non_release_tag_is_ignored(self):
+        self.assertFalse(pipeline_starts(CI_PIPELINE_SOURCE="push", CI_COMMIT_TAG="preview"))
 
     def test_tag_push_starts_a_pipeline(self):
         self.assertTrue(

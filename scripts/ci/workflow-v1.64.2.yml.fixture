@@ -1,0 +1,19 @@
+# Workflow block from platform/ci-catalog@v1.64.2 /workflow.yml
+workflow:
+  auto_cancel:
+    on_job_failure: all
+    on_new_commit: interruptible
+  rules:
+    # Child pipelines carry the parent's ref (or none) and exist only when the
+    # parent pipeline was admitted by these rules.
+    - if: $CI_PIPELINE_SOURCE == "parent_pipeline"
+    # Merge-request pipelines (detached, merged results, merge trains):
+    # validation only, fail fast (SRE-194).
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      auto_cancel:
+        on_job_failure: all
+    # The default branch, from every source.
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    # Release tags: must equal release_tag_pattern in images/signing/policy.json.
+    - if: $CI_COMMIT_TAG =~ /^(?:[a-z0-9][a-z0-9._-]*\/)*v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?$/
+    - when: never

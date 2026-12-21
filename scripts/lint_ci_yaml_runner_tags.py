@@ -81,6 +81,10 @@ def collect_tags(body: Any) -> set[str]:
         for line in body.splitlines():
             stripped = line.lstrip()
             indent = len(line) - len(stripped)
+            inline = re.fullmatch(r"tags\s*:\s*(?:&[\w-]+\s*)?\[([^\]]*)\]\s*(?:#.*)?", stripped)
+            if inline:
+                out.update(tag.strip().strip("'\"") for tag in inline.group(1).split(","))
+                continue
             if re.match(r"^tags\s*:\s*$", stripped):
                 in_tags = True
                 tag_indent = None
