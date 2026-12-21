@@ -219,3 +219,31 @@ test "SONNY-3314 (M1): overlapping snapshot walks during DROP churn: the retired
     try testing.expect(max_retired <= walkers.len);
     try testing.expectEqual(@as(usize, 0), f.st.retired_id_maps.items.len);
 }
+
+test "SONNY-3314: a retained node read cannot switch to a replacement graph" {
+    var f: fx.Fixture = undefined;
+    try f.initWith(.{ .bounded_caches = true });
+    defer f.deinit();
+    const adapter = graph_store.getGlobalAdapter().?;
+    const Adapter = geode.graph_storage_adapter.StorageAdapter;
+    const name = "h3314retained";
+    try f.st.createGraph(name);
+    const id = try f.st.createNodeWithGraph(&labels, name);
+    const slot = f.st.nodeSlotOf(name, id).?;
+    const original = try adapter.pinExistingGraph(name);
+    defer adapter.unpinGraph(original);
+    const copied = try Adapter.getNodeLabelsPinned(original, slot, testing.allocator);
+    defer {
+        for (copied) |label| testing.allocator.free(label);
+        testing.allocator.free(copied);
+    }
+    try f.st.dropGraph(name);
+    try testing.expectError(error.GraphNotFound, adapter.pinExistingGraph(name));
+    try f.st.createGraph(name);
+    _ = try f.st.createNodeWithGraph(&.{"replacement"}, name);
+    try testing.expectEqualStrings("H", copied[0]);
+    try testing.expect(original.isDropped());
+    try testing.expectError(error.GraphNotFound, Adapter.getNodeLabelsPinned(original, slot, testing.allocator));
+    try testing.expectError(error.GraphNotFound, Adapter.getAllNodePropertiesPinned(original, slot, testing.allocator));
+    try testing.expectError(error.GraphNotFound, Adapter.getNodePropertyPinned(original, slot, "key", testing.allocator));
+}

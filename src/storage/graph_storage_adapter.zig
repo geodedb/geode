@@ -8717,11 +8717,14 @@ pub const StorageAdapter = struct {
     /// Retrieve the string labels for a node. Caller owns the returned
     /// slice and must free both the slice and each string inside it.
     pub fn getNodeLabels(self: *StorageAdapter, graph_name: []const u8, node_id: u64, allocator: Allocator) ![][]const u8 {
-        const mg = blk: {
-            self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-            break :blk try self.requireExistingGraphLocked(graph_name);
-        };
+        const mg = try self.pinExistingGraph(graph_name);
+        defer self.unpinGraph(mg);
+        return getNodeLabelsPinned(mg, node_id, allocator);
+    }
+
+    /// Caller retains the graph until the returned data has been copied.
+    pub fn getNodeLabelsPinned(mg: *ManagedGraph, node_id: u64, allocator: Allocator) ![][]const u8 {
+        if (mg.isDropped()) return error.GraphNotFound;
         const rec = try mg.engine.getNode(node_id) orelse return error.NodeNotFound;
 
         // Retrieve label IDs from the per-shard engine's LabelStore.
@@ -9235,6 +9238,14 @@ pub const StorageAdapter = struct {
 
     /// Get a property from a node, returned in graph-storage representation.
     pub fn getNodeProperty(self: *StorageAdapter, graph_name: []const u8, node_id: u64, key: []const u8, allocator: Allocator) !?gs.PropertyValue {
+        const mg = try self.pinExistingGraph(graph_name);
+        defer self.unpinGraph(mg);
+        return getNodePropertyPinned(mg, node_id, key, allocator);
+    }
+
+    /// Caller retains the graph until the returned data has been copied.
+    pub fn getNodePropertyPinned(mg: *ManagedGraph, node_id: u64, key: []const u8, allocator: Allocator) !?gs.PropertyValue {
+        if (mg.isDropped()) return error.GraphNotFound;
         // OTel Task 12: record read_node op duration + outcome.
         const _om12r = @import("otel_metrics");
         const _t0_12r = @import("otel").internal.clock.unixNanoNow();
@@ -9243,11 +9254,6 @@ pub const StorageAdapter = struct {
             const _dur: f64 = @as(f64, @floatFromInt(@import("otel").internal.clock.unixNanoNow() -% _t0_12r)) / @as(f64, std.time.ns_per_s);
             _om12r.recordStorageOp(.read_node, _dur, if (_ok_12r) .success else .error_, null);
         }
-        const mg = blk: {
-            self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-            break :blk try self.requireExistingGraphLocked(graph_name);
-        };
         // Count the engine-direct property read (PropertyChain → BufferPool.pin).
         // The composite endpoint-resolution path must NOT reach here per endpoint.
         _ = g_node_property_engine_reads.fetchAdd(1, .monotonic);
@@ -11500,11 +11506,14 @@ pub const StorageAdapter = struct {
         node_id: u64,
         allocator: Allocator,
     ) !std.StringHashMap(gs.PropertyValue) {
-        const mg = blk: {
-            self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-            break :blk try self.requireExistingGraphLocked(graph_name);
-        };
+        const mg = try self.pinExistingGraph(graph_name);
+        defer self.unpinGraph(mg);
+        return getAllNodePropertiesPinned(mg, node_id, allocator);
+    }
+
+    /// Caller retains the graph until the returned data has been copied.
+    pub fn getAllNodePropertiesPinned(mg: *ManagedGraph, node_id: u64, allocator: Allocator) !std.StringHashMap(gs.PropertyValue) {
+        if (mg.isDropped()) return error.GraphNotFound;
         const rec = try mg.engine.getNode(node_id) orelse return error.NodeNotFound;
 
         var result = std.StringHashMap(gs.PropertyValue).init(allocator);
@@ -14923,6 +14932,18 @@ pub const StorageAdapter = struct {
             }
         }
         return false;
+    }
+
+    /// Look up and retain the same storage instance for a multi-part read.
+    /// The lookup and pin must share the mutex with DROP. Do not acquire a
+    /// graph lock here: hydration can run under a caller's graph lock.
+    /// Release the result with unpinGraph, including on read failure.
+    pub fn pinExistingGraph(self: *StorageAdapter, graph_name: []const u8) !*ManagedGraph {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        const mg = try self.requireExistingGraphLocked(graph_name);
+        _ = mg.pins.fetchAdd(1, .acq_rel);
+        return mg;
     }
 
     /// SONNY-3033: open `graph_name`'s graph when it exists (loaded, or in

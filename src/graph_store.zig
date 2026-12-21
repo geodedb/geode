@@ -4240,10 +4240,17 @@ pub const GraphStore = struct {
         // SONNY-6621: a graph dropped under the read leaves the node absent
         // (as `hydrateEdgeCb` treats it), not unreadable; any other error is
         // the read's.
-        return materializeNodeFromEngine(adapter, allocator, gs.graph_name, gs.slot_id, node_id) catch |err| switch (err) {
-            error.GraphNotFound => null,
-            else => err,
-        };
+        var node = (materializeNodeFromEngine(adapter, allocator, gs.graph_name, gs.slot_id, node_id) catch |err| switch (err) {
+            error.GraphNotFound => return null,
+            else => return err,
+        }) orelse return null;
+        // A DROP and CREATE of the same name between the IdMap lookup and
+        // the engine pin must not publish the replacement graph's slot.
+        if (gs.map.nodeSlot(@as(u128, node_id)) != gs.slot_id) {
+            freeNodeValue(allocator, &node);
+            return null;
+        }
+        return node;
     }
 
     /// Rebuild a full `Node` (labels/properties/graph_name/tenant_id) from the
@@ -4259,8 +4266,13 @@ pub const GraphStore = struct {
         slot_id: u64,
         public_id: u64,
     ) anyerror!?Node {
+        // CANARY: REQ=REQ-SONNY-3314-IDMAP-PINS; FEATURE="IdMap"; ASPECT=StoragePinOnNodeHydration; STATUS=TESTED; TEST=tests/test_sonny3314_idmap_holders.zig; OWNER=storage; UPDATED=2026-12-21
+        // SONNY-3314: the IdMap owns the name, but only a storage pin
+        // keeps the label dictionary and property pages alive across DROP.
+        const mg = try adapter.pinExistingGraph(graph_name);
+        defer adapter.unpinGraph(mg);
         // Labels.
-        const labels = adapter.getNodeLabels(graph_name, slot_id, allocator) catch |err| switch (err) {
+        const labels = graph_storage_adapter.StorageAdapter.getNodeLabelsPinned(mg, slot_id, allocator) catch |err| switch (err) {
             error.NodeNotFound => return null,
             else => return err,
         };
@@ -4300,7 +4312,7 @@ pub const GraphStore = struct {
 
         // Properties (all user-visible properties; internal keys are filtered by
         // the adapter's shouldExposePropertyKey).
-        var props = adapter.getAllNodeProperties(graph_name, slot_id, allocator) catch |err| switch (err) {
+        var props = graph_storage_adapter.StorageAdapter.getAllNodePropertiesPinned(mg, slot_id, allocator) catch |err| switch (err) {
             error.NodeNotFound => {
                 // SONNY-3314: the node built so far is freed (it leaked).
                 freeNodeValue(allocator, &node);
@@ -4344,7 +4356,7 @@ pub const GraphStore = struct {
         // SONNY-6567 (2): a read that FAILS is an error, not "absent": it
         // was `catch null`, so a node whose tenant tag could not be read was
         // rebuilt as the default tenant's (fail open across tenants).
-        const tenant_prop = adapter.getNodeProperty(graph_name, slot_id, INTERNAL_TENANT_ID_PROPERTY_KEY, allocator) catch |err| switch (err) {
+        const tenant_prop = graph_storage_adapter.StorageAdapter.getNodePropertyPinned(mg, slot_id, INTERNAL_TENANT_ID_PROPERTY_KEY, allocator) catch |err| switch (err) {
             error.NodeNotFound => {
                 freeNodeValue(allocator, &node);
                 return null;
@@ -4370,6 +4382,7 @@ pub const GraphStore = struct {
             }
         }
 
+        if (mg.isDropped()) return error.GraphNotFound;
         return node;
     }
 
