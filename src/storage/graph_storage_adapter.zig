@@ -2144,8 +2144,14 @@ fn hashStorageProperty(allocator: Allocator, value: gs.PropertyValue) !u64 {
     if (value == .string and !legacyStringKeys() and !canonical_string.isCanonical(value.string)) {
         const c = try canonical_string.canonical(allocator, value.string);
         defer c.deinit(allocator);
-        return hashStorageProperty(allocator, .{ .string = c.bytes });
+        // NFC quick-check can still return Maybe for normalized text.
+        // Hash the normalized value once, without repeating quick-check.
+        return hashPropertyEncoding(allocator, .{ .string = c.bytes });
     }
+    return hashPropertyEncoding(allocator, value);
+}
+
+fn hashPropertyEncoding(allocator: Allocator, value: gs.PropertyValue) !u64 {
     var stack_buf: [64]u8 = undefined;
     const encoded_len = gs.property.encodedSize(value);
     if (encoded_len <= stack_buf.len) {
@@ -8075,13 +8081,7 @@ pub const StorageAdapter = struct {
         if (!graph_store.shouldIndexProperty(prop_key)) return error.MergeKeyNotUnique;
         const store = graph_store.getGlobalStore(graph_store.global_allocator());
         var id: u64 = undefined;
-        // Settles an entry left unresolved by a removed holder first.
-        switch (store.lookupMergeCandidate(graph_name, label, prop_key, prop_value, &id)) {
-            .found => {},
-            .not_found => return missing_err,
-            .not_indexable => return error.MergeKeyNotUnique,
-        }
-        return switch (store.lookupOnlyMergeHolder(graph_name, label, prop_key, prop_value, &id)) {
+        return switch (store.lookupSettledOnlyMergeHolder(graph_name, label, prop_key, prop_value, &id)) {
             .found => id,
             .not_found => missing_err,
             .not_indexable => error.MergeKeyNotUnique,

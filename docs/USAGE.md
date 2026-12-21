@@ -91,6 +91,13 @@ up to 300 s for the server's answer to a backup or a server restore; set
 server that does not answer is reported after 30 s, not after the whole
 `--timeout`.
 
+If a server restore times out after returning a job ID, it continues in the
+background. Run `geode restore --server <addr> --job <id>` with the same
+authentication and TLS options to check progress without starting a second
+restore. The server retains up to eight jobs in memory. Job IDs expire on
+eviction or server restart. A completed job reports the staged directory
+to use when restarting the server.
+
 ### CDC
 
 Change capture is not implemented (SONNY-6570; the capture feature is

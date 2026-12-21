@@ -4,6 +4,18 @@
 
 ### Fixed
 
+- **Document imports with combining marks (SONNY-3055).** Hash canonical
+  strings directly after normalization. Repeating normalization on an
+  already normalized combining sequence could exhaust the stack.
+- **Server restore status (SONNY-6300).** Use the returned job ID with
+  `geode restore --server <addr> --job <id>` to check a staged restore
+  after a timeout. See [server restore](USAGE.md) for retention limits.
+- **MERGE endpoint resolution (SONNY-3241, SONNY-2806).** Reuse a live
+  holder's uniqueness check and invalidate reader snapshots on shard
+  writes. See the [concurrency measurements](performance/2026-12-21-merge-readers.md).
+- **UTF-8 input (SONNY-6487, SONNY-6477).** Preserve editing boundaries next
+  to malformed or incomplete sequences with the strict strings iterator.
+
 - **A server killed after deleting every node under a label restarts with
   its graph online (SONNY-7109).** A SIGKILL that cut short a checkpoint
   after it wrote its pages but before its manifest left the deleted nodes'
@@ -300,6 +312,16 @@
   A test fix; no engine change.
 
 ### Security
+
+- **A row DENY policy now withholds a row whose comparison is unknown
+  (SONNY-4878).** A deny row condition such as `owner <> current_user()` read
+  a missing, null or non-string `owner`, or a session with no user or tenant,
+  as false: the deny did not apply and the row was returned, also when an
+  allow policy matched it. Row conditions are now three-valued: such a
+  comparison is UNKNOWN, `AND` and `OR` propagate it (`UNKNOWN AND FALSE` is
+  FALSE, `UNKNOWN OR TRUE` is TRUE), a deny applies unless its condition is
+  FALSE, and an allow still matches only a TRUE condition. Known comparisons
+  are unchanged. Regression: `zig build test-sonny4878-row-deny-unknown`.
 
 - **quic v0.1.57: another local user can no longer take over the QUIC
   port, and no two packets share an AEAD nonce (SONNY-6630; quic
@@ -3558,6 +3580,27 @@
 
 ### Added
 
+- **RLS row conditions with session functions:** a policy `USING` condition
+  can compare a row property with `current_user()`, `current_tenant()` or
+  `current_graph()`, with `=` or `<>`, in either order, for example
+  `CREATE POLICY own_rows ON GRAPH docs FOR READ USING owner = current_user()`
+  or `CALL geode.auth.policy_create('own_rows', 'docs', 'owner =
+  current_user()')`. A READ or MATCH policy with a row condition filters the
+  nodes each session reads, on every read path: a user sees the rows the
+  condition allows for them. The function is evaluated for the reading
+  session when the row is read. A missing, null or non-string property, or a
+  session function with no value, makes the comparison unknown: an allow
+  policy does not match it and a deny policy applies (fail-closed, `<>` too).
+  Row verdicts are never cached. Admin sessions bypass row conditions, as they
+  bypass expression RLS policies. A row condition on a policy for a write
+  action is refused with 42000. Until now these conditions were refused with
+  42000 (since b5130bf4), and before that they were stored but denied
+  everything. A policy stored in that earlier period now compiles at startup
+  and filters rows. See `docs/security/gps-policy-ddl.md`, "USING conditions".
+- **Policy listings show the condition:** `SHOW POLICIES` has a new last
+  column, `using`, and `CALL geode.auth.policy_list()` a new last column,
+  `condition`, holding the policy's USING text.
+
 - **The ISO FILTER statement after `CALL ... YIELD` (SONNY-6460 item 2).**
   `FILTER [WHERE] <condition>` (ISO/IEC 39075:2024 14.6) now follows
   `CALL ... [YIELD ...]` and `MATCH ... CALL ... YIELD ...`, and any number
@@ -3573,6 +3616,12 @@
 - **Time-Series Audit Report:** `docs/TIMESERIES_AUDIT_REPORT.md` tracking all timeseries gap status
 
 ### Fixed
+
+- **GPS decision cache key includes the session's tenant and active graph:**
+  a policy condition such as `current_graph() = 'sales'` reads them. The key
+  held only the user, so the same user's cached decision in one graph or
+  tenant was served in another until a policy or auth change cleared the
+  cache.
 
 - **DROP GRAPH removes the graph's catalog rows (SONNY-6720).** DROP GRAPH
   dropped the graph's data and its graph record and left every index and

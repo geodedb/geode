@@ -98,3 +98,51 @@ test "merge_prop_index: 16 concurrent setNodeProperty calls do not race" {
     // we expect `thread_count` live entries in `merge_prop_index`.
     try testing.expectEqual(@as(u32, thread_count), store.merge_prop_index.count());
 }
+
+fn replaceValue(store: *graph_store.GraphStore, id: u64, value: i64) void {
+    store.setNodeProperty(id, "key_id", .{ .Int = value }) catch unreachable;
+}
+
+test "merge reader snapshots expire across writer threads, duplicate holders and reset" {
+    var store = try graph_store.GraphStore.init(testing.allocator);
+    defer store.deinit();
+    const a = try store.createNode(&.{"Endpoint"});
+    const b = try store.createNode(&.{"Endpoint"});
+    const key: graph_store.PropertyValue = .{ .Int = 42 };
+    try store.setNodeProperty(a, "key_id", key);
+    var found: u64 = 0;
+    for (0..2) |_| {
+        try testing.expect(store.lookupSettledOnlyMergeHolder("default", "Endpoint", "key_id", key, &found) == .found);
+        try testing.expectEqual(a, found);
+    }
+    const add = try std.Thread.spawn(.{}, replaceValue, .{ &store, b, 42 });
+    add.join();
+    try testing.expect(store.lookupSettledOnlyMergeHolder("default", "Endpoint", "key_id", key, &found) == .not_indexable);
+    const remove = try std.Thread.spawn(.{}, replaceValue, .{ &store, a, 99 });
+    remove.join();
+    try testing.expect(store.lookupSettledOnlyMergeHolder("default", "Endpoint", "key_id", key, &found) == .not_indexable);
+    try testing.expect(store.lookupMergeCandidate("default", "Endpoint", "key_id", key, &found) == .found);
+    try testing.expectEqual(b, found);
+    // Standalone stores settle by a label scan, which cannot prove uniqueness.
+    try testing.expect(store.lookupSettledOnlyMergeHolder("default", "Endpoint", "key_id", key, &found) == .not_indexable);
+    store.merge_prop_index.reset();
+    try testing.expect(store.lookupSettledOnlyMergeHolder("default", "Endpoint", "key_id", key, &found) == .not_found);
+}
+
+test "identical keys and generations from independent graph stores have independent holders" {
+    var first = try graph_store.GraphStore.init(testing.allocator);
+    defer first.deinit();
+    var second = try graph_store.GraphStore.init(testing.allocator);
+    defer second.deinit();
+    const key: graph_store.PropertyValue = .{ .Int = 1 };
+    _ = try second.createNode(&.{"Endpoint"});
+    const a = try first.createNode(&.{"Endpoint"});
+    const b = try second.createNode(&.{"Endpoint"});
+    try first.setNodeProperty(a, "key_id", key);
+    try second.setNodeProperty(b, "key_id", key);
+    var found: u64 = 0;
+    for ([_]*graph_store.GraphStore{ &first, &second, &first }, [_]u64{ a, b, a }) |store, id| {
+        try testing.expect(store.lookupSettledOnlyMergeHolder("default", "Endpoint", "key_id", key, &found) == .found);
+        try testing.expectEqual(id, found);
+    }
+}

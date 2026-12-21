@@ -27,14 +27,27 @@ pub fn prevBoundary(text: []const u8, cursor: usize) usize {
     if (cursor == 0) return 0;
     const line_start = if (std.mem.lastIndexOfScalar(u8, text[0..cursor], '\n')) |nl| nl + 1 else 0;
     if (line_start == cursor) return cursor - 1;
-    var it = strings.grapheme.iterator(text[line_start..cursor]);
-    var last: usize = 0;
-    var off: usize = 0;
-    while (it.next()) |g| {
-        last = off;
-        off += g.len;
+    var it = clusters(text[line_start..cursor]);
+    var last: usize = line_start;
+    while (true) {
+        const start = it.index;
+        if (it.next() != null) {
+            last = line_start + start;
+        } else if (it.invalid_at) |bad| {
+            last = line_start + bad;
+            it.index = bad + 1;
+            it.state = .{};
+            it.invalid_at = null;
+        } else return last;
     }
-    return line_start + last;
+}
+
+/// Input can end in an incomplete byte sequence while typing. Use the
+/// streaming iterator so malformed bytes are separate editing steps and
+/// never split an adjacent valid cluster. Whole-slice validation would
+/// discard valid text on both sides of a malformed sequence.
+fn clusters(bytes: []const u8) strings.grapheme.Iterator {
+    return .{ .bytes = bytes, .index = 0, .state = .{} };
 }
 
 /// End of the grapheme cluster that starts at `cursor`.
@@ -42,7 +55,7 @@ pub fn nextBoundary(text: []const u8, cursor: usize) usize {
     if (cursor >= text.len) return text.len;
     if (text[cursor] == '\n') return cursor + 1;
     const line_end = std.mem.indexOfScalarPos(u8, text, cursor, '\n') orelse text.len;
-    var it = strings.grapheme.iterator(text[cursor..line_end]);
+    var it = clusters(text[cursor..line_end]);
     const g = it.next() orelse return cursor + 1;
     return cursor + g.len;
 }
@@ -118,4 +131,13 @@ test "SONNY-6487: a newline is its own cluster and an invalid byte is one column
     const bad = [_]u8{ 'a', 0xc3 }; // truncated sequence while typing
     try std.testing.expectEqual(@as(usize, 2), displayWidth(&bad));
     try std.testing.expectEqual(@as(usize, 1), prevBoundary(&bad, 2));
+}
+
+test "SONNY-6487: malformed bytes leave adjacent multi-byte clusters intact" {
+    const s = "e\u{301}\xff\u{e9}\xc3";
+    const boundaries = [_]usize{ 0, 3, 4, 6, 7 };
+    for (boundaries[0..4], boundaries[1..]) |before, after| {
+        try std.testing.expectEqual(after, nextBoundary(s, before));
+        try std.testing.expectEqual(before, prevBoundary(s, after));
+    }
 }

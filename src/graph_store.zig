@@ -2256,7 +2256,13 @@ const MergePropertyIndexShard = struct {
     /// one that leaves the entry as it was. A lookup notes it with the entry
     /// it reads, and settles that entry only if it is unchanged
     /// (`MergePropertyIndex.settle`).
-    generation: u64 = 0,
+    generation: std.atomic.Value(u64) = .init(0),
+
+    // Always under the shard mutex. Invalidate before touching the map,
+    // even on allocation failure. Only a locked reader can fill a snapshot.
+    fn invalidate(self: *MergePropertyIndexShard) void {
+        self.generation.store(self.generation.load(.monotonic) +% 1, .release);
+    }
 
     fn init(allocator: std.mem.Allocator) MergePropertyIndexShard {
         return .{ .map = std.StringHashMap(u64).init(allocator) };
@@ -2279,11 +2285,16 @@ const MergePropertyIndexShard = struct {
 /// Striping keeps the exact same key/value contract while making unrelated
 /// property values contend only when they hash to the same shard.
 pub const MergePropertyIndex = struct {
+    // A new graph store (including a reset in place) must never reuse a
+    // reader's snapshot, even when the allocator reuses its address.
+    var last_instance: std.atomic.Value(u64) = .init(0);
+    instance: u64,
     allocator: std.mem.Allocator,
     shards: [merge_property_index_shard_count]MergePropertyIndexShard,
 
     pub fn init(allocator: std.mem.Allocator) MergePropertyIndex {
         var self: MergePropertyIndex = .{
+            .instance = last_instance.fetchAdd(1, .monotonic) + 1,
             .allocator = allocator,
             .shards = undefined,
         };
@@ -2301,10 +2312,10 @@ pub const MergePropertyIndex = struct {
         // Keep each shard's generation moving forward, so a lookup that read
         // an entry before the reset cannot settle one written after it.
         var generations: [merge_property_index_shard_count]u64 = undefined;
-        for (&self.shards, &generations) |*shard, *g| g.* = shard.generation +% 1;
+        for (&self.shards, &generations) |*shard, *g| g.* = shard.generation.load(.monotonic) +% 1;
         self.deinit();
         self.* = MergePropertyIndex.init(self.allocator);
-        for (&self.shards, generations) |*shard, g| shard.generation = g;
+        for (&self.shards, generations) |*shard, g| shard.generation.store(g, .release);
     }
 
     /// SONNY-6636 (1): drop every entry of `graph_name` (keys start with the
@@ -2316,7 +2327,7 @@ pub const MergePropertyIndex = struct {
         for (&self.shards) |*shard| {
             shard.mutex.lockUncancelable(io);
             defer shard.mutex.unlock(io);
-            shard.generation +%= 1;
+            shard.invalidate();
             // Allocation-free, `drop_purge_batch` keys per scan, as
             // `GraphStore.removeGraphKeyed`.
             var batch: [drop_purge_batch][]const u8 = undefined;
@@ -2395,7 +2406,7 @@ pub const MergePropertyIndex = struct {
         const shard = &self.shards[shardForKey(key)];
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
-        shard.generation +%= 1;
+        shard.invalidate();
 
         if (shard.map.getPtr(key)) |existing| {
             existing.* = mergeEntryWithHolder(existing.*, node_id);
@@ -2413,7 +2424,7 @@ pub const MergePropertyIndex = struct {
         const shard = &self.shards[shardForKey(key)];
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
-        shard.generation +%= 1;
+        shard.invalidate();
 
         if (shard.map.getPtr(key)) |existing| {
             existing.* = entry;
@@ -2443,7 +2454,7 @@ pub const MergePropertyIndex = struct {
         const shard = &self.shards[shardForKey(key)];
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
-        shard.generation +%= 1;
+        shard.invalidate();
 
         const entry = shard.map.getPtr(key) orelse return;
         if (entry.* == node_id) {
@@ -2478,10 +2489,10 @@ pub const MergePropertyIndex = struct {
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
 
-        if (shard.generation != seen.generation) return false;
+        if (shard.generation.load(.monotonic) != seen.generation) return false;
         const entry = shard.map.getPtr(key) orelse return false;
         if (entry.* != seen.entry) return false;
-        shard.generation +%= 1;
+        shard.invalidate();
         if (found.lowest) |id| {
             entry.* = if (found.sole) id else merge_entry_shared | id;
         } else if (shard.map.fetchRemove(key)) |kv| {
@@ -2490,23 +2501,45 @@ pub const MergePropertyIndex = struct {
         return true;
     }
 
-    /// The entry for `key`, with its shard's generation, for a lookup that
-    /// may settle it.
+    // CANARY: REQ=REQ-QUIC-HC-127; FEATURE="High-Concurrency Mutations"; ASPECT=MergeReaderSnapshot; STATUS=TESTED; TEST=test-merge-prop-index-concurrent; OWNER=storage; UPDATED=2026-12-21
+    // The edge fast path resolves and then checks the same endpoint.
+    // Keep one positive entry per reader, entirely by value. No pointers
+    // into the map, shared reader counter, or reclamation protocol. A hit
+    // linearizes at the generation load; it still goes through the same
+    // lifetime, graph, shared-holder and tenant checks as a map read.
+    const Snapshot = struct {
+        instance: u64 = 0,
+        seen: Seen = undefined,
+        len: usize = 0,
+        key: [128]u8 = undefined,
+    };
+    threadlocal var recent: Snapshot = .{};
+
     fn getSeen(self: *MergePropertyIndex, key: []const u8) ?Seen {
-        const io = std.Io.Threaded.global_single_threaded.io();
         const shard = &self.shards[shardForKey(key)];
+        if (recent.instance == self.instance and recent.len == key.len and
+            std.mem.eql(u8, key, recent.key[0..recent.len]) and
+            shard.generation.load(.acquire) == recent.seen.generation)
+            return recent.seen;
+
+        const io = std.Io.Threaded.global_single_threaded.io();
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
-        const entry = shard.map.get(key) orelse return null;
-        return .{ .entry = entry, .generation = shard.generation };
+        const seen: Seen = .{
+            .entry = shard.map.get(key) orelse return null,
+            .generation = shard.generation.load(.monotonic),
+        };
+        if (key.len <= recent.key.len) {
+            @memcpy(recent.key[0..key.len], key);
+            recent.len = key.len;
+            recent.seen = seen;
+            recent.instance = self.instance;
+        }
+        return seen;
     }
 
     fn get(self: *MergePropertyIndex, key: []const u8) ?u64 {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const shard = &self.shards[shardForKey(key)];
-        shard.mutex.lockUncancelable(io);
-        defer shard.mutex.unlock(io);
-        return shard.map.get(key);
+        return (self.getSeen(key) orelse return null).entry;
     }
 };
 
@@ -7958,6 +7991,17 @@ pub const GraphStore = struct {
     /// `.not_found`: the bulk edge path answered such a key as held by no
     /// node and skipped an edge the executor makes.
     pub fn lookupMergeCandidate(self: *GraphStore, graph_name: []const u8, label: []const u8, prop_key: []const u8, prop_value: PropertyValue, out_node_id: *u64) MergeLookupResult {
+        return self.lookupEndpoint(graph_name, label, prop_key, prop_value, out_node_id, false);
+    }
+
+    /// The unscoped MATCH path requires a unique live holder. A successful
+    /// live probe already has that information. Only a repaired entry must
+    /// be read again, since a concurrent writer can refuse the settle.
+    pub fn lookupSettledOnlyMergeHolder(self: *GraphStore, graph_name: []const u8, label: []const u8, prop_key: []const u8, prop_value: PropertyValue, out_node_id: *u64) MergeLookupResult {
+        return self.lookupEndpoint(graph_name, label, prop_key, prop_value, out_node_id, true);
+    }
+
+    fn lookupEndpoint(self: *GraphStore, graph_name: []const u8, label: []const u8, prop_key: []const u8, prop_value: PropertyValue, out_node_id: *u64, comptime sole: bool) MergeLookupResult {
         if (self.merge_index_untrusted.load(.acquire)) return .not_indexable; // SONNY-6362
         if (!shouldIndexProperty(prop_key)) return .not_indexable; // SONNY-6436
         self.ensureGraphHydrated(graph_name); // PHASE 1b chokepoint (merge-MISS authority)
@@ -7970,12 +8014,15 @@ pub const GraphStore = struct {
 
         const seen = self.merge_prop_index.getSeen(probe) orelse return .not_found;
         if (self.liveMergeHolder(seen.entry, graph_name)) |node_id| {
+            if (sole and seen.entry & merge_entry_shared != 0) return .not_indexable;
             out_node_id.* = node_id;
             return .found;
         }
         // The value's bytes end the key (`buildMergeIndexKey`).
         const value_key = probe[graph_name.len + label.len + prop_key.len + 3 ..];
-        return self.resolveMergeHolder(graph_name, label, probe, seen, .{ .property = .{ .key = prop_key, .value = prop_value, .value_key = value_key } }, out_node_id);
+        const result = self.resolveMergeHolder(graph_name, label, probe, seen, .{ .property = .{ .key = prop_key, .value = prop_value, .value_key = value_key } }, out_node_id);
+        if (sole and result == .found) return self.lookupOnlyMergeHolder(graph_name, label, prop_key, prop_value, out_node_id);
+        return result;
     }
 
     /// The node holding a merge key when it is the key's ONLY holder (the

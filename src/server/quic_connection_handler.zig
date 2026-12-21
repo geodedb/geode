@@ -9839,6 +9839,14 @@ fn handleClientMessage(
                     return;
                 }
             }
+            if (restore_req.async_restore or restore_req.job_id.len != 0) {
+                const response = @import("geode").restore_service.handle(gpa, restore_req, state.authenticated_user orelse "") catch |err| schema.RestoreResponse{
+                    .success = false,
+                    .message = try gpa.dupe(u8, @errorName(err)),
+                };
+                try sendQuicMessage(gpa, stream, .{ .restore = response });
+                return;
+            }
             if (!restore_req.confirm) {
                 const msg_text = try gpa.dupe(u8, "Restore requires confirmation");
                 try sendQuicMessage(gpa, stream, .{ .restore = .{ .success = false, .message = msg_text } });
@@ -9853,6 +9861,7 @@ fn handleClientMessage(
             const result = try backup_manager.restoreForServerDefault(gpa, restore_req.target_time, state.authenticated_user orelse "");
             const ts = compat_milliTimestamp();
             try sendQuicMessage(gpa, stream, .{ .restore = .{
+                .job_state = try gpa.dupe(u8, if (result.success) "completed" else "failed"),
                 .success = result.success,
                 .message = result.message,
                 .restore_dir = result.restore_dir,

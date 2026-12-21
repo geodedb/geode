@@ -170,7 +170,7 @@ default:
         # blob-seeded cache resolved offline). The old dir path cached a
         # layout zig never read.
         - zig-cache/p/N-V-__8AAGKbngAmNuaBMSXq_WgmQi6N8WVWVKp0moFSTvoJ.tar.gz
-      policy: pull-push
+      policy: pull
 
 .zig-cache-writer:
   before_script: &zig-cache-writer-before-script
@@ -205,6 +205,28 @@ default:
       key:
         prefix: "geode-zig-fips-v3-${ZIG_VERSION}"
         files: [build.zig.zon]
+
+# SRE-176: package-only consumers avoid downloading compiler outputs. Each
+# runner cache store has one package/protoc producer: test-gql-compliance on
+# the test pool, and the mutually exclusive snapshot/release jobs on the
+# Docker release pool. Main's bounded native, FIPS, macOS and per-shard
+# compiler caches retain their existing independent writers.
+# Package blobs are content-addressed and independent of the runner platform.
+.zig-cache-pull-list:
+  cache: &zig-cache-pull
+    - &zig-global-cache-pull
+      key:
+        prefix: "geode-zig-packages-v1-${ZIG_VERSION}"
+        files: [build.zig.zon]
+      paths: [zig-cache/p/]
+      policy: pull
+    - *zig-protoc-cache
+.zig-cache-produce-list:
+  cache: &zig-cache-produce
+    - <<: *zig-global-cache-pull
+      policy: pull-push
+    - <<: *zig-protoc-cache
+      policy: pull-push
 
 variables:
   # ENG-7539: where the build/test/scan (verification) jobs run. "github": on
@@ -325,14 +347,14 @@ variables:
         # Leg 1: same-network mirror -> place the blob directly. gzip -t
         # sanity-rejects truncated bodies / HTML error pages before the mv.
         if [ -n "${CI_API_V4_URL:-}" ] && [ -n "${CI_JOB_TOKEN:-}" ]; then
-          if zig_protoc_dl "${ZIG_PROTOC_MIRROR_TGZ}" /tmp/zig-protoc.pkg.tar.gz; then
-            if gzip -t /tmp/zig-protoc.pkg.tar.gz 2>/dev/null; then
-              mv /tmp/zig-protoc.pkg.tar.gz "${ZIG_PROTOC_BLOB}"
+          if zig_protoc_dl "${ZIG_PROTOC_MIRROR_TGZ}" "${TMPDIR:-/tmp}/zig-protoc.pkg.tar.gz"; then
+            if gzip -t "${TMPDIR:-/tmp}/zig-protoc.pkg.tar.gz" 2>/dev/null; then
+              mv "${TMPDIR:-/tmp}/zig-protoc.pkg.tar.gz" "${ZIG_PROTOC_BLOB}"
               echo "✓ pre-fetched protoc blob from package-registry mirror (attempt ${attempt})"
               protoc_ok=1
             else
               echo "⚠ protoc mirror body failed gzip sanity check (attempt ${attempt})"
-              rm -f /tmp/zig-protoc.pkg.tar.gz
+              rm -f "${TMPDIR:-/tmp}/zig-protoc.pkg.tar.gz"
             fi
           else
             echo "⚠ protoc mirror DOWNLOAD failed (attempt ${attempt})"
@@ -340,11 +362,11 @@ variables:
         fi
         # Leg 2: zig fetch from GitHub — zig writes the blob itself.
         if [ "${protoc_ok}" != "1" ] && command -v zig >/dev/null 2>&1 && [ -f build.zig ]; then
-          if zig fetch "${ZIG_PROTOC_URL}" >/tmp/zig-fetch-protoc.log 2>&1; then
-            echo "✓ pre-fetched protoc via zig fetch (attempt ${attempt}, hash=$(cat /tmp/zig-fetch-protoc.log))"
+          if zig fetch "${ZIG_PROTOC_URL}" >"${TMPDIR:-/tmp}/zig-fetch-protoc.log" 2>&1; then
+            echo "✓ pre-fetched protoc via zig fetch (attempt ${attempt}, hash=$(cat "${TMPDIR:-/tmp}/zig-fetch-protoc.log"))"
             protoc_ok=1
           else
-            echo "⚠ zig fetch of protoc failed (attempt ${attempt}): $(tail -1 /tmp/zig-fetch-protoc.log)"
+            echo "⚠ zig fetch of protoc failed (attempt ${attempt}): $(tail -1 "${TMPDIR:-/tmp}/zig-fetch-protoc.log")"
           fi
         fi
         if [ "${protoc_ok}" = "1" ]; then break; fi
@@ -412,7 +434,7 @@ variables:
 # they can start while the Kubernetes pool is busy. Runtime limits stay at
 # the runner defaults, allowing short CPU bursts without a tighter cap.
 .governance-python:
-  cache: []  # no Zig build here; see the zig-build-cache note at the top
+  cache: []  # no Zig build here; see the SRE-176 cache note at the top
   extends: .governance-base
   image: python:3.15-slim
   variables:
@@ -421,13 +443,11 @@ variables:
 
 # Zig governance jobs (image: $ZIG_IMAGE, vendor cache pre-populated)
 .governance-zig:
-  # Zig jobs on the k8s pool keep only the small protoc cache. Restoring the
-  # zig build cache (~9G for one shard's Debug build) and then building on
-  # top of it went over the pods' 20Gi ephemeral-storage limit (MR !48,
-  # test-zig-unit [5] 17268304791 and [7] 17268304725). A cold shard
-  # build measured 9.2G locally, which fits.
-  cache:
-    - *zig-protoc-cache
+  # Pulls only fetched package blobs and
+  # protoc, never the ~9G build cache: restoring that and building on top
+  # of it went over the pods' 20Gi ephemeral-storage limit (MR !48,
+  # test-zig-unit [5] 17268304791 and [7] 17268304725).
+  cache: *zig-cache-pull
   extends: .governance-base
   image: $ZIG_IMAGE
   before_script:
@@ -663,7 +683,7 @@ governance-canary-lint:
 # =============================================================================
 
 governance-canaryscan-verify:
-  cache: []  # no Zig build here; see the zig-build-cache note at the top
+  cache: []  # no Zig build here; see the SRE-176 cache note at the top
   extends: .governance-base
   image: golang:1.27.4-alpine
   variables:
@@ -756,7 +776,7 @@ governance-conformance-sync:
 # when migration files (or the guard itself) change; scans the FULL tree so
 # a regression anywhere in migrations/ blocks the MR, not just the diff.
 migration-guard:
-  cache: []  # no Zig build here; see the zig-build-cache note at the top
+  cache: []  # no Zig build here; see the SRE-176 cache note at the top
   extends: .governance-python
   rules:
     - if: '$GEODE_VERIFY_ON == "github"'  # runs on GitHub Actions instead
@@ -818,10 +838,11 @@ harness-rerun-selftest:
 # =============================================================================
 
 test-zig-unit:
-  # Keep the existing small protoc cache; moving runner pools must not
-  # introduce multi-gigabyte Zig build-cache downloads for every shard.
-  cache:
-    - *zig-protoc-cache
+  # Pulls only fetched package blobs and
+  # protoc, never the ~9G build cache: restoring that and building on top
+  # of it went over the pods' 20Gi ephemeral-storage limit (MR !48,
+  # test-zig-unit [5] 17268304791 and [7] 17268304725).
+  cache: *zig-cache-pull  # SRE-176: pull-only consumer
   stage: test
   image: $ZIG_IMAGE
   # History of the timeout walk: 1h → 2h → 3h → 4h → 6h. Pipeline
@@ -1349,10 +1370,11 @@ test-zig-release-safe:
 # =============================================================================
 
 test-perf-gates-enforced:
-  # Keep the existing small protoc cache; moving runner pools must not
-  # introduce multi-gigabyte Zig build-cache downloads for every shard.
-  cache:
-    - *zig-protoc-cache
+  # Pulls only fetched package blobs and
+  # protoc, never the ~9G build cache: restoring that and building on top
+  # of it went over the pods' 20Gi ephemeral-storage limit (MR !48,
+  # test-zig-unit [5] 17268304791 and [7] 17268304725).
+  cache: *zig-cache-pull  # SRE-176: pull-only consumer
   stage: test
   image: $ZIG_IMAGE
   tags: *kvm-tags
@@ -1402,10 +1424,11 @@ test-perf-gates-enforced:
 # =============================================================================
 
 test-performance-benchmarks:
-  # Keep the existing small protoc cache; moving runner pools must not
-  # introduce multi-gigabyte Zig build-cache downloads for every shard.
-  cache:
-    - *zig-protoc-cache
+  # Pulls only fetched package blobs and
+  # protoc, never the ~9G build cache: restoring that and building on top
+  # of it went over the pods' 20Gi ephemeral-storage limit (MR !48,
+  # test-zig-unit [5] 17268304791 and [7] 17268304725).
+  cache: *zig-cache-pull  # SRE-176: pull-only consumer
   stage: test
   tags: *kvm-tags
   image: $ZIG_IMAGE
@@ -1469,7 +1492,7 @@ test-performance-benchmarks:
 # =============================================================================
 
 loadtest-regression:
-  cache: []  # no Zig build here; see the zig-build-cache note at the top
+  cache: []  # no Zig build here; see the SRE-176 cache note at the top
   stage: test
   tags: *kvm-tags
   image: python:3.15-slim
@@ -1518,10 +1541,11 @@ loadtest-regression:
 # =============================================================================
 
 bench-timeseries:
-  # Keep the existing small protoc cache; moving runner pools must not
-  # introduce multi-gigabyte Zig build-cache downloads for every shard.
-  cache:
-    - *zig-protoc-cache
+  # Pulls only fetched package blobs and
+  # protoc, never the ~9G build cache: restoring that and building on top
+  # of it went over the pods' 20Gi ephemeral-storage limit (MR !48,
+  # test-zig-unit [5] 17268304791 and [7] 17268304725).
+  cache: *zig-cache-pull  # SRE-176: pull-only consumer
   stage: test
   tags: *kvm-tags
   image: $ZIG_IMAGE
@@ -1562,10 +1586,11 @@ bench-timeseries:
 # =============================================================================
 
 bench-query-path:
-  # Keep the existing small protoc cache; moving runner pools must not
-  # introduce multi-gigabyte Zig build-cache downloads for every shard.
-  cache:
-    - *zig-protoc-cache
+  # Pulls only fetched package blobs and
+  # protoc, never the ~9G build cache: restoring that and building on top
+  # of it went over the pods' 20Gi ephemeral-storage limit (MR !48,
+  # test-zig-unit [5] 17268304791 and [7] 17268304725).
+  cache: *zig-cache-pull  # SRE-176: pull-only consumer
   stage: test
   tags: *kvm-tags
   image: $ZIG_IMAGE
@@ -1716,9 +1741,7 @@ bench-query-path:
   image: kcov/kcov@sha256:481289ae32e55e5b733019515acd10948a4f76dfed381765577db909664fc603
 
 test-code-coverage:
-  # Keep the k8s lane within the same storage budget as the Debug shards.
-  cache:
-    - *zig-protoc-cache
+  cache: *zig-cache-pull  # SRE-176: pull-only consumer
   stage: test
   <<: [*coverage-lane-image, *coverage-lane-rules]
   needs: []
@@ -1814,10 +1837,13 @@ test-code-coverage-report:
 # =============================================================================
 
 test-gql-compliance:
-  # Keep the existing small protoc cache; moving runner pools must not
-  # introduce multi-gigabyte Zig build-cache downloads for every shard.
-  cache:
-    - *zig-protoc-cache
+  # Write only fetched package blobs and
+  # protoc, never the ~9G build cache: restoring that and building on top
+  # of it went over the pods' 20Gi ephemeral-storage limit (MR !48,
+  # test-zig-unit [5] 17268304791 and [7] 17268304725).
+  # SRE-176: sole writer of the zig-global cache for its runner pool.
+  cache: *zig-cache-produce
+  after_script: *zig-cache-writer-after-script
   stage: test
   tags: *kvm-tags
   image: $ZIG_IMAGE
@@ -2092,9 +2118,7 @@ snapshot:
   id_tokens:
     BAO_ID_TOKEN:
       aud: https://bao.devnw.com
-  cache:
-    - *zig-build-cache
-    - *zig-protoc-cache
+  cache: *zig-cache-produce
   stage: release
   interruptible: true  # Newer main commits supersede this build-only snapshot
   # Skip stage-based ordering: require key quality gates only.
@@ -2749,9 +2773,7 @@ build-release:
   id_tokens:
     BAO_ID_TOKEN:
       aud: https://bao.devnw.com
-  cache:
-    - *zig-build-cache
-    - *zig-protoc-cache
+  cache: *zig-cache-produce
   stage: release
   interruptible: false  # Never cancel in-flight release builds
   # Only require unit tests, release-safe build, and harness to pass before building release.

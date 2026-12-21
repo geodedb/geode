@@ -261,7 +261,7 @@ fn restoreForServerInner(allocator: std.mem.Allocator, backup_dirs: []const []co
 /// opening the store writes to it (and starts an audit key epoch), so `restored_dir`
 /// is the restore's throwaway check copy (`backup.ProbeCopy`), never the
 /// staged copy that is committed.
-fn verifyStagedAuthChain(allocator: std.mem.Allocator, restored_dir: []const u8) anyerror!void {
+pub fn verifyStagedAuthChain(allocator: std.mem.Allocator, restored_dir: []const u8) anyerror!void {
     if (comptime builtin.os.tag != .linux) return error.AuthChainVerificationUnavailable;
     var threaded = spawn_io.threaded();
     defer threaded.deinit();

@@ -1086,7 +1086,25 @@ fn copyHmacKeyFile(allocator: std.mem.Allocator, from_dir: []const u8, to_dir: [
 pub const StagedAuthVerifier = *const fn (allocator: std.mem.Allocator, dir: []const u8) anyerror!void;
 
 /// How `restoreBackupInto` treats keys.
+/// Progress describes work in the current phase, never a success receipt.
+/// Observers run on the restore worker; they must not mutate the live store.
+pub const RestorePhase = enum { reading, decoding, extracting, verifying_files, verifying_store, syncing, publishing, completed };
+pub const RestoreProgress = struct {
+    phase: RestorePhase,
+    completed_files: u64 = 0,
+    total_files: u64 = 0,
+};
+pub const RestoreObserver = struct {
+    context: *anyopaque,
+    update: *const fn (*anyopaque, RestoreProgress) void,
+
+    fn report(self: ?RestoreObserver, progress: RestoreProgress) void {
+        if (self) |observer| observer.update(observer.context, progress);
+    }
+};
+
 pub const RestoreOptions = struct {
+    observer: ?RestoreObserver = null,
     /// Decrypts an encrypted backup; null takes GEODE_TDE_KEY.
     enc_key: ?[32]u8 = null,
     /// Copy this directory's `.geode_hmac_key` into the restore when the
@@ -1121,7 +1139,9 @@ pub fn restoreBackupInto(allocator: std.mem.Allocator, backup_path: []const u8, 
     defer decoded.deinit(allocator);
     const key_material = try archiveKeyMaterial(decoded.archive);
 
+    RestoreObserver.report(opts.observer, .{ .phase = .extracting, .total_files = decoded.stats.files });
     var staged = try stageRestore(allocator, decoded.archive, target_dir);
+    RestoreObserver.report(opts.observer, .{ .phase = .verifying_store, .completed_files = staged.stats.files, .total_files = staged.stats.files });
     defer staged.deinit();
     var probe = try writeProbeCopy(allocator, decoded.archive, staged.target_dir);
     defer probe.deinit();
@@ -1162,7 +1182,9 @@ pub fn restoreBackupInto(allocator: std.mem.Allocator, backup_path: []const u8, 
     const path_owned = try allocator.dupe(u8, backup_path);
     errdefer allocator.free(path_owned);
 
+    RestoreObserver.report(opts.observer, .{ .phase = .syncing, .completed_files = staged.stats.files, .total_files = staged.stats.files });
     try staged.commit();
+    RestoreObserver.report(opts.observer, .{ .phase = .completed, .completed_files = staged.stats.files, .total_files = staged.stats.files });
 
     return .{
         .allocator = allocator,

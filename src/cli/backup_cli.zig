@@ -1015,6 +1015,7 @@ pub fn cmdRestore(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize
     var target_time: ?[]const u8 = null;
     var server: []const u8 = "127.0.0.1:3141";
     var server_given: bool = false;
+    var restore_job_id: ?[]const u8 = null;
     var data_dir: ?[]const u8 = null;
     var skip_confirmation: bool = false;
     var username: ?[]const u8 = null;
@@ -1064,6 +1065,7 @@ pub fn cmdRestore(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize
                 "GEODE_TDE_KEY (and GEODE_AUTH_HMAC_KEY, if it had one), never --hmac-key-file.\n" ++
                 "\n" ++
                 "Options:\n" ++
+                "  --job <id>             Resume polling a --server restore without starting another job\n" ++
                 "  --source <path>        Backup file (alternative to positional)\n" ++
                 "  --data-dir <path>      Directory to restore into (default: $GEODE_DATA_DIR)\n" ++
                 "  --target-time <time>   Restore the newest backup taken at or before <time>\n" ++
@@ -1112,6 +1114,11 @@ pub fn cmdRestore(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize
             }
             i += 1;
             target_time = argv[i];
+        } else if (std.mem.eql(u8, argv[i], "--job")) {
+            i += 1;
+            if (i >= argv.len or argv[i].len != 32 or restore_job_id != null) return error.InvalidRestoreJob;
+            for (argv[i]) |c| if (!std.ascii.isHex(c)) return error.InvalidRestoreJob;
+            restore_job_id = argv[i];
         } else if (std.mem.eql(u8, argv[i], "--server")) {
             if (i + 1 >= argv.len) {
                 std.debug.print("Error: --server requires a value\n", .{});
@@ -1198,6 +1205,7 @@ pub fn cmdRestore(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize
         }
     }
 
+    if (restore_job_id != null and (!server_given or source != null or target_time != null)) return error.ConflictingRestoreOptions;
     if (source == null and !server_given) {
         std.debug.print("Error: --source is required\n", .{});
         std.debug.print("Use 'geode restore --help' for usage information\n", .{});
@@ -1244,7 +1252,7 @@ pub fn cmdRestore(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize
     }
 
     // Confirmation prompt unless --yes is specified
-    if (!skip_confirmation) {
+    if (!skip_confirmation and restore_job_id == null) {
         std.debug.print("WARNING: This will restore the database from backup.\n", .{});
         if (source == null) {
             std.debug.print("The server restores its newest backup into a new directory beside its data directory; its current data is not changed.\n", .{});
@@ -1303,7 +1311,7 @@ pub fn cmdRestore(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize
             break :blk std.fmt.bufPrint(&target_ms_buf, "{d}", .{ms}) catch unreachable;
         } else null;
         // GAP-0137: pass TLS config
-        executeRemoteRestore(allocator, "", target_ms, server, tls_config, username, password, timeout_s) catch |err| {
+        executeRemoteRestore(allocator, "", target_ms, server, tls_config, username, password, timeout_s, restore_job_id) catch |err| {
             // SONNY-6531: executeRemoteRestore said what is wrong with --server.
             if (err == error.InvalidServerAddress) std.process.exit(@intFromEnum(ExitCode.general_error));
             std.debug.print("error: {s}\nServer restore failed.\n", .{@errorName(err)});
@@ -2430,6 +2438,7 @@ fn executeRemoteRestore(
     username: ?[]const u8,
     password: ?[]const u8,
     timeout_s: u32,
+    resume_id: ?[]const u8,
 ) !void {
     // SONNY-6531: say what is wrong with --server, as the MCP path does.
     // SONNY-6569: before the address is printed (a refused one is not).
@@ -2504,43 +2513,67 @@ fn executeRemoteRestore(
         std.debug.print("RESTORE: Note - remote restore uses server-managed backups; source URI is not transferred.\n", .{});
     }
 
-    const restore_req = schema.RestoreRequest{
-        .target_time = target_time orelse "",
-        .confirm = true,
-    };
-    writeProtoMessage(allocator, &client, .{ .restore = restore_req }) catch |err| {
-        std.debug.print("RESTORE: Failed to send restore request: {}\n", .{err});
-        return error.WriteFailed;
-    };
-
-    const resp_msg = readProtoMessage(arena.allocator(), &client, @as(u64, timeout_s) * 1000) catch |err| {
-        if (err == error.Timeout) {
-            std.debug.print("RESTORE: no answer from the server within {d} s; it may still be restoring (raise --timeout)\n", .{timeout_s});
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const started = std.Io.Clock.awake.now(io);
+    var job_id: ?[]u8 = if (resume_id) |id| try allocator.dupe(u8, id) else null;
+    defer if (job_id) |id| allocator.free(id);
+    var first = true;
+    var last_phase: ?[]u8 = null;
+    defer if (last_phase) |phase| allocator.free(phase);
+    var last_count: u64 = std.math.maxInt(u64);
+    while (true) {
+        const elapsed_signed = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+        const elapsed: u64 = @intCast(@max(elapsed_signed, 0));
+        if (elapsed >= (@as(u64, timeout_s) * 1000)) {
+            if (job_id) |id| std.debug.print("RESTORE: Wait timed out; job {s} was not cancelled. Check status with 'geode restore --job {s} --server {s}' and your authentication/TLS options.\n", .{ id, id, server });
+            return error.RestoreWaitTimeout;
         }
-        std.debug.print("RESTORE: Failed to read server response: {}\n", .{err});
-        return error.ReadFailed;
-    };
-
-    switch (resp_msg) {
-        .restore => |resp| {
-            if (!resp.success) {
-                std.debug.print("RESTORE: Server returned error: {s}\n", .{resp.message});
-                return error.ServerError;
-            }
-            // SONNY-6288: the server reports where it restored, the
-            // per-graph counts and how to serve the restore.
-            std.debug.print("RESTORE: {s}\n", .{resp.message});
-            if (resp.restore_dir.len > 0) {
-                std.debug.print("  Restored into: {s}\n", .{resp.restore_dir});
-            }
-            if (resp.target_time.len > 0) {
-                std.debug.print("  Target time: {s}\n", .{resp.target_time});
-            }
-        },
-        else => {
-            std.debug.print("RESTORE: Unexpected restore response\n", .{});
-            return error.ServerError;
-        },
+        const request = schema.RestoreRequest{
+            .target_time = if (job_id == null) target_time orelse "" else "",
+            .confirm = job_id == null,
+            .async_restore = first and job_id == null,
+            .job_id = job_id orelse "",
+        };
+        first = false;
+        try writeProtoMessage(allocator, &client, .{ .restore = request });
+        // A poll never waits for the restore itself. Reset decode memory each
+        // exchange so a multi-hour restore cannot accumulate response arenas.
+        var reply_arena = std.heap.ArenaAllocator.init(allocator);
+        defer reply_arena.deinit();
+        const reply = readProtoMessage(reply_arena.allocator(), &client, @min((@as(u64, timeout_s) * 1000) - elapsed, 30_000)) catch |err| {
+            if (job_id) |id| std.debug.print("RESTORE: Connection interrupted; job {s} can be resumed with --job.\n", .{id});
+            return err;
+        };
+        switch (reply) {
+            .restore => |response| {
+                if (response.job_id.len > 0 and job_id == null) {
+                    job_id = try allocator.dupe(u8, response.job_id);
+                    std.debug.print("RESTORE: Job {s}\n", .{response.job_id});
+                }
+                const pending = std.mem.eql(u8, response.job_state, "queued") or std.mem.eql(u8, response.job_state, "running");
+                if (pending) {
+                    if (job_id == null) return error.InvalidRestoreJobResponse;
+                    if (last_phase == null or !std.mem.eql(u8, last_phase.?, response.phase) or last_count != response.completed_files) {
+                        const next_phase = try allocator.dupe(u8, response.phase);
+                        if (last_phase) |phase| allocator.free(phase);
+                        last_phase = next_phase;
+                        last_count = response.completed_files;
+                        std.debug.print("RESTORE: {s} {d}/{d} files ({s})\n", .{ response.phase, response.completed_files, response.total_files, response.job_state });
+                    }
+                } else {
+                    if (!response.success) {
+                        std.debug.print("RESTORE: Server returned error: {s}\n", .{response.message});
+                        return error.ServerError;
+                    }
+                    if (response.job_state.len > 0 and !std.mem.eql(u8, response.job_state, "completed")) return error.InvalidRestoreJobResponse;
+                    std.debug.print("RESTORE: {s}\n", .{response.message});
+                    if (response.restore_dir.len > 0) std.debug.print("  Restored into: {s}\n", .{response.restore_dir});
+                    return;
+                }
+            },
+            else => return error.UnexpectedRestoreResponse,
+        }
+        try io.sleep(.fromMilliseconds(250), .awake);
     }
 }
 

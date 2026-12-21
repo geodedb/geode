@@ -77,6 +77,10 @@ test "SONNY-3055: = and the order operators compare strings by their NFC forms" 
 fn checkStored(s: *Session, f: *Failures) !void {
     try s.exec("CREATE (:S {s: $v, k: 'nfd'})", &.{p("v", e_nfd)});
     try s.exec("CREATE (:G {s: $v, k: 'nfd'})", &.{p("v", ga_nfd)});
+    // A normalized value can still contain combining marks. Its property
+    // hash must agree with the out-of-order spelling on insert and seek.
+    try s.exec("CREATE (:Q {s: $v, k: 'marks'})", &.{p("v", q_marks_b)});
+    try expectRows(s, f, "MATCH (n:Q {s: $v}) RETURN n.k AS k", &.{p("v", q_marks_a)}, &.{"'marks'"});
     // WHERE (the planned read seeks the exact index), an inline map (seek
     // and matcher), IN, MERGE.
     try expectRows(s, f, "MATCH (n:S) WHERE n.s = $v RETURN n.k AS k", &.{p("v", e_nfc)}, &.{"'nfd'"});

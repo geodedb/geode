@@ -4843,6 +4843,17 @@ fn handleRestore(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 
         },
     }
 
+    if (req.async_restore or req.job_id.len != 0) {
+        var actor_buf: [256]u8 = undefined;
+        const actor = sessionUsername(req.session_id, &actor_buf);
+        var status = geode.restore_service.handle(allocator, req, actor) catch |err| schema.RestoreResponse{
+            .success = false,
+            .message = try allocator.dupe(u8, @errorName(err)),
+        };
+        defer protobuf.deinit(allocator, &status);
+        return encodeMessage(allocator, status);
+    }
+
     if (!req.confirm) {
         const resp = schema.RestoreResponse{
             .success = false,
@@ -4861,6 +4872,7 @@ fn handleRestore(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 
     defer allocator.free(result.message);
     defer allocator.free(result.restore_dir);
     const resp = schema.RestoreResponse{
+        .job_state = if (result.success) "completed" else "failed",
         .success = result.success,
         .message = result.message,
         .restore_dir = result.restore_dir,

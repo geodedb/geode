@@ -150,10 +150,9 @@ pub fn executeShowRoles(allocator: std.mem.Allocator, ctx: ExecutionContext) !Ex
 }
 
 pub fn executeShowPermissions(allocator: std.mem.Allocator, target: ?[]const u8, ctx: ExecutionContext) !ExecutionResult {
-    // When target is null and ctx.user is null, we pass "" which causes user_permissions
-    // to fall through to Permission.fromRole(.User) — the default-User fallback in
-    // handleUserPermissions. This is acceptable: a query with no auth context sees the
-    // minimum permission set, not an error.
+    // An omitted name selects the caller. Keep the zero-argument
+    // procedure form when the execution context has no named principal.
+    if (target == null and ctx.user == null) return auth_dispatch.callAuthProcedure(allocator, ctx, "geode.auth.user_permissions", &.{});
     const username = target orelse (ctx.user orelse "");
     return auth_dispatch.callAuthProcedure(allocator, ctx, "geode.auth.user_permissions", &.{username});
 }

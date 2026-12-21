@@ -61,6 +61,12 @@ the read-only procedures (`geode.auth.user_list`, `user_show`,
 as a read and ran on a read-only request, and `CALL geode.auth.grant_list`
 was refused.
 
+With authentication enabled, only Admin may use `SHOW USERS` or
+`geode.auth.user_list()`. Both list profile details. For an individual
+account use `geode.auth.user_show()` or `geode.auth.user_permissions()`.
+Omit the argument to inspect your own account. An explicit argument must
+be a single nonempty username, and inspecting another account requires Admin.
+
 ### Password policy (SONNY-6331)
 
 `CREATE USER ... SET PASSWORD`, `ALTER USER ... SET PASSWORD` and the

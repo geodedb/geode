@@ -699,7 +699,10 @@ pub fn execute(
                 return error.Unauthenticated;
             }
             const is_read_only = read_only_set.has(proc_name);
-            if (!is_read_only and context.role.? != .Admin) {
+            // SONNY-6291: listing every profile is read-only, including on a
+            // cluster follower, but still requires the administrator role.
+            const requires_admin = !is_read_only or std.mem.eql(u8, proc_name, "geode.auth.user_list");
+            if (requires_admin and context.role.? != .Admin) {
                 const d = duration.seconds();
                 om.recordAuthzCheck(.deny, .rbac, d);
                 // GAP-0919: audit the denial (see above).
@@ -955,7 +958,7 @@ fn handleUserShow(allocator: std.mem.Allocator, proc_name: []const u8, call_stmt
     // Without a username, the caller's. SONNY-6291: another user's needs the
     // Admin role (SONNY-6269's rule; 42501, audited): any authenticated user
     // read any user's email, role and status.
-    const username = targetUserOrSelf(call_stmt, context);
+    const username = try profileTarget(call_stmt, context);
     try requireSelfOrAdmin(allocator, proc_name, context, username, "auth procedure denied: admin role required to show another user");
     // SONNY-6312: a copy this request owns (it borrowed the store's strings,
     // which a concurrent DROP USER freed). SONNY-6291: a user that does not
@@ -1174,7 +1177,7 @@ fn handleUserPermissions(allocator: std.mem.Allocator, proc_name: []const u8, ca
     // geode.auth.user_permissions([username]) -> permission list. Without a
     // username, the caller's. SONNY-6269: another user's need the Admin role
     // (as SHOW GRANTS, SONNY-1333); any authenticated user listed anyone's.
-    const username = targetUserOrSelf(call_stmt, context);
+    const username = try profileTarget(call_stmt, context);
     try requireSelfOrAdmin(allocator, proc_name, context, username, "auth procedure denied: admin role required to list another user's permissions");
     // SONNY-6291: a user that does not exist is an error; it was answered
     // with the `user` role's permissions. The caller asking about itself
@@ -1717,20 +1720,23 @@ fn handlePolicyList(allocator: std.mem.Allocator, _: []const u8, _: ast.CallProc
     const policy_catalog_mod = @import("../security/policy_catalog.zig");
     // SONNY-2732: `valid` is false for a stored policy whose expression no
     // longer compiles (kept fail-closed until rewritten).
-    const columns = try allocator.alloc([]const u8, 3);
+    // `condition`: the USING condition as written (`true` when there was none).
+    const columns = try allocator.alloc([]const u8, 4);
     columns[0] = try allocator.dupe(u8, "name");
     columns[1] = try allocator.dupe(u8, "scope_graph");
     columns[2] = try allocator.dupe(u8, "valid");
+    columns[3] = try allocator.dupe(u8, "condition");
     var rows_list = std.ArrayList([]Value).empty;
     if (policy_catalog_mod.getGlobalCatalog()) |pol_cat| {
         // SONNY-2756: copied under a shared hold of the catalog.
         const view = pol_cat.acquireRead();
         defer view.release();
         for (view.policies()) |*pol| {
-            const row = try allocator.alloc(Value, 3);
+            const row = try allocator.alloc(Value, 4);
             row[0] = Value{ .Str = try allocator.dupe(u8, pol.name) };
             row[1] = Value{ .Str = try allocator.dupe(u8, pol.scope_graph) };
             row[2] = Value{ .Bool = policy_catalog_mod.PolicyCatalog.policyIsValid(pol) };
+            row[3] = Value{ .Str = try allocator.dupe(u8, pol.expression_source) };
             try rows_list.append(allocator, row);
         }
     }
@@ -1905,6 +1911,14 @@ fn freeStatusScaffold(allocator: std.mem.Allocator, columns: [][]const u8, row: 
 /// The user a read-only procedure about one user's security state is asked
 /// about: its first argument, or the caller when there is none (or it is
 /// empty).
+fn profileTarget(call_stmt: ast.CallProcedure, context: ExecutionContext) ![]const u8 {
+    if (call_stmt.procedure != .Call) return error.InvalidArgs;
+    const args = call_stmt.procedure.Call.args;
+    if (args.len == 0) return context.user orelse error.InvalidArgs;
+    if (args.len != 1 or args[0].* != .String or args[0].String.len == 0) return error.InvalidArgs;
+    return args[0].String;
+}
+
 fn targetUserOrSelf(call_stmt: ast.CallProcedure, context: ExecutionContext) []const u8 {
     var username: []const u8 = context.user orelse "";
     if (call_stmt.procedure == .Call) {

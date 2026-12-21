@@ -5829,6 +5829,7 @@ pub fn build(b: *std.Build) void {
     otel_metrics_mod_for_merge_bench.addImport("otel_resource", otel_resource_mod_for_merge_bench);
     // Phase C1: runtime-metrics OTLP bridge dependency of otel_metrics.zig.
     otel_metrics_mod_for_merge_bench.addImport("runtime_metrics", runtime_metrics_module);
+    merge_bench_gs_mod.addImport("build_options", build_options_mod);
     merge_bench_gs_mod.addImport("otel", otel_mod);
     merge_bench_gs_mod.addImport("otel_metrics", otel_metrics_mod_for_merge_bench);
     const merge_throughput_bench = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("benchmarks/benchmark_merge_throughput.zig"), .target = target, .optimize = .ReleaseFast }) });
@@ -6642,6 +6643,7 @@ pub fn build(b: *std.Build) void {
     // module, the graph_store.zig and eval.zig inline-test roots. rls_mod is
     // declared after them, so the imports are wired here.
     graph_store_mod.addImport("rls", rls_mod);
+    merge_bench_gs_mod.addImport("rls", rls_mod);
     graph_store_unit_tests.root_module.addImport("rls", rls_mod);
     eval_handler_mod.addImport("rls", rls_mod);
 
@@ -11973,6 +11975,15 @@ pub fn build(b: *std.Build) void {
     spawnsBuiltGeode(sonny6280_tests);
     const run_sonny6280_tests = b.addRunArtifact(sonny6280_tests);
     shardDep(test_step, &run_sonny6280_tests.step, 1, test_shard_loads, test_shard_index);
+    const restore_transport_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6300_restore_transport.zig"), .target = target, .optimize = optimize });
+    restore_transport_mod.link_libc = true;
+    const restore_transport_tests = b.addTest(.{ .root_module = restore_transport_mod });
+    const run_restore_transport_tests = b.addRunArtifact(restore_transport_tests);
+    spawnsBuiltGeode(restore_transport_tests);
+    shardDep(test_step, &run_restore_transport_tests.step, 1, test_shard_loads, test_shard_index);
+    const restore_transport_step = b.step("test-sonny6300-restore-transport", "Run SONNY-6300 actual TLS QUIC/gRPC restore authorization, progress, timeout/resume and restored-data restart regression");
+    restore_transport_step.dependOn(&run_restore_transport_tests.step);
+
     const sonny6280_step = b.step("test-sonny6280-cli-restore-writes-data", "Run SONNY-6280 regression (geode restore of a local backup writes every node, edge and typed property into --data-dir, verified cold, and fails closed with nothing left behind on a corrupt, truncated, missing, wrong-key or unsafe archive, a remote URI, or an unwritable, non-empty or missing target)");
     sonny6280_step.dependOn(&run_sonny6280_tests.step);
 
@@ -13161,6 +13172,20 @@ pub fn build(b: *std.Build) void {
     const run_sonny6300_tests = b.addRunArtifact(sonny6300_tests);
     spawnsBuiltGeode(sonny6300_tests);
     shardDep(test_step, &run_sonny6300_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny6300_jobs_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/test_sonny6300_restore_jobs.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    sonny6300_jobs_tests.root_module.addImport("geode", root_mod);
+    sonny6300_jobs_tests.root_module.addImport("storage/backup", storage_backup_mod);
+    sonny6300_jobs_tests.root_module.addImport("schema", schema_mod);
+    sonny6300_jobs_tests.root_module.addImport("protobuf", protobuf_mod);
+    const run_sonny6300_jobs_tests = b.addRunArtifact(sonny6300_jobs_tests);
+    shardDep(test_step, &run_sonny6300_jobs_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny6300_jobs_step = b.step("test-sonny6300-restore-jobs", "Run SONNY-6300 actual restore job progress and shutdown regressions");
+    sonny6300_jobs_step.dependOn(&run_sonny6300_jobs_tests.step);
+
     const sonny6300_step = b.step("test-sonny6300-staged-restore-paths", "Run SONNY-6300 regression (BackupManager has no in-place restore: its restore refuses the live data directory, leaving it byte for byte, and restores a new directory staged and verified; a staged restore of 700 files syncs them after writing them, on several threads; geode restore --server and geode backup create take --timeout <seconds> and refuse a non-positive one)");
     sonny6300_step.dependOn(&run_sonny6300_tests.step);
 
@@ -18339,6 +18364,36 @@ pub fn build(b: *std.Build) void {
     const gap0919_step = b.step("test-gap0919", "Run GAP-0919 denied-DDL audit regression");
     gap0919_step.dependOn(&run_gap0919_tests.step);
 
+    const sonny6291_auth_mr_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6291_auth_procedures.zig"), .target = target, .optimize = optimize });
+    sonny6291_auth_mr_test_mod.addImport("geode", root_mod);
+    sonny6291_auth_mr_test_mod.link_libc = true;
+    const sonny6291_auth_mr_tests = b.addTest(.{ .root_module = sonny6291_auth_mr_test_mod });
+    const run_sonny6291_auth_mr_tests = b.addRunArtifact(sonny6291_auth_mr_tests);
+    shardDep(test_step, &run_sonny6291_auth_mr_tests.step, 0, test_shard_loads, test_shard_index);
+    const sonny6291_auth_mr_step = b.step("test-sonny6291-auth-procedures", "Run SONNY-6291 authenticated procedure refusal, profile authorization and missing-user regressions");
+    sonny6291_auth_mr_step.dependOn(&run_sonny6291_auth_mr_tests.step);
+
+    const sonny6292_auth_mr_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6292_custom_role_refusal.zig"), .target = target, .optimize = optimize });
+    sonny6292_auth_mr_test_mod.addImport("geode", root_mod);
+    sonny6292_auth_mr_test_mod.addImport("auth_graph_manager", auth_graph_manager_mod);
+    sonny6292_auth_mr_test_mod.link_libc = true;
+    const sonny6292_auth_mr_tests = b.addTest(.{ .root_module = sonny6292_auth_mr_test_mod });
+    const run_sonny6292_auth_mr_tests = b.addRunArtifact(sonny6292_auth_mr_tests);
+    shardDep(test_step, &run_sonny6292_auth_mr_tests.step, 0, test_shard_loads, test_shard_index);
+    const sonny6292_auth_mr_step = b.step("test-sonny6292-custom-role-refusal", "Run SONNY-6292 custom-role assignment refusal, drop/recreate and startup rehydration regressions");
+    sonny6292_auth_mr_step.dependOn(&run_sonny6292_auth_mr_tests.step);
+
+    const sonny6293_auth_mr_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6293_checked_auth_delete.zig"), .target = target, .optimize = optimize });
+    sonny6293_auth_mr_test_mod.addImport("geode", root_mod);
+    sonny6293_auth_mr_test_mod.addImport("auth_graph_manager", auth_graph_manager_mod);
+    sonny6293_auth_mr_test_mod.addImport("policy_persistence", policy_persistence_mod);
+    sonny6293_auth_mr_test_mod.link_libc = true;
+    const sonny6293_auth_mr_tests = b.addTest(.{ .root_module = sonny6293_auth_mr_test_mod });
+    const run_sonny6293_auth_mr_tests = b.addRunArtifact(sonny6293_auth_mr_tests);
+    shardDep(test_step, &run_sonny6293_auth_mr_tests.step, 0, test_shard_loads, test_shard_index);
+    const sonny6293_auth_mr_step = b.step("test-sonny6293-checked-auth-delete", "Run SONNY-6293 failed security-record deletion, policy enforcement and durable reopen regressions");
+    sonny6293_auth_mr_step.dependOn(&run_sonny6293_auth_mr_tests.step);
+
     // GAP-0918: vector index validation — dimension-mismatch write rejection,
     // DDL metric validation, malformed vector literal type error.
     const gap0918_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_gap0918_vector_validation.zig"), .target = target, .optimize = optimize });
@@ -19315,6 +19370,30 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_rls_policy_ddl_tests.step, 0, test_shard_loads, test_shard_index);
     const rls_policy_ddl_step = b.step("test-rls-policy-ddl", "Run RLS policy compile-error-at-DDL regressions");
     rls_policy_ddl_step.dependOn(&run_rls_policy_ddl_tests.step);
+
+    // RLS row conditions: a policy USING condition comparing a row property with
+    // a session function (owner = current_user()) filters each user's rows.
+    const rls_session_row_conditions_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_rls_session_row_conditions.zig"), .target = target, .optimize = optimize });
+    rls_session_row_conditions_test_mod.addImport("geode", root_mod);
+    rls_session_row_conditions_test_mod.addImport("logging", logging_mod);
+    rls_session_row_conditions_test_mod.addImport("auth_graph_manager", auth_graph_manager_mod);
+    rls_session_row_conditions_test_mod.addImport("policy_persistence", policy_persistence_mod);
+    const rls_session_row_conditions_tests = b.addTest(.{ .root_module = rls_session_row_conditions_test_mod });
+    const run_rls_session_row_conditions_tests = b.addRunArtifact(rls_session_row_conditions_tests);
+    shardDep(test_step, &run_rls_session_row_conditions_tests.step, 1, test_shard_loads, test_shard_index);
+    const rls_session_row_conditions_step = b.step("test-rls-session-row-conditions", "Run RLS row-condition regressions (owner = current_user() per-user visibility, fail-closed, decision cache, restart, listing)");
+    rls_session_row_conditions_step.dependOn(&run_rls_session_row_conditions_tests.step);
+
+    // SONNY-4878: a row DENY policy whose comparison is unknown (missing, null
+    // or non-string property, or no session value) let the row through.
+    const sonny4878_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny4878_row_deny_unknown.zig"), .target = target, .optimize = optimize });
+    sonny4878_test_mod.addImport("geode", root_mod);
+    sonny4878_test_mod.addImport("logging", logging_mod);
+    const sonny4878_tests = b.addTest(.{ .root_module = sonny4878_test_mod });
+    const run_sonny4878_tests = b.addRunArtifact(sonny4878_tests);
+    shardDep(test_step, &run_sonny4878_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny4878_step = b.step("test-sonny4878-row-deny-unknown", "Run SONNY-4878 regressions (row DENY policies withhold rows whose comparison is unknown)");
+    sonny4878_step.dependOn(&run_sonny4878_tests.step);
 
     // FTS-INDEX-OPTIONS: CREATE INDEX ... OPTIONS { ... } parsed the braces and discarded
     // every key (same class as ENG-3906).

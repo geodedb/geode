@@ -5,7 +5,7 @@
     .fingerprint = 0x9e0aec1832a82609,
     .minimum_zig_version = "0.16.0",
 
-    // Dependencies from gitlab.com/devnw/zig/* libraries
+    // Tagged Zig packages and Geode client, pinned to immutable commits.
     .dependencies = .{
         // =======================================================================
         // Phase 1: Foundation Libraries (No Dependencies)
@@ -13,14 +13,14 @@
 
         // URI/URL parsing - RFC 3986 compliant
         .uri = .{
-            .url = "git+https://gitlab.com/devnw/zig/uri.git?ref=v0.1.17#5dcd7d203ad3b81de01a31c28e8c396f45c6b50e",
-            .hash = "uri-0.1.17-zVvOseOkAgC_LhhYsTrPtJvjRDPzhvL4hJLoEDA2XwdW",
+            .url = "git+https://gitlab.devnw.com/zig/uri.git?ref=v0.1.18#92483b588e394326f2d29e72dd357b906b71eacd",
+            .hash = "uri-0.1.18-zVvOseOkAgA8gA9iSAe4bSV1b7KYV5jF4seTe35Gu5LJ",
         },
 
         // YAML 1.2.2 parser/emitter
         .yaml = .{
-            .url = "git+https://gitlab.com/devnw/zig/yaml.git?ref=v0.1.11#080ce41549f85714e50c297676dcd5bdb276c188",
-            .hash = "yaml-0.1.11-lcW-hJ8sCABoerFNWFrCnSXOfs4QuKgOmp064Qu7yfsv",
+            .url = "git+https://gitlab.devnw.com/zig/yaml.git?ref=v0.1.12#2b4cf7551e091c6195fc7e4b5f2564c6c81916d4",
+            .hash = "yaml-0.1.12-lcW-hJ8sCACpj28SI-kR0PhO1ylwE9XSmLy8u-HDDNhO",
         },
 
         // TOML v1.1.0 parser
@@ -29,32 +29,30 @@
             // changed Value.array to a raw ArrayList (dropped .items.len indirection).
             // config was bumped simultaneously (402bc274) to track the new API.
             // If reverting, revert both toml and config together.
-            .url = "git+https://gitlab.com/devnw/zig/toml.git?ref=v0.1.16#204bdeec0e88caaeb23876ab9746b31a6f633711",
-            .hash = "toml-0.1.16-MHnShwN5GQBYxI1w_gSsmUnNFOSD01kD32H2auSV9yM0",
+            .url = "git+https://gitlab.devnw.com/zig/toml.git?ref=v0.1.17#a5b962fcc1caf0ec424ebc3d0553a73955f819a7",
+            .hash = "toml-0.1.17-MHnSh195GQD7MXSKK6CqhcHyWe_kCAiFWg9lMJtOU7cl",
         },
 
         // Unicode string library with SIMD acceleration
         .strings = .{
-            // 2026-11-18: v0.1.7 (c43105f, SONNY-6630) — re-released on otel v0.1.30
-            // / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/strings.git?ref=v0.1.7#c43105f1b847aeecc081279675482599f17bd3a9",
-            .hash = "strings-0.1.7-adMOtbcoYwAaTh4bv0HI7C53-uDwzrQQBQyJmpCNLltw",
+            .url = "git+https://gitlab.devnw.com/zig/strings.git?ref=v0.7.1#eaa7bc5ac25c09450efbcd5a118105cbc2b7b76f",
+            .hash = "strings-0.7.1-adMOtWOO8QAod9oV2n5VBP91Ket9b8m20xCUg0HzCwWo",
         },
 
         // REPL library with Emacs/Vi keybindings
         .repl = .{
             // 2026-11-18: v0.1.23 (653c909, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/repl.git?ref=v0.1.23#653c909b226529322966ef60ca84d190d8cd99a5",
-            .hash = "repl-0.1.23-gwF1T1whCAABOf0oN0iLrRORxNMcxxmPqcdPtgmIfBKn",
+            .url = "git+https://gitlab.devnw.com/zig/repl.git?ref=v0.1.25#4582cff9a891233e7b9004fbc20de7e3986a5e1b",
+            .hash = "repl-0.1.25-gwF1T1whCAA62hilWM5DOFryQv-q_vToTw6zX-6ML0H3",
         },
 
         // Vulkan compute library
         .vulkan = .{
             // 2026-11-18: v0.1.21 (e66fdf2, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/vulkan.git?ref=v0.1.21#e66fdf2713d86ef521931bcc823bab051a4978af",
-            .hash = "vulkan-0.1.21-zh1htbQPEgDeCI0DerJkJR5-ZRLXQXEEHGxATENCvk8D",
+            .url = "git+https://gitlab.devnw.com/zig/vulkan.git?ref=v0.1.23#69ef93c8035f29e32cc68e01a006d40cfaaf1cdc",
+            .hash = "vulkan-0.1.23-zh1htdQcEgDQqxdtevpGvIZkg5ix_xGmwNGQ_4sKWW1_",
         },
 
         // =======================================================================
@@ -63,8 +61,8 @@
 
         // JSON parser/encoder - RFC 8259 compliant with JSON Schema 2020-12
         .json = .{
-            .url = "git+https://gitlab.com/devnw/zig/json.git?ref=v0.1.21#a73791a1fe2365949db02ba7eb5a4fb91fdd7f69",
-            .hash = "json-0.1.21-tOue4YaW6ACrNXeY2rLSDiON1ZH5jRpB_riq5dqzbKyP",
+            .url = "git+https://gitlab.devnw.com/zig/json.git?ref=v0.1.23#7151bc2cc2b58a9e509da26070c1899b0b496496",
+            .hash = "json-0.1.23-tOue4V7G6ADvLFg-QUS4TpKTBA-m95OU0sjlWQN26635",
         },
 
         // QUIC v1/v2 protocol implementation
@@ -245,8 +243,8 @@
             // every paced datagram is sent exactly once (none freed unsent, none
             // sent twice). Same otel v0.1.30 tree. Lockstep with geode-client-zig
             // v0.3.21 (one quic module).
-            .url = "git+https://gitlab.com/devnw/zig/quic.git?ref=v0.1.57#7bdc8073bde250d6371d1fdc3808cd1363647f7e",
-            .hash = "quic-0.1.57-gBIqUQ2LRwBumm60rOnTJEjPv06fMFO2EwpPw0MrnufD",
+            .url = "git+https://gitlab.devnw.com/zig/quic.git?ref=v0.1.60#00a20270b19249fc1a1e3a155f0099b6ee045581",
+            .hash = "quic-0.1.60-gBIqUcYSSQDuqJxL-jxDbPUZpUw3Il3TrbSRI8Ijoveh",
         },
 
         // =======================================================================
@@ -255,8 +253,8 @@
 
         // Structured logging - slog-style logging with multiple handlers
         .slog = .{
-            .url = "git+https://gitlab.com/devnw/zig/slog.git?ref=v0.1.16#b525a9e1784be2bc9d1c61da724deae84b514310",
-            .hash = "slog-0.1.16-SamED1H5BwCeK8xauLkBgS6gCBEgN6wWnhSLWW2tbPZy",
+            .url = "git+https://gitlab.devnw.com/zig/slog.git?ref=v0.1.17#2c039670c4c957a9647add4a4087449991355d77",
+            .hash = "slog-0.1.17-SamED1H5BwBQOxUavI5t7vh7xHt9Hwer8NMlp1McD8H0",
         },
 
         // OpenTelemetry client library - metrics, tracing, logs surface.
@@ -284,14 +282,14 @@
             // v0.1.26 pin it.
             // 2026-11-18: v0.1.30 (dbf58ba, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/otel.git?ref=v0.1.30#dbf58bae612ef3f5f78c62c130b4c6d63f5aa297",
-            .hash = "otel-0.1.30-B0v3lrGuNQDL0D3_KAb6qK6MaYmz2QeutCp0Sg3SL1H7",
+            .url = "git+https://gitlab.devnw.com/zig/otel.git?ref=v0.1.32#47d10f1ab666ba93381ab62b9f6832e067cb8a63",
+            .hash = "otel-0.1.32-B0v3lrGuNQCMyrDUiZAYY-i0JQE-pwxZRsnYBwbjVIKZ",
         },
 
         // Configuration management - XDG compliant, multi-format support
         .config = .{
-            .url = "git+https://gitlab.com/devnw/zig/config.git?ref=v0.1.19#25a1eba6d04340ec2b9a6f8efd22bec9d488c6ef",
-            .hash = "config-0.1.19-TiLumvqyDABNujdbGvFqsIj3aAt7LdDphgGhqdU31Y3q",
+            .url = "git+https://gitlab.devnw.com/zig/config.git?ref=v0.1.20#d46af517f21314690c350ac16ebca690da46c05b",
+            .hash = "config-0.1.20-TiLumvqyDAA6RtWc00BlWWciRSr4dzKyerDgEBzZQmxq",
         },
 
         // =======================================================================
@@ -302,8 +300,8 @@
         .cli = .{
             // 2026-11-18: v0.1.15 (a0ca22c, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/cli.git?ref=v0.1.15#a0ca22c4ac03918ded371a3c3ce9a66b2f22100d",
-            .hash = "cli-0.1.15-0aso9JFHCwDTP9dzHsBA9zlowbJN0aPugKesm_vjjOMP",
+            .url = "git+https://gitlab.devnw.com/zig/cli.git?ref=v0.1.16#be1b178e4a7de6b74723db54f854f56b51df2a1c",
+            .hash = "cli-0.1.16-0aso9JFHCwBjnOeiHUYYSL3yG7RnQm1Oe0IN9gTpqFRY",
         },
 
         // DNS resolution - RFC 1035 compliant with caching and DoT/DoH/DoQ support
@@ -316,8 +314,8 @@
         .dns = .{
             // 2026-11-18: v0.1.29 (3c184d3, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/dns.git?ref=v0.1.29#3c184d3678ee8709f47a7f5ec58cba17376dc5d7",
-            .hash = "dns-0.1.29-x4U-zSeCGACiftNR0oJoHugYo1ElseP7po9H8LkiXyNO",
+            .url = "git+https://gitlab.devnw.com/zig/dns.git?ref=v0.1.31#372a4b00ed5bcb59cf0babfbbc15013693b5493c",
+            .hash = "dns-0.1.31-x4U-zQeKGACustU2xp5l4gLh14uB-4JVqn6kg2U6VoLN",
         },
 
         // Thread Pool - Bounded, lock-free thread pool with work-stealing
@@ -349,8 +347,8 @@
             // parked blocking-lane helper, and the lane helper takes one task
             // at a time. Fixes SONNY-2440 in the library; geode's
             // `wake_coalesce_batch = 1` workaround is dropped.
-            .url = "git+https://gitlab.com/devnw/zig/thread-pool.git?ref=v0.2.11#666b7ac0cc8b92d5773df5e79ea4fd421bd77e99",
-            .hash = "thread_pool-0.2.11-11B1Bk2GegC5mn18xNrkmF0lMrgrWqijO7PXmftrkuSe",
+            .url = "git+https://gitlab.devnw.com/zig/thread-pool.git?ref=v0.2.12#b748ea2d92f93a5a6d3d06a09ab68d826843dc4c",
+            .hash = "thread_pool-0.2.12-11B1BhuZegCe49NH3tHneX-Q3yo4aXD4jaUJi5c654Jt",
         },
 
         // =======================================================================
@@ -383,13 +381,13 @@
         .mcp = .{
             // 2026-11-18: v0.1.27 (6fabfce, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/mcp.git?ref=v0.1.27#6fabfceabe325133c0afc2778238ba3089ad068a",
-            .hash = "mcp-0.1.27-exAeBIkrCwC8T0H43m6k1EG4YjIqbS0i_gl494j_lrAm",
+            .url = "git+https://gitlab.devnw.com/zig/mcp.git?ref=v0.1.29#5073229ac7193051522867c0a29394d31d92ce31",
+            .hash = "mcp-0.1.29-exAeBIkrCwC_bCqUCw9kwILE78Gij3ITpN2qor94xzDt",
         },
 
         // Protocol Buffers - Zig 0.15.2 compatible
         .protobuf = .{
-            .url = "git+https://gitlab.com/devnw/zig/protobuf.git?ref=v0.1.6#8d8dbd814c7f66862c91fbb9f362ffbc234042cd",
+            .url = "git+https://gitlab.devnw.com/zig/protobuf.git?ref=v0.1.6#8d8dbd814c7f66862c91fbb9f362ffbc234042cd",
             .hash = "protobuf-0.1.6-0e82auWaKgDC4D1fIyd0DolpnGr0CF8oJZ6xwTSBuJFh",
         },
 
@@ -402,8 +400,8 @@
             // (SONNY-1568 per-connection reader threads); otel is now v0.1.20.
             // 2026-11-18: v0.1.16 (1e73a20, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/grpc-zig.git?ref=v0.1.16#1e73a20c1796c3b5ea122f784c70bbe0518a479d",
-            .hash = "grpc_zig-0.1.16-7FnvpLMcCQBudY4wp5FufefXiFQYeJ_THNcjiSaUcP1g",
+            .url = "git+https://gitlab.devnw.com/zig/grpc-zig.git?ref=v0.1.17#785b12296053f913491f8c5706dd86a5b0f61cdf",
+            .hash = "grpc_zig-0.1.17-7FnvpGUiCQBfsBbrkHVVGap73bnDyR79VMwFAT6EED4i",
         },
         .geode_client_zig = .{
             // 2026-05-01: bumped to d1af792 — picks up the matching
@@ -536,8 +534,8 @@
             // otel v0.1.30); no API change. Pinned to the release commit on MR !53
             // until v0.3.21 is tagged.
             // 2026-11-18: v0.3.21 tagged (976673c, SONNY-6630) — quic v0.1.57.
-            .url = "git+https://gitlab.com/devnw/codepros/geode/geode-client-zig.git?ref=v0.3.21#976673c9e8e30166e89d3e120eb1548ecabf193c",
-            .hash = "geode_client_zig-0.3.21-8ysbV7jxDQDtk1WZ50pR2wQJIfKHKMsP5ij4xxMKZmgL",
+            .url = "git+https://gitlab.devnw.com/geode/geode-client-zig.git?ref=release/sonny-6477-v0.3.23#5d97bd123b9354af40be68395653654abde77853",
+            .hash = "geode_client_zig-0.3.23-8ysbV8rxDQDIWtLVUGDINaNukQ8Z4NdSmyzQ9xgMVKol",
         },
 
         // =======================================================================
@@ -546,8 +544,8 @@
 
         // UUID - RFC 9562 compliant (V1-V8), k-sortable V7, injectable generator
         .uuid = .{
-            .url = "git+https://gitlab.com/devnw/zig/uuid.git?ref=v0.1.10#5547a8a0d86c67315d292f81411f6237ee61cf5c",
-            .hash = "uuid-0.1.10-tL1iroznHACRKPV4rc3sSf8tJtvHw8VfF-Btd4F1giHh",
+            .url = "git+https://gitlab.devnw.com/zig/uuid.git?ref=v0.1.12#b60c9e509c0bb9825032551ecd53523c06139f6f",
+            .hash = "uuid-0.1.12-tL1iri_oHACi7ySwpVBh8w53ajqUPGl7ERgs0jcNyflp",
         },
 
         // WAL - Generic, payload-agnostic Write-Ahead Log with AES-256-GCM encryption
@@ -568,8 +566,8 @@
             // three libraries' "wal" import at this module: one wal is compiled.
             // 2026-11-18: v0.1.27 (e8d1c51, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/wal.git?ref=v0.1.27#e8d1c51ea00e7788fe950e6f3251c48e8852d2bc",
-            .hash = "wal-0.1.27-EqPqpqU_CAB-RfhJaHAM2nOpRpSxl6sykpzcdKXPuKpd",
+            .url = "git+https://gitlab.devnw.com/zig/wal.git?ref=v0.1.29#a32a1b0499487b100626757362a0d5bbadfea0fb",
+            .hash = "wal-0.1.29-EqPqpqU_CADg34oM95LZCZoofx-a4BG9gKmF-C2P0Wo9",
         },
 
         // Page-based graph storage engine
@@ -825,8 +823,8 @@
             // (DynamicBitSet.resize freed the word array under readers, so
             // getNode reported a live node missing). Same dependencies as
             // v0.4.30.
-            .url = "git+https://gitlab.com/devnw/zig/graph-storage.git?ref=v0.4.31#4771f9a0872d6571fc972e202c81d90358178c1e",
-            .hash = "graph_storage-0.4.31-9UyJS-IvOAAN90kxJVtSWE4bihGHOpnMT5ZQ7kEyN3Ms",
+            .url = "git+https://gitlab.devnw.com/zig/graph-storage.git?ref=v0.4.33#f9dc71921bae836b2f66abf32d202f3a64c25081",
+            .hash = "graph_storage-0.4.33-9UyJS-EvOABOTVGcbJkdHg70WeRPuq0qkledWtGfsCmn",
         },
 
         // Raft - Full Raft consensus with pre-vote, joint consensus, snapshotting
@@ -887,8 +885,8 @@
         .raft = .{
             // 2026-11-18: v0.2.7 (59fe60a, SONNY-6630) — re-released on otel v0.1.30
             // / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/raft.git?ref=v0.2.7#59fe60ad298c17ab544a38053cb8ff31c33922d9",
-            .hash = "raft-0.2.7-PqJyvlfYCwBeWqfg8yCK_Uy5dOI56sxT1V3jpWSpaCBa",
+            .url = "git+https://gitlab.devnw.com/zig/raft.git?ref=v0.2.9#5ac40b377b77b31a84918673cd1404aff7bf3c18",
+            .hash = "raft-0.2.9-PqJyvhvaCwDSyha8ZvIcpmmiBFTzR3ppBMgMmYxWDCa4",
         },
 
         // =======================================================================
@@ -901,29 +899,29 @@
         .audit = .{
             // 2026-11-18: v0.1.25 (ec8d224, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/audit.git?ref=v0.1.25#ec8d2249283916e1dc8053a4e20f8e41303e8424",
-            .hash = "audit-0.1.25-J9TtCEDMBgCpXS-Ug4bnr_NC0rqf0RcjhVhxGHV0awHw",
+            .url = "git+https://gitlab.devnw.com/zig/audit.git?ref=v0.1.27#bc4e04bf86281cabf30e53dd9fbb5821a345f8bf",
+            .hash = "audit-0.1.27-J9TtCEDMBgCaPDYag3ZPccoHEXIapzTb7PgxFtTNm4Sx",
         },
 
         // HNSW - Approximate nearest-neighbor index with configurable distance metrics
         .hnsw = .{
             // 2026-11-18: v0.1.18 (73c081b, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/hnsw.git?ref=v0.1.18#73c081b0463bd8d5995c1faa5ec584573ef0b488",
-            .hash = "hnsw-0.1.18-wYzBy4xyAgAgH2xWVIaoHP36C9MMRb6l7jEv81AfUt6i",
+            .url = "git+https://gitlab.devnw.com/zig/hnsw.git?ref=v0.1.20#af344fa56e24ca9cf1f1004bddc0da3eb21010af",
+            .hash = "hnsw-0.1.20-wYzBy4xyAgAolow1Mj_LHbTgikR-xGXlzsLJlZcRP7VH",
         },
 
         // R-tree - Spatial index with bounding-box search
         .rtree = .{
             // 2026-11-18: v0.1.18 (d63760c, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/rtree.git?ref=v0.1.18#d63760c452442a56b4184a238368df58a562efa7",
-            .hash = "rtree-0.1.18-kIpcH9NZAgCSIKx-O2jZbJSrm-wKgDVV86rrd-i6Hlc8",
+            .url = "git+https://gitlab.devnw.com/zig/rtree.git?ref=v0.1.21#7197f6aa3593cc4c436c7f7e4d4bd7af24b5d88e",
+            .hash = "rtree-0.1.21-kIpcH2lcAgBPBP5d9qGcHt7qA28uIWkqYSAIIEJQTfDT",
         },
 
         // Advanced Types - Network, vector, geographic, URL, range value types
         .advanced_types = .{
-            .url = "git+https://gitlab.com/devnw/zig/advanced-types.git?ref=v0.1.7#9d398ad846dc7698ce504ed2bc0dfdf106139fdf",
+            .url = "git+https://gitlab.devnw.com/zig/advanced-types.git?ref=v0.1.7#9d398ad846dc7698ce504ed2bc0dfdf106139fdf",
             .hash = "advanced_types-0.1.7-pbHnCpcwBAAiqLvESTBigiEQX2CDEjmVu4E7JkfG9JYo",
         },
 
@@ -931,24 +929,24 @@
         .fle = .{
             // 2026-11-18: v0.1.21 (e55d6fd, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/fle.git?ref=v0.1.21#e55d6fd17e5df079b37991889c8242412f673c44",
-            .hash = "fle-0.1.21-1CfwlRR7AwDa_s1omEm4qpW9NEQVvGU1U7PyoHKVN-e6",
+            .url = "git+https://gitlab.devnw.com/zig/fle.git?ref=v0.1.23#697997cc427caf54834da81b695639ed4b68e68a",
+            .hash = "fle-0.1.23-1CfwlRR7AwA1IC64XOVILXQUxvinSL87qBH_DQ3xO8-C",
         },
 
         // GQL - ISO/IEC 39075:2024 Graph Query Language front-end (lexer, parser, AST)
         .gql = .{
             // 2026-11-18: v0.1.23 (b56fcb3, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/gql.git?ref=v0.1.23#b56fcb3076d9a5f36322ce6c72abf118404b9cdc",
-            .hash = "gql-0.1.23-T1ANDcpWDACFyCqIAKvNtH4Jfb8aelISperbi7WP6Dcc",
+            .url = "git+https://gitlab.devnw.com/zig/gql.git?ref=v0.1.25#e189ed520e05b3753379df27489383568ca718ee",
+            .hash = "gql-0.1.25-T1ANDcpWDACjOAHdX47isj9AGjlYzmb6eV53D6l9lCiy",
         },
 
         // Timeseries - Pattern matching, DTW, matrix profile, PELT change-point detection
         .timeseries = .{
             // 2026-11-18: v0.1.20 (1ef2dc5, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/timeseries.git?ref=v0.1.20#1ef2dc5bd6d6c7ab452b84526c52974369cc5625",
-            .hash = "timeseries-0.1.20-iAEwOuDrBgDcTwcL4fmFJrFfsHhX44UT1djmObKjT7XC",
+            .url = "git+https://gitlab.devnw.com/zig/timeseries.git?ref=v0.1.22#fe8a04ceb998559c4776dea19cac11efdd5a766c",
+            .hash = "timeseries-0.1.22-iAEwOuDrBgCI7BwYyevUpfBOSQO25C_ozZQnNGKVF1fT",
         },
 
         .timeseries_storage = .{
@@ -971,8 +969,8 @@
             // (WalManager.syncCount() added).
             // 2026-11-18: v0.2.25 (84f9ac8, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/timeseries-storage.git?ref=v0.2.25#84f9ac8ca2008e6c4410faa97f6bdfd1c889e048",
-            .hash = "timeseries_storage-0.2.25-5wzBJOnzFAC0y6DNbeuevz1ZgWEy2eJe3Xgec7_5yI0w",
+            .url = "git+https://gitlab.devnw.com/zig/timeseries-storage.git?ref=v0.2.27#f7ab4a66bac320909ca312c69eac58dd4fdea3b8",
+            .hash = "timeseries_storage-0.2.27-5wzBJOnzFAAQHbwkYh4_fLprOlHCZ9wRb7TBNEewuNKT",
         },
         // Full-text-search storage engine (inverted index + BM25, LSM, zero deps)
         .fts_storage = .{
@@ -980,21 +978,21 @@
             // true); geode sets it false in fts_storage_adapter so the engine
             // can be driven from the QUIC server's worker-thread pool (geode
             // serializes via the adapter write_mu + the engine rw_lock).
-            .url = "git+https://gitlab.com/devnw/zig/fts-storage.git?ref=v0.1.6#e4724290ea588482602173a9a554e000f6c23e4b",
-            .hash = "fts_storage-0.1.6-daM0d5ZSDgA70f3yyE0YzvPZ92ZHKRSCfOOZM8N0Foyl",
+            .url = "git+https://gitlab.devnw.com/zig/fts-storage.git?ref=v0.1.7#1349d87052275344fde3af8d4f58d16d2ff44ec8",
+            .hash = "fts_storage-0.1.7-daM0dyVqDgCgjwJbvA9BvUSSyTnKmXjY5rbr6JfPj9Ww",
         },
 
         // Auth - HMAC chain, API keys, TOTP/MFA primitives
         .auth = .{
             // 2026-11-18: v0.1.23 (c66e50e, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.com/devnw/zig/auth.git?ref=v0.1.23#c66e50e05f14a714d839c63e16598e8f02c77cd1",
-            .hash = "auth-0.1.23-W76ZZzjwAgAqBGyY2To8qNdvJff2taUcJCaM35M5TAsh",
+            .url = "git+https://gitlab.devnw.com/zig/auth.git?ref=v0.1.25#f8390fd2704c72e0b4411de884b7b63cb1adadef",
+            .hash = "auth-0.1.25-W76ZZzjwAgCgGU57NwO_HBlboA6FiV0DUkc2tvhP85Gb",
         },
 
         // FIPS crypto seam — OpenSSL FIPS 140-3 backend (used when -Dfips=true).
         // outage interim — repin to git+https#v0.1.1 when GitLab is restored.
-        .fips = .{ .url = "git+https://gitlab.com/devnw/zig/fips.git?ref=v0.1.4#b28d7f1d4ea0f0cb7e00d5bdbf3e4c788b1e02fd", .hash = "fips-0.1.4-1wf3nXbXCgB1B18pFjHT6l3wK5O09--Ig9DGon7IpzyD", .lazy = true },
+        .fips = .{ .url = "git+https://gitlab.devnw.com/zig/fips.git?ref=v0.1.4#b28d7f1d4ea0f0cb7e00d5bdbf3e4c788b1e02fd", .hash = "fips-0.1.4-1wf3nXbXCgB1B18pFjHT6l3wK5O09--Ig9DGon7IpzyD", .lazy = true },
     },
 
     .paths = .{

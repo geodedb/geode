@@ -236,3 +236,52 @@ test "Benchmark: Bulk MERGE update throughput (ON MATCH path)" {
     // Update path should be even more stable since all lookups are O(1) hits
     try std.testing.expect(result.degradation_ratio < config.max_degradation_ratio);
 }
+
+// The bulk MATCH edge path resolves a holder and checks its uniqueness.
+// Cover a hot endpoint and a working set larger than a reader's cache.
+const LookupWorker = struct {
+    store: *graph_store.GraphStore,
+    ids: []const u64,
+    failed: bool = false,
+
+    fn run(w: *LookupWorker) void {
+        for (0..50_000) |i| {
+            const k = i % w.ids.len;
+            const val: graph_store.PropertyValue = .{ .Int = @intCast(k) };
+            var id: u64 = 0;
+            if (w.store.lookupSettledOnlyMergeHolder("default", "Bench", "key_id", val, &id) != .found or id != w.ids[k]) {
+                w.failed = true;
+                return;
+            }
+        }
+    }
+};
+
+test "Benchmark: repeated and rotating edge endpoint resolution" {
+    var store = try graph_store.GraphStore.init(std.heap.c_allocator);
+    defer store.deinit();
+    var ids: [2048]u64 = undefined;
+    for (&ids, 0..) |*id, k| {
+        id.* = try store.createNode(&.{"Bench"});
+        try store.setNodeProperty(id.*, "key_id", .{ .Int = @intCast(k) });
+    }
+    for ([_]usize{ 1, 2048 }) |size| {
+        for ([_]usize{ 1, 4, 16 }) |count| {
+            var ws: [16]LookupWorker = undefined;
+            var threads: [16]std.Thread = undefined;
+            const start = nowNs();
+            var started: usize = 0;
+            {
+                defer for (threads[0..started]) |t| t.join();
+                for (0..count) |j| {
+                    ws[j] = .{ .store = &store, .ids = ids[0..size] };
+                    threads[j] = try std.Thread.spawn(.{}, LookupWorker.run, .{&ws[j]});
+                    started += 1;
+                }
+            }
+            const elapsed = nowNs() - start;
+            for (ws[0..count]) |w| try std.testing.expect(!w.failed);
+            std.debug.print("endpoint keys={d} threads={d} ns/op={d}\n", .{ size, count, elapsed / (50000 * count) });
+        }
+    }
+}

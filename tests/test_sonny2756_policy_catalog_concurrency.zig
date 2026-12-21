@@ -378,7 +378,7 @@ const Stress = struct {
             };
             defer res.deinit(testing.allocator);
             for (res.rows) |row| {
-                if (row.len != 5 or row[0] != .Str or row[1] != .Str or row[2] != .Str or row[3] != .Bool or row[4] != .Bool) {
+                if (row.len != 6 or row[5] != .Str or row[0] != .Str or row[1] != .Str or row[2] != .Str or row[3] != .Bool or row[4] != .Bool) {
                     self.fail("SHOW POLICIES row is malformed", .{});
                     continue;
                 }

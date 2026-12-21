@@ -88,7 +88,7 @@ pub fn executeShow(allocator: std.mem.Allocator, s: ast.ShowStatement, context: 
         // Phase 5 wires the persistent catalog.  Column schema matches Phase 5 plan.
         // SONNY-2732: `valid` is false for a stored policy whose expression no
         // longer compiles (kept fail-closed until rewritten).
-        .policies => &[_][]const u8{ "name", "graph", "actions", "enabled", "valid" },
+        .policies => &[_][]const u8{ "name", "graph", "actions", "enabled", "valid", "using" },
         // SONNY-1333: SHOW GRANTS builds its own rows (policies, then the
         // stored per-graph grants) outside the catalog lock: reading the
         // grants takes the security graph's locks.
@@ -304,12 +304,14 @@ pub fn executeShow(allocator: std.mem.Allocator, s: ast.ShowStatement, context: 
                     }
                     const actions_str = try actions_buf.toOwnedSlice(allocator);
 
-                    var row = try allocator.alloc(Value, 5);
+                    var row = try allocator.alloc(Value, 6);
                     row[0] = Value{ .Str = try allocator.dupe(u8, pol.name) };
                     row[1] = Value{ .Str = try allocator.dupe(u8, pol.scope_graph) };
                     row[2] = Value{ .Str = actions_str };
                     row[3] = Value{ .Bool = pol.enabled };
                     row[4] = Value{ .Bool = policy_catalog_mod.PolicyCatalog.policyIsValid(pol) };
+                    // The USING condition as written (`true` when there was none).
+                    row[5] = Value{ .Str = try allocator.dupe(u8, pol.expression_source) };
                     try rows_list.append(allocator, row);
                 }
             }
