@@ -1013,7 +1013,16 @@ fn executePatternQuery(
     try recordStartAccess(allocator, context, &trace.ops[scan_op_index], start_pattern, start_seek);
 
     if (chain.hops.len == 0) {
-        for (start_slots) |slot_id| {
+        var id_buf: [100]u64 = undefined;
+        const selected = if (q.where_clause != null and plan.root_index != null)
+            candidateIdSlots(allocator, plan.graph_name, q, param_names, param_values, &id_buf)
+        else
+            null;
+        for (start_slots, 0..) |slot_id, idx| {
+            if (selected) |slots| {
+                if (idx % 256 == 0) try read_budget.check();
+                if (std.mem.indexOfScalar(u64, slots, slot_id) == null) continue;
+            }
             if (materialize_cap) |cap| if (rows.items.len >= cap) break;
             try materializeNodeOnlyRow(allocator, q, context, plan, slot_id, param_names, param_values, &rows, owned_entities);
         }
@@ -1116,6 +1125,70 @@ fn exploreHops(
 
     trace.ops[op_index].rows += produced;
     trace.ops[op_index].time_ns += elapsedSince(start_ns);
+}
+
+/// SONNY-779: search results are public node ids. In a label scan with a
+/// finite id predicate, defer loading properties until the id can match.
+/// The normal executor still evaluates the full WHERE and visibility rules.
+/// Keep the scan order and multiplicity, even if an id occurs twice in IN.
+pub fn candidateIds(
+    q: *const ast.Query,
+    param_names: []const []const u8,
+    param_values: []const Value,
+    buf: []u64,
+) ?[]const u64 {
+    if (q.with_clause != null or q.match.chains.len != 1 or !isStorageNativeQuery(q)) return null;
+    const chain = q.match.chains[0];
+    if (chain.hops.len != 0) return null;
+    const head = chain.head orelse return null;
+    if (head.labels.len != 1 or head.props != null) return null;
+    const name = head.name orelse return null;
+    var term = q.where_clause orelse return null;
+    // Accept a conjunction of simple property equalities followed by id(n)
+    // IN [...]. Other expressions (notably OR and NOT) retain the full scan.
+    if (term == .Binary and term.Binary.op == .And) {
+        var prefix = term.Binary.left.*;
+        while (prefix == .Binary and prefix.Binary.op == .And) {
+            const eq = tryExtractPatternEqPredicate(name, prefix.Binary.right.*) orelse return null;
+            if (!exprIsLiteralOrParam(eq.value.*)) return null;
+            prefix = prefix.Binary.left.*;
+        }
+        const eq = tryExtractPatternEqPredicate(name, prefix) orelse return null;
+        if (!exprIsLiteralOrParam(eq.value.*)) return null;
+        term = term.Binary.right.*;
+    }
+    if (term != .In or term.In.value.* != .Call) return null;
+    const call = term.In.value.Call;
+    if (call.callee.* != .Ident or !std.ascii.eqlIgnoreCase(call.callee.Ident.orig, "id") or
+        call.distinct or call.args.len != 1 or call.args[0].* != .Ident or
+        !std.mem.eql(u8, call.args[0].Ident.orig, name)) return null;
+    const values = term.In.set;
+    if (values.len == 0 or values.len > buf.len) return null;
+    for (values, 0..) |v, i| {
+        buf[i] = switch (v.*) {
+            .Int => |n| std.math.cast(u64, n) orelse return null,
+            .Param => |key| resolveWindowValue(null, key, param_names, param_values) orelse return null,
+            else => return null,
+        };
+    }
+    return buf[0..values.len];
+}
+
+fn candidateIdSlots(
+    allocator: std.mem.Allocator,
+    graph_name: []const u8,
+    q: *const ast.Query,
+    param_names: []const []const u8,
+    param_values: []const Value,
+    buf: []u64,
+) ?[]const u64 {
+    const ids = candidateIds(q, param_names, param_values, buf) orelse return null;
+    const store = graph_store.getGlobalStore(allocator);
+    for (ids, 0..) |id, i| {
+        // A cold or incomplete public-id map does not establish absence.
+        buf[i] = store.nodeSlotOf(graph_name, id) orelse return null;
+    }
+    return ids;
 }
 
 fn materializeNodeOnlyRow(

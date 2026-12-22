@@ -10644,6 +10644,14 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                 } else |_| {}
             }
 
+            // Tenant and RLS sessions use this executor. Restrict the
+            // posting before loading bodies and still run every visibility
+            // check and WHERE predicate below on the selected nodes.
+            var id_buf: [100]u64 = undefined;
+            const hit_ids = if (!has_relationship and match_labels.len == 1 and q.where_clause != null)
+                planned_read_runtime.candidateIds(&q, param_names, param_values, &id_buf)
+            else
+                null;
             if (seek_ids) |ids| {
                 try simple_node_candidates.appendSlice(allocator, ids);
                 use_label_candidates = true;
@@ -10651,6 +10659,9 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                 if (fastpath_hit) |nid| {
                     try simple_node_candidates.append(allocator, nid);
                 }
+                use_label_candidates = true;
+            } else if (hit_ids) |ids| {
+                try store.appendLabelIntersection(allocator, filter_graph, match_labels[0], storageTenantFilter(filter_tenant), ids, &simple_node_candidates);
                 use_label_candidates = true;
             } else if (match_labels.len > 0) {
                 var label_ids = try store.getNodesByLabels(allocator, filter_graph, match_labels, storageTenantFilter(filter_tenant));

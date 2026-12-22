@@ -8735,6 +8735,18 @@ pub const GraphStore = struct {
         return copy;
     }
 
+    /// Intersect a bounded list of public ids with one label before
+    /// materializing tenant-scoped nodes. Preserve the label posting order
+    /// and apply the same tenant test as getNodesByLabels.
+    pub fn appendLabelIntersection(self: *const GraphStore, allocator: std.mem.Allocator, graph: []const u8, label: []const u8, tenant: ?[]const u8, ids: []const u64, out: *std.ArrayList(u64)) !void {
+        const posting = self.getNodesByLabel(graph, label) orelse return;
+        for (posting, 0..) |id, idx| {
+            if (idx % 256 == 0) try @import("read_budget.zig").check();
+            if (std.mem.indexOfScalar(u64, ids, id) == null) continue;
+            if (self.nodeExistsPassingTenantExact(id, tenant)) try out.append(allocator, id);
+        }
+    }
+
     // Issue #391: Get nodes that have ALL specified labels in a graph
     // Accepts a caller-provided allocator for the result list to avoid
     // concurrent threads contending on self.allocator (GAP-0425 fix).

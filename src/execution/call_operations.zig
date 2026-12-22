@@ -89,6 +89,17 @@ pub fn executeCallStatement(allocator: std.mem.Allocator, call_stmt: ast.CallSta
         return try executeCallUnsnapshotted(allocator, call_stmt, context);
     }
 
+    // SONNY-779: the handler has already installed either a locked view
+    // or a read snapshot. A standalone keyword search returns owned ids
+    // and scores, and checks every hit in that view. Cloning the writable
+    // store again copied every graph, even for a search with no matches.
+    // Direct executor callers without a view still take their own snapshot.
+    if (graph_store.getActiveQueryReadStore() != null and call_stmt == .Procedure and
+        @import("procedure_access.zig").isBoundedFulltextLookup(call_stmt.Procedure))
+    {
+        return try executeCallUnsnapshotted(allocator, call_stmt, context);
+    }
+
     const store = graph_store.getWritableGlobalStore(allocator);
     var read_session = try graph_store.QueryReadSession.initIfAvailable(allocator, store);
     if (read_session) |*session| {

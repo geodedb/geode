@@ -213,6 +213,28 @@ truncates to k, so a hidden row never takes a k slot
 (`zig build test-sonny2692-knn-rls`,
 `test-sonny6338-tenant-visibility-consistency`).
 
+### Scoped document search
+
+A standalone `CALL geode.fts.search('index', 'terms', 10)` can use the
+handler's existing read view (SONNY-779). This applies to literal requests
+of at most 256 query bytes with an explicit limit from 1 to 100. A request
+with projections, additional statements or an unbounded result keeps the
+general execution path. Sessions requiring row policies keep their read
+snapshot. The hit limit bounds returned rows. It provides no time bound
+on index work for a common term.
+
+To load the results, select one label with a predicate such as
+`p.tenant_id=$tenant AND p.scope_id=$scope AND id(p) IN [$hit0,$hit1]`.
+The executor can skip loading unrelated documents while scanning the
+label. It checks the graph, tenant, row policies and complete predicate
+for the selected candidates. Restore the original search ranking by ID
+after the read. These optimizations leave capability flags unchanged.
+
+Verify with `zig build test-sonny779-search-ids test-fts-authorization
+test-sonny2743-whole-program-gate`. For an end-to-end check, compare the
+ordered IDs, scores and passage contents of an identical Lanning snapshot
+before and after the change, including a search with no matches.
+
 ### Read-only execution
 
 `read_only_execute` records the existing read-only execution surface.

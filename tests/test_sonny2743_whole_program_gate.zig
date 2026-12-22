@@ -122,6 +122,28 @@ test "SONNY-2743: only a program that does nothing else runs store-free or as a 
     try f.check();
 }
 
+test "SONNY-779: only a lone bounded keyword lookup can use the graph read view" {
+    var f = Failures{};
+    for (both) |t| {
+        for ([_][]const u8{
+            "CALL geode.fts.search('i','udp',1)",
+            "CALL Geode.FTS.Search('i','datagram protocol',100)",
+        }) |query| try f.expectPlan(query, t, .{ .is_mutation = false, .needs_store_lock = true, .point_read = true });
+        for ([_][]const u8{
+            "CALL geode.fts.search('i','udp')",
+            "CALL geode.fts.search('i','udp',0)",
+            "CALL geode.fts.search('i','udp',101)",
+            "CALL geode.fts.search('i','" ++ "z" ** 257 ++ "',1)",
+            "CALL geode.fts.search('i','udp',1) YIELD node, score",
+            "CALL geode.fts.phrase('i','udp',1)",
+            "USE GRAPH other; CALL geode.fts.search('i','udp',1)",
+            "CALL geode.fts.search('i','udp',1); MATCH (n) RETURN n",
+        }) |query| try f.expectPlan(query, t, .{ .is_mutation = false, .needs_store_lock = true });
+        try f.expectPlan("CREATE (:X); CALL geode.fts.search('i','udp',1)", t, .{ .is_mutation = true, .needs_store_lock = true });
+    }
+    try f.check();
+}
+
 fn testPrincipal(username: []const u8, roles: []const []const u8) principal_mod.Principal {
     return .{
         .user_id = 1,

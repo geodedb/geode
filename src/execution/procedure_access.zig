@@ -147,6 +147,21 @@ pub fn resolveProcedureName(allocator: std.mem.Allocator, call_stmt: ast.CallPro
     };
 }
 
+/// Only a direct, short keyword lookup with an explicit cap. A zero cap
+/// means unlimited results. A projection, filter or companion clause may
+/// read other data and must retain the general snapshot path.
+pub fn isBoundedFulltextLookup(proc: ast.CallProcedure) bool {
+    if (proc.yield_items != null or proc.filter != null or proc.return_clause != null or
+        proc.group_by != null or proc.having != null or proc.order_by != null or
+        proc.limit != null or proc.offset != null or proc.limit_param != null or
+        proc.offset_param != null) return false;
+    if (!callProcedureMatchesName(proc, "geode.fts.search")) return false;
+    const args = proc.procedure.Call.args;
+    return args.len == 3 and args[0].* == .String and args[1].* == .String and
+        args[1].String.len <= 256 and args[2].* == .Int and
+        args[2].Int > 0 and args[2].Int <= 100;
+}
+
 pub fn classifyCallProcedure(call_stmt: ast.CallProcedure) ProcedureAccess {
     for (read_only_procedure_names) |name| {
         if (callProcedureMatchesName(call_stmt, name)) return .read_only;

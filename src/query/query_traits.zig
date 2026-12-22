@@ -568,8 +568,8 @@ pub const StatementPlan = struct {
     /// itself (`isSelfLockingProgram`); the handler takes none.
     self_locking: bool,
     /// The handler may serve the program through the zero-copy point-read view
-    /// (GAP-0805): its target is a simple point read, and the rest of the
-    /// program does nothing (`restOfProgramIsNoop`).
+    /// (GAP-0805) for a simple point read with an inert preamble or one
+    /// standalone full-text lookup with an explicit hit cap.
     point_read: bool,
     /// SONNY-2749: the graph whose lock the handler takes (write or read): the
     /// graph the program's statements run on (`programGraph`: a USE GRAPH or
@@ -619,6 +619,17 @@ pub const txn_spans_graphs_message = "A transaction must change one graph: commi
 /// changed, and a handler holds one lock.
 pub const txn_end_graph_message = "A request that commits or rolls back a transaction runs on the transaction's graph: send the statements for another graph in a request of their own";
 
+/// A standalone keyword lookup reads the full-text index, then only
+/// the requested hits from the graph. Let the regular executor perform
+/// graph, tenant and row checks under the graph read lock. Both transports
+/// still take a snapshot when the session needs RLS evaluation.
+fn singleFulltextLookup(program: *const ast.Program) bool {
+    if (program.statements.len != 1) return false;
+    const stmt = program.statements[0];
+    return stmt == .Call and stmt.Call == .Procedure and
+        procedure_access.isBoundedFulltextLookup(stmt.Call.Procedure);
+}
+
 /// SONNY-2743: decide the `StatementPlan` for `program` (analysed as
 /// `analysis`) in a session whose graph is `session_graph` (the executor
 /// session's; `default` when it has none). `home_graph` is where SESSION
@@ -660,7 +671,8 @@ pub fn statementPlan(
         .is_mutation = is_mutation,
         .needs_store_lock = needs_store_lock,
         .self_locking = self_locking,
-        .point_read = needs_store_lock and !is_mutation and analysis.is_point_read and rest_is_noop,
+        .point_read = needs_store_lock and !is_mutation and
+            ((analysis.is_point_read and rest_is_noop) or singleFulltextLookup(program)),
         .lock_graph = program_graph orelse session_graph,
         .spans_graphs = is_mutation and needs_store_lock and program_graph == null,
         .lock_graph_may_be_missing = programOnlyGraphDdl(program, session_graph, home_graph),

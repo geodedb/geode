@@ -10277,6 +10277,13 @@ pub fn build(b: *std.Build) void {
     const sonny2473_step = b.step("test-sonny2473-skip-without-limit", "Run SONNY-2473 regression (SKIP without LIMIT on the node-scan fast path returns every row after the offset, with and without a WHERE)");
     sonny2473_step.dependOn(&run_sonny2473_tests.step);
 
+    const search_ids_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny779_search_ids.zig"), .target = target, .optimize = optimize });
+    search_ids_mod.addImport("geode", root_mod);
+    search_ids_mod.addImport("logging", logging_mod);
+    const search_ids_run = b.addRunArtifact(b.addTest(.{ .root_module = search_ids_mod }));
+    shardDep(test_step, &search_ids_run.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-sonny779-search-ids", "SONNY-779: load only matching documents in a scoped node id search").dependOn(&search_ids_run.step);
+
     // SONNY-2652: `SKIP k` with no LIMIT returned one row on the executor's
     // planned-read path: the OFFSET-only bound (k+1) capped materialization,
     // at the single-chain and the multi-chain cap sites. The same cap ignored
