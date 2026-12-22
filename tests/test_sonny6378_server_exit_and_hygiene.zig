@@ -113,7 +113,7 @@ const LoggedServer = struct {
     }
 
     fn log(self: *const LoggedServer, allocator: std.mem.Allocator) ![]u8 {
-        return std.Io.Dir.cwd().readFileAlloc(io(), self.log_path, allocator, .limited(64 << 20));
+        return @import("support/growing_log.zig").snapshot(io(), self.log_path, allocator, 64 << 20);
     }
 
     fn printLog(self: *const LoggedServer, allocator: std.mem.Allocator) void {

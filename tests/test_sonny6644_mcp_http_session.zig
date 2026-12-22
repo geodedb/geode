@@ -151,7 +151,7 @@ test "SONNY-6644: geode mcp --port serves Streamable HTTP sessions until SIGTERM
     var waited: u32 = 0;
     while (port == 0 and waited < 300) : (waited += 1) {
         sleepMs(50);
-        const text = std.Io.Dir.cwd().readFileAlloc(fsIo(), err_path, a, .limited(1 << 20)) catch continue;
+        const text = @import("support/growing_log.zig").snapshot(fsIo(), err_path, a, 1 << 20) catch continue;
         defer a.free(text);
         if (std.mem.indexOf(u8, text, marker)) |at| {
             const rest = text[at + marker.len ..];

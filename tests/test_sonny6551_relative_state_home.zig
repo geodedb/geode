@@ -78,11 +78,6 @@ fn serve(env_kv: []const [2][]const u8, cwd: []const u8, out_dir: []const u8) !R
     defer testing.allocator.free(out_path);
     const out = try std.Io.Dir.cwd().createFile(fsIo(), out_path, .{ .read = true, .truncate = true });
     defer out.close(fsIo());
-    // The child appends to this file while we poll it. A size-caching
-    // reader can observe more bytes than its initial size and underflow
-    // on the next read. Positional reads also leave the writer offset alone.
-    const startup = try testing.allocator.alloc(u8, 8 << 20);
-    defer testing.allocator.free(startup);
     const child = try std.process.spawn(threaded.io(), .{
         .argv = &.{ geode_test_bin.geode_exe, "serve", "--listen", addr, "--lsp-port=0" },
         .environ_map = &env,
@@ -104,8 +99,9 @@ fn serve(env_kv: []const [2][]const u8, cwd: []const u8, out_dir: []const u8) !R
             break;
         }
         if (!signalled) {
-            const got = out.readPositionalAll(fsIo(), startup, 0) catch 0;
-            if (std.mem.indexOf(u8, startup[0..got], "server ready") != null) {
+            const so_far = @import("support/growing_log.zig").snapshot(fsIo(), out_path, testing.allocator, 8 << 20) catch "";
+            defer if (so_far.len > 0) testing.allocator.free(so_far);
+            if (std.mem.indexOf(u8, so_far, "server ready") != null) {
                 posix.kill(pid, .TERM) catch {};
                 signalled = true;
             }

@@ -148,7 +148,7 @@ fn runServe(cwd: []const u8, data_dir: []const u8, extra: []const Env) !Run {
             exited = true;
             break;
         }
-        const so_far = std.Io.Dir.cwd().readFileAlloc(fsIo(), out_path, testing.allocator, .limited(8 << 20)) catch null;
+        const so_far = @import("support/growing_log.zig").snapshot(fsIo(), out_path, testing.allocator, 8 << 20) catch null;
         const ready = if (so_far) |t| std.mem.indexOf(u8, t, ready_marker) != null else false;
         if (so_far) |t| testing.allocator.free(t);
         if (ready or waited_ms >= deadline_ms) {
