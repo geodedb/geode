@@ -1,4 +1,4 @@
-# Workflow block from platform/ci-catalog@v1.64.2 /workflow.yml
+# Workflow block from platform/ci-catalog@v1.69.0 /workflow.yml
 workflow:
   auto_cancel:
     on_job_failure: all
