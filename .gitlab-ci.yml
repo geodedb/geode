@@ -4,12 +4,12 @@
 # =============================================================================
 
 include:
-  - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@v1.64.2
+  - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@v1.69.0
     inputs:
       image: registry.devnw.com/platform/ci-catalog/signing@sha256:405efbbaeddf74d176b399ac470d574eb92e548b2d5481f0897c50c559df798c
   - project: platform/ci-catalog
     file: /workflow.yml
-    ref: v1.64.2
+    ref: v1.69.0
   # Publish README + docs/*.md to the SUP support portal knowledge base
   # (Confluence space SUPKB) so portal users can read product docs without
   # repo access. Idempotent, default-branch only, never blocks the pipeline.
