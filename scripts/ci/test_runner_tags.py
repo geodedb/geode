@@ -67,6 +67,13 @@ class RunnerTagTests(unittest.TestCase):
                 self.assertIsNotNone(body)
                 self.assertRegex(body, rf"(?m)^  tags: {re.escape(KVM)}$")
 
+    def test_fips_publisher_does_not_require_a_shared_docker_socket(self):
+        body = job_body(self.text, "dev-image-fips")
+        self.assertIsNotNone(body)
+        self.assertNotIn("docker-daemon:", body)
+        export = "docker image save --output /tmp/geode-fips.tar geode-fips-devimage-stage:amd64"
+        self.assertLess(body.index(export), body.index("docker-archive:/tmp/geode-fips.tar"))
+
     def test_heavy_jobs_require_the_container_build_pool(self):
         for name in HEAVY_JOBS:
             with self.subTest(job=name):

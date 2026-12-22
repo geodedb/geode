@@ -2665,8 +2665,8 @@ dev-image-fips:
       if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then PUSH_DOCKERHUB="true"; fi
       echo "Publishing FIPS dev tags: ${FIPS_TAGS} (no latest); dockerhub=${PUSH_DOCKERHUB}"
 
-      # amd64-only (the FIPS provider is x86_64 Linux only) → plain `docker build`
-      # into the local dind daemon, then skopeo-copy from the daemon to each tag.
+      # The Docker CLI uses the runner's DinD connection. Export once so
+      # skopeo can read this amd64 image without a local Docker socket.
       docker build \
         --file Dockerfile.devimage.fips \
         --label org.opencontainers.image.revision="${CI_COMMIT_SHA}" \
@@ -2674,11 +2674,12 @@ dev-image-fips:
         --label org.opencontainers.image.version="main-${SHA8}-fips" \
         --tag geode-fips-devimage-stage:amd64 \
         .
+      docker image save --output /tmp/geode-fips.tar geode-fips-devimage-stage:amd64
       publish_fips() {
         repo="$1"; creds="$2"
         for t in $FIPS_TAGS; do
           skopeo copy --dest-creds "$creds" \
-            "docker-daemon:geode-fips-devimage-stage:amd64" "docker://${repo}:${t}"
+            "docker-archive:/tmp/geode-fips.tar" "docker://${repo}:${t}"
           echo "✓ pushed ${repo}:${t}"
         done
       }
