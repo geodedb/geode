@@ -111,6 +111,7 @@ const Readers = struct {
     store: *GraphStore,
     stop: std.atomic.Value(bool) = .init(false),
     reads: std.atomic.Value(u64) = .init(0),
+    invalid_count: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *Readers) void {
         while (!self.stop.load(.acquire)) {
@@ -120,7 +121,17 @@ const Readers = struct {
             // A statement's engine access by graph name (its graph lock,
             // an engine-direct read): opens the graph's engine if it is not
             // open.
-            if (graph_store.getGlobalAdapter()) |ad| _ = ad.nodeCount(G) catch 0;
+            // While swapping files an open may be refused. A successful
+            // count must come from a complete generation, even if detached
+            // between the graph lookup and the last shard.
+            if (graph_store.getGlobalAdapter()) |ad| {
+                if (ad.nodeCount(G)) |nodes| {
+                    if (nodes != SMALL and nodes != LARGE) self.invalid_count.store(true, .release);
+                } else |_| {}
+                if (ad.edgeCount(G)) |edges| {
+                    if (edges != 0) self.invalid_count.store(true, .release);
+                } else |_| {}
+            }
             _ = self.reads.fetchAdd(1, .monotonic);
         }
     }
@@ -190,6 +201,7 @@ test "SONNY-6749: a graph restored from a durable snapshot while queries hydrate
     if (first_wrong) |fw| std.debug.print(" (first in round {d}: {d} nodes, the snapshot has {d})", .{ fw.round, fw.got, fw.want });
     std.debug.print("\n", .{});
     try testing.expectEqual(@as(usize, 0), wrong);
+    try testing.expect(!readers.invalid_count.load(.acquire));
 }
 
 test "SONNY-6749: no first touch builds a graph from its old files while a restore replaces them" {

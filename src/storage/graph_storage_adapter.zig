@@ -13275,23 +13275,20 @@ pub const StorageAdapter = struct {
     // Statistics
     // ------------------------------------------------------------------
 
+    // SONNY-6749: a restore can detach the engine as soon as the
+    // adapter mutex is released. Retain it through the whole shard walk
+    // for both counts. A caller may already hold the graph lock.
     /// Return the number of nodes in the named graph.
     pub fn nodeCount(self: *StorageAdapter, graph_name: []const u8) !u64 {
-        const mg = blk: {
-            self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-            break :blk try self.requireExistingGraphLocked(graph_name);
-        };
+        const mg = try self.pinExistingGraph(graph_name);
+        defer self.unpinGraph(mg);
         return mg.engine.nodeCount();
     }
 
     /// Return the number of edges in the named graph.
     pub fn edgeCount(self: *StorageAdapter, graph_name: []const u8) !u64 {
-        const mg = blk: {
-            self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-            break :blk try self.requireExistingGraphLocked(graph_name);
-        };
+        const mg = try self.pinExistingGraph(graph_name);
+        defer self.unpinGraph(mg);
         return mg.engine.edgeCount();
     }
 
