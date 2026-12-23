@@ -2333,8 +2333,7 @@ snapshot:
 # `main-<short-sha>` to BOTH the GitLab Container Registry and
 # docker.io/geodedb/geode. NEVER tags `latest` (that belongs to releases, so a
 # dev push can never overwrite a release image). See Dockerfile.devimage.
-# Both jobs are allow_failure + needs:[] so they publish quickly, in parallel
-# with the test stage, and never block main.
+# Each architecture builds independently. The publisher needs both artifacts.
 # ---------------------------------------------------------------------------
 dev-image-build:
   # The native build is the sole writer of the shared native compiler key.
@@ -2359,55 +2358,46 @@ dev-image-build:
       - runner_system_failure
       - stuck_or_timeout_failure
       - script_failure
+  # A single cold ARM64 compile can consume most of the one-hour project
+  # default. Give each target its own deadline and retry independently.
+  timeout: 110m
   variables:
     GIT_SUBMODULE_STRATEGY: recursive
+    DEV_IMAGE_ARCH: amd64
   before_script:
     - *zig-cache-writer-before-script
     - *zig-vendor-cache
   script:
     - |
-      set -e
-      # Match the release build: link gRPC TLS via a per-target OpenSSL prefix.
-      # The runtime image (Dockerfile.release) already installs libssl3, which
-      # is what these binaries now need at run time.
-      build_one() {
-        zig_target="$1"; arch="$2"
-        echo "=== cross-compiling geode for ${zig_target} (${arch}) ==="
-        scripts/ci/fetch-openssl-prefix.sh "${zig_target}" "dist/openssl/${zig_target}"
-        zig build -Doptimize=ReleaseSafe -Dtarget="${zig_target}" -Dopenssl-sysroot=dist/openssl --summary all
-        mkdir -p "dist/linux-${arch}"
-        cp zig-out/bin/geode "dist/linux-${arch}/geode"
-        file "dist/linux-${arch}/geode" || true
-      }
-      build_one x86_64-linux-gnu amd64
-      build_one aarch64-linux-gnu arm64
-      ls -la dist/linux-amd64 dist/linux-arm64
-
-      # FIPS binary: amd64-only, -Dfips=true -Dopenssl_path=/usr/local/ssl.
-      # The $ZIG_IMAGE is the standard zig image and does NOT include the
-      # FIPS-validated OpenSSL provider at /usr/local/ssl.  This step is
-      # best-effort here; the canonical FIPS build is the dev-image-fips job
-      # which uses the zig-fips image.  We attempt it so the artifact path
-      # is present for dev-image-fips; on failure we log a warning and continue.
-      echo "=== cross-compiling geode FIPS build for x86_64-linux-gnu (amd64) ==="
-      mkdir -p dist/linux-fips-amd64
-      if zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-gnu \
-            -Dfips=true -Dopenssl_path=/usr/local/ssl --summary all 2>&1; then
-        cp zig-out/bin/geode dist/linux-fips-amd64/geode
-        file dist/linux-fips-amd64/geode || true
-        echo "✓ FIPS binary built"
-      else
-        echo "WARNING: FIPS binary build failed (expected: ZIG_IMAGE lacks /usr/local/ssl provider)."
-        echo "         The dev-image-fips job uses zig-fips image and will produce the canonical binary."
-        echo "         Placing a stub so artifact paths are consistent."
-        # Leave dist/linux-fips-amd64/ empty; dev-image-fips detects missing binary and skips push.
-      fi
+      set -eu
+      case "$DEV_IMAGE_ARCH" in
+        amd64) zig_target=x86_64-linux-gnu ;;
+        arm64) zig_target=aarch64-linux-gnu ;;
+        *) echo "Unexpected dev image architecture" >&2; exit 1 ;;
+      esac
+      echo "=== cross-compiling geode for $zig_target ($DEV_IMAGE_ARCH) ==="
+      scripts/ci/fetch-openssl-prefix.sh "$zig_target" "dist/openssl/$zig_target"
+      zig build -Doptimize=ReleaseSafe -Dtarget="$zig_target" -Dopenssl-sysroot=dist/openssl --summary all
+      mkdir -p "dist/linux-$DEV_IMAGE_ARCH"
+      cp zig-out/bin/geode "dist/linux-$DEV_IMAGE_ARCH/geode"
+      test -s "dist/linux-$DEV_IMAGE_ARCH/geode"
   artifacts:
     paths:
-      - dist/linux-amd64/geode
-      - dist/linux-arm64/geode
-      - dist/linux-fips-amd64/
+      - dist/linux-${DEV_IMAGE_ARCH}/geode
     expire_in: 1 week
+
+dev-image-build-arm64:
+  extends: dev-image-build
+  tags: *kvm-tags
+  variables:
+    DEV_IMAGE_ARCH: arm64
+  # Only the native builder publishes the shared compiler cache.
+  cache:
+    - *zig-build-cache
+    - *zig-protoc-cache
+  before_script:
+    - *zig-vendor-cache
+  after_script: []
 
 dev-image:
   id_tokens:
@@ -2422,6 +2412,8 @@ dev-image:
     - docker:dind
   needs:
     - job: dev-image-build
+      artifacts: true
+    - job: dev-image-build-arm64
       artifacts: true
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_TAG == null'
@@ -2441,6 +2433,10 @@ dev-image:
     - |
       set -e
       SHA8=$(echo "${CI_COMMIT_SHA}" | cut -c1-8)
+      # The builds are allowed to fail on main. Never package a partial pair.
+      for arch in amd64 arm64; do
+        test -s "dist/linux-$arch/geode" || { echo "Missing $arch dev binary" >&2; exit 1; }
+      done
       DEV_TAGS="dev main main-${SHA8}"   # NEVER 'latest' — releases own that.
 
       # Use the project job identity for its own registry, just as the
@@ -2541,9 +2537,8 @@ zig-fips-test-0.16.0:
       echo "✓ test-fips-seam passed under both backends"
 
 # FIPS binary build uses the ci-catalog zig-fips image which has the validated
-# OpenSSL FIPS provider pre-installed at /usr/local/ssl.  This is the CANONICAL
-# FIPS dev binary; the attempt in dev-image-build (standard ZIG_IMAGE) is
-# best-effort and will likely fail there.
+# OpenSSL FIPS provider pre-installed at /usr/local/ssl. The FIPS publisher
+# takes its binary exclusively from this job.
 dev-image-build-fips:
   cache:
     - <<: *zig-fips-build-cache

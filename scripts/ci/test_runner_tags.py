@@ -26,6 +26,7 @@ HEAVY_JOBS = (
     "governance-match-ops-campaign",
     "zig-fips-test-0.16.0",
     "dev-image-build",
+    "dev-image-build-arm64",
     "dev-image-build-fips",
 )
 
@@ -66,6 +67,27 @@ class RunnerTagTests(unittest.TestCase):
                 body = job_body(self.text, name)
                 self.assertIsNotNone(body)
                 self.assertRegex(body, rf"(?m)^  tags: {re.escape(KVM)}$")
+
+    def test_dev_image_targets_retry_independently_and_publish_together(self):
+        native = job_body(self.text, "dev-image-build")
+        arm = job_body(self.text, "dev-image-build-arm64")
+        publisher = job_body(self.text, "dev-image")
+        self.assertIn("timeout: 110m", native)
+        self.assertIn("DEV_IMAGE_ARCH: amd64", native)
+        self.assertIn("extends: dev-image-build", arm)
+        self.assertIn("DEV_IMAGE_ARCH: arm64", arm)
+        self.assertIn("policy: pull-push", native)
+        self.assertIn("- *zig-build-cache", arm)
+        self.assertNotIn("policy: pull-push", arm)
+        self.assertIn("dist/linux-${DEV_IMAGE_ARCH}/geode", native)
+        self.assertIn("amd64) zig_target=x86_64-linux-gnu", native)
+        self.assertIn("arm64) zig_target=aarch64-linux-gnu", native)
+        self.assertNotIn("-Dfips=true", native)
+        for builder in ("dev-image-build", "dev-image-build-arm64"):
+            self.assertIn(f"- job: {builder}\n      artifacts: true", publisher)
+        self.assertIn("for arch in amd64 arm64", publisher)
+        self.assertLess(publisher.index('test -s "dist/linux-$arch/geode"'), publisher.index("docker buildx build"))
+        self.assertIn("- job: dev-image-build-fips", job_body(self.text, "dev-image-fips"))
 
     def test_fips_publisher_does_not_require_a_shared_docker_socket(self):
         body = job_body(self.text, "dev-image-fips")
