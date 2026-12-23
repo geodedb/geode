@@ -42,6 +42,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 HOOK_ID = "zig-test"
 SHARDS = 4
 OVERRIDE_ENV = "GEODE_PREPUSH_ZIG_JOBS"
+MINUTES_ENV = "GEODE_PREPUSH_SHARD_MINUTES"
 TIMEOUT_STATUS = 124
 FAILURE_STATUS = 23
 
@@ -111,10 +112,16 @@ class PrePushShardBudgetTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def run_hook(self, cpus: str, override: str | None = None, fail: str = "", hold: str = "1"):
+    def run_hook(
+        self, cpus: str, override: str | None = None, fail: str = "", hold: str = "1", minutes: str | None = None
+    ):
         self.log.write_text("", encoding="utf-8")
         shutil.rmtree(self.work / ".zig-cache", ignore_errors=True)
-        env = {k: v for k, v in os.environ.items() if k not in (OVERRIDE_ENV, "CI", "GEODE_SKIP_SUBPROC_CLUSTER")}
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in (OVERRIDE_ENV, MINUTES_ENV, "CI", "GEODE_SKIP_SUBPROC_CLUSTER")
+        }
         env["PATH"] = f"{self.stub_dir}{os.pathsep}{env.get('PATH', '')}"
         env["STUB_ZIG_LOG"] = str(self.log)
         env["STUB_ZIG_FAIL"] = fail
@@ -122,6 +129,8 @@ class PrePushShardBudgetTests(unittest.TestCase):
         env["STUB_NPROC_COUNT"] = cpus
         if override is not None:
             env[OVERRIDE_ENV] = override
+        if minutes is not None:
+            env[MINUTES_ENV] = minutes
         result = subprocess.run(hook_argv(HOOK_ID), cwd=self.work, capture_output=True, text=True, env=env, timeout=120)
         events = [line for line in self.log.read_text(encoding="utf-8").splitlines() if line]
         return result, events
@@ -222,9 +231,26 @@ class PrePushShardBudgetTests(unittest.TestCase):
                 self.assertIn("shard 3 TIMED OUT after 40m", output)
                 self.assert_logs_kept()
 
+    def test_bounded_extension_still_fails_on_timeout(self) -> None:
+        for minutes in ("40", "90", "180"):
+            with self.subTest(minutes=minutes):
+                result, events = self.run_hook("4", minutes=minutes, hold="0.1", fail=f"1:{TIMEOUT_STATUS}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assert_budget(events, 4)
+                self.assertIn(f"shard 1 TIMED OUT after {minutes}m", result.stdout + result.stderr)
+                self.assert_logs_kept()
+
+    def test_invalid_timeout_runs_no_shards(self) -> None:
+        for minutes in ("0", "39", "181", "-1", "040", "40m", "1+40", "18446744073709551656"):
+            with self.subTest(minutes=minutes):
+                result, events = self.run_hook("4", minutes=minutes, hold="0.1")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(MINUTES_ENV, result.stderr)
+                self.assertEqual(events, [])
+
     def test_hook_keeps_per_shard_timeout(self) -> None:
         script = hook_argv(HOOK_ID)[-1]
-        self.assertRegex(script, r"timeout --signal=TERM --kill-after=60 40m\s*\\?\s*\n?\s*zig build")
+        self.assertRegex(script, r'timeout --signal=TERM --kill-after=60 "\$\{minutes\}m"\s*\\?\s*\n?\s*zig build')
         self.assertIsNotNone(re.search(r"\bnproc\b", script), "budget must come from nproc (affinity-aware)")
 
 
