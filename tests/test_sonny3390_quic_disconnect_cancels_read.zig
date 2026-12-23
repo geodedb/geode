@@ -114,6 +114,32 @@ const Contention = struct {
     }
 };
 
+// The client can queue a statement before the executor gets a timeslice.
+// Require two consecutive busy intervals before closing the connection.
+// A lone spike (for example, delayed seed persistence) is insufficient.
+const BusySamples = struct {
+    previous: u64 = 0,
+
+    fn observe(self: *BusySamples, rest: u64, ticks: u64) ?u64 {
+        if (ticks < 10 or ticks < 3 * (rest + 1)) {
+            self.previous = 0;
+            return null;
+        }
+        const prior = self.previous;
+        self.previous = ticks;
+        return if (prior == 0) null else @min(prior, ticks);
+    }
+};
+
+test "SONNY-6923 the join needs sustained activity before the disconnect" {
+    var samples: BusySamples = .{};
+    try testing.expect(samples.observe(0, 9) == null);
+    try testing.expect(samples.observe(19, 80) == null);
+    try testing.expect(samples.observe(19, 53) == null);
+    try testing.expect(samples.observe(19, 60) == null);
+    try testing.expectEqual(@as(?u64, 60), samples.observe(19, 67));
+}
+
 test "SONNY-3390 a QUIC client that closes its connection stops its running read well before the 60 s stall watchdog" {
     try runDisconnectScenario(false);
 }
@@ -197,16 +223,21 @@ fn runDisconnectScenario(starved: bool) !void {
         .params = .empty,
     } });
     sleepMillis(1_000);
-    // The query is running: the server is busy.
-    const busy_from = procCpuTicks(server_pid);
-    sleepMillis(1_000);
-    const busy_ticks = procCpuTicks(server_pid) -| busy_from;
-    // SONNY-6923: how much CPU the join gets depends on the host (a loaded
-    // runner gave it 31 ticks a second), so "running" means clearly busier
-    // than at rest, and "idle again" is judged against what it got.
-    const running = busy_ticks >= 10 and busy_ticks >= 3 * (rest_ticks + 1);
-    if (!running) std.debug.print("SONNY-3390: the join spent only {d} ticks in its second second (at rest {d})\n", .{ busy_ticks, rest_ticks });
-    try testing.expect(running);
+    // A loaded runner gave the join 53 ticks in the second interval
+    // against 19 at rest. Wait for sustained activity at the original
+    // threshold, independently of the post-disconnect deadline.
+    var samples: BusySamples = .{};
+    var busy_from = procCpuTicks(server_pid);
+    const start = nowMillis();
+    const busy_ticks = while (nowMillis() - start < 15_000) {
+        sleepMillis(1_000);
+        const ticks = procCpuTicks(server_pid);
+        if (samples.observe(rest_ticks, ticks -| busy_from)) |busy| break busy;
+        busy_from = ticks;
+    } else {
+        std.debug.print("SONNY-3390: no sustained join activity above {d} ticks at rest\n", .{rest_ticks});
+        return error.JoinNeverBecameBusy;
+    };
     const idle_ticks: u64 = @min(30, busy_ticks / 3);
 
     // Close the connection: CONNECTION_CLOSE on the wire (what a client that
