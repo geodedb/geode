@@ -96,24 +96,11 @@ stages:
   - release
   - publish
 
-# Default configuration applied to all jobs
-# Runner selection (same scheme as devnw/codepros/sonny; fleet tags are owned
-# by devnw/infra/org components/devnw-runners):
-#   - OVH, AWS and Azure dedicated -> company, dedicated, docker, linux, x86,
-#                                     amd64, kvm (+ local-nvme / go-fast)
-#   - AWS Spot overflow            -> company, dedicated, linux, x86, amd64,
-#                                     aws-spot (2 vCPU / 8 GiB, no kvm/docker)
-#   - Company Cluster Runner(s)    -> company, k8s, linux, amd64
-# Every Linux job requests at least [company, dedicated, linux, x86]. The
-# dedicated hosts poll constantly and the Spot manager only every 45 s, so a
-# dedicated host takes the job first and Spot only takes what is still queued
-# once the dedicated pool is saturated. Compile- and test-heavy jobs add
-# `kvm`, which only the dedicated hosts carry, so they never land on a Spot
-# worker: test-zig-release-safe shards there lost the Docker daemon mid-job
-# ("error during connect", runner_system_failure) four runs in a row in
-# pipeline 3090620963. docker:dind jobs add `docker` for the same reason.
-# Never request `aws-spot`: it is carried only by the Spot runner, so it pins
-# a job to Spot instead of making Spot the fallback.
+# The GitLab runner pools are defined in the platform/org repository
+# (components/devnw-gitlab-accounts/runner_pools.yaml). The legacy kvm-tags
+# anchor below selects the 2-vCPU container-build workers. The ARM64 dev
+# compiler selects a larger dedicated worker separately. Only packaging
+# the dev image needs Docker-in-Docker.
 .dedicated-kvm-tags: &kvm-tags [container-build, linux, amd64]
 
 # SRE-173 follow-up (2026-10-14): `.zig-cache/tmp` holds the tests' scratch databases (std.testing.tmpDir), which
@@ -2399,7 +2386,10 @@ dev-image-build:
 
 dev-image-build-arm64:
   extends: dev-image-build
-  tags: *kvm-tags
+  # Even with -j1 the ReleaseSafe geode executable was killed on the
+  # smaller container-build worker (33552). Use the 8-vCPU dedicated
+  # pool for this compiler. The publisher still needs privileged DinD.
+  tags: [company, dedicated, linux, amd64]
   variables:
     DEV_IMAGE_ARCH: arm64
     # The ARM64 linker shares the runner with gql and the auxiliary

@@ -1,7 +1,7 @@
 """Check runner selection after the gitlab.devnw.com migration.
 
 The shared Linux pool runs ordinary jobs. The container-build pool is
-required for heavy and privileged jobs, including Docker-in-Docker.
+runs the privileged jobs. The ARM64 dev build needs a larger worker.
 """
 
 import re
@@ -26,7 +26,6 @@ HEAVY_JOBS = (
     "governance-match-ops-campaign",
     "zig-fips-test-0.16.0",
     "dev-image-build",
-    "dev-image-build-arm64",
     "dev-image-build-fips",
 )
 
@@ -67,6 +66,12 @@ class RunnerTagTests(unittest.TestCase):
                 body = job_body(self.text, name)
                 self.assertIsNotNone(body)
                 self.assertRegex(body, rf"(?m)^  tags: {re.escape(KVM)}$")
+
+    def test_arm64_dev_compiler_uses_the_larger_unprivileged_pool(self):
+        arm = job_body(self.text, "dev-image-build-arm64")
+        self.assertRegex(arm, r"(?m)^  tags: \[company, dedicated, linux, amd64\]$")
+        self.assertNotIn("docker:dind", arm)
+        self.assertNotIn("docker:dind", job_body(self.text, "dev-image-build"))
 
     def test_dev_image_targets_retry_independently_and_publish_together(self):
         native = job_body(self.text, "dev-image-build")
