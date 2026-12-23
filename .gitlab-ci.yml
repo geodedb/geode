@@ -2362,12 +2362,23 @@ dev-image-build:
   # default. Give each target its own deadline and retry independently.
   timeout: 110m
   variables:
+    # build.zig uses git describe. Depth 20 lost the release tag and
+    # produced a commit hash that version-gated clients cannot accept.
+    GIT_DEPTH: 0
     GIT_SUBMODULE_STRATEGY: recursive
     DEV_IMAGE_ARCH: amd64
+    ZIG_BUILD_JOBS: "2"
   before_script:
     - *zig-cache-writer-before-script
     - *zig-vendor-cache
   script:
+    - &dev-image-version |
+      version=$(git describe --tags --always)
+      if ! printf '%s\n' "$version" | grep -Eq '^v?[0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?$'; then
+        echo "Missing release version in git describe: $version" >&2
+        exit 1
+      fi
+      echo "Geode dev image version: $version"
     - |
       set -eu
       case "$DEV_IMAGE_ARCH" in
@@ -2377,7 +2388,7 @@ dev-image-build:
       esac
       echo "=== cross-compiling geode for $zig_target ($DEV_IMAGE_ARCH) ==="
       scripts/ci/fetch-openssl-prefix.sh "$zig_target" "dist/openssl/$zig_target"
-      zig build -Doptimize=ReleaseSafe -Dtarget="$zig_target" -Dopenssl-sysroot=dist/openssl --summary all
+      zig build -j${ZIG_BUILD_JOBS} -Doptimize=ReleaseSafe -Dtarget="$zig_target" -Dopenssl-sysroot=dist/openssl --summary all
       mkdir -p "dist/linux-$DEV_IMAGE_ARCH"
       cp zig-out/bin/geode "dist/linux-$DEV_IMAGE_ARCH/geode"
       test -s "dist/linux-$DEV_IMAGE_ARCH/geode"
@@ -2391,6 +2402,9 @@ dev-image-build-arm64:
   tags: *kvm-tags
   variables:
     DEV_IMAGE_ARCH: arm64
+    # The ARM64 linker shares the runner with gql and the auxiliary
+    # executables. Building them together lost geode to SIGKILL in 30209.
+    ZIG_BUILD_JOBS: "1"
   # Only the native builder publishes the shared compiler cache.
   cache:
     - *zig-build-cache
@@ -2560,11 +2574,15 @@ dev-image-build-fips:
       - stuck_or_timeout_failure
       - script_failure
   variables:
+    # build.zig uses git describe. Depth 20 lost the release tag and
+    # produced a commit hash that version-gated clients cannot accept.
+    GIT_DEPTH: 0
     GIT_SUBMODULE_STRATEGY: recursive
   before_script:
     - *zig-cache-writer-before-script
     - *zig-vendor-cache
   script:
+    - *dev-image-version
     - |
       set -e
       echo "=== cross-compiling FIPS geode for x86_64-linux-gnu.2.38 (amd64) ==="

@@ -76,6 +76,9 @@ class RunnerTagTests(unittest.TestCase):
         self.assertIn("DEV_IMAGE_ARCH: amd64", native)
         self.assertIn("extends: dev-image-build", arm)
         self.assertIn("DEV_IMAGE_ARCH: arm64", arm)
+        self.assertIn('ZIG_BUILD_JOBS: "2"', native)
+        self.assertIn('ZIG_BUILD_JOBS: "1"', arm)
+        self.assertIn("zig build -j${ZIG_BUILD_JOBS} -Doptimize=ReleaseSafe", native)
         self.assertIn("policy: pull-push", native)
         self.assertIn("- *zig-build-cache", arm)
         self.assertNotIn("policy: pull-push", arm)
@@ -88,6 +91,18 @@ class RunnerTagTests(unittest.TestCase):
         self.assertIn("for arch in amd64 arm64", publisher)
         self.assertLess(publisher.index('test -s "dist/linux-$arch/geode"'), publisher.index("docker buildx build"))
         self.assertIn("- job: dev-image-build-fips", job_body(self.text, "dev-image-fips"))
+
+    def test_dev_images_can_resolve_a_release_tag_before_compilation(self):
+        native = job_body(self.text, "dev-image-build")
+        fips = job_body(self.text, "dev-image-build-fips")
+        for body in (native, fips):
+            self.assertIn("GIT_DEPTH: 0", body)
+            self.assertLess(body.index("dev-image-version"), body.index("zig build "))
+        self.assertIn("git describe --tags --always", native)
+        self.assertIn("- *dev-image-version", fips)
+        arm = job_body(self.text, "dev-image-build-arm64")
+        self.assertIn("extends: dev-image-build", arm)
+        self.assertNotRegex(arm, r"(?m)^  script:|^    GIT_DEPTH:")
 
     def test_fips_publisher_does_not_require_a_shared_docker_socket(self):
         body = job_body(self.text, "dev-image-fips")
