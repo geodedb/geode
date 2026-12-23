@@ -11291,14 +11291,11 @@ pub const StorageAdapter = struct {
     /// slice of `ScanEntry` values. Uses the engine's efficient
     /// page-scan iterator (one pin per page rather than per node).
     pub fn scanAllNodes(self: *StorageAdapter, graph_name: []const u8, allocator: Allocator) ![]ScanEntry {
-        // Brief mutex hold: look up ManagedGraph, then release.
-        // The ManagedGraph pointer is heap-allocated and only freed by
-        // dropGraph (under mutex), so using it after unlock is safe.
-        const mg = blk: {
-            self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-            break :blk try self.requireExistingGraphLocked(graph_name);
-        };
+        // SONNY-3180: the count stream can scan without a graph lock.
+        // DROP or restore can detach the engine after lookup. Retain its
+        // buffer pool through the page reads and final live-count check.
+        const mg = try self.pinExistingGraph(graph_name);
+        defer self.unpinGraph(mg);
 
         const Ctx = struct {
             entries: std.ArrayList(ScanEntry),

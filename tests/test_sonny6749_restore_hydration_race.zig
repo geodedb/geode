@@ -131,6 +131,15 @@ const Readers = struct {
                 if (ad.edgeCount(G)) |edges| {
                     if (edges != 0) self.invalid_count.store(true, .release);
                 } else |_| {}
+                // The unlabeled count stream scans every page without an
+                // outer graph lock. Exercise it alongside the short counts.
+                if (self.reads.load(.monotonic) % 64 == 0) {
+                    const alloc = std.heap.smp_allocator;
+                    if (ad.scanAllNodes(G, alloc)) |rows| {
+                        defer alloc.free(rows);
+                        if (rows.len != SMALL and rows.len != LARGE) self.invalid_count.store(true, .release);
+                    } else |_| {}
+                }
             }
             _ = self.reads.fetchAdd(1, .monotonic);
         }
