@@ -74,6 +74,27 @@ class RunnerTagTests(unittest.TestCase):
         export = "docker image save --output /tmp/geode-fips.tar geode-fips-devimage-stage:amd64"
         self.assertLess(body.index(export), body.index("docker-archive:/tmp/geode-fips.tar"))
 
+    def test_dev_builder_has_an_explicit_dind_context(self):
+        body = job_body(self.text, "dev-image")
+        self.assertIsNotNone(body)
+        context = body.index("docker context create devimage-dind")
+        create = body.index(
+            "docker buildx create --name devimage-builder --driver docker-container --use devimage-dind"
+        )
+        build = body.index("docker buildx build --builder devimage-builder")
+        self.assertLess(context, create)
+        self.assertLess(create, build)
+
+    def test_dev_publishers_use_the_project_registry_identity(self):
+        for job in ("dev-image", "dev-image-fips"):
+            with self.subTest(job=job):
+                body = job_body(self.text, job)
+                self.assertIsNotNone(body)
+                self.assertIn('REG_USER="$CI_REGISTRY_USER"', body)
+                self.assertIn('REG_PASS="$CI_REGISTRY_PASSWORD"', body)
+                self.assertNotIn("DEV_IMAGE_REGISTRY_", body)
+                self.assertIn('"${CI_REGISTRY_IMAGE}" "${REG_USER}:${REG_PASS}"', body)
+
     def test_heavy_jobs_require_the_container_build_pool(self):
         for name in HEAVY_JOBS:
             with self.subTest(job=name):

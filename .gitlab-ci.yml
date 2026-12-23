@@ -2443,26 +2443,11 @@ dev-image:
       SHA8=$(echo "${CI_COMMIT_SHA}" | cut -c1-8)
       DEV_TAGS="dev main main-${SHA8}"   # NEVER 'latest' — releases own that.
 
-      # ---------------------------------------------------------------------
-      # Registry push strategy — why skopeo, NOT `docker push` / buildx --push.
-      #
-      # On this self-hosted runner the docker:dind daemon authenticates every
-      # registry PUSH with the pull-only CI_JOB_TOKEN the runner injects and
-      # IGNORES the write_registry deploy-token credential we supply. Proven in
-      # CI with a minimal push probe: a plain `docker push` of a well-formed
-      # DOCKER_CONFIG (correct deploy-token auth, no shadowing default config)
-      # still returned "denied: requested access to the resource is denied".
-      # Both `docker push` and `docker buildx build --push` route through this
-      # daemon/buildkit, so neither can use the deploy token.
-      #
-      # skopeo talks to the registry DIRECTLY (not via the dind daemon) using
-      # EXPLICIT --dest-creds, so it DOES honour the deploy token. We therefore
-      # build a multi-arch OCI archive locally (no registry push, so buildkit
-      # needs no push auth — the base-image pull is anonymous) and skopeo-copy
-      # the archive to each tag. Deploy-token vars fall back to the job token
-      # for forks / non-protected refs (those can only push to their own ns).
-      REG_USER="${DEV_IMAGE_REGISTRY_USER:-$CI_REGISTRY_USER}"
-      REG_PASS="${DEV_IMAGE_REGISTRY_PASSWORD:-$CI_REGISTRY_PASSWORD}"
+      # Use the project job identity for its own registry, just as the
+      # release mirror does. Publish the archive directly with skopeo.
+      # Legacy deploy credentials may belong to a previous registry.
+      REG_USER="$CI_REGISTRY_USER"
+      REG_PASS="$CI_REGISTRY_PASSWORD"
       apk add --no-cache skopeo >/dev/null 2>&1 || \
         apk add --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community skopeo
       PUSH_DOCKERHUB="false"
@@ -2474,15 +2459,17 @@ dev-image:
       # emulated, so the build stays fast).
       docker run --privileged --rm tonistiigi/binfmt --install arm64,amd64 || true
       docker buildx rm devimage-builder >/dev/null 2>&1 || true
-      docker buildx create --name devimage-builder --driver docker-container --use
-      docker buildx inspect --bootstrap
+      # Capture the runner's TLS settings in a named context. Buildx
+      # refuses to create a builder from implicit TLS environment data.
+      docker context create devimage-dind
+      docker buildx create --name devimage-builder --driver docker-container --use devimage-dind
+      docker buildx inspect --bootstrap devimage-builder
 
       # Build BOTH arches into a local OCI archive (a real manifest list). No
-      # `--push`/`--load` → buildkit performs no registry push, so the broken
-      # daemon auth is never exercised. --provenance=false keeps the manifest
+      # `--push` or `--load`. --provenance=false keeps the manifest
       # list to exactly {amd64,arm64} (no unknown/unknown attestation entries
       # that some registries reject on copy).
-      docker buildx build --platform linux/amd64,linux/arm64 --file Dockerfile.devimage \
+      docker buildx build --builder devimage-builder --platform linux/amd64,linux/arm64 --file Dockerfile.devimage \
         --provenance=false \
         --label org.opencontainers.image.revision="${CI_COMMIT_SHA}" \
         --label org.opencontainers.image.source="${CI_PROJECT_URL}" \
@@ -2490,7 +2477,7 @@ dev-image:
         --output "type=oci,dest=/tmp/geode-devimage-oci.tar" .
 
       # skopeo copy the OCI archive (multi-arch manifest list) straight to the
-      # registry with explicit creds — bypasses the dind daemon entirely.
+      # registry with credentials specific to that destination.
       publish_devimage() {
         repo="$1"; creds="$2"
         for t in $DEV_TAGS; do
@@ -2651,14 +2638,11 @@ dev-image-fips:
       SHA8=$(echo "${CI_COMMIT_SHA}" | cut -c1-8)
       FIPS_TAGS="dev-fips main-fips main-${SHA8}-fips"
 
-      # See dev-image for the full rationale: this runner's dind daemon ignores
-      # our deploy-token credential and pushes with the pull-only CI_JOB_TOKEN,
-      # so `docker push` is denied. We build the (amd64-only) FIPS image into the
-      # local daemon and publish it with skopeo + EXPLICIT --dest-creds, which
-      # talks to the registry directly and honours the write_registry token.
-      # Fall back to the job token when the deploy-token vars are absent.
-      REG_USER="${DEV_IMAGE_REGISTRY_USER:-$CI_REGISTRY_USER}"
-      REG_PASS="${DEV_IMAGE_REGISTRY_PASSWORD:-$CI_REGISTRY_PASSWORD}"
+      # Use the project job identity for its own registry, just as the
+      # release mirror does. Publish the archive directly with skopeo.
+      # Legacy deploy credentials may belong to a previous registry.
+      REG_USER="$CI_REGISTRY_USER"
+      REG_PASS="$CI_REGISTRY_PASSWORD"
       apk add --no-cache skopeo >/dev/null 2>&1 || \
         apk add --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community skopeo
       PUSH_DOCKERHUB="false"
