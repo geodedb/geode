@@ -29,7 +29,7 @@ case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)
     protoc_hash="N-V-__8AAGKbngAmNuaBMSXq_WgmQi6N8WVWVKp0moFSTvoJ"
     protoc_zip="https://github.com/protocolbuffers/protobuf/releases/download/v32.1/protoc-32.1-linux-x86_64.zip"
-    protoc_mirror="https://gitlab.com/api/v4/projects/77156681/packages/generic/protoc/32.1/protoc-32.1-linux-x86_64.pkg.tar.gz"
+    protoc_mirror="https://gitlab.devnw.com/api/v4/projects/280/packages/generic/protoc/32.1/protoc-32.1-linux-x86_64.pkg.tar.gz"
     ;;
   Darwin-arm64)
     protoc_hash=""
