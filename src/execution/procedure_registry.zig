@@ -164,7 +164,7 @@ pub fn executeCallProcedure(allocator: std.mem.Allocator, call_stmt: ast.CallPro
 
     // ---- audit.* procedures (logging, integrity, SIEM, compliance) ----
     if (std.mem.startsWith(u8, proc_name, "audit.")) {
-        if (try audit_dispatch.execute(allocator, proc_name, call_stmt)) |result| {
+        if (try audit_dispatch.execute(allocator, proc_name, call_stmt, context)) |result| {
             return result;
         }
     }

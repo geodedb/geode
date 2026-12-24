@@ -97,6 +97,22 @@ checked when a password is set.
 - `geode.auth.user_change_password(username, old, new)` checks `old`
   against the stored password; an empty or wrong one fails with 28000 and
   changes nothing. An empty `old` used to skip the check.
+- The password is read as any string literal: `\'`, `\\` and a doubled quote
+  mean here what they mean in `CREATE USER`.
+- Until a forced reset is done, a session is served nothing but the password
+  change and the end of a transaction (08P01 otherwise).
+
+### Dropped users
+
+`DROP USER` ends the user's sessions and removes the user's grants. A new user
+of the same name starts with neither. After upgrading from a version before
+December 2026, review `SHOW GRANTS FOR <user>` where a name was reused.
+
+### Listing policies
+
+`SHOW POLICIES`, `geode.auth.policy_list`, `geode.rls.list_deny_policies` and
+`geode.rls.policy_count` need the Admin role (42501 otherwise): a policy names
+what it hides, and from whom.
 
 ---
 

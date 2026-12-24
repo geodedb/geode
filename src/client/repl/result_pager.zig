@@ -1,4 +1,5 @@
 const std = @import("std");
+const output_text = @import("../output_text.zig");
 const platform = @import("platform.zig");
 
 // CANARY: REQ=REQ-REPL-PAGER-001; FEATURE="REPL Result Pagination"; ASPECT=Implementation; STATUS=TESTED; TEST=test_result_pager; OWNER=repl; UPDATED=2025-11-17
@@ -199,13 +200,20 @@ fn displayAsTable(writer: anytype, allocator: std.mem.Allocator, columns: []cons
     }
 }
 
+fn writeCsvQuoted(writer: anytype, text: []const u8) !void {
+    try writer.writeAll("\"");
+    for (text) |c| {
+        if (c == '"') try writer.writeAll("\"");
+        try writer.writeAll(&.{c});
+    }
+    try writer.writeAll("\"");
+}
+
 fn displayAsCsv(writer: anytype, allocator: std.mem.Allocator, columns: []const []const u8, rows: []std.json.Value) !void {
     // Header
     for (columns, 0..) |col, i| {
         if (i > 0) try writer.writeAll(",");
-        try writer.writeAll("\"");
-        try writer.writeAll(col);
-        try writer.writeAll("\"");
+        try writeCsvQuoted(writer, col);
     }
     try writer.writeAll("\r\n");
 
@@ -217,9 +225,7 @@ fn displayAsCsv(writer: anytype, allocator: std.mem.Allocator, columns: []const 
             const rendered = try renderCell(allocator, cell_value);
             defer allocator.free(rendered);
             if (cell_value == .string) {
-                try writer.writeAll("\"");
-                try writer.writeAll(rendered);
-                try writer.writeAll("\"");
+                try writeCsvQuoted(writer, rendered);
             } else {
                 try writer.writeAll(rendered);
             }
@@ -275,7 +281,10 @@ fn getRowValue(row: std.json.Value, column_name: []const u8) std.json.Value {
 
 fn renderCell(allocator: std.mem.Allocator, cell: std.json.Value) ![]u8 {
     return switch (cell) {
-        .string => |s| allocator.dupe(u8, s),
+        .string => |s| blk: {
+            const shown = try output_text.visible(allocator, s, .single);
+            break :blk if (shown.ptr == s.ptr) try allocator.dupe(u8, s) else @constCast(shown);
+        },
         .integer => |n| std.fmt.allocPrint(allocator, "{d}", .{n}),
         .float => |f| std.fmt.allocPrint(allocator, "{d}", .{f}),
         .bool => |b| allocator.dupe(u8, if (b) "true" else "false"),

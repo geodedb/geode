@@ -33,6 +33,7 @@ const executeReturnClauseWithEnv = execution.executeReturnClauseWithEnv;
 
 // Import for unique column name generation
 const match_operations = @import("match_operations.zig");
+const session_graph = @import("session_graph.zig");
 // SONNY-6338: the one tenant-visibility rule (hierarchy-aware, GAP-0846).
 const tenant_visibility = @import("tenant_visibility.zig");
 const generateUniqueColumnNames = match_operations.generateUniqueColumnNames;
@@ -4898,7 +4899,7 @@ pub fn executeClusterMatchCreateIfNeeded(
 /// deletes both nodes. SONNY-3042: a statement that writes before it deletes
 /// checks this before its first write, so a refused statement changes nothing.
 pub fn checkDeleteEligible(allocator: std.mem.Allocator, node_ids: []const u64, edge_ids: []const u64, detach: bool) !void {
-    if (detach) return;
+    if (detach) return refuseHiddenIncidentEdges(allocator, node_ids);
     // GAP-0511: DELETE stages IDs before mutating, so cloning a QueryReadSession
     // adds O(total graph size) overhead without improving correctness under the
     // graph write lock.
@@ -4920,6 +4921,34 @@ pub fn checkDeleteEligible(allocator: std.mem.Allocator, node_ids: []const u64, 
         }
         for (try read_store.getIncomingEdgeIdsChecked(node_id)) |eid| {
             if (deleting == null or !deleting.?.contains(eid)) return error.NodeHasEdges;
+        }
+    }
+}
+
+// CANARY: REQ=REQ-APPSEC-DETACH-VISIBILITY; FEATURE="TraversalRowVisibility"; ASPECT=DetachDelete; STATUS=TESTED; TEST=tests/test_appsec_session_isolation.zig; OWNER=security; UPDATED=2026-12-22
+/// DETACH DELETE takes a node's relationships with it. One the session cannot
+/// see (another tenant's, or hidden by an RLS policy on it or on its other
+/// end) is not the session's to delete: the statement is refused before it
+/// changes anything. It used to delete them, unseen.
+fn refuseHiddenIncidentEdges(allocator: std.mem.Allocator, node_ids: []const u64) !void {
+    const context = execution.getActiveContext() orelse return;
+    var row = std.StringHashMap(rls.Value).init(allocator);
+    defer row.deinit();
+    var scope = match_operations.HopScope.init(allocator, session_graph.current(context.*), try tenantFilterFromContext(context.*), &row);
+    defer scope.deinit();
+    if (!scope.restrictsNodes()) return;
+    const store = graph_store.getWritableGlobalStore(allocator);
+    for (node_ids) |node_id| {
+        for ([_][]const u64{ try store.getOutgoingEdgeIdsChecked(node_id), try store.getIncomingEdgeIdsChecked(node_id) }) |incident| {
+            // The adjacency may move when an edge or node is read back.
+            const ids = try allocator.dupe(u64, incident);
+            defer allocator.free(ids);
+            for (ids) |edge_id| {
+                try write_budget.check();
+                const edge = (try store.getEdgePtrHydratedChecked(edge_id)) orelse return error.IncidentEdgeUnresolvable;
+                const other = if (edge.from_id == node_id) edge.to_id else edge.from_id;
+                if (!scope.stepAllowed(store, edge, other)) return error.Unauthorized;
+            }
         }
     }
 }

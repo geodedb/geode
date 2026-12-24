@@ -5,7 +5,6 @@ const repl_history = @import("repl_history.zig");
 const repl_complete = @import("repl_complete.zig");
 const repl_parse = @import("repl_parse.zig");
 const repl_dispatch = @import("repl_dispatch.zig");
-const repl_render = @import("repl_render.zig");
 const repl_config = @import("repl_config.zig");
 const repl_errors = @import("repl_errors.zig");
 const keymap_emacs = @import("keymap_emacs.zig");

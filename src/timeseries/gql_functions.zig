@@ -72,6 +72,25 @@ pub fn deinitValue(val: *Value, allocator: std.mem.Allocator) void {
     }
 }
 
+// CANARY: REQ=REQ-APPSEC-TS-SERIES-COPY; FEATURE="Timeseries"; ASPECT=ReadersOwnTheirPoints; STATUS=TESTED; TEST=tests/test_appsec_session_isolation.zig; OWNER=security; UPDATED=2026-12-22
+/// A copy of a stored series, read under the store's lock; null when it has no
+/// points. `Store.getSeries` hands out the live series after it let the lock
+/// go, and an insert moves its points while they are read. It also kept an
+/// empty series for every name asked for.
+pub fn loadSeries(store: *timeseries.Store, key: timeseries.SeriesKey, allocator: std.mem.Allocator) !?timeseries.Series {
+    const points = try store.queryRange(key, std.math.minInt(i64), std.math.maxInt(i64), allocator);
+    if (points.len == 0) {
+        allocator.free(points);
+        return null;
+    }
+    return .{ .key = key, .points = .fromOwnedSlice(points) };
+}
+
+/// `a - b` as a float: the difference of two i64 may not fit one.
+fn difference(a: i64, b: i64) f64 {
+    return @floatFromInt(@as(i128, a) - b);
+}
+
 /// Extract f64 values from a stored time series within a time range.
 /// Returns an owned slice; caller must free via allocator.free(result).
 pub fn extractF64FromSeries(
@@ -81,7 +100,8 @@ pub fn extractF64FromSeries(
     end_ts: i64,
     allocator: std.mem.Allocator,
 ) ![]f64 {
-    const series = store.getSeries(key) orelse return allocator.alloc(f64, 0);
+    var series = try loadSeries(store, key, allocator) orelse return allocator.alloc(f64, 0);
+    defer series.points.deinit(allocator);
     const items = series.points.items;
 
     // Count points in range first to allocate exactly.
@@ -111,10 +131,11 @@ pub fn extractTimesAndValues(
     end_ts: i64,
     allocator: std.mem.Allocator,
 ) !struct { times: []f64, values: []f64 } {
-    const series = store.getSeries(key) orelse return .{
+    var series = try loadSeries(store, key, allocator) orelse return .{
         .times = try allocator.alloc(f64, 0),
         .values = try allocator.alloc(f64, 0),
     };
+    defer series.points.deinit(allocator);
     const items = series.points.items;
 
     var count: usize = 0;
@@ -234,8 +255,9 @@ pub fn executeFunction(
         },
 
         .value_at => |params| {
-            // GAP-0282: Use getSeries() for encapsulation instead of by_key.get(hashKey())
-            if (store.getSeries(call.series_key)) |series| {
+            if (try loadSeries(store, call.series_key, allocator)) |loaded| {
+                var series = loaded;
+                defer series.points.deinit(allocator);
                 if (series.valueAt(params.timestamp)) |point| {
                     return Value{
                         .Map = try createPointObject(point, allocator),
@@ -309,8 +331,9 @@ pub fn executeFunction(
         },
 
         .interpolate => |params| {
-            // GAP-0282: Use getSeries() for encapsulation
-            if (store.getSeries(call.series_key)) |series| {
+            if (try loadSeries(store, call.series_key, allocator)) |loaded| {
+                var series = loaded;
+                defer series.points.deinit(allocator);
                 const items = series.points.items;
                 if (items.len < 2) {
                     if (items.len == 1) {
@@ -341,8 +364,7 @@ pub fn executeFunction(
                 if (left != null and right != null and params.method == .linear) {
                     const l = left.?;
                     const r = right.?;
-                    const ratio = @as(f64, @floatFromInt(params.timestamp - l.ts)) /
-                        @as(f64, @floatFromInt(r.ts - l.ts));
+                    const ratio = difference(params.timestamp, l.ts) / difference(r.ts, l.ts);
                     // SONNY-2739: `r.value - l.value` overflowed i64 for
                     // points far apart, and the f64 estimate could round to
                     // 2^63; either aborted the server. The span is an i128,
@@ -366,8 +388,8 @@ pub fn executeFunction(
                     };
                 } else if (params.method == .nearest) {
                     if (left != null and right != null) {
-                        const left_dist = params.timestamp - left.?.ts;
-                        const right_dist = right.?.ts - params.timestamp;
+                        const left_dist = @as(i128, params.timestamp) - left.?.ts;
+                        const right_dist = @as(i128, right.?.ts) - params.timestamp;
                         const nearest = if (left_dist <= right_dist) left.? else right.?;
                         return Value{
                             .Map = try createPointObject(nearest, allocator),
@@ -391,8 +413,9 @@ pub fn executeFunction(
             if (params.step_ms <= 0) return .Null;
             if (params.window_ms <= 0) return .Null;
 
-            // GAP-0282: Use getSeries() for encapsulation
-            if (store.getSeries(call.series_key)) |series| {
+            if (try loadSeries(store, call.series_key, allocator)) |loaded| {
+                var series = loaded;
+                defer series.points.deinit(allocator);
                 const items = series.points.items;
                 if (items.len == 0) return .Null;
 
@@ -407,16 +430,19 @@ pub fn executeFunction(
 
                 // GAP-0282: O(n+s) sliding-window algorithm replacing the O(n*m) nested loop.
                 // Two pointers (win_start, win_end) slide over the sorted points array.
-                var current_ts = items[0].ts;
-                const end_ts = items[items.len - 1].ts;
+                const first_ts = items[0].ts;
+                const steps = try timeseries.bucketCount(first_ts, items[items.len - 1].ts, params.step_ms);
                 var win_start: usize = 0;
                 var win_end: usize = 0;
                 var sum: i128 = 0;
                 var count: i64 = 0;
 
-                while (current_ts <= end_ts) : (current_ts += params.step_ms) {
-                    const lo = current_ts - half_window;
-                    const hi = current_ts + half_window;
+                for (0..steps + 1) |step| {
+                    const at = first_ts + @as(i128, step) * params.step_ms;
+                    if (at > items[items.len - 1].ts) break;
+                    const current_ts: i64 = @intCast(at);
+                    const lo = at - half_window;
+                    const hi = at + half_window;
 
                     // Expand window right
                     while (win_end < items.len and items[win_end].ts <= hi) {
@@ -448,8 +474,9 @@ pub fn executeFunction(
         },
 
         .rate => |params| {
-            // GAP-0282: Use getSeries() for encapsulation
-            if (store.getSeries(call.series_key)) |series| {
+            if (try loadSeries(store, call.series_key, allocator)) |loaded| {
+                var series = loaded;
+                defer series.points.deinit(allocator);
                 const items = series.points.items;
                 if (items.len < 2) return .Null;
 
@@ -465,13 +492,11 @@ pub fn executeFunction(
                 while (i < items.len) : (i += 1) {
                     const prev = items[i - 1];
                     const curr = items[i];
-                    const time_diff = curr.ts - prev.ts;
+                    const time_diff = difference(curr.ts, prev.ts);
 
                     if (time_diff > 0) {
-                        const value_diff = curr.value - prev.value;
-                        const rate = (@as(f64, @floatFromInt(value_diff)) *
-                            @as(f64, @floatFromInt(params.interval_ms))) /
-                            @as(f64, @floatFromInt(time_diff));
+                        const rate = difference(curr.value, prev.value) *
+                            @as(f64, @floatFromInt(params.interval_ms)) / time_diff;
 
                         var obj = std.StringHashMap(Value).init(allocator);
                         errdefer obj.deinit();
@@ -610,8 +635,9 @@ pub fn executeFunction(
             // Order 0 returns the raw values; order N applies finite differences N times.
             if (params.order == 0) return .Null;
 
-            // GAP-0282: Use getSeries() for encapsulation
-            if (store.getSeries(call.series_key)) |series| {
+            if (try loadSeries(store, call.series_key, allocator)) |loaded| {
+                var series = loaded;
+                defer series.points.deinit(allocator);
                 const items = series.points.items;
                 if (items.len < @as(usize, params.order) + 1) return .Null;
 
@@ -636,7 +662,7 @@ pub fn executeFunction(
                     var write: usize = 0;
                     var j: usize = 1;
                     while (j < current_len) : (j += 1) {
-                        const dt = @as(f64, @floatFromInt(ts_buf[j] - ts_buf[j - 1])) / 1000.0;
+                        const dt = difference(ts_buf[j], ts_buf[j - 1]) / 1000.0;
                         if (dt > 0) {
                             ts_buf[write] = ts_buf[j];
                             val_buf[write] = (val_buf[j] - val_buf[j - 1]) / dt;
@@ -718,7 +744,10 @@ pub fn executeDTWShape(
     b: []const f64,
     reach: usize,
 ) !Value {
-    const result = dtw_mod.shapeDTW(allocator, a, b, 0, reach) catch return .Null;
+    // The window is clamped to the series at each step, so past twice the
+    // longer one it only repeats the end points; the loop ran `reach` times
+    // for every pair of points.
+    const result = dtw_mod.shapeDTW(allocator, a, b, 0, @min(reach, 2 * @max(a.len, b.len))) catch return .Null;
     defer result.deinit(allocator);
     return Value{ .Double = result.distance };
 }

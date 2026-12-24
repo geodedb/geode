@@ -255,118 +255,118 @@ test "GAP-0007: size() returns list length" {
 
 test "GAP-0011: regex simple wildcard match" {
     // Test that 'A.*' matches 'Alice'
-    const matched = eval.matchSimplePattern("Alice", "A.*");
+    const matched = try eval.matchSimplePattern(std.testing.allocator, "Alice", "A.*");
     try testing.expect(matched);
 }
 
 test "GAP-0011: regex wildcard no match" {
     // Test that 'B.*' does not match 'Alice'
-    const matched = eval.matchSimplePattern("Alice", "B.*");
+    const matched = try eval.matchSimplePattern(std.testing.allocator, "Alice", "B.*");
     try testing.expect(!matched);
 }
 
 test "GAP-0011: regex anchor start" {
     // Test that '^Alice' matches 'Alice' at start
-    const matched = eval.matchSimplePattern("Alice", "^Alice");
+    const matched = try eval.matchSimplePattern(std.testing.allocator, "Alice", "^Alice");
     try testing.expect(matched);
 
     // Test that '^lice' does not match 'Alice'
-    const no_match = eval.matchSimplePattern("Alice", "^lice");
+    const no_match = try eval.matchSimplePattern(std.testing.allocator, "Alice", "^lice");
     try testing.expect(!no_match);
 }
 
 test "GAP-0011: regex anchor end" {
     // Test that 'ice$' matches 'Alice' at end
-    const matched = eval.matchSimplePattern("Alice", "ice$");
+    const matched = try eval.matchSimplePattern(std.testing.allocator, "Alice", "ice$");
     try testing.expect(matched);
 
     // Test that 'Ali$' does not match 'Alice'
-    const no_match = eval.matchSimplePattern("Alice", "Ali$");
+    const no_match = try eval.matchSimplePattern(std.testing.allocator, "Alice", "Ali$");
     try testing.expect(!no_match);
 }
 
 test "GAP-0011: regex both anchors" {
     // Test that '^Alice$' matches exactly 'Alice'
-    const matched = eval.matchSimplePattern("Alice", "^Alice$");
+    const matched = try eval.matchSimplePattern(std.testing.allocator, "Alice", "^Alice$");
     try testing.expect(matched);
 
     // Test that '^Alice$' does not match 'Alice Smith'
-    const no_match = eval.matchSimplePattern("Alice Smith", "^Alice$");
+    const no_match = try eval.matchSimplePattern(std.testing.allocator, "Alice Smith", "^Alice$");
     try testing.expect(!no_match);
 }
 
 test "GAP-0011: regex character class" {
     // Test that '[A-Z]lice' matches 'Alice'
-    const matched = eval.matchSimplePattern("Alice", "[A-Z]lice");
+    const matched = try eval.matchSimplePattern(std.testing.allocator, "Alice", "[A-Z]lice");
     try testing.expect(matched);
 
     // Test character class with numbers
-    const num_match = eval.matchSimplePattern("test123", "test[0-9][0-9][0-9]");
+    const num_match = try eval.matchSimplePattern(std.testing.allocator, "test123", "test[0-9][0-9][0-9]");
     try testing.expect(num_match);
 }
 
 test "GAP-0011: regex dot matches any character" {
     // Test that 'A.ice' matches 'Alice'
-    const matched = eval.matchSimplePattern("Alice", "A.ice");
+    const matched = try eval.matchSimplePattern(std.testing.allocator, "Alice", "A.ice");
     try testing.expect(matched);
 
     // Test that 'A...e' matches 'Alice'
-    const multi_match = eval.matchSimplePattern("Alice", "A...e");
+    const multi_match = try eval.matchSimplePattern(std.testing.allocator, "Alice", "A...e");
     try testing.expect(multi_match);
 }
 
 test "GAP-0011: regex optional character" {
     // Test that 'colou?r' matches both 'color' and 'colour'
-    const color_match = eval.matchSimplePattern("color", "colou?r");
+    const color_match = try eval.matchSimplePattern(std.testing.allocator, "color", "colou?r");
     try testing.expect(color_match);
 
-    const colour_match = eval.matchSimplePattern("colour", "colou?r");
+    const colour_match = try eval.matchSimplePattern(std.testing.allocator, "colour", "colou?r");
     try testing.expect(colour_match);
 }
 
 test "GAP-0011: regex empty pattern matches empty string" {
-    const matched = eval.matchSimplePattern("", "");
+    const matched = try eval.matchSimplePattern(std.testing.allocator, "", "");
     try testing.expect(matched);
 
     // Empty pattern should not match non-empty string
-    const no_match = eval.matchSimplePattern("test", "");
+    const no_match = try eval.matchSimplePattern(std.testing.allocator, "test", "");
     try testing.expect(!no_match);
 }
 
 test "GAP-0011: regex plus quantifier with character class" {
     // Test [0-9]+ pattern (transformed to [0-9][0-9]*)
-    const match1 = eval.matchSimplePattern("test123", "test[0-9]+");
+    const match1 = try eval.matchSimplePattern(std.testing.allocator, "test123", "test[0-9]+");
     try testing.expect(match1);
 
-    const match2 = eval.matchSimplePattern("test1", "test[0-9]+");
+    const match2 = try eval.matchSimplePattern(std.testing.allocator, "test1", "test[0-9]+");
     try testing.expect(match2);
 
     // Should not match without any digits
-    const no_match = eval.matchSimplePattern("test", "test[0-9]+");
+    const no_match = try eval.matchSimplePattern(std.testing.allocator, "test", "test[0-9]+");
     try testing.expect(!no_match);
 }
 
 test "GAP-0011: regex character class star quantifier" {
     // Test [0-9]* pattern (zero or more digits)
-    const match1 = eval.matchSimplePattern("test123", "test[0-9]*");
+    const match1 = try eval.matchSimplePattern(std.testing.allocator, "test123", "test[0-9]*");
     try testing.expect(match1);
 
-    const match2 = eval.matchSimplePattern("test", "test[0-9]*");
+    const match2 = try eval.matchSimplePattern(std.testing.allocator, "test", "test[0-9]*");
     try testing.expect(match2); // Zero digits should match
 
-    const match3 = eval.matchSimplePattern("123abc", "[0-9]*abc");
+    const match3 = try eval.matchSimplePattern(std.testing.allocator, "123abc", "[0-9]*abc");
     try testing.expect(match3);
 }
 
 test "GAP-0011: regex dot star at string start" {
     // Ensure .* at start doesn't cause underflow when si=0
-    const match1 = eval.matchSimplePattern("hello", ".*ello");
+    const match1 = try eval.matchSimplePattern(std.testing.allocator, "hello", ".*ello");
     try testing.expect(match1);
 
-    const match2 = eval.matchSimplePattern("", ".*");
+    const match2 = try eval.matchSimplePattern(std.testing.allocator, "", ".*");
     try testing.expect(match2); // .* should match empty string
 
-    const match3 = eval.matchSimplePattern("abc", ".*");
+    const match3 = try eval.matchSimplePattern(std.testing.allocator, "abc", ".*");
     try testing.expect(match3);
 }
 
@@ -713,7 +713,7 @@ test "Integration: regex patterns comprehensive" {
     };
 
     for (test_cases) |tc| {
-        const result = eval.matchSimplePattern(tc.input, tc.pattern);
+        const result = try eval.matchSimplePattern(std.testing.allocator, tc.input, tc.pattern);
         try testing.expectEqual(tc.expected, result);
     }
 }

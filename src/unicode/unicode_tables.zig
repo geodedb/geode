@@ -142,11 +142,14 @@ pub fn toUpperCase(cp: CodePoint) CodePoint {
 }
 
 // Case-fold a UTF-8 string to uppercase for CNF
+// (error.InvalidUtf8 when it is not one: a delimited identifier holds
+// whatever bytes the client sent, and the iterator asserts validity.)
 pub fn caseFoldToUpper(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    const view = std.unicode.Utf8View.init(input) catch return error.InvalidUtf8;
     var result = std.ArrayList(u8).initCapacity(allocator, input.len * 2) catch return error.OutOfMemory;
     errdefer result.deinit(allocator);
 
-    var iter = std.unicode.Utf8Iterator{ .bytes = input, .i = 0 };
+    var iter = view.iterator();
     while (iter.nextCodepoint()) |cp| {
         const upper = toUpperCase(cp);
         var buf: [4]u8 = undefined;

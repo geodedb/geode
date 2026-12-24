@@ -325,6 +325,24 @@ pub const GraphRBACPolicy = struct {
         return self.graph_user_grants.contains(key);
     }
 
+    /// Take out every per-graph grant of a user that was dropped.
+    pub fn revokeUserGrants(self: *Self, user_id: u64) void {
+        {
+            self.lockGrants();
+            defer self.unlockGrants();
+            // A removal may move entries, so the scan starts over after one.
+            scan: while (true) {
+                var it = self.graph_user_grants.keyIterator();
+                while (it.next()) |key| if (key.user_id == user_id) {
+                    self.graph_user_grants.removeByPtr(key);
+                    continue :scan;
+                };
+                break;
+            }
+        }
+        _ = policy_version.incrementPolicyVersion();
+    }
+
     fn lockGrants(self: *Self) void {
         self.grants_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     }

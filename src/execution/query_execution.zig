@@ -1561,6 +1561,7 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
     const write_window: ?read_budget.WriteWindow = if (write_carrying) read_budget.beginWriteWindow() else null;
     defer if (write_window) |w| read_budget.endWriteWindow(w);
     var read_scope = read_budget.Scope.init();
+    read_scope.user.setUser(context.user);
     const read_scope_active = !write_carrying and !read_budget.inWriteWindow() and
         (read_scope.budget_bytes != read_budget.unlimited or
             read_scope.cancel != null or read_scope.watchdog_cancel != null);
@@ -1686,6 +1687,7 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
             q.create_pattern != null or q.merge_statement != null or chain_writes);
     if (budget_write_carrying) {
         var budget_scope = write_budget.Scope.init();
+        budget_scope.user.setUser(context.user);
         const meter = budget_scope.budget_bytes != write_budget.unlimited;
         // SONNY-1841: install the write scope whenever the budget is finite OR a
         // per-stream/watchdog cancel source is present — a write-carrying

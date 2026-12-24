@@ -95,9 +95,11 @@ fn evalOrderByExpr(allocator: std.mem.Allocator, expr: ast.Expr, env: Env) !Valu
             const val = try evalOrderByExpr(allocator, u.expr.*, env);
             return switch (u.op) {
                 .Not => .{ .Bool = !value_types.truthy(val) },
+                // As `evalUnary`: the smallest integer has no negation, and
+                // `ORDER BY -x` over one aborted the server.
                 .Neg => switch (val) {
-                    .Int => |i| .{ .Int = -i },
-                    .Decimal => |d| .{ .Decimal = .{ .coeff = -d.coeff, .scale = d.scale, .orig_scale = d.orig_scale } },
+                    .Int => |i| .{ .Int = std.math.negate(i) catch return error.IntegerOverflow },
+                    .Decimal => |d| .{ .Decimal = .{ .coeff = std.math.negate(d.coeff) catch return error.DecimalOverflow, .scale = d.scale, .orig_scale = d.orig_scale } },
                     else => error.TypeMismatch,
                 },
                 .Pos => switch (val) {

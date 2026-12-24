@@ -5,7 +5,16 @@ const std = @import("std");
 // CANARY: REQ=GAP-0436; FEATURE="JsonbDepthGuard"; ASPECT=SECURITY; STATUS=TESTED; OWNER=security; UPDATED=2026-02-18
 pub const MAX_JSONB_DEPTH: u32 = 64;
 
-fn checkDepth(value: std.json.Value, depth: u32) error{TooDeep}!void {
+/// Whether `text` is JSON nested no deeper than a JSONB document may be.
+pub fn isUsable(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    defer parsed.deinit();
+    checkDepth(parsed.value, 0) catch return false;
+    return true;
+}
+
+pub fn checkDepth(value: std.json.Value, depth: u32) error{TooDeep}!void {
     if (depth > MAX_JSONB_DEPTH) return error.TooDeep;
     switch (value) {
         .object => |obj| {
@@ -85,6 +94,7 @@ pub const JsonbDocument = struct {
 
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, self.data, .{}) catch return null;
         defer parsed.deinit();
+        checkDepth(parsed.value, 0) catch return null; // walked with recursion below
 
         const current = walk(&parsed.value, path) orelse return null;
 
@@ -101,6 +111,7 @@ pub const JsonbDocument = struct {
 
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, self.data, .{}) catch return null;
         defer parsed.deinit();
+        checkDepth(parsed.value, 0) catch return null; // walked with recursion below
 
         const current = walk(&parsed.value, path) orelse return null;
         return std.json.Stringify.valueAlloc(allocator, current.*, .{}) catch null;

@@ -67,6 +67,8 @@ const GrpcServer = grpc_zig.GrpcServer;
 /// a real accepted socket.
 pub const GrpcTransport = grpc_zig.Transport;
 const proto_util = geode.proto_util;
+const request_decode = geode.request_decode;
+const user_memory = geode.user_memory;
 const server_flags = geode.server_flags;
 const diagnostics = geode.diagnostics;
 const execution = geode.execution;
@@ -175,6 +177,8 @@ const AdminSessionStatus = enum {
     missing,
     invalidated,
     forbidden,
+    /// The session must change its password first.
+    reset_required,
 };
 
 fn envFlagEnabled(allocator: std.mem.Allocator, name: []const u8) bool {
@@ -233,6 +237,25 @@ fn helloSessionRefused(allocator: std.mem.Allocator, caps: std.ArrayList([]const
         .capabilities = caps,
     };
     return encodeMessage(allocator, resp);
+}
+
+const user_memory_message = "Your requests in progress hold all the memory a user may use (" ++ user_memory.env_var_name ++ "); retry when one has ended";
+
+/// Whether an encoded ExecuteRequest is over the size read from a client that
+/// has not logged in and names no session of this server. It is refused before
+/// it is decoded (request_decode.zig). One that names a session is charged to
+/// the session's user.
+fn isLargeWithoutSession(request_bytes: []const u8, charge: *user_memory.Charge) bool {
+    if (request_bytes.len <= request_decode.max_anonymous_bytes) return false;
+    const store = getSessionStore() orelse return true;
+    const session_id = request_decode.lengthDelimitedField(request_bytes, 1) orelse return true;
+    const entry = store.acquire(session_id) orelse return true;
+    defer store.release(entry);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    entry.mutex.lockUncancelable(io);
+    defer entry.mutex.unlock(io);
+    charge.setUser(entry.state.authenticated_user);
+    return false;
 }
 
 fn throttleInvalidSessionProbe() void {
@@ -1027,6 +1050,7 @@ fn authorizeAdminSession(session_id: []const u8, allocator: std.mem.Allocator) !
     const role = @as(user_mgmt.Role, @enumFromInt(role_raw));
     if (role != .Admin) return .forbidden;
     if (state.authenticated_user == null) return .missing;
+    if (state.password_reset_required) return .reset_required;
     return .ok;
 }
 
@@ -2038,8 +2062,20 @@ fn handleExecuteStreaming(request_bytes: []const u8, trans: *GrpcTransport, allo
 }
 
 fn handleLegacyPacket(request_bytes: []const u8, trans: *GrpcTransport, allocator: std.mem.Allocator) ![]u8 {
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var packet = protobuf.decode(schema.ClientPacket, &reader, allocator) catch |err| {
+    var charge: user_memory.Charge = .{};
+    defer charge.release();
+    // ClientPacket.execute is the one request with repeated fields.
+    if (request_decode.lengthDelimitedField(request_bytes, 2)) |execute| {
+        if (isLargeWithoutSession(execute, &charge)) {
+            throttleInvalidSessionProbe();
+            return buildPacketError(allocator, "28000", "Unknown session");
+        }
+    } else if (request_bytes.len > request_decode.max_anonymous_bytes and request_decode.lengthDelimitedField(request_bytes, 14) == null) {
+        // Nor is there a large request but an upload.
+        return buildPacketError(allocator, "22023", "Invalid client packet");
+    }
+    var packet = request_decode.decode(schema.ClientPacket, allocator, request_bytes, &charge) catch |err| {
+        if (err == error.UserMemoryExceeded) return buildPacketError(allocator, "53200", user_memory_message);
         log.err("Failed to decode gRPC packet", &.{Attr.string("error", @errorName(err))});
         return buildPacketError(allocator, "22023", "Invalid client packet");
     };
@@ -2329,70 +2365,6 @@ fn validateFederationAuth(username: []const u8, password: []const u8) bool {
     if (!std.mem.eql(u8, username, "geode-cluster")) return false;
     if (comptime builtin.os.tag == .windows) return false;
     return geode.distributed.cluster_auth.validateClusterToken(password);
-}
-
-/// Parse an ALTER USER <name> SET PASSWORD '<pwd>' statement from raw query text.
-/// Returns the extracted username and new password, or null if the query doesn't match.
-/// GAP-0284: Parity with QUIC handler's parseAlterUserSetPassword.
-// CANARY: REQ=REQ-GAP-0284-ALTER-USER-GRPC; FEATURE="PasswordResetEnforcement"; ASPECT=GrpcAlterUserParse; STATUS=IMPL; OWNER=security; UPDATED=2026-04-01
-fn parseAlterUserSetPassword(query: []const u8) ?struct { username: []const u8, new_password: []const u8 } {
-    var pos: usize = 0;
-    const q = query;
-    if (q.len < 30) return null; // minimum: "ALTER USER x SET PASSWORD 'y'"
-
-    // Skip leading whitespace
-    while (pos < q.len and (q[pos] == ' ' or q[pos] == '\t')) pos += 1;
-
-    // Match ALTER
-    if (pos + 5 > q.len) return null;
-    if (!std.ascii.eqlIgnoreCase(q[pos..][0..5], "ALTER")) return null;
-    pos += 5;
-
-    // Skip whitespace
-    while (pos < q.len and q[pos] == ' ') pos += 1;
-
-    // Match USER
-    if (pos + 4 > q.len) return null;
-    if (!std.ascii.eqlIgnoreCase(q[pos..][0..4], "USER")) return null;
-    pos += 4;
-
-    // Skip whitespace
-    while (pos < q.len and q[pos] == ' ') pos += 1;
-
-    // Extract username (until next space)
-    const uname_start = pos;
-    while (pos < q.len and q[pos] != ' ') pos += 1;
-    if (pos == uname_start) return null;
-    const username = q[uname_start..pos];
-
-    // Skip whitespace
-    while (pos < q.len and q[pos] == ' ') pos += 1;
-
-    // Match SET
-    if (pos + 3 > q.len) return null;
-    if (!std.ascii.eqlIgnoreCase(q[pos..][0..3], "SET")) return null;
-    pos += 3;
-
-    // Skip whitespace
-    while (pos < q.len and q[pos] == ' ') pos += 1;
-
-    // Match PASSWORD
-    if (pos + 8 > q.len) return null;
-    if (!std.ascii.eqlIgnoreCase(q[pos..][0..8], "PASSWORD")) return null;
-    pos += 8;
-
-    // Skip whitespace
-    while (pos < q.len and q[pos] == ' ') pos += 1;
-
-    // Extract password from single quotes
-    if (pos >= q.len or q[pos] != '\'') return null;
-    pos += 1; // skip opening quote
-    const pwd_start = pos;
-    while (pos < q.len and q[pos] != '\'') pos += 1;
-    if (pos >= q.len) return null; // no closing quote
-    const new_password = q[pwd_start..pos];
-
-    return .{ .username = username, .new_password = new_password };
 }
 
 /// Validate a password against the default geodeSecure policy without requiring
@@ -2980,8 +2952,25 @@ fn readServedEngineDirect(state: *const server_state.ServerState, analysis: *con
 /// `pub` as a SONNY-1221 test seam only; production dispatch must go through
 /// `handlePacket` (see SessionStore).
 pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, epoch_out: ?*u64) ![]u8 {
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var req = protobuf.decode(schema.ExecuteRequest, &reader, allocator) catch |err| {
+    var charge: user_memory.Charge = .{};
+    defer charge.release();
+    if (isLargeWithoutSession(request_bytes, &charge)) {
+        throttleInvalidSessionProbe();
+        var resp = try buildErrorResponse(allocator, "28000", "Unknown session", &.{}, &.{});
+        defer resp.deinit(allocator);
+        return encodeMessage(allocator, resp);
+    }
+    var req = request_decode.decode(schema.ExecuteRequest, allocator, request_bytes, &charge) catch |err| {
+        if (err == error.UserMemoryExceeded) {
+            var resp = try buildErrorResponse(allocator, "53200", user_memory_message, &.{}, &.{});
+            defer resp.deinit(allocator);
+            return encodeMessage(allocator, resp);
+        }
+        if (err == error.MessageTooComplex) {
+            var resp = try buildErrorResponse(allocator, "54000", "The request holds more values than the server decodes in one message; split it", &.{}, &.{});
+            defer resp.deinit(allocator);
+            return encodeMessage(allocator, resp);
+        }
         log.err("Failed to decode Execute request", &.{Attr.string("error", @errorName(err))});
         var resp = try buildErrorResponse(allocator, "22023", "Invalid execute request", &.{}, &.{});
         defer resp.deinit(allocator);
@@ -3050,7 +3039,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
     // CANARY: REQ=REQ-GAP-0284-ALTER-USER-GRPC-WIRE; FEATURE="PasswordResetEnforcement"; ASPECT=GrpcExecuteIntercept; STATUS=IMPL; OWNER=security; UPDATED=2026-04-01
     {
         const trimmed = std.mem.trim(u8, req.query, " \t\r\n");
-        const parsed_password = parseAlterUserSetPassword(trimmed);
+        const parsed_password = try proto_util.parseAlterUserSetPassword(allocator, trimmed);
+        defer if (parsed_password) |p| p.deinit(allocator);
         // SONNY-6359: another user's password goes to the parser
         // (geode.auth.user_reset_password: Admin only, the policy).
         const intercepted = if (parsed_password) |p| proto_util.passwordInterceptApplies(state.authenticated_user, p.username) else false;
@@ -3150,7 +3140,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
     // GAP-0284: Block all other queries when password reset is required (parity with QUIC handler).
     // CANARY: REQ=REQ-GAP-0284-PWD-RESET-BLOCK-GRPC; FEATURE="PasswordResetEnforcement"; ASPECT=GrpcExecuteBlock; STATUS=IMPL; OWNER=security; UPDATED=2026-04-01
     if (state.password_reset_required) {
-        var resp = try buildErrorResponse(allocator, "08P01", "Password reset required. Change password with: ALTER USER <username> SET PASSWORD '<new_password>'", &.{}, &.{});
+        var resp = try buildErrorResponse(allocator, "08P01", proto_util.password_reset_message, &.{}, &.{});
         defer resp.deinit(allocator);
         return encodeMessage(allocator, resp);
     }
@@ -3798,8 +3788,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                             }
 
                             const store_ptr = graph_store.getGlobalStore(allocator);
-                            const profile_node_count: u64 = @intCast(store_ptr.getNodeCount());
-                            const profile_edge_count: u64 = @intCast(store_ptr.getEdgeCount());
+                            const profile_node_count: u64 = if (planned_read_runtime.sessionIsRestricted(exec_context)) 0 else @intCast(store_ptr.getNodeCount());
+                            const profile_edge_count: u64 = if (planned_read_runtime.sessionIsRestricted(exec_context)) 0 else @intCast(store_ptr.getEdgeCount());
                             const profile_is_dirty = store_ptr.isDirty();
 
                             if (needs_store_lock) {
@@ -3906,8 +3896,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         .include_mem_curve = store.config.memcurve_profile,
                         .disable_estimates = store.config.disable_estimates,
                         .committed_txns = state.global_commit_ts,
-                        .graph_store_nodes = @intCast(store_ptr.getNodeCount()),
-                        .graph_store_edges = @intCast(store_ptr.getEdgeCount()),
+                        .graph_store_nodes = if (planned_read_runtime.sessionIsRestricted(exec_context)) 0 else @intCast(store_ptr.getNodeCount()),
+                        .graph_store_edges = if (planned_read_runtime.sessionIsRestricted(exec_context)) 0 else @intCast(store_ptr.getEdgeCount()),
                         .graph_store_dirty = store_ptr.isDirty(),
                         .flagger_findings = exec_result.flags.items,
                         .union_part_count = analysis.union_part_count,
@@ -4623,7 +4613,7 @@ fn cdcRefusal(session_id: []const u8, allocator: std.mem.Allocator) !?execution.
         // SONNY-7102: CDC is not tenant-scoped; refused under strict tenancy.
         .ok => execution.cdcTenancyRefusal(),
         .missing, .invalidated => .unauthenticated,
-        .forbidden => .not_admin,
+        .forbidden, .reset_required => .not_admin,
     };
 }
 
@@ -4746,6 +4736,13 @@ fn handleBackup(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
             };
             return encodeMessage(allocator, resp);
         },
+        .reset_required => {
+            const resp = schema.BackupResponse{
+                .success = false,
+                .message = try allocator.dupe(u8, proto_util.password_reset_message),
+            };
+            return encodeMessage(allocator, resp);
+        },
     }
 
     // GAP-0255: Acquire shared store lock for backup consistency (parity with QUIC handler).
@@ -4841,6 +4838,13 @@ fn handleRestore(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 
             };
             return encodeMessage(allocator, resp);
         },
+        .reset_required => {
+            const resp = schema.RestoreResponse{
+                .success = false,
+                .message = try allocator.dupe(u8, proto_util.password_reset_message),
+            };
+            return encodeMessage(allocator, resp);
+        },
     }
 
     if (req.async_restore or req.job_id.len != 0) {
@@ -4913,6 +4917,13 @@ fn handleUploadBackup(request_bytes: []const u8, allocator: std.mem.Allocator) !
             const resp = schema.UploadBackupResponse{
                 .success = false,
                 .message = try allocator.dupe(u8, "Permission denied: Admin role required for backup upload"),
+            };
+            return encodeMessage(allocator, resp);
+        },
+        .reset_required => {
+            const resp = schema.UploadBackupResponse{
+                .success = false,
+                .message = try allocator.dupe(u8, proto_util.password_reset_message),
             };
             return encodeMessage(allocator, resp);
         },

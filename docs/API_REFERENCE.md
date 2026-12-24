@@ -717,9 +717,13 @@ Matches using regular expressions.
 
 ```gql
 MATCH (p:Product)
-WHERE p.code =~ '^SKU-[0-9]{4}$'
+WHERE p.code =~ '^SKU-[0-9]+$'
 RETURN p;
 ```
+
+A pattern may use `^`, `$`, `.`, `.*`, `[...]` with `*` or `+`, `\` escapes, and
+`?` after an item that reads one character. There is no alternation, no group
+and no `{n}`. A pattern of more than 4096 bytes fails with 22023.
 
 #### score()
 

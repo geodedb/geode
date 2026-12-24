@@ -32,7 +32,7 @@ const repl_errors = @import("repl_errors.zig");
 const dsn_credentials = @import("../dsn_credentials.zig");
 /// SONNY-6589: a refused \connect prints the shared endpoint message.
 const zig_quic_bridge = @import("../zig_quic_bridge.zig");
-const repl_render = @import("repl_render.zig");
+const output_text = @import("../output_text.zig");
 const platform = @import("platform.zig");
 const spinner_mod = @import("spinner.zig");
 
@@ -3205,6 +3205,28 @@ pub fn executeSourceFile(state: anytype, filename: []const u8) !void {
     }
 }
 
+/// `text` for the terminal, in memory the caller owns.
+fn visibleCopy(allocator: std.mem.Allocator, text: []const u8) ?[]const u8 {
+    const shown = output_text.visible(allocator, text, .block) catch return null;
+    if (shown.ptr != text.ptr) return shown;
+    return allocator.dupe(u8, text) catch null;
+}
+
+/// One table cell of `val`, at most `max_cell_width` bytes.
+fn cellText(arena: std.mem.Allocator, val: std.json.Value) ![]const u8 {
+    const buf = try arena.alloc(u8, 256);
+    return output_text.truncated(try output_text.visible(arena, formatValueCompact(buf, val), .single), max_cell_width);
+}
+
+const max_cell_width = 50;
+
+/// One CSV field of `val`.
+fn csvText(arena: std.mem.Allocator, val: std.json.Value) ![]const u8 {
+    const buf = try arena.alloc(u8, 256);
+    const to_terminal = std.Io.File.stdout().isTty(replIo()) catch false;
+    return output_text.csvField(arena, formatValueCompact(buf, val), to_terminal);
+}
+
 /// Meta-command type for deferred execution during source file processing
 const MetaCommandType = enum { echo, timing };
 
@@ -3227,14 +3249,14 @@ pub fn extractServerErrorMessage(allocator: std.mem.Allocator, response: []const
     // Try to extract from top-level error field
     if (obj.get("error")) |err_val| {
         if (err_val == .string) {
-            return allocator.dupe(u8, err_val.string) catch null;
+            return visibleCopy(allocator, err_val.string);
         }
     }
 
     // Try to extract from message field
     if (obj.get("message")) |msg_val| {
         if (msg_val == .string) {
-            return allocator.dupe(u8, msg_val.string) catch null;
+            return visibleCopy(allocator, msg_val.string);
         }
     }
 
@@ -3304,11 +3326,14 @@ fn executeMetaCommand(state: anytype, mc: MetaCommand, stdout: anytype) void {
 
 /// Extract the result from a response and display it appropriately
 /// Returns true if an error was found and displayed
-fn extractAndDisplayResult(allocator: std.mem.Allocator, response: []const u8, stdout: anytype, stderr: anytype, format: anytype) !bool {
+pub fn extractAndDisplayResult(allocator: std.mem.Allocator, response: []const u8, stdout: anytype, stderr: anytype, format: anytype) !bool {
+    var text_arena = std.heap.ArenaAllocator.init(allocator);
+    defer text_arena.deinit();
+    const ta = text_arena.allocator();
+
     // Parse the JSON response
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch {
-        // If parsing fails, output as-is
-        try stdout.writeStreamingAll(replIo(), response);
+        try stdout.writeStreamingAll(replIo(), try output_text.visible(ta, response, .block));
         try stdout.writeStreamingAll(replIo(), "\r\n");
         return false;
     };
@@ -3317,7 +3342,7 @@ fn extractAndDisplayResult(allocator: std.mem.Allocator, response: []const u8, s
     const root = parsed.value.object;
 
     if (format == .json) {
-        try stdout.writeStreamingAll(replIo(), response);
+        try stdout.writeStreamingAll(replIo(), try output_text.jsonForTerminal(ta, response));
         try stdout.writeStreamingAll(replIo(), "\r\n");
         if (root.get("status_class")) |status_value| {
             if (status_value == .string) {
@@ -3434,7 +3459,7 @@ fn displayRowsWithColumns(allocator: std.mem.Allocator, columns: std.json.Array,
 
     switch (format) {
         .table => try displayRowsWithColumnsAsTable(allocator, col_names, rows, stdout),
-        .csv => try displayRowsWithColumnsAsCsv(col_names, rows, stdout),
+        .csv => try displayRowsWithColumnsAsCsv(allocator, col_names, rows, stdout),
         .json => {
             try prettyPrintJson(allocator, std.json.Value{ .array = rows }, stdout, 0);
             try stdout.writeStreamingAll(replIo(), "\r\n");
@@ -3449,223 +3474,89 @@ fn displayRowsWithColumns(allocator: std.mem.Allocator, columns: std.json.Array,
 
 /// Display rows with columns as table format
 fn displayRowsWithColumnsAsTable(allocator: std.mem.Allocator, col_names: []const []const u8, rows: std.json.Array, stdout: anytype) !void {
-    // Calculate column widths
-    var col_widths = try allocator.alloc(usize, col_names.len);
-    defer allocator.free(col_widths);
+    var text_arena = std.heap.ArenaAllocator.init(allocator);
+    defer text_arena.deinit();
+    const ta = text_arena.allocator();
 
-    for (col_names, 0..) |name, i| {
-        col_widths[i] = name.len;
+    const header = try ta.alloc([]const u8, col_names.len);
+    const col_widths = try ta.alloc(usize, col_names.len);
+    for (col_names, header, col_widths) |name, *shown, *width| {
+        shown.* = try output_text.visible(ta, name, .single);
+        width.* = shown.len;
     }
 
-    // Check each row for max widths
+    var table: std.ArrayList([]const []const u8) = .empty;
     for (rows.items) |row| {
         if (row != .object) continue;
-        for (col_names, 0..) |col_name, i| {
-            const val = row.object.get(col_name) orelse std.json.Value.null;
-            const width = getValueDisplayWidth(val);
-            col_widths[i] = @max(col_widths[i], @min(width, 50)); // Cap at 50 chars
+        const cells = try ta.alloc([]const u8, col_names.len);
+        for (col_names, cells, col_widths) |col_name, *cell, *width| {
+            cell.* = try cellText(ta, row.object.get(col_name) orelse .null);
+            width.* = @max(width.*, cell.len);
         }
+        try table.append(ta, cells);
     }
 
-    // Print header
+    try writeTableLine(stdout, header, col_widths);
+    try stdout.writeStreamingAll(replIo(), "|");
+    for (col_widths) |width| {
+        for (0..width + 2) |_| try stdout.writeStreamingAll(replIo(), "-");
+        try stdout.writeStreamingAll(replIo(), "|");
+    }
+    try stdout.writeStreamingAll(replIo(), "\r\n");
+    for (table.items) |cells| try writeTableLine(stdout, cells, col_widths);
+}
+
+fn writeTableLine(stdout: anytype, cells: []const []const u8, col_widths: []const usize) !void {
     try stdout.writeStreamingAll(replIo(), "| ");
-    for (col_names, 0..) |name, i| {
-        try stdout.writeStreamingAll(replIo(), name);
-        const padding = col_widths[i] -| name.len;
-        for (0..padding) |_| try stdout.writeStreamingAll(replIo(), " ");
+    for (cells, col_widths) |cell, width| {
+        try stdout.writeStreamingAll(replIo(), cell);
+        for (0..width - cell.len) |_| try stdout.writeStreamingAll(replIo(), " ");
         try stdout.writeStreamingAll(replIo(), " | ");
     }
     try stdout.writeStreamingAll(replIo(), "\r\n");
-
-    // Print separator
-    try stdout.writeStreamingAll(replIo(), "|");
-    for (col_widths) |width| {
-        try stdout.writeStreamingAll(replIo(), "-");
-        for (0..width) |_| try stdout.writeStreamingAll(replIo(), "-");
-        try stdout.writeStreamingAll(replIo(), "-|");
-    }
-    try stdout.writeStreamingAll(replIo(), "\r\n");
-
-    // Print data rows
-    for (rows.items) |row| {
-        if (row != .object) continue;
-        try stdout.writeStreamingAll(replIo(), "| ");
-        for (col_names, 0..) |_, i| {
-            var val_buf: [256]u8 = undefined;
-            var printed_len: usize = 0;
-            const val = row.object.get(col_names[i]) orelse std.json.Value.null;
-            const str = formatValueCompact(&val_buf, val);
-            const display_str = if (str.len > col_widths[i]) str[0..col_widths[i]] else str;
-            try stdout.writeStreamingAll(replIo(), display_str);
-            printed_len = display_str.len;
-            const padding = col_widths[i] -| printed_len;
-            for (0..padding) |_| try stdout.writeStreamingAll(replIo(), " ");
-            try stdout.writeStreamingAll(replIo(), " | ");
-        }
-        try stdout.writeStreamingAll(replIo(), "\r\n");
-    }
 }
 
 /// Display rows with columns as CSV format
-fn displayRowsWithColumnsAsCsv(col_names: []const []const u8, rows: std.json.Array, stdout: anytype) !void {
-    // Print header
+fn displayRowsWithColumnsAsCsv(allocator: std.mem.Allocator, col_names: []const []const u8, rows: std.json.Array, stdout: anytype) !void {
+    var text_arena = std.heap.ArenaAllocator.init(allocator);
+    defer text_arena.deinit();
+    const ta = text_arena.allocator();
+
     for (col_names, 0..) |name, i| {
         if (i > 0) try stdout.writeStreamingAll(replIo(), ",");
-        try stdout.writeStreamingAll(replIo(), name);
+        try stdout.writeStreamingAll(replIo(), try csvText(ta, .{ .string = name }));
     }
     try stdout.writeStreamingAll(replIo(), "\r\n");
 
-    // Print data rows
     for (rows.items) |row| {
         if (row != .object) continue;
         for (col_names, 0..) |col_name, i| {
             if (i > 0) try stdout.writeStreamingAll(replIo(), ",");
-            var val_buf: [256]u8 = undefined;
-            const val = row.object.get(col_name) orelse std.json.Value.null;
-            const str = formatValueCompact(&val_buf, val);
-            try stdout.writeStreamingAll(replIo(), str);
+            try stdout.writeStreamingAll(replIo(), try csvText(ta, row.object.get(col_name) orelse .null));
         }
         try stdout.writeStreamingAll(replIo(), "\r\n");
     }
-}
-
-/// Write a JSON value for output
-fn writeJsonValue(stdout: anytype, val: std.json.Value) !void {
-    try std.json.stringify(val, .{}, stdout);
 }
 
 /// Display rows as a formatted table
 fn displayRowsAsTable(allocator: std.mem.Allocator, rows: std.json.Array, stdout: anytype) !void {
     if (rows.items.len == 0) return;
 
-    // Get column names from first row (assuming all rows have same keys)
+    // Column names come from the first row (all rows have the same keys)
     const first_row = rows.items[0];
     if (first_row != .object) {
         // Not an object row, fall back to JSON
         try prettyPrintJson(allocator, std.json.Value{ .array = rows }, stdout, 0);
         return;
     }
-
-    const keys = first_row.object.keys();
-    if (keys.len == 0) return;
-
-    // Calculate column widths
-    var col_widths = try allocator.alloc(usize, keys.len);
-    defer allocator.free(col_widths);
-
-    for (keys, 0..) |key, i| {
-        col_widths[i] = key.len;
-    }
-
-    // Check each row for max widths
-    for (rows.items) |row| {
-        if (row != .object) continue;
-        for (keys, 0..) |key, i| {
-            if (row.object.get(key)) |val| {
-                const width = getValueDisplayWidth(val);
-                col_widths[i] = @max(col_widths[i], @min(width, 50)); // Cap at 50 chars
-            }
-        }
-    }
-
-    // Print header
-    try stdout.writeStreamingAll(replIo(), "| ");
-    for (keys, 0..) |key, i| {
-        try stdout.writeStreamingAll(replIo(), key);
-        const padding = col_widths[i] -| key.len;
-        for (0..padding) |_| try stdout.writeStreamingAll(replIo(), " ");
-        try stdout.writeStreamingAll(replIo(), " | ");
-    }
-    try stdout.writeStreamingAll(replIo(), "\r\n");
-
-    // Print separator
-    try stdout.writeStreamingAll(replIo(), "|");
-    for (col_widths) |width| {
-        try stdout.writeStreamingAll(replIo(), "-");
-        for (0..width) |_| try stdout.writeStreamingAll(replIo(), "-");
-        try stdout.writeStreamingAll(replIo(), "-|");
-    }
-    try stdout.writeStreamingAll(replIo(), "\r\n");
-
-    // Print data rows
-    for (rows.items) |row| {
-        if (row != .object) continue;
-        try stdout.writeStreamingAll(replIo(), "| ");
-        for (keys, 0..) |key, i| {
-            var val_buf: [256]u8 = undefined;
-            var printed_len: usize = 0;
-            if (row.object.get(key)) |val| {
-                const str = formatValueCompact(&val_buf, val);
-                const display_str = if (str.len > col_widths[i]) str[0..col_widths[i]] else str;
-                try stdout.writeStreamingAll(replIo(), display_str);
-                printed_len = display_str.len;
-            }
-            const padding = col_widths[i] -| printed_len;
-            for (0..padding) |_| try stdout.writeStreamingAll(replIo(), " ");
-            try stdout.writeStreamingAll(replIo(), " | ");
-        }
-        try stdout.writeStreamingAll(replIo(), "\r\n");
-    }
+    if (first_row.object.count() == 0) return;
+    try displayRowsWithColumnsAsTable(allocator, first_row.object.keys(), rows, stdout);
 }
 
 /// Display rows as CSV
 fn displayRowsAsCsv(allocator: std.mem.Allocator, rows: std.json.Array, stdout: anytype) !void {
-    _ = allocator;
-    if (rows.items.len == 0) return;
-
-    // Get column names from first row
-    const first_row = rows.items[0];
-    if (first_row != .object) return;
-
-    const keys = first_row.object.keys();
-
-    // Print header
-    for (keys, 0..) |key, i| {
-        if (i > 0) try stdout.writeStreamingAll(replIo(), ",");
-        try stdout.writeStreamingAll(replIo(), key);
-    }
-    try stdout.writeStreamingAll(replIo(), "\r\n");
-
-    // Print data rows
-    for (rows.items) |row| {
-        if (row != .object) continue;
-        for (keys, 0..) |key, i| {
-            if (i > 0) try stdout.writeStreamingAll(replIo(), ",");
-            var val_buf: [256]u8 = undefined;
-            if (row.object.get(key)) |val| {
-                const str = formatValueCompact(&val_buf, val);
-                // Escape quotes in CSV
-                if (std.mem.indexOf(u8, str, "\"") != null or std.mem.indexOf(u8, str, ",") != null) {
-                    try stdout.writeStreamingAll(replIo(), "\"");
-                    for (str) |c| {
-                        if (c == '"') {
-                            try stdout.writeStreamingAll(replIo(), "\"\"");
-                        } else {
-                            try stdout.writeStreamingAll(replIo(), &[_]u8{c});
-                        }
-                    }
-                    try stdout.writeStreamingAll(replIo(), "\"");
-                } else {
-                    try stdout.writeStreamingAll(replIo(), str);
-                }
-            }
-        }
-        try stdout.writeStreamingAll(replIo(), "\r\n");
-    }
-}
-
-/// Get the display width of a JSON value
-fn getValueDisplayWidth(val: std.json.Value) usize {
-    return switch (val) {
-        .string => |s| s.len,
-        .integer => 12,
-        .float => 12,
-        .number_string => |s| s.len,
-        .bool => |b| if (b) 4 else 5,
-        .null => 4,
-        .object => 40, // Compact object representation (nodes with properties)
-        .array => 20, // Compact array representation
-    };
+    if (rows.items.len == 0 or rows.items[0] != .object) return;
+    try displayRowsWithColumnsAsCsv(allocator, rows.items[0].object.keys(), rows, stdout);
 }
 
 /// Format a JSON value compactly for table display
@@ -3716,6 +3607,13 @@ fn formatValueCompact(buf: []u8, val: std.json.Value) []const u8 {
     }
 }
 
+fn writeJsonString(allocator: std.mem.Allocator, writer: anytype, text: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const encoded = try std.json.Stringify.valueAlloc(arena.allocator(), std.json.Value{ .string = text }, .{});
+    try writer.writeAll(try output_text.jsonForTerminal(arena.allocator(), encoded));
+}
+
 /// Pretty print a JSON value with indentation
 fn prettyPrintJson(allocator: std.mem.Allocator, value: std.json.Value, writer: anytype, indent: usize) !void {
     const indent_str = "  ";
@@ -3733,9 +3631,8 @@ fn prettyPrintJson(allocator: std.mem.Allocator, value: std.json.Value, writer: 
                 if (!first) try writer.writeAll(",\r\n");
                 first = false;
                 for (0..indent + 1) |_| try writer.writeAll(indent_str);
-                try writer.writeAll("\"");
-                try writer.writeAll(entry.key_ptr.*);
-                try writer.writeAll("\": ");
+                try writeJsonString(allocator, writer, entry.key_ptr.*);
+                try writer.writeAll(": ");
                 try prettyPrintJson(allocator, entry.value_ptr.*, writer, indent + 1);
             }
             try writer.writeAll("\r\n");
@@ -3757,21 +3654,7 @@ fn prettyPrintJson(allocator: std.mem.Allocator, value: std.json.Value, writer: 
             for (0..indent) |_| try writer.writeAll(indent_str);
             try writer.writeAll("]");
         },
-        .string => |s| {
-            try writer.writeAll("\"");
-            // Escape special characters
-            for (s) |c| {
-                switch (c) {
-                    '"' => try writer.writeAll("\\\""),
-                    '\\' => try writer.writeAll("\\\\"),
-                    '\n' => try writer.writeAll("\\n"),
-                    '\r' => try writer.writeAll("\\r"),
-                    '\t' => try writer.writeAll("\\t"),
-                    else => try writer.writeAll(&[_]u8{c}),
-                }
-            }
-            try writer.writeAll("\"");
-        },
+        .string => |s| try writeJsonString(allocator, writer, s),
         .integer => |n| {
             var buf: [32]u8 = undefined;
             const str = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return;
@@ -3792,186 +3675,6 @@ fn prettyPrintJson(allocator: std.mem.Allocator, value: std.json.Value, writer: 
             try writer.writeAll(s);
         },
     }
-}
-
-fn formatQueryResult(stdout: anytype, allocator: std.mem.Allocator, response: []const u8, format: anytype) !void {
-    switch (format) {
-        .json => {
-            // JSON format - output as-is
-            try stdout.writeStreamingAll(replIo(), response);
-        },
-        .csv => {
-            // CSV format - simple implementation
-            try formatResultAsCsv(stdout, allocator, response);
-        },
-        .table => {
-            // Table format - simple implementation
-            try formatResultAsTable(stdout, allocator, response);
-        },
-    }
-}
-
-fn formatResultAsCsv(stdout: anytype, allocator: std.mem.Allocator, response: []const u8) !void {
-    // Parse JSON and convert to simple CSV
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch {
-        // If parsing fails, output as-is
-        try stdout.writeStreamingAll(replIo(), response);
-        return;
-    };
-    defer parsed.deinit();
-
-    const root = parsed.value.object;
-    if (root.get("columns")) |columns_value| {
-        if (root.get("rows")) |rows_value| {
-            const columns = columns_value.array;
-            const rows = rows_value.array;
-            const column_names = try extractColumnNames(allocator, columns);
-            defer allocator.free(column_names);
-
-            // Header
-            for (column_names, 0..) |col, i| {
-                if (i > 0) try stdout.writeStreamingAll(replIo(), ",");
-                try stdout.writeStreamingAll(replIo(), "\"");
-                try stdout.writeStreamingAll(replIo(), col);
-                try stdout.writeStreamingAll(replIo(), "\"");
-            }
-            try stdout.writeStreamingAll(replIo(), "\r\n");
-
-            // Data rows
-            for (rows.items) |row| {
-                for (column_names, 0..) |col_name, i| {
-                    if (i > 0) try stdout.writeStreamingAll(replIo(), ",");
-                    const cell = getRowValue(row, col_name);
-                    const rendered = try renderCell(allocator, cell);
-                    defer allocator.free(rendered);
-                    if (cell == .string) {
-                        try stdout.writeStreamingAll(replIo(), "\"");
-                        try stdout.writeStreamingAll(replIo(), rendered);
-                        try stdout.writeStreamingAll(replIo(), "\"");
-                    } else {
-                        try stdout.writeStreamingAll(replIo(), rendered);
-                    }
-                }
-                try stdout.writeStreamingAll(replIo(), "\r\n");
-            }
-            return;
-        }
-    }
-
-    // Fallback: output as-is
-    try stdout.writeStreamingAll(replIo(), response);
-}
-
-fn formatResultAsTable(stdout: anytype, allocator: std.mem.Allocator, response: []const u8) !void {
-    // Parse JSON and convert to simple table
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch {
-        // If parsing fails, output as-is
-        try stdout.writeStreamingAll(replIo(), response);
-        return;
-    };
-    defer parsed.deinit();
-
-    const root = parsed.value.object;
-    if (root.get("columns")) |columns_value| {
-        if (root.get("rows")) |rows_value| {
-            const columns = columns_value.array;
-            const rows = rows_value.array;
-            const column_names = try extractColumnNames(allocator, columns);
-            defer allocator.free(column_names);
-
-            // Calculate column widths
-            var col_widths = try allocator.alloc(usize, column_names.len);
-            defer allocator.free(col_widths);
-
-            for (column_names, 0..) |col, i| {
-                col_widths[i] = col.len;
-            }
-
-            for (rows.items) |row| {
-                for (column_names, 0..) |col_name, i| {
-                    if (i >= col_widths.len) continue;
-                    const cell = getRowValue(row, col_name);
-                    const rendered = try renderCell(allocator, cell);
-                    defer allocator.free(rendered);
-                    col_widths[i] = @max(col_widths[i], rendered.len);
-                }
-            }
-
-            // Print header
-            try stdout.writeStreamingAll(replIo(), "| ");
-            for (column_names, 0..) |col, i| {
-                try stdout.writeStreamingAll(replIo(), col);
-                const padding = col_widths[i] - col.len;
-                for (0..padding) |_| try stdout.writeStreamingAll(replIo(), " ");
-                try stdout.writeStreamingAll(replIo(), " | ");
-            }
-            try stdout.writeStreamingAll(replIo(), "\r\n");
-
-            // Print separator
-            try stdout.writeStreamingAll(replIo(), "|");
-            for (col_widths) |width| {
-                try stdout.writeStreamingAll(replIo(), "-");
-                for (0..width) |_| try stdout.writeStreamingAll(replIo(), "-");
-                try stdout.writeStreamingAll(replIo(), "-|");
-            }
-            try stdout.writeStreamingAll(replIo(), "\r\n");
-
-            // Print data rows
-            for (rows.items) |row| {
-                try stdout.writeStreamingAll(replIo(), "| ");
-                for (column_names, 0..) |col_name, i| {
-                    if (i >= col_widths.len) continue;
-                    const cell = getRowValue(row, col_name);
-                    const rendered = try renderCell(allocator, cell);
-                    defer allocator.free(rendered);
-                    try stdout.writeStreamingAll(replIo(), rendered);
-                    const printed_len: usize = rendered.len;
-                    const padding = col_widths[i] - printed_len;
-                    for (0..padding) |_| try stdout.writeStreamingAll(replIo(), " ");
-                    try stdout.writeStreamingAll(replIo(), " | ");
-                }
-                try stdout.writeStreamingAll(replIo(), "\r\n");
-            }
-            return;
-        }
-    }
-
-    // Fallback: output as-is
-    try stdout.writeStreamingAll(replIo(), response);
-}
-
-fn extractColumnNames(allocator: std.mem.Allocator, columns: std.json.Array) ![]const []const u8 {
-    var names = try allocator.alloc([]const u8, columns.items.len);
-    for (columns.items, 0..) |col, i| {
-        switch (col) {
-            .object => |obj| {
-                const name_val = obj.get("name") orelse return error.MissingColumnName;
-                if (name_val.* != .string) return error.InvalidColumnName;
-                names[i] = name_val.string;
-            },
-            .string => |s| names[i] = s,
-            else => return error.InvalidColumnName,
-        }
-    }
-    return names;
-}
-
-fn getRowValue(row: std.json.Value, column_name: []const u8) std.json.Value {
-    if (row == .object) {
-        if (row.object.get(column_name)) |val| return val;
-    }
-    return std.json.Value{ .null = {} };
-}
-
-fn renderCell(allocator: std.mem.Allocator, cell: std.json.Value) ![]u8 {
-    return switch (cell) {
-        .string => |s| allocator.dupe(u8, s),
-        .integer => |n| std.fmt.allocPrint(allocator, "{d}", .{n}),
-        .float => |f| std.fmt.allocPrint(allocator, "{d}", .{f}),
-        .bool => |b| allocator.dupe(u8, if (b) "true" else "false"),
-        .null => allocator.dupe(u8, "NULL"),
-        else => std.json.Stringify.valueAlloc(allocator, cell, .{}),
-    };
 }
 
 fn splitOnce(allocator: std.mem.Allocator, text: []const u8, delimiter: u8) ![2][]u8 {

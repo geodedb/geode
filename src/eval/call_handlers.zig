@@ -1269,7 +1269,10 @@ pub fn castValue(allocator: std.mem.Allocator, source: Value, target_type: []con
             },
             .Timestamp => return value_arg,
             .Date => |d| {
-                return Value{ .Timestamp = .{ .micros_since_epoch = @as(i64, d.days_since_epoch) * 24 * 3600 * 1_000_000 } };
+                // An i32 day count reaches past the timestamps an i64 of
+                // microseconds holds; the product aborted the server.
+                const micros = std.math.mul(i64, d.days_since_epoch, std.time.us_per_day) catch return EvalError.DatetimeFieldOverflow;
+                return Value{ .Timestamp = .{ .micros_since_epoch = micros } };
             },
             else => return EvalError.TypeMismatch,
         }

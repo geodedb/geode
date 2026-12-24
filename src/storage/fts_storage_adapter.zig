@@ -96,6 +96,8 @@ pub fn freePositionalHits(allocator: std.mem.Allocator, hits: []PositionalHit) v
 pub const Error = error{
     IndexExists,
     IndexNotFound,
+    /// The name cannot be a directory of its own (`isIndexDirName`).
+    InvalidIndexName,
     /// Task 3 (geode-vectorization-and-reranking): `beginRebuild` was called
     /// for an index name that is already mid-rebuild (a prior `beginRebuild`
     /// has not yet been paired with `endRebuild`).
@@ -309,11 +311,30 @@ pub const FtsStorageAdapter = struct {
     /// durably present on disk).
     const Intent = enum { create, open };
 
-    /// True if `{base_dir}/<name>` already exists on disk. Uses `access`, which
-    /// is a pure existence probe — no directory is created as a side effect.
-    fn indexDirExists(self: *FtsStorageAdapter, name: []const u8) bool {
-        self.base_dir.access(self.io, name, .{}) catch return false;
-        return true;
+    // CANARY: REQ=REQ-APPSEC-FTS-INDEX-PATH; FEATURE="AppSecFuzz"; ASPECT=IndexNameIsNotAPath; STATUS=TESTED; TEST=tests/test_appsec_fts_index_name.zig; OWNER=security; UPDATED=2026-12-22
+    /// Whether `name` can be an index's directory: one path component.
+    /// `CALL geode.fts.search` passes on whatever name a read-only user wrote,
+    /// and `../..` or an absolute path opened an engine (and wrote its WAL)
+    /// outside the graph's directory.
+    fn isIndexDirName(name: []const u8) bool {
+        if (name.len == 0 or name.len > 255) return false;
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+        return std.mem.indexOfAny(u8, name, "/\\\x00") == null;
+    }
+
+    /// True if `base_dir` holds an entry spelled exactly `name`. The entries
+    /// are compared, not the path looked up: on a case-insensitive file system
+    /// a lookup of `Docs` finds `docs`, and a second engine over one index's
+    /// WAL loses that index's writes.
+    fn indexDirExists(self: *FtsStorageAdapter, name: []const u8) !bool {
+        if (!isIndexDirName(name)) return false;
+        var dir = try self.base_dir.openDir(self.io, ".", .{ .iterate = true });
+        defer dir.close(self.io);
+        var it = dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (std.mem.eql(u8, entry.name, name)) return true;
+        }
+        return false;
     }
 
     /// Create a brand-new index named `name`. Errors `IndexExists` if one is
@@ -345,9 +366,9 @@ pub const FtsStorageAdapter = struct {
             defer self.mu.unlock(self.io);
             if (self.indexes.contains(name)) return Error.IndexExists;
         }
-        const exists = self.indexDirExists(name);
+        const exists = try self.indexDirExists(name);
         switch (intent) {
-            .create => if (exists) return Error.IndexExists,
+            .create => if (exists) return Error.IndexExists else if (!isIndexDirName(name)) return Error.InvalidIndexName,
             .open => if (!exists) return Error.IndexNotFound,
         }
 

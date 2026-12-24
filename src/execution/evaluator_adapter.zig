@@ -39,6 +39,9 @@ pub const EvalError = value_types.EvalError;
 /// };
 /// ```
 pub const ExecutionCallbacks = struct {
+    /// The time series the running statement's session may name.
+    timeseriesScopeFn: ?*const fn () anyerror!?@import("../timeseries/timeseries.zig").Scope = null,
+
     /// Execute a GQL query with given context
     executeQueryWithContextFn: *const fn (allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext) anyerror!ExecutionResult,
 

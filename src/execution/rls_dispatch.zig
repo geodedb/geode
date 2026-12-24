@@ -113,11 +113,6 @@ const dispatch_table = std.StaticStringMap(RlsHandler).initComptime(.{
     .{ "geode.rls.remove_attribute_policy", handleRemoveAttributePolicy },
 });
 
-const read_only_set = std.StaticStringMap(void).initComptime(.{
-    .{ "geode.rls.list_deny_policies", {} },
-    .{ "geode.rls.policy_count", {} },
-});
-
 /// Execute a geode.rls.* procedure. Returns null if not recognized.
 pub fn execute(
     allocator: std.mem.Allocator,
@@ -131,10 +126,9 @@ pub fn execute(
         if (context.role == null) {
             return error.Unauthenticated;
         }
-        const is_read_only = read_only_set.has(proc_name);
-        if (!is_read_only and context.role.? != .Admin) {
-            return error.Unauthorized;
-        }
+        // The listings too: a deny policy names a user and the label hidden
+        // from that user.
+        if (context.role.? != .Admin) return error.Unauthorized;
     }
 
     if (dispatch_table.get(proc_name)) |handler| {

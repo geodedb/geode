@@ -198,6 +198,8 @@ previous file's last record, and its `seq_no` does not start at 1); verify the f
 
 ### Audit Procedures (`CALL audit.*`)
 
+Every `audit.*` procedure needs the Admin role (42501 otherwise).
+
 What the server-side procedures do (SONNY-6340):
 
 - `audit.get_merkle_digests()`: a Merkle root over the lines of the server's

@@ -355,6 +355,14 @@ pub const TenantRegistry = struct {
         return self.tenants.contains(tenant_id);
     }
 
+    /// When `tenant_id` was registered (Unix ms), 0 when it is not.
+    pub fn createdAt(self: *TenantRegistry, tenant_id: []const u8) i64 {
+        self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        const rec = self.tenants.get(tenant_id) orelse return 0;
+        return rec.created_at_ms;
+    }
+
     pub fn count(self: *TenantRegistry) usize {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());

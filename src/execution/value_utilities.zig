@@ -925,7 +925,7 @@ pub fn writeValue(allocator: std.mem.Allocator, writer: anytype, value: Value) !
                 },
                 .Time => |time| {
                     // Format time as HH:MM:SS.ffffff
-                    const micros = time.micros_since_midnight;
+                    const micros = @mod(time.micros_since_midnight, std.time.us_per_day);
                     const hours: u32 = @intCast(@divFloor(micros, 3600 * 1_000_000));
                     const remaining_after_hours = micros - @as(i64, hours) * 3600 * 1_000_000;
                     const minutes: u32 = @intCast(@divFloor(remaining_after_hours, 60 * 1_000_000));
@@ -1023,7 +1023,7 @@ pub fn writeValue(allocator: std.mem.Allocator, writer: anytype, value: Value) !
             try writer.print("\"{:0>4}-{:0>2}-{:0>2}\"", .{ @abs(y), m, d });
         },
         .Time => |time| {
-            const micros = time.micros_since_midnight;
+            const micros = @mod(time.micros_since_midnight, std.time.us_per_day);
             const hours: u32 = @intCast(@divFloor(micros, 3600 * 1_000_000));
             const remaining_after_hours = micros - @as(i64, hours) * 3600 * 1_000_000;
             const minutes: u32 = @intCast(@divFloor(remaining_after_hours, 60 * 1_000_000));
@@ -1033,7 +1033,7 @@ pub fn writeValue(allocator: std.mem.Allocator, writer: anytype, value: Value) !
             try writer.print("\"{:0>2}:{:0>2}:{:0>2}.{:0>6}\"", .{ hours, minutes, seconds, microseconds });
         },
         .TimeTZ => |t| {
-            const micros = t.time.micros_since_midnight;
+            const micros = @mod(t.time.micros_since_midnight, std.time.us_per_day);
             const hours: u32 = @intCast(@divFloor(micros, 3600 * 1_000_000));
             const remaining_after_hours = micros - @as(i64, hours) * 3600 * 1_000_000;
             const minutes: u32 = @intCast(@divFloor(remaining_after_hours, 60 * 1_000_000));

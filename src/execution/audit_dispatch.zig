@@ -198,12 +198,16 @@ pub fn execute(
     allocator: std.mem.Allocator,
     proc_name: []const u8,
     call_stmt: ast.CallProcedure,
+    context: execution.ExecutionContext,
 ) !?ExecutionResult {
     if (refused_procedures.has(proc_name)) {
         log.warn("{s} is not supported: it reported results it did not produce (SONNY-6340); verify the audit log offline with `geode audit verify --file <log> --pubkey <trusted key>`", .{proc_name});
         return error.Unsupported;
     }
     if (dispatch_table.get(proc_name)) |handler| {
+        // CANARY: REQ=REQ-APPSEC-AUDIT-PROC-ADMIN; FEATURE="AuditProcedures"; ASPECT=AdminOnly; STATUS=TESTED; TEST=tests/test_appsec_auth_bypass.zig; OWNER=audit; UPDATED=2026-12-22
+        // The audit log is the Admin's: any user could delete its rotated files.
+        if (@import("../security/user_management.zig").isAuthEnabled() and context.role != .Admin) return error.Unauthorized;
         return try handler(allocator, call_stmt);
     }
 

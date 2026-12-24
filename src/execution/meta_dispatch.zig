@@ -110,7 +110,7 @@ pub fn execute(
 // tenant_id index. Passing ctx.tenant_id == null is the admin/cross-tenant
 // path that returns all labels; passing a non-null value restricts the
 // result set to that tenant only — no cross-tenant label leakage.
-pub fn executeDbLabelsForTest(allocator: std.mem.Allocator, store: *graph_store.GraphStore, ctx: ExecutionContext) !ExecutionResult {
+pub fn executeDbLabelsForTest(allocator: std.mem.Allocator, store: *graph_store.GraphStore, ctx: ExecutionContext) anyerror!ExecutionResult {
     return executeDbLabels(allocator, store, ctx);
 }
 
@@ -201,7 +201,7 @@ fn executeDbLabels(allocator: std.mem.Allocator, store: *graph_store.GraphStore,
 // CANARY: REQ=REQ-GPS-METADATA-002; FEATURE="GPS Metadata Isolation"; ASPECT=DbRelationshipTypesFilter; STATUS=TESTED; TEST=tests/test_gps_metadata_filtering.zig; OWNER=security; UPDATED=2026-05-20
 // Phase 3 (Task 3-5): delegate to store.listEdgeTypes which honours the
 // tenant_id index (edge_types_by_tenant). Passing null is the admin path.
-pub fn executeDbRelationshipTypesForTest(allocator: std.mem.Allocator, store: *graph_store.GraphStore, ctx: ExecutionContext) !ExecutionResult {
+pub fn executeDbRelationshipTypesForTest(allocator: std.mem.Allocator, store: *graph_store.GraphStore, ctx: ExecutionContext) anyerror!ExecutionResult {
     return executeDbRelationshipTypes(allocator, store, ctx);
 }
 
@@ -456,8 +456,42 @@ fn nodeDenied(policies: *const rls_types.RLSFilterEngine.LabelPolicySnapshot, la
 // Columns: name, type, label, properties (comma-joined)
 // ===========================================================================
 
+// CANARY: REQ=REQ-APPSEC-AUTO-INDEX-NAMES; FEATURE="GPS Metadata Isolation"; ASPECT=IndexListings; STATUS=TESTED; TEST=tests/test_appsec_session_isolation.zig; OWNER=security; UPDATED=2026-12-22
+/// The labels and relationship types `db.labels()` and `db.relationshipTypes()`
+/// list for the session. An automatic index (`auto_idx_<label>_id`) belongs to
+/// every graph, and its row named labels of graphs and tenants the session
+/// cannot see: it is listed for these only.
+pub const VisibleTables = struct {
+    arena: std.heap.ArenaAllocator,
+    names: std.StringHashMapUnmanaged(void) = .empty,
+
+    pub fn lists(self: *const VisibleTables, index_name: []const u8, table: []const u8) bool {
+        return !catalog_mod.isAutoIndex(index_name) or self.names.contains(table);
+    }
+
+    pub fn deinit(self: *VisibleTables) void {
+        self.arena.deinit();
+    }
+};
+
+/// Reads the store: call it before the catalog's lock is taken.
+pub fn visibleTables(allocator: std.mem.Allocator, context: ExecutionContext) !VisibleTables {
+    var out: VisibleTables = .{ .arena = .init(allocator) };
+    errdefer out.arena.deinit();
+    const a = out.arena.allocator();
+    const store = graph_store.getGlobalStore(graph_store.global_allocator());
+    for ([_]*const fn (std.mem.Allocator, *graph_store.GraphStore, ExecutionContext) anyerror!ExecutionResult{ executeDbLabelsForTest, executeDbRelationshipTypesForTest }) |list| {
+        // An unscoped session under strict tenancy sees no label.
+        const listed = list(a, store, context) catch |err| if (err == error.TenantScopeRequired) continue else return err;
+        for (listed.rows) |row| try out.names.put(a, row[0].Str, {});
+    }
+    return out;
+}
+
 fn executeDbIndexes(allocator: std.mem.Allocator, context: ExecutionContext) !ExecutionResult {
     const catalog = context.catalog;
+    var tables = try visibleTables(allocator, context);
+    defer tables.deinit();
     // CANARY: REQ=REQ-SONNY-2795-DROP-INDEX-CATALOG; FEATURE="SchemaCatalog"; ASPECT=DbIndexesLocked; STATUS=TESTED; TEST=tests/test_sonny2795_drop_index_catalog.zig; OWNER=catalog; UPDATED=2026-11-11
     // SONNY-1319: the session's graph's catalog, as SHOW INDEXES lists it.
     // SONNY-2795: each row's strings are copied under the catalog lock, as
@@ -474,6 +508,7 @@ fn executeDbIndexes(allocator: std.mem.Allocator, context: ExecutionContext) !Ex
         var it = catalog.indexes.valueIterator();
         while (it.next()) |idx| {
             if (!catalog_mod.rowInGraph(idx.graph, graph)) continue;
+            if (!tables.lists(idx.name, idx.table_name)) continue;
             const row = try allocator.alloc(Value, 4);
             row[0] = .{ .Str = try allocator.dupe(u8, idx.name) };
             row[1] = .{ .Str = try allocator.dupe(u8, idx.index_type) };

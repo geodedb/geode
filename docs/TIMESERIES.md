@@ -121,6 +121,22 @@ CALL geode.ts.bucket_avg(1, 'cpu.load', 0, 3600, 60);                -- 60s buck
 CALL geode.ts.sample_by(1, 'cpu.load', 60000, 0, 3600000, 'max');    -- per-minute max
 ```
 
+A bucket width or interval must be above zero, and a call returns at most
+1,000,000 buckets; anything else fails with 22023.
+
+### Whose series
+
+A series belongs to the session's graph and, in a tenant, to that tenant. Two
+tenants, or two graphs, can use the same device and metric without seeing each
+other's points. The `timeseries.*` functions follow the same rule.
+
+- Before December 2026 one store served every graph and tenant. Points written
+  then stay with the default graph outside any tenant; sessions on a named
+  graph or in a tenant no longer see them.
+- Dropping a tenant does not delete its series, but nobody can read them any
+  more: a new tenant of the same name starts with none. Registering a tenant
+  that was in use without being registered has the same effect.
+
 `last` on an empty/missing series returns 0 rows (not an error). For
 `bucket_avg` / `sample_by`, an empty bucket yields a `NULL` value.
 

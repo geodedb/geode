@@ -139,9 +139,11 @@ test "SONNY-2804: a user refused a graph reads none of its storage metadata, and
     // Permission before existence: no oracle.
     try expectCode(ga, f.rw, "CALL geode.storage.stats('nosuch2804')", "42501");
     try expectCode(ga, f.rw, "CALL geode.storage.integrity('nosuch2804')", "42501");
-    // The default graph is every session's.
-    try expectRuns(ga, f.rw, "CALL geode.storage.stats()");
-    try expectRuns(ga, f.rw, "CALL geode.storage.stats('default')");
+    // Under strict tenancy a session with no tenant reads no row of the default
+    // graph, so it does not get the totals of every tenant's either.
+    try expectCode(ga, f.rw, "MATCH (n:Other) RETURN count(n) AS c", "42501");
+    try expectCode(ga, f.rw, "CALL geode.storage.stats()", "42501");
+    try expectCode(ga, f.rw, "CALL geode.storage.stats('default')", "42501");
 
     // The Admin reads g1, and gets 3F000 for a graph that does not exist.
     try expectRuns(ga, f.admin, "CALL geode.storage.stats('g1')");
@@ -162,5 +164,8 @@ test "SONNY-2804: no one reads an internal graph's storage metadata (R8-F), and 
     }
     // Single-tenant: ReadWrite may bind g1, so it may read g1's metadata.
     try expectRuns(ga, f.rw, "CALL geode.storage.stats('g1')");
+    // The default graph is every session's.
+    try expectRuns(ga, f.rw, "CALL geode.storage.stats()");
+    try expectRuns(ga, f.rw, "CALL geode.storage.stats('default')");
     try expectRuns(ga, f.rw, "CALL geode.storage.integrity('g1')");
 }

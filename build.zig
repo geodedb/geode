@@ -924,6 +924,17 @@ fn getGitVersion(b: *std.Build) []const u8 {
     return b.dupe(trimmed);
 }
 
+/// Zig's test runner, corrected so that it compiles under `--fuzz`: 0.16.0's
+/// passes an error return trace to the function for the other kind of trace.
+/// A runner without that line is used as it is.
+fn fuzzableTestRunner(b: *std.Build) std.Build.LazyPath {
+    const lib = b.graph.zig_lib_directory;
+    const runner = lib.handle.readFileAlloc(b.graph.io, "compiler/test_runner.zig", b.allocator, .limited(1 << 20)) catch |err|
+        std.debug.panic("cannot read Zig's test runner: {t}", .{err});
+    const fixed = std.mem.replaceOwned(u8, b.allocator, runner, "std.debug.writeStackTrace(trace, stderr)", "std.debug.writeErrorReturnTrace(trace, stderr)") catch @panic("OOM");
+    return b.addWriteFiles().add("test_runner.zig", fixed);
+}
+
 pub fn build(b: *std.Build) void {
     var target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -3836,7 +3847,7 @@ pub fn build(b: *std.Build) void {
 
     // REPL advanced feature coverage (syntax highlighting, fuzzy search, pager, session state)
     const repl_advanced_tests = b.addTest(.{
-        .root_module = b.createModule(.{ .root_source_file = b.path("src/client/repl/test_repl_advanced_features.zig"), .target = target, .optimize = optimize }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/client/repl_advanced_features_test_root.zig"), .target = target, .optimize = optimize }),
     });
     // Add external library imports for fuzzy search module
     repl_advanced_tests.root_module.addImport("strings", strings_mod);
@@ -5742,6 +5753,11 @@ pub fn build(b: *std.Build) void {
     const otel_resp_mod_for_ms_tests = b.createModule(.{ .root_source_file = b.path("src/monitoring/otel_prometheus_responder.zig"), .target = target, .optimize = optimize });
     otel_resp_mod_for_ms_tests.addImport("otel", otel_mod);
     otel_resp_mod_for_ms_tests.addImport("otel_metrics", otel_metrics_mod_for_ms_tests);
+    // backup.zig is a module of its own, so src/lib.zig's tests leave it out.
+    const run_backup_inline = b.addRunArtifact(b.addTest(.{ .root_module = storage_backup_mod }));
+    shardDep(test_step, &run_backup_inline.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-appsec-backup-inline", "Run the inline tests of src/storage/backup.zig (a backup that decompresses past the limit is refused)").dependOn(&run_backup_inline.step);
+
     // metrics_server.zig calls std.c.getenv, which requires explicit libc link.
     const metrics_server_mod_for_tests = b.createModule(.{ .root_source_file = b.path("src/monitoring/metrics_server.zig"), .target = target, .optimize = optimize, .link_libc = true });
     metrics_server_mod_for_tests.addImport("prometheus.zig", prometheus_mod_for_metrics_tests);
@@ -9975,6 +9991,39 @@ pub fn build(b: *std.Build) void {
     const sonny1326_step = b.step("test-sonny1326-expression-tenancy", "Run SONNY-1326 regression (shortestPath(), COUNT{}, EXISTS{} and pattern comprehensions are tenant-scoped, fail-closed under strict tenancy)");
     sonny1326_step.dependOn(&run_sonny1326_tests.step);
 
+    // The application-security fuzz targets (fuzz/README.md). Each run is
+    // repeatable (a fixed seed); `--fuzz`, GEODE_FUZZ_ITERS and
+    // GEODE_FUZZ_SEED run them longer.
+    // CANARY: REQ=REQ-APPSEC-FUZZ-005; FEATURE="AppSecFuzz"; ASPECT=BuildIntegration; STATUS=TESTED; TEST=test-appsec-fuzz; OWNER=security; UPDATED=2026-12-22
+    if (!is_windows) {
+        const appsec_mod = b.createModule(.{ .root_source_file = b.path("fuzz/security/root.zig"), .target = target, .optimize = optimize, .link_libc = true });
+
+        const appsec_fuzz_mod = b.createModule(.{ .root_source_file = b.path("fuzz/targets/appsec_fuzz.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        appsec_fuzz_mod.addImport("geode", root_mod);
+        appsec_fuzz_mod.addImport("appsec", appsec_mod);
+        appsec_fuzz_mod.addImport("schema", schema_mod);
+        const appsec_fuzz_tests = b.addTest(.{ .root_module = appsec_fuzz_mod, .test_runner = .{ .path = fuzzableTestRunner(b), .mode = .server } });
+        const run_appsec_fuzz = b.addRunArtifact(appsec_fuzz_tests);
+        shardDep(test_step, &run_appsec_fuzz.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-appsec-fuzz", "Run the application-security fuzz targets over the code that interprets untrusted text (GQL injection, evaluator panics, path traversal, script, log and terminal injection, bind policy)").dependOn(&run_appsec_fuzz.step);
+
+        const appsec_util_mod = b.createModule(.{ .root_source_file = b.path("tests/proto_test_util.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        appsec_util_mod.addImport("geode", root_mod);
+        appsec_util_mod.addImport("schema", schema_mod);
+        appsec_util_mod.addImport("protobuf", protobuf_mod);
+        appsec_util_mod.addImport("transport/quic", transport_quic_mod);
+        appsec_util_mod.addImport("geode_test_bin", g_geode_test_bin_mod.?);
+        const appsec_wire_mod = b.createModule(.{ .root_source_file = b.path("fuzz/targets/appsec_wire_fuzz.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        appsec_wire_mod.addImport("proto_test_util", appsec_util_mod);
+        appsec_wire_mod.addImport("schema", schema_mod);
+        appsec_wire_mod.addImport("appsec", appsec_mod);
+        const appsec_wire_tests = b.addTest(.{ .root_module = appsec_wire_mod });
+        spawnsBuiltGeode(appsec_wire_tests);
+        const run_appsec_wire = b.addRunArtifact(appsec_wire_tests);
+        shardDep(test_step, &run_appsec_wire.step, 3, test_shard_loads, test_shard_index);
+        b.step("test-appsec-wire-fuzz", "Run the application-security fuzz targets against a real geode serve (no login, no role, one grant, read-only, read-write and admin: injection, authentication and authorization bypass, privilege escalation, path traversal, command injection, SSRF)").dependOn(&run_appsec_wire.step);
+    }
+
     // SONNY-7102: the Lanning tenancy rows. A HELLO's tenant is server-verified
     // against the principal's tenant-binding grants (GAP-0818; real
     // `geode serve --strict-tenancy`, QUIC and gRPC); strict tenancy is the
@@ -12226,6 +12275,9 @@ pub fn build(b: *std.Build) void {
     // except (2) and (6), which drive the GraphStore and the LSP auth state.
     inline for (.{
         .{ "tests/test_sonny6606_meta_schema_scope.zig", "test-sonny6606-meta-schema-scope", "Run SONNY-6606 item 1 regression (db.labels, db.relationshipTypes, db.propertyKeys and SHOW TABLES list the session graph's schema only, never another graph's or __geode_security's, for an admin and a readonly user on a real server)" },
+        .{ "tests/test_appsec_auth_bypass.zig", "test-appsec-auth-bypass", "Run the authentication bypass regression (CANCEL needs a login and its own connection; a dropped user's session and grants do not come back with the name or after a restart; a refused HELLO leaves no login; a pending password reset stops BACKUP; whole password literals; Admin-only audit procedures; unknown roles; a real server over QUIC and gRPC)" },
+        .{ "tests/test_appsec_hostile_values.zig", "test-appsec-hostile-values", "Run the hostile value regression (binary parameters that are no value of their type, overflowing casts and negations, =~ patterns, oversize messages before and after login, a memory limit shared by a user's requests: refused, and the server lives; a real server over QUIC)" },
+        .{ "tests/test_appsec_session_isolation.zig", "test-appsec-session-isolation", "Run the session isolation regression (time series, DETACH DELETE, EXPLAIN and PROFILE totals, fulltext limits and index listings keep to the session's graph, tenant and RLS policies; bucket bounds; a real server over QUIC)" },
         .{ "tests/test_sonny6606_broken_graph_logs.zig", "test-sonny6606-broken-graph-logs", "Run SONNY-6606 item 3 regression (a graph whose manifest cannot be read is reported once per boot, not at every registry save and full checkpoint)" },
         .{ "tests/test_sonny6606_backup_handshake_timeout.zig", "test-sonny6606-backup-handshake-timeout", "Run SONNY-6606 item 4 regression (backup create and restore --server give up on a server that does not answer the QUIC handshake within --timeout, not after geode-client-zig's fixed 30 s)" },
         .{ "tests/test_sonny6606_repl_connect_credentials.zig", "test-sonny6606-repl-connect-credentials", "Run SONNY-6606 item 5 regression (geode shell \\connect authenticates with the credentials the shell logged in with and reaches a second authenticating server)" },
@@ -14139,6 +14191,20 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_sonny7103_fts_multi_graph_tests.step, 1, test_shard_loads, test_shard_index);
     const sonny7103_fts_multi_graph_step = b.step("test-sonny7103-fts-multi-graph", "Run SONNY-7103 fts_multi_graph regression (a fulltext index is its graph's own: same-named indexes in two graphs are independent for CREATE, search, phrase, proximity, rebuild and DROP; geode.fts.* run on and lock the session's graph; no search answers another graph's node, even one in its engine; all of it after a restart, for writes after it too; gRPC in process)");
     sonny7103_fts_multi_graph_step.dependOn(&run_sonny7103_fts_multi_graph_tests.step);
+    // The name a client gives geode.fts.* is never a path.
+    const appsec_fts_name_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_appsec_fts_index_name.zig"), .target = target, .optimize = optimize });
+    appsec_fts_name_test_mod.link_libc = true;
+    appsec_fts_name_test_mod.addImport("geode", root_mod);
+    appsec_fts_name_test_mod.addImport("schema", schema_mod);
+    appsec_fts_name_test_mod.addImport("protobuf", protobuf_mod);
+    appsec_fts_name_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    appsec_fts_name_test_mod.addImport("logging", logging_mod);
+    appsec_fts_name_test_mod.addImport("transport/quic", transport_quic_mod);
+    const appsec_fts_name_tests = b.addTest(.{ .root_module = appsec_fts_name_test_mod });
+    const run_appsec_fts_name_tests = b.addRunArtifact(appsec_fts_name_tests);
+    shardDep(test_step, &run_appsec_fts_name_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-appsec-fts-index-name", "Run the fulltext index name regression (geode.fts.search / phrase / proximity / rebuild refuse a path, an absolute path or another spelling of an index, and touch no directory outside the graph's; gRPC in process)").dependOn(&run_appsec_fts_name_tests.step);
+
     const sonny7103_knn_delete_liveness_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny7103_knn_delete_liveness.zig"), .target = target, .optimize = optimize });
     sonny7103_knn_delete_liveness_test_mod.link_libc = true;
     sonny7103_knn_delete_liveness_test_mod.addImport("geode", root_mod);
@@ -19000,7 +19066,6 @@ pub fn build(b: *std.Build) void {
         "sonny6494-lib:",
         "client.repl.repl_errors.test.",
         "client.repl.repl_history.test.",
-        "client.repl.repl_render.test.",
         "client.query_scope.test.",
         "transport.connection_manager.test.",
         "gql.confusable_check.test.",
@@ -19026,10 +19091,15 @@ pub fn build(b: *std.Build) void {
         "log.logger.test.",
         "security.key_rotation.test.",
         "pagination.calibration.test.",
+        "client.output_text.test.",
+        "server.request_decode.test.",
+        "streaming.sinks.webhook_sink.test.",
+        "types.arrays.test.",
+        "types.jsonb.test.",
     } });
     const run_sonny6494_lib_inline_tests = b.addRunArtifact(sonny6494_lib_inline_tests);
     shardDep(test_step, &run_sonny6494_lib_inline_tests.step, 1, test_shard_loads, test_shard_index);
-    b.step("test-sonny6494-lib-inline", "Run SONNY-6494 item 2: the inline tests of 28 geode-module files no step ran (query scope, connection manager, confusables, numeric promotion, transport algorithms, REPL line text, errors, history and renderer, distributed explain, protocol, server flags, bulk ingest, planner calibration, ...)").dependOn(&run_sonny6494_lib_inline_tests.step);
+    b.step("test-sonny6494-lib-inline", "Run SONNY-6494 item 2: the inline tests of the geode-module files no step ran (query scope, connection manager, confusables, numeric promotion, transport algorithms, REPL line text, errors, history and renderer, distributed explain, protocol, server flags, bulk ingest, planner calibration, ...)").dependOn(&run_sonny6494_lib_inline_tests.step);
     // SONNY-6511 (1): the inline tests of the geode-module files the
     // SONNY-6494 sweep found uncompilable or unrun whose code is live or
     // reached by a running test, filtered by their fully qualified names

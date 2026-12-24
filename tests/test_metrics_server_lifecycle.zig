@@ -448,3 +448,52 @@ test "MetricsServer /health answers a segment-split request (bug 731 #1)" {
 
     server.stop();
 }
+
+// A client that connects and says nothing held the only thread for as long as
+// it liked: `/health` (a container's liveness probe) stopped answering, and
+// stop() waited for the client.
+//
+// CANARY: REQ=REQ-APPSEC-METRICS-IDLE-CLIENT; FEATURE="Prometheus Metrics Endpoint"; ASPECT=ConnectionDeadline; STATUS=TESTED; TEST=tests/test_metrics_server_lifecycle.zig; OWNER=monitoring; UPDATED=2026-12-22
+test "MetricsServer: a silent or dripping client delays neither /health nor stop()" {
+    const allocator = std.heap.page_allocator;
+    var collector = try prometheus.MetricsCollector.init(allocator);
+    defer collector.deinit();
+    const port = pickTestPort() + 5;
+    var server = metrics_server.MetricsServer.init(allocator, &collector, port);
+    defer server.deinit();
+    try server.start();
+
+    const sa = std.posix.sockaddr.in{ .family = std.posix.AF.INET, .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7F000001), .zero = .{0} ** 8 };
+    const silent = try tcpSocket(false);
+    defer _ = std.c.close(silent);
+    try testing.expect(std.c.connect(silent, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in)) == 0);
+    try writeAll(silent, "GET /hea");
+    // Nor do several: each took its two seconds before the probe was read.
+    var idle: [5]std.posix.socket_t = undefined;
+    for (&idle) |*fd| {
+        fd.* = try tcpSocket(false);
+        try testing.expect(std.c.connect(fd.*, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in)) == 0);
+    }
+    defer for (idle) |fd| {
+        _ = std.c.close(fd);
+    };
+    sleepMs(50);
+
+    // The probe must not wait for ever; the alarm is the failing read.
+    const probe = try tcpSocket(false);
+    defer _ = std.c.close(probe);
+    const limit = std.posix.timeval{ .sec = 1, .usec = 500_000 };
+    try std.posix.setsockopt(probe, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&limit));
+    try testing.expect(std.c.connect(probe, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in)) == 0);
+    try writeAll(probe, "GET /health HTTP/1.0\r\n\r\n");
+    var buf: [256]u8 = undefined;
+    const n = std.c.read(probe, &buf, buf.len);
+    try testing.expect(n > 0);
+    try testing.expect(std.mem.startsWith(u8, buf[0..@intCast(n)], "HTTP/1.1 200 OK"));
+
+    const again = try tcpSocket(false);
+    defer _ = std.c.close(again);
+    try testing.expect(std.c.connect(again, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in)) == 0);
+    sleepMs(50);
+    server.stop();
+}

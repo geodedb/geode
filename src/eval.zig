@@ -558,14 +558,16 @@ pub fn getGlobalTimeseriesStore() ?*TimeseriesStore {
     return g_timeseries_store;
 }
 
-/// Get the timeseries store for a specific graph, falling back to the global
-/// store when no per-graph store is available or `graph_name` is null.
-pub fn getTimeseriesStoreForGraph(graph_name: ?[]const u8) ?*TimeseriesStore {
-    if (graph_name) |name| {
-        const adapter = graph_store.getGlobalAdapter() orelse return g_timeseries_store;
-        if (adapter.getTimeseriesStore(name)) |store| return store;
+/// The series a `timeseries.*` function may read: those of the running
+/// statement's session (`ts_dispatch.activeScope`).
+pub fn timeseriesScope() EvalError!?@import("timeseries/timeseries.zig").Scope {
+    if (installedCallbacks()) |callbacks| {
+        if (callbacks.timeseriesScopeFn) |scope| return scope() catch |err| switch (err) {
+            error.TenantScopeRequired => EvalError.TenantScopeRequired,
+            else => EvalError.Unsupported,
+        };
     }
-    return g_timeseries_store;
+    return .{ .store = g_timeseries_store orelse return null };
 }
 
 // CANARY: REQ=REQ-M5.2-EVAL-REFACTOR-007; FEATURE="Circular Dependency Resolution"; ASPECT=NullCheck; STATUS=EXEMPT; OWNER=eval; UPDATED=2025-11-13
@@ -599,10 +601,6 @@ const logic_helpers = @import("eval/logic_helpers.zig");
 const and3 = logic_helpers.and3;
 const or3 = logic_helpers.or3;
 const xor3 = logic_helpers.xor3;
-const regexEatEsc = logic_helpers.regexEatEsc;
-const regexMatchClass = logic_helpers.regexMatchClass;
-const regexRec = logic_helpers.regexRec;
-const transformPlusQuantifier = logic_helpers.transformPlusQuantifier;
 pub const matchSimplePattern = logic_helpers.matchSimplePattern;
 
 // CANARY: REQ=REQ-REFACTOR-EVAL-003; FEATURE="EvalRefactoring"; ASPECT=StringHelpersImport; STATUS=TESTED; OWNER=refactor; UPDATED=2026-01-30
@@ -1154,7 +1152,7 @@ pub fn evalBinary(alloc: std.mem.Allocator, op: ast.BinOp, l: Value, r: Value) E
             const pattern = r.Str;
 
             // Use the existing matchSimplePattern function
-            const matched = matchSimplePattern(input, pattern);
+            const matched = try matchSimplePattern(alloc, input, pattern);
 
             const result = if (op == .RegexMatch) matched else !matched;
             break :blk7 .{ .Bool = result };
@@ -2475,6 +2473,8 @@ fn jsonStdValueToValue(allocator: std.mem.Allocator, value: std.json.Value) !Val
 fn parseJsonStructuredValue(allocator: std.mem.Allocator, json_slice: []const u8) ?Value {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_slice, .{}) catch return null;
     defer parsed.deinit();
+    // The conversion recurses once per level, and the text is a client's.
+    @import("types/jsonb.zig").checkDepth(parsed.value, 0) catch return null;
     return jsonStdValueToValue(allocator, parsed.value) catch null;
 }
 
@@ -4938,7 +4938,7 @@ fn isNanNumber(n: value_order.Number) bool {
 // parseAggregation, evalArrayBasedTsFunction) moved to the dedicated handler
 // module src/eval/ts_call_handlers.zig. The global-store accessors
 // (setGlobalTimeseriesStore / getGlobalTimeseriesStore /
-// getTimeseriesStoreForGraph) stay here as the public wiring surface.
+// timeseriesScope) stay here as the public wiring surface.
 // ---------------------------------------------------------------------------
 
 // RETIRED (2026-05-31): the scalar `fulltext_search(index, query [, max])` value

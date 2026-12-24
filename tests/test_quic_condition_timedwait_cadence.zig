@@ -1892,7 +1892,7 @@ test "high concurrency harness scrapes runtime diagnostics from metrics endpoint
     try testing.expect(std.mem.indexOf(u8, metrics_server, "runtime_body") != null);
     try testing.expect(std.mem.indexOf(u8, metrics_server, "MetricsAcceptWake") != null);
     try testing.expect(std.mem.indexOf(u8, metrics_server, "fn wakeAcceptLoop") != null);
-    try testing.expect(std.mem.indexOf(u8, metrics_server, "wakeAcceptLoop(self.port)") != null);
+    try testing.expect(std.mem.indexOf(u8, metrics_server, "wakeAcceptLoop(self.wake_address, self.port)") != null);
 
     const maybe_main = try readFile(allocator, "src/server/main.zig");
     const main_content = maybe_main orelse return error.FileNotFound;

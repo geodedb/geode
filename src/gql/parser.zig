@@ -90,6 +90,35 @@ const max_statement_nesting: u16 = 8;
 /// Past the cap the parser answers 42000.
 pub const max_expr_links: u32 = 4096;
 
+/// The value of a string literal, written to `out` (at least `raw.len`):
+/// `quote`, the quote it is written in, doubled stands for one, and backslash
+/// escapes are read. The other quote is text, doubled or not (ISO/IEC
+/// 39075:2024 21.1): undoubling `''` in every literal and `""` in none changed
+/// values a client had quoted right.
+pub fn decodeStringLiteral(out: []u8, raw: []const u8, quote: u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        var c = raw[i];
+        if (i + 1 < raw.len) {
+            if (c == quote and raw[i + 1] == quote) {
+                i += 1;
+            } else if (c == '\\') {
+                i += 1;
+                c = switch (raw[i]) {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    else => raw[i], // Itself, and an unknown escape as is
+                };
+            }
+        }
+        out[n] = c;
+        n += 1;
+    }
+    return n;
+}
+
 pub const Parser = struct {
     lx: *Lexer,
     arena: *std.heap.ArenaAllocator,
@@ -586,19 +615,7 @@ pub const Parser = struct {
     /// its text with a doubled quote undoubled and its escapes read, never
     /// zero-length.
     fn doubleQuotedName(self: *Parser, t: tok.Token) ParserError![]const u8 {
-        var text = t.lexeme;
-        if (std.mem.indexOf(u8, text, "\"\"") != null) {
-            const out = try self.arena.allocator().alloc(u8, text.len);
-            var n: usize = 0;
-            var i: usize = 0;
-            while (i < text.len) : (i += 1) {
-                out[n] = text[i];
-                n += 1;
-                if (text[i] == '"' and i + 1 < text.len and text[i + 1] == '"') i += 1;
-            }
-            text = out[0..n];
-        }
-        const name = try self.unescapeString(text);
+        const name = try self.unescapeString(t.lexeme, '"');
         if (name.len == 0) return self.unexpected("a delimited identifier is not zero-length (ISO/IEC 39075:2024 21.3 SR 4)");
         return name;
     }
@@ -884,52 +901,10 @@ pub const Parser = struct {
         return .{ .value = try std.fmt.parseInt(u64, lim_tok.lexeme, 10), .param = null };
     }
 
-    fn unescapeString(self: *Parser, raw: []const u8) ![]const u8 {
-        // Check if we need to unescape (contains '' or \)
-        var needs_unescape = false;
-        var i: usize = 0;
-        while (i < raw.len) : (i += 1) {
-            if (raw[i] == '\\' or (raw[i] == '\'' and i + 1 < raw.len and raw[i + 1] == '\'')) {
-                needs_unescape = true;
-                break;
-            }
-        }
-        if (!needs_unescape) return raw;
-
-        // Allocate buffer for unescaped string
-        var result = try self.arena.allocator().alloc(u8, raw.len);
-        var write_idx: usize = 0;
-        i = 0;
-        while (i < raw.len) {
-            if (raw[i] == '\'') {
-                // Check for doubled single quote ('')
-                if (i + 1 < raw.len and raw[i + 1] == '\'') {
-                    result[write_idx] = '\'';
-                    write_idx += 1;
-                    i += 2; // Skip both quotes
-                    continue;
-                }
-            } else if (raw[i] == '\\' and i + 1 < raw.len) {
-                // Handle backslash escapes
-                i += 1;
-                result[write_idx] = switch (raw[i]) {
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    '\\' => '\\',
-                    '\'' => '\'',
-                    '"' => '"',
-                    else => raw[i], // Unknown escape, keep as-is
-                };
-                write_idx += 1;
-                i += 1;
-                continue;
-            }
-            result[write_idx] = raw[i];
-            write_idx += 1;
-            i += 1;
-        }
-        return result[0..write_idx];
+    fn unescapeString(self: *Parser, raw: []const u8, quote: u8) ![]const u8 {
+        if (std.mem.indexOfAny(u8, raw, &.{ '\\', quote }) == null) return raw;
+        const out = try self.arena.allocator().alloc(u8, raw.len);
+        return out[0..decodeStringLiteral(out, raw, quote)];
     }
 
     /// Result of parsing ORDER BY key modifiers (ASC/DESC, NULLS FIRST/LAST)
@@ -5199,10 +5174,11 @@ pub const Parser = struct {
             },
             .string_lit => blk: {
                 const tkn = self.cur;
+                const quote: u8 = if (self.isDoubleQuoted(tkn)) '"' else '\'';
                 self.advance();
                 // CANARY: REQ=REQ-GQL-STRING-ESCAPE-001; FEATURE="StringEscaping"; ASPECT=Unescaping; STATUS=TESTED; TEST=geodetestlab/specs/gql_expressions_comprehensive.yml; OWNER=parser; UPDATED=2026-01-09
                 // Unescape the string literal to handle \' -> ' and other escape sequences
-                break :blk .{ .String = try self.unescapeString(tkn.lexeme) };
+                break :blk .{ .String = try self.unescapeString(tkn.lexeme, quote) };
             },
             .integer_lit => blk: {
                 const tkn = self.cur;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const output_text = @import("../client/output_text.zig");
 
 // NOTE: This file uses `catch {}` for stdout/stderr I/O operations.
 // Output write failures are non-critical — the query result is correct
@@ -193,19 +194,25 @@ pub fn renderTransportResponseWithStreams(
 
         const root_value = std.json.Value{ .object = root };
         const json_out = try std.json.Stringify.valueAlloc(jalloc, root_value, .{});
-        try out.writeAll(json_out);
+        try out.writeAll(try output_text.jsonForTerminal(jalloc, json_out));
         try out.writeAll("\n");
         return view.has_error or (view.status_class.len >= 2 and !std.mem.startsWith(u8, view.status_class, "00"));
     }
 
+    // The values and messages below are printed as text: what another user
+    // stored must not reach the terminal as an escape sequence.
+    var text_arena = std.heap.ArenaAllocator.init(allocator);
+    defer text_arena.deinit();
+    const ta = text_arena.allocator();
+
     if (view.has_error) {
         if (view.error_message.len > 0) {
             try err_out.writeAll("Error: ");
-            try err_out.writeAll(view.error_message);
+            try err_out.writeAll(try output_text.visible(ta, view.error_message, .block));
             try err_out.writeAll("\r\n");
         } else if (view.error_status.len > 0) {
             try err_out.writeAll("Error (");
-            try err_out.writeAll(view.error_status);
+            try err_out.writeAll(try output_text.visible(ta, view.error_status, .single));
             try err_out.writeAll(")\r\n");
         }
         return true;
@@ -213,14 +220,14 @@ pub fn renderTransportResponseWithStreams(
 
     if (view.status_class.len >= 2 and !std.mem.startsWith(u8, view.status_class, "00")) {
         try err_out.writeAll("Error (");
-        try err_out.writeAll(view.status_class);
+        try err_out.writeAll(try output_text.visible(ta, view.status_class, .single));
         try err_out.writeAll(")\r\n");
         return true;
     }
 
     if (view.result_kind != .rows) {
         if (view.result_payload) |payload| {
-            try out.writeAll(payload);
+            try out.writeAll(try output_text.visible(ta, try output_text.jsonForTerminal(ta, payload), .block));
             if (payload.len == 0 or payload[payload.len - 1] != '\n') {
                 try out.writeAll("\r\n");
             }
@@ -230,30 +237,16 @@ pub fn renderTransportResponseWithStreams(
 
     if (std.mem.eql(u8, format, "csv")) {
         if (rows_text) |rows| {
-            // CSV header
+            const to_terminal = @TypeOf(stdout) == std.Io.File and (stdout.isTty(io) catch false);
             for (view.columns, 0..) |col, i| {
                 if (i > 0) _ = out.writeAll(",") catch {};
-                _ = out.writeAll(col.name) catch {};
+                _ = out.writeAll(try output_text.csvField(ta, col.name, to_terminal)) catch {};
             }
             _ = out.writeAll("\n") catch {};
-            // CSV rows
             for (rows.items) |row| {
                 for (row.items, 0..) |cell, i| {
                     if (i > 0) _ = out.writeAll(",") catch {};
-                    // Quote fields containing comma, newline, or quote
-                    if (std.mem.indexOf(u8, cell, ",") != null or std.mem.indexOf(u8, cell, "\n") != null or std.mem.indexOf(u8, cell, "\"") != null) {
-                        _ = out.writeAll("\"") catch {};
-                        for (cell) |c| {
-                            if (c == '"') {
-                                _ = out.writeAll("\"\"") catch {};
-                            } else {
-                                _ = out.writeAll(&[_]u8{c}) catch {};
-                            }
-                        }
-                        _ = out.writeAll("\"") catch {};
-                    } else {
-                        _ = out.writeAll(cell) catch {};
-                    }
+                    _ = out.writeAll(try output_text.csvField(ta, cell, to_terminal)) catch {};
                 }
                 _ = out.writeAll("\n") catch {};
             }
@@ -267,16 +260,24 @@ pub fn renderTransportResponseWithStreams(
             // Skip degenerate table when there are no columns (e.g. USE GRAPH result)
             if (view.columns.len == 0 and rows.items.len == 0) return false;
 
+            const names = try ta.alloc([]const u8, view.columns.len);
+            for (view.columns, names) |col, *name| name.* = try output_text.visible(ta, col.name, .single);
+            const table = try ta.alloc([][]const u8, rows.items.len);
+            for (rows.items, table) |row, *cells| {
+                cells.* = try ta.alloc([]const u8, row.items.len);
+                for (row.items, cells.*) |cell, *shown| shown.* = try output_text.visible(ta, cell, .single);
+            }
+
             var col_widths = try std.ArrayList(usize).initCapacity(allocator, view.columns.len);
             defer col_widths.deinit(allocator);
 
-            for (view.columns) |col| {
-                try col_widths.append(allocator, col.name.len);
+            for (names) |name| {
+                try col_widths.append(allocator, name.len);
             }
 
             // Expand widths based on row data
-            for (rows.items) |row| {
-                for (row.items, 0..) |cell, i| {
+            for (table) |cells| {
+                for (cells, 0..) |cell, i| {
                     if (i < col_widths.items.len) {
                         if (cell.len > col_widths.items[i]) {
                             col_widths.items[i] = cell.len;
@@ -300,20 +301,20 @@ pub fn renderTransportResponseWithStreams(
             printSeparator(out, col_widths.items);
 
             _ = out.writeAll("|") catch {};
-            for (view.columns, 0..) |col, i| {
+            for (names, 0..) |name, i| {
                 _ = out.writeAll(" ") catch {};
-                _ = out.writeAll(col.name) catch {};
-                const width = if (i < col_widths.items.len) col_widths.items[i] else col.name.len;
-                for (col.name.len..width) |_| _ = out.writeAll(" ") catch {};
+                _ = out.writeAll(name) catch {};
+                const width = if (i < col_widths.items.len) col_widths.items[i] else name.len;
+                for (name.len..width) |_| _ = out.writeAll(" ") catch {};
                 _ = out.writeAll(" |") catch {};
             }
             _ = out.writeAll("\r\n") catch {};
 
             printSeparator(out, col_widths.items);
 
-            for (rows.items) |row| {
+            for (table) |cells| {
                 _ = out.writeAll("|") catch {};
-                for (row.items, 0..) |cell, i| {
+                for (cells, 0..) |cell, i| {
                     _ = out.writeAll(" ") catch {};
                     _ = out.writeAll(cell) catch {};
                     const width = if (i < col_widths.items.len) col_widths.items[i] else cell.len;

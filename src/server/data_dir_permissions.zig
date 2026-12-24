@@ -69,6 +69,17 @@ pub fn ensureSecureDataDirPermissions(data_dir_opt: ?[]const u8) DataDirPermissi
     return .tightened;
 }
 
+// CANARY: REQ=REQ-APPSEC-DATA-FILE-MODE; FEATURE="AppSecFuzz"; ASPECT=OwnerOnlyFiles; STATUS=TESTED; TEST=test-appsec-wire-fuzz; OWNER=security; UPDATED=2026-12-22
+/// Make what this process creates its owner's only. The storage engine's files
+/// were, but the data directory itself, the catalog and the property indexes
+/// (which hold hashes of values) took the shell's umask: 0755 and 0644, or
+/// group-writable. A stricter umask is kept, and nothing that exists changes.
+pub fn restrictNewFiles() void {
+    if (builtin.os.tag == .windows) return;
+    const inherited = std.c.umask(0o077);
+    _ = std.c.umask(inherited | 0o077);
+}
+
 // Tests live in tests/test_admin_bootstrap_hardening.zig so the helper
 // remains a leaf module with no test-time dependency on std.testing's
 // tmpDir handle quirks.

@@ -40,6 +40,10 @@
 ./geode query --format txt "RETURN 1 AS x"
 ```
 
+A message to the server may be 16 MiB (64 KiB before the login) and may take at
+most 256 MiB of memory to decode. A larger one fails with 54000 and closes the
+connection.
+
 ## Feature Overview (Current State)
 
 ### Single node, or a Raft cluster

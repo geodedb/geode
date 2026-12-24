@@ -34,15 +34,11 @@ const TimeseriesStore = ts_module.Store;
 const eval = @import("../eval.zig");
 const evalExpr = eval.evalExpr;
 
-/// Resolve the timeseries store from the Env, per-graph store, or global.
-/// Priority: (1) per-Env pointer, (2) per-graph store via adapter, (3) global.
-fn resolveTimeseriesStore(env: Env, graph_name: ?[]const u8) ?*TimeseriesStore {
-    // Safety: @constCast is required because the external timeseries
-    // library's getSeries/hashKey methods take *Store (mutable pointer)
-    // even though they only perform read operations.  The Store is
-    // effectively read-only at query time.
-    if (env.timeseries_store) |ptr| return @constCast(ptr);
-    return eval.getTimeseriesStoreForGraph(graph_name);
+/// The session's series, or those of the store the Env carries.
+fn resolveScope(env: Env) EvalError!?ts_module.Scope {
+    // Safety: the library's readers take *Store though they only read.
+    if (env.timeseries_store) |ptr| return .{ .store = @constCast(ptr) };
+    return eval.timeseriesScope();
 }
 
 /// Convert a timeseries gql_functions.Value to the canonical value_types.Value.
@@ -88,8 +84,7 @@ pub fn evalTimeseriesValue(
     if (!std.ascii.eqlIgnoreCase(function_name, "timeseries.value")) return null;
     if (args.len != 3) return EvalError.WrongArgumentCount;
 
-    const maybe_store: ?*TimeseriesStore = resolveTimeseriesStore(env, null);
-    const store = maybe_store orelse return @as(?Value, .{ .Null = {} });
+    const scope = try resolveScope(env) orelse return @as(?Value, .{ .Null = {} });
 
     const device_id_val = try evalExpr(allocator, args[0].*, env);
     const metric_val = try evalExpr(allocator, args[1].*, env);
@@ -99,12 +94,15 @@ pub fn evalTimeseriesValue(
         return EvalError.TypeMismatch;
     }
 
+    var metric_buf: ts_module.Scope.Buffer = undefined;
     const key = ts_module.SeriesKey{
         .device_id = device_id_val.Int,
-        .metric = metric_val.Str,
+        .metric = scope.metricName(&metric_buf, device_id_val.Int, metric_val.Str),
     };
 
-    if (store.getSeries(key)) |series| {
+    if (ts_gql.loadSeries(scope.store, key, allocator) catch |err| return readError(err)) |loaded| {
+        var series = loaded;
+        defer series.points.deinit(allocator);
         if (series.valueAt(ts_val.Int)) |pt| {
             return @as(?Value, .{ .Int = pt.value });
         }
@@ -138,8 +136,7 @@ pub fn evalTimeseriesFunction(
         return result;
     }
 
-    const maybe_store = resolveTimeseriesStore(env, null);
-    const store = maybe_store orelse return @as(?Value, .{ .Null = {} });
+    const scope = try resolveScope(env) orelse return @as(?Value, .{ .Null = {} });
 
     // All timeseries functions require at least 2 args: (device_id, metric)
     if (args.len < 2) return EvalError.WrongArgumentCount;
@@ -149,9 +146,10 @@ pub fn evalTimeseriesFunction(
 
     if (device_id_val != .Int or metric_val != .Str) return EvalError.TypeMismatch;
 
+    var metric_buf: ts_module.Scope.Buffer = undefined;
     const key = ts_module.SeriesKey{
         .device_id = device_id_val.Int,
-        .metric = metric_val.Str,
+        .metric = scope.metricName(&metric_buf, device_id_val.Int, metric_val.Str),
     };
 
     // Build the TSFunctionCall based on the suffix
@@ -315,8 +313,17 @@ pub fn evalTimeseriesFunction(
         return null; // Unknown timeseries function
     }
 
-    const ts_result = ts_gql.executeFunction(store, call, allocator) catch return EvalError.OutOfMemory;
+    const ts_result = ts_gql.executeFunction(scope.store, call, allocator) catch |err| return readError(err);
     return try tsValueToCanonical(ts_result, allocator);
+}
+
+fn readError(err: anyerror) EvalError {
+    return switch (err) {
+        error.InvalidArgs => EvalError.InvalidArgs,
+        error.IntegerOverflow => EvalError.IntegerOverflow,
+        error.OutOfMemory => EvalError.OutOfMemory,
+        else => EvalError.Unsupported,
+    };
 }
 
 fn parseAggregation(s: []const u8) ?ts_module.lib.store.Aggregation {

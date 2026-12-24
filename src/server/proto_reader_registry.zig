@@ -265,13 +265,15 @@ pub const Registry = struct {
     /// running to its own ~120s deadline while the next writer waits it out.
     /// Reuses the GAP-ENT-0045 `requestCancel` callback. Returns the number of
     /// matching readers whose cancel was requested (0 = no such live stream).
-    pub fn requestCancelByStreamId(self: *Registry, stream_id: u64) usize {
+    /// `conn_id` is the asking connection: stream ids repeat on every one
+    /// (0, 4, 8, ...), so without it one client cancelled everyone's statements.
+    pub fn requestCancelByStreamId(self: *Registry, conn_id: usize, stream_id: u64) usize {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         var n: usize = 0;
         for (self.entries.items) |entry| {
-            if (entry.getStreamId(entry.self) != stream_id) continue;
+            if (entry.getConnId(entry.self) != conn_id or entry.getStreamId(entry.self) != stream_id) continue;
             const cb = entry.requestCancel orelse continue;
             cb(entry.self);
             n += 1;
@@ -366,24 +368,26 @@ test "sonny1841_request_cancel_by_stream_id" {
 
     var a = FakeReader{ .activity = 10, .stream_id = 4, .peer = "10.0.0.1" };
     var b = FakeReader{ .activity = 20, .stream_id = 8, .peer = "10.0.0.1" };
-    var c = FakeReader{ .activity = 30, .stream_id = 12, .peer = "10.0.0.2" };
+    var c = FakeReader{ .activity = 30, .stream_id = 8, .peer = "10.0.0.2" };
     try reg.register(testing.allocator, a.handle());
     try reg.register(testing.allocator, b.handle());
     try reg.register(testing.allocator, c.handle());
 
-    // Cancelling stream 8 sets ONLY stream 8's flag.
-    try testing.expectEqual(@as(usize, 1), reg.requestCancelByStreamId(8));
+    // Cancelling stream 8 sets ONLY that connection's stream 8: `c` is
+    // another client's stream of the same id.
+    const conn = FakeReader.connIdOf("10.0.0.1");
+    try testing.expectEqual(@as(usize, 1), reg.requestCancelByStreamId(conn, 8));
     try testing.expect(!a.cancel_requested.load(.acquire));
     try testing.expect(b.cancel_requested.load(.acquire));
     try testing.expect(!c.cancel_requested.load(.acquire));
 
     // An unknown stream id cancels nothing and reports zero.
-    try testing.expectEqual(@as(usize, 0), reg.requestCancelByStreamId(999));
+    try testing.expectEqual(@as(usize, 0), reg.requestCancelByStreamId(conn, 999));
     try testing.expect(!a.cancel_requested.load(.acquire));
     try testing.expect(!c.cancel_requested.load(.acquire));
 
     // A second, distinct stream id still resolves independently.
-    try testing.expectEqual(@as(usize, 1), reg.requestCancelByStreamId(4));
+    try testing.expectEqual(@as(usize, 1), reg.requestCancelByStreamId(conn, 4));
     try testing.expect(a.cancel_requested.load(.acquire));
 }
 

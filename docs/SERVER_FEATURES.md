@@ -1247,6 +1247,11 @@ The server reads none of `GEODE_PAGE_SIZE`, `GEODE_DISK_ENCRYPTION`,
   the tick's. To run without checkpoints until shutdown (tests that need a
   crash to replay the WAL), give a long `--persist-interval`.
 
+**Memory limits**:
+
+- `GEODE_USER_MEMORY_MB`: What all requests of one user may use together, in MB (default: half of the memory of the host or container; `0`: no limit). Past it a request is refused with 53200
+- `GEODE_BACKUP_MAX_ARCHIVE_MB`: The largest backup, once decompressed, that a restore reads, in MB (default: three quarters of the memory of the host). Past it the restore fails with `BackupArchiveTooLarge`
+
 The server reads none of `GEODE_WAL_ENCRYPTION`, `GEODE_WAL_SEGMENT_SIZE`,
 `GEODE_WAL_FLUSH_MODE`, `GEODE_WAL_FLUSH_EVERY_N`, `GEODE_WAL_FLUSH_WINDOW_MS`
 (corrected 2026-11-12, SONNY-6430): the WAL is encrypted with
@@ -1255,7 +1260,7 @@ The server reads none of `GEODE_WAL_ENCRYPTION`, `GEODE_WAL_SEGMENT_SIZE`,
 **Network**:
 
 - `GEODE_PORT`: QUIC port when `--listen` is not given (binds `0.0.0.0:<port>`; default 3141; an invalid value refuses startup)
-- `GEODE_METRICS_PORT` / `GEODE_METRICS_BIND`: Prometheus `/metrics` and `/health` listener (off when the port is unset)
+- `GEODE_METRICS_PORT` / `GEODE_METRICS_BIND`: Prometheus `/metrics` and `/health` listener (off when the port is unset). It answers up to 8 connections at a time, each within a deadline, and asks for no login: bind it to a private address
 
 The listen address and the TLS certificate are options, not variables:
 `--listen <host:port>`, `--cert <path>`, `--key <path>`.

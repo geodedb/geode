@@ -40,6 +40,82 @@ pub fn setRuntimeSnapshotCallback(callback: ?RuntimeSnapshotCallback, ctx: ?*any
 // keep-alive, no body parsing, no chunked encoding. Prometheus scrapers only
 // need GET /metrics with a plain-text body every ~15s.
 
+// CANARY: REQ=REQ-APPSEC-METRICS-IDLE-CLIENT; FEATURE="Prometheus Metrics Endpoint"; ASPECT=ConnectionDeadline; STATUS=TESTED; TEST=tests/test_metrics_server_lifecycle.zig; OWNER=monitoring; UPDATED=2026-12-22
+/// How long one connection may take, from accept to the last byte written.
+const connection_budget_ns: u64 = 2 * std.time.ns_per_s;
+
+/// How many connections are served at once, so that idle clients do not keep
+/// a scraper or a health check waiting.
+const worker_count = 8;
+
+fn monotonicNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// A connection with one deadline for all its reads and writes. A timeout for
+/// each read would let a client that sends a byte at a time stay for ever.
+const TimedConnection = struct {
+    fd: std.posix.socket_t,
+    running: *const std.atomic.Value(bool),
+    deadline_ns: u64,
+    interface: std.Io.Reader = undefined,
+
+    fn reader(self: *TimedConnection, buffer: []u8) *std.Io.Reader {
+        self.interface = .{ .vtable = &.{ .stream = readSome }, .buffer = buffer, .seek = 0, .end = 0 };
+        return &self.interface;
+    }
+
+    /// Wait until the socket is ready, in steps short enough that `stop()`
+    /// does not wait for the deadline.
+    fn wait(self: *TimedConnection, events: i16) error{ConnectionTimedOut}!void {
+        while (self.running.load(.acquire)) {
+            const now = monotonicNs();
+            if (now >= self.deadline_ns) break;
+            var pfd = [_]std.posix.pollfd{.{ .fd = self.fd, .events = events, .revents = 0 }};
+            const step: i32 = @intCast(@min(100, (self.deadline_ns - now) / std.time.ns_per_ms + 1));
+            const ready = std.posix.poll(&pfd, step) catch return error.ConnectionTimedOut;
+            if (ready > 0) return;
+        }
+        return error.ConnectionTimedOut;
+    }
+
+    fn readSome(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *TimedConnection = @fieldParentPtr("interface", r);
+        const dest = limit.slice(try w.writableSliceGreedy(1));
+        while (true) {
+            self.wait(std.posix.POLL.IN) catch return error.ReadFailed;
+            const n = std.c.recv(self.fd, dest.ptr, dest.len, std.c.MSG.DONTWAIT);
+            if (n > 0) {
+                w.advance(@intCast(n));
+                return @intCast(n);
+            }
+            if (n == 0) return error.EndOfStream;
+            switch (std.c.errno(n)) {
+                .AGAIN, .INTR => {},
+                else => return error.ReadFailed,
+            }
+        }
+    }
+
+    fn writeAll(self: *TimedConnection, bytes: []const u8) !void {
+        var rest = bytes;
+        while (rest.len > 0) {
+            try self.wait(std.posix.POLL.OUT);
+            const n = std.c.send(self.fd, rest.ptr, rest.len, std.c.MSG.DONTWAIT | std.c.MSG.NOSIGNAL);
+            if (n >= 0) {
+                rest = rest[@intCast(n)..];
+                continue;
+            }
+            switch (std.c.errno(n)) {
+                .AGAIN, .INTR => {},
+                else => return error.WriteFailed,
+            }
+        }
+    }
+};
+
 /// MetricsServer provides an HTTP endpoint for Prometheus metrics scraping.
 pub const MetricsServer = struct {
     allocator: Allocator,
@@ -53,8 +129,11 @@ pub const MetricsServer = struct {
     threaded: ?std.Io.Threaded,
     server: ?std.Io.net.Server,
     running: std.atomic.Value(bool),
-    /// Accept-loop thread handle. `start()` spawns, `stop()` joins.
-    accept_thread: ?std.Thread,
+    /// The bound address (127.0.0.1 when that is every address); `stop()`
+    /// connects to it.
+    wake_address: [4]u8 = .{ 127, 0, 0, 1 },
+    /// Accept-loop threads. `start()` spawns, `stop()` joins.
+    accept_threads: [worker_count]?std.Thread = @splat(null),
     /// Legacy field kept for ABI stability with callers constructing via
     /// `init`; unused now that we spawn a bare `std.Thread` instead of
     /// routing through the shared thread pool.
@@ -68,7 +147,6 @@ pub const MetricsServer = struct {
             .threaded = null,
             .server = null,
             .running = std.atomic.Value(bool).init(false),
-            .accept_thread = null,
             .accept_pool = null,
         };
     }
@@ -83,11 +161,12 @@ pub const MetricsServer = struct {
     /// var (e.g. "0.0.0.0" to restore the old behavior behind a firewall).
     pub fn start(self: *MetricsServer) !void {
         // Reset idempotent state — a prior stop() may have left stale handles.
-        if (self.accept_thread != null or self.server != null or self.threaded != null) {
+        if (self.accept_threads[0] != null or self.server != null or self.threaded != null) {
             self.stop();
         }
 
         const bytes = resolveMetricsBindAddress();
+        self.wake_address = if (std.mem.allEqual(u8, &bytes, 0)) .{ 127, 0, 0, 1 } else bytes;
         var ip_buf: [16]u8 = undefined;
         const ip_str = try std.fmt.bufPrint(&ip_buf, "{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] });
 
@@ -113,31 +192,37 @@ pub const MetricsServer = struct {
 
         self.running.store(true, .release);
 
-        self.accept_thread = std.Thread.spawn(.{}, runAcceptLoop, .{self}) catch |err| {
-            self.running.store(false, .release);
-            return err;
-        };
+        for (&self.accept_threads, 0..) |*thread, i| {
+            thread.* = std.Thread.spawn(.{}, runAcceptLoop, .{self}) catch |err| {
+                // Fewer workers serve too.
+                if (i > 0) break;
+                self.running.store(false, .release);
+                return err;
+            };
+        }
     }
 
-    /// Stop the metrics HTTP server. Closes the listen fd so the accept loop
-    /// unblocks with `error.SocketNotListening`, then joins the thread.
+    /// Stop the metrics HTTP server. Connects to it so that the accept
+    /// loops end, joins their threads, and closes the listener.
     pub fn stop(self: *MetricsServer) void {
-        const should_wake_accept = self.server != null;
         self.running.store(false, .release);
-        if (should_wake_accept) wakeAcceptLoop(self.port);
 
-        // Close the listener first so accept() returns with SocketNotListening
-        // on whatever thread is currently blocked inside it.
+        // A worker takes at most one more connection once `running` is false,
+        // so one for each ends them all. The listener is closed after that:
+        // they use it.
+        for (self.accept_threads) |thread| {
+            if (thread != null) wakeAcceptLoop(self.wake_address, self.port);
+        }
+        for (&self.accept_threads) |*slot| {
+            if (slot.*) |thread| thread.join();
+            slot.* = null;
+        }
+
         if (self.server) |*s| {
             if (self.threaded) |*t| {
                 s.deinit(t.io());
             }
             self.server = null;
-        }
-
-        if (self.accept_thread) |thread| {
-            thread.join();
-            self.accept_thread = null;
         }
 
         if (self.threaded) |*t| {
@@ -160,8 +245,11 @@ pub const MetricsServer = struct {
         const io = self.threaded.?.io();
         defer stream.close(io);
 
+        // A client that sends nothing (or reads nothing) must not hold the
+        // worker: `/health` stopped answering, and `stop()` waited for it.
+        var conn = TimedConnection{ .fd = stream.socket.handle, .running = &self.running, .deadline_ns = monotonicNs() + connection_budget_ns };
         var read_buf: [4096]u8 = undefined;
-        var reader = stream.reader(io, &read_buf);
+        var reader = conn.reader(&read_buf);
 
         // Request line: `METHOD SP PATH SP HTTP/VERSION\r\n`.
         //
@@ -179,13 +267,13 @@ pub const MetricsServer = struct {
         // Docker HEALTHCHECK probes — unreliable for ordinary HTTP clients.
         var line_buf: [4096]u8 = undefined;
         const line = blk: {
-            const req_line = reader.interface.takeDelimiterInclusive('\n') catch {
-                try self.serveBadRequest(stream);
+            const req_line = reader.takeDelimiterInclusive('\n') catch {
+                try self.serveBadRequest(&conn);
                 return;
             };
             const trimmed = std.mem.trimEnd(u8, req_line, "\r\n");
             if (trimmed.len > line_buf.len) {
-                try self.serveBadRequest(stream);
+                try self.serveBadRequest(&conn);
                 return;
             }
             @memcpy(line_buf[0..trimmed.len], trimmed);
@@ -195,27 +283,27 @@ pub const MetricsServer = struct {
         // Drain headers until empty line (\r\n\r\n). Cap at 64 header lines.
         var header_count: usize = 0;
         while (header_count < 64) : (header_count += 1) {
-            const hdr = reader.interface.takeDelimiterInclusive('\n') catch break;
+            const hdr = reader.takeDelimiterInclusive('\n') catch break;
             const trimmed = std.mem.trimEnd(u8, hdr, "\r\n");
             if (trimmed.len == 0) break;
         }
 
         // Parse METHOD SP PATH.
         const sp1 = std.mem.indexOfScalar(u8, line, ' ') orelse {
-            try self.serveBadRequest(stream);
+            try self.serveBadRequest(&conn);
             return;
         };
         const method = line[0..sp1];
         const rest = line[sp1 + 1 ..];
         const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse {
-            try self.serveBadRequest(stream);
+            try self.serveBadRequest(&conn);
             return;
         };
         const path = rest[0..sp2];
 
         // Only GET is served; everything else → 404 per spec.
         if (!std.mem.eql(u8, method, "GET")) {
-            try self.serve404(stream);
+            try self.serve404(&conn);
             return;
         }
 
@@ -223,11 +311,11 @@ pub const MetricsServer = struct {
         const path_only = if (std.mem.indexOfScalar(u8, path, '?')) |q| path[0..q] else path;
 
         if (std.mem.eql(u8, path_only, "/metrics")) {
-            try self.serveMetrics(stream);
+            try self.serveMetrics(&conn);
         } else if (std.mem.eql(u8, path_only, "/health")) {
-            try self.serveHealth(stream);
+            try self.serveHealth(&conn);
         } else {
-            try self.serve404(stream);
+            try self.serve404(&conn);
         }
     }
 
@@ -239,12 +327,32 @@ pub const MetricsServer = struct {
     /// etc.) remain visible for backward-compatible scrapers and test specs.
     /// Falls back to the legacy collector only when OTel rendering fails or
     /// the provider is not yet initialised.
-    fn serveMetrics(self: *MetricsServer, stream: std.Io.net.Stream) !void {
+    fn serveMetrics(self: *MetricsServer, conn: *TimedConnection) !void {
+        var body = try self.renderMetrics();
+        defer body.deinit();
+        const body_bytes = body.written();
+
+        var header_buf: [256]u8 = undefined;
+        const headers = try std.fmt.bufPrint(
+            &header_buf,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{body_bytes.len},
+        );
+
+        try conn.writeAll(headers);
+        try conn.writeAll(body_bytes);
+    }
+
+    /// One at a time: the exporters were written for a single scraper. The
+    /// lock is not held while the client reads the answer.
+    fn renderMetrics(self: *MetricsServer) !std.Io.Writer.Allocating {
         const io = self.threaded.?.io();
+        g_runtime_snapshot_mu.lockUncancelable(io);
+        defer g_runtime_snapshot_mu.unlock(io);
         const otel_resp = @import("otel_prometheus_responder");
 
         var body: std.Io.Writer.Allocating = try .initCapacity(self.allocator, 4096);
-        defer body.deinit();
+        errdefer body.deinit();
 
         if (otel_resp.isAvailable()) {
             otel_resp.renderInto(self.allocator, &body.writer) catch |err| {
@@ -266,8 +374,6 @@ pub const MetricsServer = struct {
         } else {
             try self.collector.exportMetrics(&body.writer);
         }
-        g_runtime_snapshot_mu.lockUncancelable(io);
-        defer g_runtime_snapshot_mu.unlock(io);
         if (g_runtime_snapshot_callback) |callback| {
             if (g_runtime_snapshot_ctx) |ctx| {
                 const runtime_body_opt: ?[]u8 = callback(self.allocator, ctx) catch |err| blk: {
@@ -283,56 +389,28 @@ pub const MetricsServer = struct {
                 }
             }
         }
-        const body_bytes = body.written();
-
-        var header_buf: [256]u8 = undefined;
-        const headers = try std.fmt.bufPrint(
-            &header_buf,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-            .{body_bytes.len},
-        );
-
-        var write_buf: [4096]u8 = undefined;
-        var w = stream.writer(io, &write_buf);
-        try w.interface.writeAll(headers);
-        try w.interface.writeAll(body_bytes);
-        try w.interface.flush();
+        return body;
     }
 
     /// Serve `GET /health` — fixed-size JSON body.
-    fn serveHealth(self: *MetricsServer, stream: std.Io.net.Stream) !void {
-        const io = self.threaded.?.io();
+    fn serveHealth(_: *MetricsServer, conn: *TimedConnection) !void {
         const response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
-        var write_buf: [512]u8 = undefined;
-        var w = stream.writer(io, &write_buf);
-        try w.interface.writeAll(response);
-        try w.interface.flush();
+        try conn.writeAll(response);
     }
 
     /// Serve `* → 404` with a short plain-text body.
-    fn serve404(self: *MetricsServer, stream: std.Io.net.Stream) !void {
-        const io = self.threaded.?.io();
+    fn serve404(_: *MetricsServer, conn: *TimedConnection) !void {
         const response = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 10\r\nConnection: close\r\n\r\nNot Found\n";
-        var write_buf: [256]u8 = undefined;
-        var w = stream.writer(io, &write_buf);
-        try w.interface.writeAll(response);
-        try w.interface.flush();
+        try conn.writeAll(response);
     }
 
     /// Serve `400 Bad Request` for malformed request lines.
-    fn serveBadRequest(self: *MetricsServer, stream: std.Io.net.Stream) !void {
-        const io = self.threaded.?.io();
+    fn serveBadRequest(_: *MetricsServer, conn: *TimedConnection) !void {
         const response = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 12\r\nConnection: close\r\n\r\nBad Request\n";
-        var write_buf: [256]u8 = undefined;
-        var w = stream.writer(io, &write_buf);
-        try w.interface.writeAll(response);
-        try w.interface.flush();
+        try conn.writeAll(response);
     }
 
-    /// Accept loop. One request at a time — Prometheus scrapes are infrequent
-    /// enough that serial handling is well below the budget (~15s cadence).
-    /// Exits when `stop()` closes the listen fd (accept returns
-    /// `error.SocketNotListening`) or when the global shutdown flag is set.
+    /// The accept loop of one worker, until `stop()`.
     pub fn acceptLoop(self: *MetricsServer) void {
         const io = self.threaded.?.io();
         while (self.running.load(.acquire)) {
@@ -340,7 +418,12 @@ pub const MetricsServer = struct {
             const stream = self.server.?.accept(io) catch |err| switch (err) {
                 error.SocketNotListening => return,
                 error.ConnectionAborted, error.WouldBlock => continue,
-                else => return,
+                // Out of descriptors, say: that passes. The endpoint used to
+                // be gone for good.
+                else => {
+                    io.sleep(.fromMilliseconds(100), .awake) catch {};
+                    continue;
+                },
             };
             self.handleConnection(stream) catch {
                 // Per-connection errors are non-fatal; stream was closed
@@ -354,7 +437,7 @@ pub const MetricsServer = struct {
     }
 };
 
-fn wakeAcceptLoop(port: u16) void {
+fn wakeAcceptLoop(address: [4]u8, port: u16) void {
     // CANARY: REQ=REQ-QUIC-HC-172; FEATURE="High-Concurrency Diagnostics"; ASPECT=MetricsAcceptWake; STATUS=IMPL; TEST=test_metrics_server_lifecycle; OWNER=monitoring; UPDATED=2026-05-29
     //
     // Closing a listening socket from another thread does not reliably
@@ -370,7 +453,7 @@ fn wakeAcceptLoop(port: u16) void {
     const sa = std.posix.sockaddr.in{
         .family = std.posix.AF.INET,
         .port = std.mem.nativeToBig(u16, port),
-        .addr = std.mem.nativeToBig(u32, 0x7F000001),
+        .addr = @bitCast(address),
         .zero = .{0} ** 8,
     };
     _ = std.c.connect(fd, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in));

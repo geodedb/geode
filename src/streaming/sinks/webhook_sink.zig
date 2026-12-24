@@ -5,6 +5,7 @@
 ///
 /// Extracted as part of Phase 1, M1.2 of the modularization effort.
 const std = @import("std");
+const net_policy = @import("../../net_policy.zig");
 
 // Zig 0.16 compat: std.time.milliTimestamp/timestamp/microTimestamp removed.
 fn compat_milliTimestamp() i64 {
@@ -199,10 +200,11 @@ pub const WebhookSink = struct {
         const uri = std.Uri.parse(url) catch return error.InvalidUrl;
 
         // SSRF prevention: reject private/reserved hosts (honoring the
-        // GEODE_WEBHOOK_ALLOW_PRIVATE test escape hatch read inside isPrivateHost).
+        // GEODE_WEBHOOK_ALLOW_PRIVATE test escape hatch read by privateHostsAllowed).
         var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
         const host_name = uri.getHost(&host_buf) catch return error.InvalidUrl;
-        if (isPrivateHost(host_name.bytes)) return error.PrivateHostBlocked;
+        const any_host = privateHostsAllowed();
+        if (!any_host and !net_policy.isPublicHost(host_name.bytes)) return error.PrivateHostBlocked;
 
         const io = std.Io.Threaded.global_single_threaded.io();
         var client = std.http.Client{ .allocator = self.allocator, .io = io };
@@ -230,19 +232,30 @@ pub const WebhookSink = struct {
             .PUT => .PUT,
         };
 
-        const result = client.fetch(.{
-            .location = .{ .uri = uri },
-            .method = method,
-            .payload = body,
+        const protocol = std.http.Client.Protocol.fromUri(uri) orelse return error.InvalidUrl;
+        if (protocol == .tls) {
+            // `request` loads these only when it opens the connection itself.
+            client.now = std.Io.Clock.real.now(io);
+            try client.ca_bundle.rescan(self.allocator, io, client.now.?);
+        }
+        var req = try client.request(method, uri, .{
+            .connection = try connectChecked(&client, host_name, uri.port orelse @as(u16, if (protocol == .tls) 443 else 80), protocol, any_host),
+            // A redirect names another host, which nothing here has checked.
+            .redirect_behavior = .unhandled,
             .headers = .{ .content_type = .{ .override = content_type } },
             .extra_headers = extra.items,
             .keep_alive = false,
-        }) catch |err| {
-            return err;
-        };
+        });
+        defer req.deinit();
+        req.transfer_encoding = .{ .content_length = body.len };
+        var sending = try req.sendBodyUnflushed(&.{});
+        try sending.writer.writeAll(body);
+        try sending.end();
+        try req.connection.?.flush();
+        const response = try req.receiveHead(&.{});
 
         // 2xx is success; anything else is a delivery failure worth retrying.
-        const code = @intFromEnum(result.status);
+        const code = @intFromEnum(response.head.status);
         if (code < 200 or code >= 300) return error.HttpStatusError;
     }
 
@@ -273,51 +286,73 @@ pub const WebhookSink = struct {
     }
 };
 
+// CANARY: REQ=REQ-APPSEC-SSRF-RESOLVED; FEATURE="Webhook Sink Implementation"; ASPECT=ResolvedAddressCheck; STATUS=TESTED; TEST=tests/test_gap0855_webhook_sink.zig; OWNER=security; UPDATED=2026-12-23
+/// Connect to `host`, refusing it when any address it resolves to is private.
+/// The connection goes to an address that was checked, by its number: asking
+/// the resolver again could get another answer. TLS still verifies the name.
+fn connectChecked(client: *std.http.Client, host: std.Io.net.HostName, port: u16, protocol: std.http.Client.Protocol, any_host: bool) !*std.http.Client.Connection {
+    const io = client.io;
+    // 16 results fit in any case; see `HostName.lookup`.
+    var results: [32]std.Io.net.HostName.LookupResult = undefined;
+    var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&results);
+    try host.lookup(io, &queue, .{ .port = port });
+
+    var addresses: [32]std.Io.net.IpAddress = undefined;
+    var n: usize = 0;
+    while (queue.getOneUncancelable(io)) |result| {
+        const address = switch (result) {
+            .address => |address| address,
+            .canonical_name => continue,
+        };
+        if (!any_host and !net_policy.isPublicAddress(address)) return error.PrivateHostBlocked;
+        addresses[n] = address;
+        n += 1;
+    } else |_| {}
+
+    var last: anyerror = error.UnknownHostName;
+    for (addresses[0..n]) |address| {
+        var buf: [64]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{f}", .{address});
+        // Without the port, and without the brackets of an IPv6 address.
+        const number = std.mem.trim(u8, text[0..std.mem.lastIndexOfScalar(u8, text, ':').?], "[]");
+        return client.connectTcpOptions(.{
+            .host = .{ .bytes = number },
+            .port = port,
+            .protocol = protocol,
+            .proxied_host = host,
+            .proxied_port = port,
+        }) catch |err| {
+            last = err;
+            continue;
+        };
+    }
+    return last;
+}
+
 /// SSRF prevention: reject webhook URLs targeting private/reserved networks.
-/// Blocks localhost, link-local, cloud metadata endpoints, and RFC1918 private ranges.
+/// `net_policy.isPublicHost` judges the text of the URL, `connectChecked` the
+/// addresses it resolves to.
 ///
 /// #842: a test-only escape hatch (GEODE_WEBHOOK_ALLOW_PRIVATE=1) lets the
 /// harness stand up a localhost HTTP mock to exercise retry / dead-letter
 /// behavior without disabling the SSRF guard in production. The env var is
 /// read fresh on every call so test setup can flip it without restarting
 /// the process. Off by default; never set in release deployments.
-fn isPrivateHost(host: []const u8) bool {
+fn privateHostsAllowed() bool {
     if (@import("builtin").os.tag != .windows) {
         const name_z: [*:0]const u8 = "GEODE_WEBHOOK_ALLOW_PRIVATE";
         if (std.c.getenv(name_z)) |ptr| {
             var len: usize = 0;
             while (ptr[len] != 0) : (len += 1) {}
             const v = ptr[0..len];
-            if (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true")) return false;
+            if (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true")) return true;
         }
     }
-    // Block localhost variants
-    if (std.mem.eql(u8, host, "localhost") or
-        std.mem.eql(u8, host, "127.0.0.1") or
-        std.mem.eql(u8, host, "::1") or
-        std.mem.eql(u8, host, "0.0.0.0"))
-        return true;
-
-    // Block cloud metadata endpoints
-    if (std.mem.eql(u8, host, "169.254.169.254") or
-        std.mem.eql(u8, host, "metadata.google.internal"))
-        return true;
-
-    // Block RFC1918 private ranges by prefix
-    if (std.mem.startsWith(u8, host, "10.") or
-        std.mem.startsWith(u8, host, "192.168."))
-        return true;
-
-    // Block 172.16.0.0/12 range (172.16.x.x - 172.31.x.x)
-    if (std.mem.startsWith(u8, host, "172.")) {
-        if (host.len >= 6) {
-            const dot_pos = std.mem.indexOfPos(u8, host, 4, ".") orelse return false;
-            const second_octet = std.fmt.parseInt(u8, host[4..dot_pos], 10) catch return false;
-            if (second_octet >= 16 and second_octet <= 31) return true;
-        }
-    }
-
     return false;
+}
+
+fn isPrivateHost(host: []const u8) bool {
+    return !privateHostsAllowed() and !net_policy.isPublicHost(host);
 }
 
 // =============================================================================
@@ -468,4 +503,15 @@ test "WebhookSink - sendHttpPost blocks private hosts (SSRF)" {
         5000,
         &headers,
     ));
+}
+
+test "a public name that resolves to a private address is refused" {
+    if (privateHostsAllowed()) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var client = std.http.Client{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    // An address written as one stands for a name the resolver answers with
+    // it: the check is on what the lookup returns.
+    for ([_][]const u8{ "127.0.0.1", "10.1.2.3", "169.254.169.254", "::1", "fd00::1" }) |address|
+        try std.testing.expectError(error.PrivateHostBlocked, connectChecked(&client, .{ .bytes = address }, 9, .plain, false));
 }

@@ -229,6 +229,8 @@ pub const AuthGraphManager = struct {
         while (it.next()) |record| {
             if (record.id > max_id) max_id = record.id;
         }
+        // Never an id a dropped user's leftover grant names.
+        max_id = @max(max_id, try storage.maxGrantedUserId());
 
         return Self{
             .allocator = allocator,
@@ -1456,7 +1458,12 @@ pub const AuthGraphManager = struct {
     // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-010; FEATURE="AuthDDLPersistence"; ASPECT=RemoveUser; STATUS=TESTED; TEST=geodetestlab/specs/geode_auth_ddl.yml; OWNER=security; UPDATED=2026-06-11
     /// Remove a user from the security graph and reseal the chain.
     pub fn removeUser(self: *Self, hmac_key: *const [32]u8, user_id: u64) !void {
-        try self.storage.removeUser(user_id);
+        self.storage.removeUser(user_id) catch |err| {
+            // Part of it may be gone (grants go first): seal what is stored.
+            self.sealChain(hmac_key) catch |seal_err| log.err("the security chain could not be sealed after a failed user removal", &.{Attr.string("error", @errorName(seal_err))});
+            return err;
+        };
+        if (geode.multi_graph_security.getGlobalPolicy()) |policy| policy.revokeUserGrants(user_id);
         // next_user_id is monotonically increasing; no need to decrement.
         // SONNY-3038: the record is gone; a seal that failed is tried again
         // (as a revoke's is), so a saved removal is not reported as failed.

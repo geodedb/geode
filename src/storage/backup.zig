@@ -768,7 +768,7 @@ pub fn readBackupFile(allocator: std.mem.Allocator, path: []const u8, enc_key: ?
     }
     defer if (decrypted_owned) allocator.free(decrypted);
 
-    const archive = try decompressData(decrypted, header.compression, allocator);
+    const archive = try decompressData(decrypted, header.compression, allocator, maxArchiveBytes(allocator));
     errdefer allocator.free(archive);
     if (archive.len < 8 or !std.mem.eql(u8, archive[0..8], "GEODBAK1")) return error.UnsupportedBackupFormat;
     const stats = try validateArchive(allocator, archive);
@@ -1274,30 +1274,65 @@ fn compressData(data: []const u8, compression: CompressionType, allocator: std.m
     }
 }
 
-fn decompressData(data: []const u8, compression: CompressionType, allocator: std.mem.Allocator) ![]u8 {
+// CANARY: REQ=REQ-APPSEC-BACKUP-BOMB; FEATURE="Backup Restore"; ASPECT=DecompressedSizeLimit; STATUS=TESTED; TEST=test-appsec-backup-inline; OWNER=security; UPDATED=2026-12-23
+/// The largest archive a backup file may decompress to. The archive is held in
+/// memory, so by default it is three quarters of the host's;
+/// GEODE_BACKUP_MAX_ARCHIVE_MB sets another limit. A few megabytes decompress
+/// to gigabytes, and the kernel killed the server that read them.
+fn maxArchiveBytes(allocator: std.mem.Allocator) usize {
+    if (getEnvVarOwned(allocator, "GEODE_BACKUP_MAX_ARCHIVE_MB")) |raw| {
+        defer allocator.free(raw);
+        if (std.fmt.parseInt(usize, raw, 10)) |mb| return mb *| (1 << 20) else |_| {}
+    } else |_| {}
+    const host = std.process.totalSystemMemory() catch return std.math.maxInt(usize);
+    return std.math.cast(usize, host / 4 * 3) orelse std.math.maxInt(usize);
+}
+
+fn readArchive(reader: *std.Io.Reader, allocator: std.mem.Allocator, max: usize) ![]u8 {
+    // The limit counts as passed when reached.
+    return reader.allocRemaining(allocator, .limited(max +| 1)) catch |err| switch (err) {
+        error.StreamTooLong => error.BackupArchiveTooLarge,
+        else => err,
+    };
+}
+
+/// `max`: the largest result, `error.BackupArchiveTooLarge` past it.
+fn decompressData(data: []const u8, compression: CompressionType, allocator: std.mem.Allocator, max: usize) ![]u8 {
     switch (compression) {
         .none => return allocator.dupe(u8, data),
         .gzip => {
-            var out: std.Io.Writer.Allocating = .init(allocator);
-            defer out.deinit();
+            const window = try allocator.alloc(u8, std.compress.flate.max_window_len);
+            defer allocator.free(window);
             var in: std.Io.Reader = .fixed(data);
-            var flate_stream: std.compress.flate.Decompress = .init(&in, .gzip, &.{});
-            _ = flate_stream.reader.streamRemaining(&out.writer) catch |err| return err;
-            return try out.toOwnedSlice();
+            var flate_stream: std.compress.flate.Decompress = .init(&in, .gzip, window);
+            return readArchive(&flate_stream.reader, allocator, max);
         },
         .zstd => {
             // Decompress-only support: no zstd encoder exists in this
             // toolchain, but restore must still read any artifact whose
             // header honestly records `.zstd`.
-            var out: std.Io.Writer.Allocating = .init(allocator);
-            defer out.deinit();
+            const window = try allocator.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
+            defer allocator.free(window);
             var in: std.Io.Reader = .fixed(data);
-            var zstd_stream: std.compress.zstd.Decompress = .init(&in, &.{}, .{});
-            _ = zstd_stream.reader.streamRemaining(&out.writer) catch |err| return err;
-            return try out.toOwnedSlice();
+            var zstd_stream: std.compress.zstd.Decompress = .init(&in, window, .{});
+            return readArchive(&zstd_stream.reader, allocator, max);
         },
         .lz4 => return error.UnsupportedCompression,
     }
+}
+
+test "a backup that decompresses past the limit is refused" {
+    const a = std.testing.allocator;
+    const zeros = try a.alloc(u8, 1 << 20);
+    defer a.free(zeros);
+    @memset(zeros, 0);
+    const packed_data = try compressData(zeros, .gzip, a);
+    defer a.free(packed_data.data);
+    try std.testing.expect(packed_data.data.len < 4096);
+    try std.testing.expectError(error.BackupArchiveTooLarge, decompressData(packed_data.data, .gzip, a, zeros.len - 1));
+    const back = try decompressData(packed_data.data, .gzip, a, zeros.len);
+    defer a.free(back);
+    try std.testing.expectEqualSlices(u8, zeros, back);
 }
 
 fn encryptData(data: []const u8, key: [32]u8, allocator: std.mem.Allocator) ![]u8 {

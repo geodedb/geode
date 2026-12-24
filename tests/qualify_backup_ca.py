@@ -88,19 +88,25 @@ def start(binary, root, name, password, listen_host="127.0.0.1", dns_name=None):
         raise
 
 
+def passphrase():
+    """A random password the server's policy accepts. One it does not leaves
+    the admin with a forced reset, and BACKUP is refused until that is done."""
+    return " ".join(["Backup", *(secrets.token_hex(6) for _ in range(4))])
+
+
 def qualify(binary, evidence, private_logs=None):
     processes = []
     results = []
     with tempfile.TemporaryDirectory(prefix="geode-private-ca-backup-") as temporary:
         root = Path(temporary)
         root.chmod(0o700)
-        password = "Aa1!" + secrets.token_urlsafe(32)
+        password = passphrase()
         # The real server generates both independent certificates. No external
         # signer, embedded private key, fixture response or TLS bypass is used.
         try:
             server, address, ca = start(binary, root, "primary", password)
             processes.append(server)
-            other, _, wrong_ca = start(binary, root, "untrusted", "Aa1!" + secrets.token_urlsafe(32))
+            other, _, wrong_ca = start(binary, root, "untrusted", passphrase())
             processes.append(other)
             stop(other)
             # A machine's own hostname is resolvable through its normal host

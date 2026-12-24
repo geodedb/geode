@@ -11,7 +11,7 @@
 // This test exercises the real store + real parser + real executor (no mocks),
 // mirroring the FTS latency gate (tests/test_fts_latency.zig) for the timeseries
 // path and the ts_ingest_roundtrip.zig harness idiom: the dispatcher resolves
-// the timeseries Store via `eval.getTimeseriesStoreForGraph(null)` → the global
+// the timeseries Store via `ts_dispatch.scopeOf` → the global
 // `g_timeseries_store`, so the test installs an in-process Store via
 // `eval.setGlobalTimeseriesStore` (the server-boot wiring path) — the graph
 // store is never used for geode.ts.* and is freed after each call.

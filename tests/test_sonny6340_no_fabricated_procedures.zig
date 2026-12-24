@@ -30,6 +30,8 @@ const test_scratch = @import("test_scratch.zig");
 const ast = geode.ast;
 const Value = geode.value_types.Value;
 const audit_dispatch = geode.audit_dispatch;
+/// The procedures are the Admin's; none of them reads the catalog.
+const admin: geode.execution.ExecutionContext = .{ .catalog = undefined, .role = .Admin };
 const storage_dispatch = geode.storage_dispatch;
 const audit = geode.security.audit;
 const runtime_flags = geode.util_feature_flags;
@@ -124,7 +126,7 @@ test "SONNY-6340 the diagnostic audit logger does not keep the query's allocator
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const call = try noArgCall(arena_state.allocator(), "audit.test_auth_categories");
-        const res = (try audit_dispatch.execute(qa, "audit.test_auth_categories", call)) orelse return error.ProcedureNotRecognized;
+        const res = (try audit_dispatch.execute(qa, "audit.test_auth_categories", call, admin)) orelse return error.ProcedureNotRecognized;
         const ok_i = colIndex(res.columns, "success") orelse return error.MissingColumn;
         for (res.rows) |row| try testing.expect(row[ok_i] == .Bool and row[ok_i].Bool);
         freeResult(qa, res);
@@ -198,7 +200,7 @@ test "SONNY-6340 audit procedures that cannot do what they report are refused as
     var bad: usize = 0;
     for (refused_audit) |name| {
         const call = try noArgCall(arena, name);
-        if (audit_dispatch.execute(arena, name, call)) |maybe| {
+        if (audit_dispatch.execute(arena, name, call, admin)) |maybe| {
             if (maybe) |res| {
                 std.debug.print("SONNY-6340: {s} answered {d} row(s) instead of refusing\n", .{ name, res.rows.len });
             } else {
@@ -313,7 +315,7 @@ test "SONNY-6340 audit.get_merkle_digests hashes the server's audit log, and ref
 
     // No server audit log: nothing to hash.
     audit.setGlobalAuditLogger(null);
-    if (audit_dispatch.execute(arena, "audit.get_merkle_digests", call)) |maybe| {
+    if (audit_dispatch.execute(arena, "audit.get_merkle_digests", call, admin)) |maybe| {
         if (maybe) |res| std.debug.print("SONNY-6340: get_merkle_digests answered {d} row(s) with no server audit log\n", .{res.rows.len});
         return error.TestUnexpectedResult;
     } else |err| try testing.expectEqual(error.Unsupported, err);
@@ -352,7 +354,7 @@ test "SONNY-6340 audit.get_merkle_digests hashes the server's audit log, and ref
     const want = try merkleRoot(testing.allocator, content);
     try testing.expect(want.leaves >= 5);
 
-    const res = (try audit_dispatch.execute(arena, "audit.get_merkle_digests", call)) orelse return error.ProcedureNotRecognized;
+    const res = (try audit_dispatch.execute(arena, "audit.get_merkle_digests", call, admin)) orelse return error.ProcedureNotRecognized;
     const root_i = colIndex(res.columns, "root_hash") orelse return error.MissingColumn;
     const leaves_i = colIndex(res.columns, "leaf_count") orelse return error.MissingColumn;
     try testing.expectEqual(@as(usize, 1), res.rows.len);

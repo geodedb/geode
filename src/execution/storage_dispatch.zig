@@ -1993,12 +1993,21 @@ fn storageGraph(call_stmt: ast.CallProcedure, context: execution.ExecutionContex
     return graph_name;
 }
 
+// CANARY: REQ=REQ-APPSEC-HIDDEN-COUNTS; FEATURE="GPS Metadata Isolation"; ASPECT=StorageProcedures; STATUS=TESTED; TEST=tests/test_appsec_session_isolation.zig; OWNER=security; UPDATED=2026-12-22
+/// The engine counts every tenant's rows and those a policy hides. A session
+/// with either restriction gets no such totals, unless it is an Admin's.
+fn refuseCountsOfHiddenRows(context: execution.ExecutionContext) !void {
+    if (context.role) |role| if (role == .Admin) return;
+    if (@import("planned_read_runtime.zig").sessionIsRestricted(context)) return error.Unauthorized;
+}
+
 fn handleGeodeStorageStats(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: execution.ExecutionContext) anyerror!ExecutionResult {
     // geode.storage.stats([graph_name]) -> node_count, edge_count, ...
     // Reads storage-level statistics from the graph-storage engine.
     const adapter = graph_store.getGlobalAdapter() orelse return ExecutionError.UnknownProcedure;
 
     const graph_name = try storageGraph(call_stmt, context);
+    try refuseCountsOfHiddenRows(context);
 
     const stats = adapter.getStorageStats(graph_name) catch |err| {
         log.warn("geode.storage.stats failed", &.{Attr.string("error", @errorName(err))});
@@ -2044,6 +2053,7 @@ fn handleGeodeStorageIntegrity(allocator: std.mem.Allocator, call_stmt: ast.Call
     const adapter = graph_store.getGlobalAdapter() orelse return ExecutionError.UnknownProcedure;
 
     const graph_name = try storageGraph(call_stmt, context);
+    try refuseCountsOfHiddenRows(context);
 
     const report = adapter.checkIntegrity(graph_name) catch |err| {
         log.warn("geode.storage.integrity failed", &.{Attr.string("error", @errorName(err))});

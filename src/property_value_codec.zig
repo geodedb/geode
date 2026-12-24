@@ -1194,6 +1194,8 @@ pub fn protoExtendedToExtValue(allocator: std.mem.Allocator, ext: schema.Extende
         .bytes => |bytes| {
             if (!std.ascii.eqlIgnoreCase(type_name, "BYTEA") and !std.ascii.eqlIgnoreCase(type_name, "GEOMETRY")) {
                 if (decodeExtValueBinary(allocator, bytes)) |decoded| {
+                    errdefer freeExtValue(allocator, decoded);
+                    try refuseUnusable(allocator, decoded);
                     return decoded;
                 } else |err| {
                     // SONNY-2727: a list tag is no heap value; the list
@@ -1204,7 +1206,31 @@ pub fn protoExtendedToExtValue(allocator: std.mem.Allocator, ext: schema.Extende
         },
         else => {},
     };
-    return checkedHeapValueToExtValue(try protoExtendedToHeapValue(allocator, ext));
+    const value = try checkedHeapValueToExtValue(try protoExtendedToHeapValue(allocator, ext));
+    errdefer freeExtValue(allocator, value);
+    try refuseUnusable(allocator, value);
+    return value;
+}
+
+// CANARY: REQ=REQ-APPSEC-HOSTILE-VALUES; FEATURE="WireParameters"; ASPECT=BinaryValueValidation; STATUS=TESTED; TEST=tests/test_appsec_hostile_values.zig; OWNER=security; UPDATED=2026-12-22
+/// Refuse a parameter whose bytes decode to a value its type cannot hold: an
+/// array cut inside an element, a time of day outside the day, a JSONB
+/// document that does not parse or nests past the limit its text form has.
+/// Each of them aborted the server in the first function that used it.
+fn refuseUnusable(allocator: std.mem.Allocator, value: ExtValue) !void {
+    const day_micros = std.time.us_per_day;
+    const time: ?i64 = switch (value) {
+        .Time => |t| t.micros_since_midnight,
+        .TimeTZ => |t| t.time.micros_since_midnight,
+        else => null,
+    };
+    if (time) |micros| if (micros < 0 or micros >= day_micros) return error.InvalidParams;
+    switch (value) {
+        .Array => |a| if (!a.wellFormed()) return error.InvalidParams,
+        .Jsonb => |doc| if (!try jsonb.isUsable(allocator, doc.data)) return error.InvalidParams,
+        .List => |items| for (items) |item| try refuseUnusable(allocator, item),
+        else => {},
+    }
 }
 
 /// SONNY-2727: a REAL as f32; a finite value outside f32 is refused.

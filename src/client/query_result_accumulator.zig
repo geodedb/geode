@@ -1,4 +1,5 @@
 const std = @import("std");
+const output_text = @import("output_text.zig");
 const schema = @import("schema");
 const explain_payload = @import("../server/explain_payload.zig");
 const profile_payload = @import("../server/profile_payload.zig");
@@ -716,18 +717,24 @@ const GraphElements = struct {
 /// Write `raw` as the inside of a DOT double-quoted string.
 fn writeDotEscaped(out: anytype, raw: []const u8) !void {
     var start: usize = 0;
-    for (raw, 0..) |c, i| {
+    var i: usize = 0;
+    while (i < raw.len) {
+        const c = raw[i];
+        const control = output_text.controlLen(raw, i);
+        const len = if (control > 0) control else output_text.sequenceLen(raw, i);
+        defer i += len;
         const esc: ?[]const u8 = switch (c) {
             '"' => "\\\"",
             '\\' => "\\\\",
             '\n' => "\\n",
             '\r' => "",
-            else => null,
+            // The diagram is printed: no escape sequence reaches the terminal.
+            else => if (control > 0) "\u{fffd}" else null,
         };
         if (esc) |e| {
             try out.writeAll(raw[start..i]);
             try out.writeAll(e);
-            start = i + 1;
+            start = i + len;
         }
     }
     try out.writeAll(raw[start..]);
@@ -858,7 +865,23 @@ fn escapeMermaidLabel(allocator: std.mem.Allocator, raw: []const u8) ![]const u8
             '&' => try out.appendSlice(allocator, "&amp;"),
             '>' => try out.appendSlice(allocator, "&gt;"),
             '"' => try out.appendSlice(allocator, "&quot;"),
-            else => try out.append(allocator, c),
+            // Mermaid reads `#name;` as an entity, and a statement ends at a
+            // line break: a value's own must not start a line of the diagram.
+            '#' => try out.appendSlice(allocator, "#35;"),
+            '\n' => try out.appendSlice(allocator, "<br/>"),
+            '\r' => {},
+            else => {
+                const control = output_text.controlLen(raw, i);
+                if (control == 0) {
+                    const len = output_text.sequenceLen(raw, i);
+                    try out.appendSlice(allocator, raw[i..][0..len]);
+                    i += len - 1;
+                } else {
+                    // The diagram is printed too.
+                    try out.appendSlice(allocator, "\u{fffd}");
+                    i += control - 1;
+                }
+            },
         }
     }
 

@@ -287,6 +287,7 @@ pub const server_flags = @import("server/server_flags.zig");
 pub const backup_manager = @import("server/backup_manager.zig");
 // Re-export proto_util for unified binary
 pub const proto_util = @import("server/proto_util.zig");
+pub const request_decode = @import("server/request_decode.zig");
 // Re-export fd_limit helper so tests can exercise the startup hook directly.
 pub const fd_limit = @import("server/fd_limit.zig");
 // Re-export explain/profile payload builders for server handlers and tests
@@ -384,7 +385,6 @@ pub const repl = struct {
     pub const repl_parse = @import("client/repl/repl_parse.zig");
     pub const repl_history = @import("client/repl/repl_history.zig");
     pub const repl_errors = @import("client/repl/repl_errors.zig");
-    pub const repl_render = @import("client/repl/repl_render.zig");
     pub const repl_dispatch = @import("client/repl/repl_dispatch.zig");
     pub const quic_transport = @import("client/repl/quic_transport.zig");
     pub const keymap_emacs = @import("client/repl/keymap_emacs.zig");
@@ -842,6 +842,7 @@ pub const write_budget = @import("write_budget.zig");
 // GAP-ENT-0044/0045 (T5): read-executor working-set budget + cancel-on-
 // disconnect — re-exported for the budget/cancel regression tests.
 pub const read_budget = @import("read_budget.zig");
+pub const user_memory = @import("user_memory.zig");
 // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-030; FEATURE="AuthDDLPersistence"; ASPECT=LibExport; STATUS=IMPL; OWNER=security; UPDATED=2026-05-12
 // Re-export auth_dispatch so server_init can install callbacks without needing a
 // separate module import (auth_dispatch is part of root_mod, not a standalone module).
@@ -1014,7 +1015,6 @@ test "sonny6511-lib: inline test roots" {
 test "sonny6494-lib: inline test roots" {
     _ = @import("client/repl/repl_errors.zig");
     _ = @import("client/repl/repl_history.zig");
-    _ = @import("client/repl/repl_render.zig");
     _ = @import("client/query_scope.zig");
     _ = @import("transport/connection_manager.zig");
     _ = @import("gql/confusable_check.zig");
@@ -1040,4 +1040,10 @@ test "sonny6494-lib: inline test roots" {
     _ = @import("log/logger.zig");
     _ = @import("security/key_rotation.zig");
     _ = @import("pagination/calibration.zig");
+    _ = @import("client/output_text.zig");
+    _ = @import("server/request_decode.zig");
+    _ = @import("user_memory.zig");
+    _ = @import("streaming/sinks/webhook_sink.zig");
+    _ = @import("types/arrays.zig");
+    _ = @import("types/jsonb.zig");
 }

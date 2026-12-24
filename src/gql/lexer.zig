@@ -244,19 +244,17 @@ pub const Lexer = struct {
         const start = self.idx;
         const loc: t.Location = .{ .line = self.line, .column = self.col };
 
-        // Handle Unicode identifiers - read UTF-8 code points
-        var iter = std.unicode.Utf8Iterator{ .bytes = self.src[self.idx..], .i = 0 };
-        var first = true;
-
-        while (iter.nextCodepoint()) |cp| {
-            if (first) {
-                first = false;
+        // CANARY: REQ=REQ-APPSEC-LEXER-UTF8; FEATURE="AppSecFuzz"; ASPECT=InvalidUtf8Identifier; STATUS=TESTED; TEST=test-appsec-fuzz; OWNER=security; UPDATED=2026-12-22
+        // The identifier ends at the first byte that is not well-formed UTF-8
+        // (the next token is then `.invalid`). std's Utf8Iterator asserts its
+        // input is valid, so `b\x9b` in a client's statement ended the server.
+        while (decodeUtf8Codepoint(self.src, self.idx)) |cp| {
+            if (self.idx == start) {
                 if (!t.isIdentifierStart(cp)) break;
             } else {
                 if (!t.isIdentifierContinue(cp)) break;
             }
-            const cp_len = std.unicode.utf8CodepointSequenceLength(self.src[self.idx]) catch 1;
-            self.idx += cp_len;
+            self.idx += std.unicode.utf8CodepointSequenceLength(cp) catch 1;
             self.col += 1;
         }
         const slice = self.src[start..self.idx];

@@ -85,9 +85,9 @@ fn toBuiltin(v: ExtValue) extf.BuiltinValue {
         .Str => |s| .{ .Str = s },
         .Decimal => |d| .{ .Decimal = .{ .coeff = d.coeff, .scale = d.scale } },
         .Date => |d| .{ .Date = .{ .days = d.days_since_epoch } },
-        // Time is midnight-relative and never negative, so the u64 cast is safe
-        // for any value datetime.Time can hold.
-        .Time => |t| if (t.micros_since_midnight < 0)
+        // A time outside the day is no time of day (and past u64 nanoseconds
+        // it aborted the server in the cast).
+        .Time => |t| if (t.micros_since_midnight < 0 or t.micros_since_midnight > MICROS_PER_DAY)
             .{ .Null = {} }
         else
             .{ .Time = .{ .nanos = @intCast(@as(i128, t.micros_since_midnight) * NANOS_PER_MICRO) } },
@@ -122,7 +122,10 @@ fn fromBuiltin(v: extf.BuiltinValue) ExtValue {
         .Decimal => |d| .{ .Decimal = .{ .coeff = d.coeff, .scale = d.scale } },
         .Date => |d| .{ .Date = .{ .days_since_epoch = d.days } },
         .Time => |t| .{ .Time = .{ .micros_since_midnight = @intCast(@divFloor(@as(i128, t.nanos), NANOS_PER_MICRO)) } },
-        .Timestamp => |ts| .{ .Timestamp = .{ .micros_since_epoch = @intCast(@divFloor(ts.nanos, NANOS_PER_MICRO)) } },
+        .Timestamp => |ts| if (std.math.cast(i64, @divFloor(ts.nanos, NANOS_PER_MICRO))) |micros|
+            .{ .Timestamp = .{ .micros_since_epoch = micros } }
+        else
+            .{ .Null = {} },
         // A Duration comes back as a month-free Interval, re-split into whole
         // days plus the sub-day remainder so `P1D + P1D` round-trips as `P2D`
         // rather than degrading to `PT48H`. @divFloor keeps a negative
@@ -1438,7 +1441,7 @@ fn wkbToWkt(allocator: std.mem.Allocator, wkb: []const u8) ![]const u8 {
         const num_points = std.mem.readInt(u32, wkb[9..13][0..4], byte_order);
         if (num_points == 0) return error.InvalidWkb;
 
-        const expected_len = 13 + num_points * 16;
+        const expected_len = 13 + @as(usize, num_points) * 16;
         if (wkb.len < expected_len) return error.InvalidWkb;
 
         // Build coordinate string
@@ -1528,7 +1531,7 @@ fn wkbToGeoJson(allocator: std.mem.Allocator, wkb: []const u8) ![]const u8 {
         const num_points = std.mem.readInt(u32, wkb[9..13][0..4], byte_order);
         if (num_points == 0) return error.InvalidWkb;
 
-        const expected_len = 13 + num_points * 16;
+        const expected_len = 13 + @as(usize, num_points) * 16;
         if (wkb.len < expected_len) return error.InvalidWkb;
 
         // Build GeoJSON Polygon: {"type":"Polygon","coordinates":[[[x1,y1],[x2,y2],...]]}
@@ -1782,7 +1785,7 @@ fn parseWkbPolygon(allocator: std.mem.Allocator, wkb: []const u8) ![][2]f64 {
     if (num_points == 0) return error.InvalidWkb;
 
     // Check if we have enough data
-    const expected_len = 13 + num_points * 16;
+    const expected_len = 13 + @as(usize, num_points) * 16;
     if (wkb.len < expected_len) return error.InvalidWkb;
 
     var points = try allocator.alloc([2]f64, num_points);

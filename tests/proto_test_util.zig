@@ -1859,6 +1859,7 @@ pub const QuicProtoClient = struct {
         const exec_resp = msg.execute;
         if (exec_resp.payload) |payload| switch (payload) {
             .profile => |prof| return try profile_payload.profilePayloadToJson(allocator, prof),
+            .explain => |plan| return try geode.explain_payload.explainPayloadToJson(allocator, plan),
             else => {},
         };
         return error.InvalidResponse;

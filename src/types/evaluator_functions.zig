@@ -810,17 +810,17 @@ pub fn domain_labels(allocator: std.mem.Allocator, val: Value) EvaluatorError!Va
         else => return EvaluatorError.TypeMismatch,
     };
 
-    // P2-3: Use provided allocator instead of page_allocator
-    var elements = std.ArrayList(Value).empty;
-    defer elements.deinit(allocator);
-
+    // Each element is its length (u32, little-endian) and its bytes. The data
+    // was allocated and never written: the answer was whatever the memory held.
+    var data: std.ArrayList(u8) = .empty;
+    errdefer data.deinit(allocator);
     for (domain.getLabels()) |label| {
-        try elements.append(allocator, Value{ .Text = label });
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(label.len), .little);
+        try data.appendSlice(allocator, &len);
+        try data.appendSlice(allocator, label);
     }
-
-    const array_data = try allocator.alloc(u8, elements.items.len * 32);
-    const array = arrays.DynamicArray{ .elem_type = .text, .data = array_data, .allocator = allocator };
-    return Value{ .Array = array };
+    return Value{ .Array = .{ .elem_type = .text, .data = try data.toOwnedSlice(allocator), .allocator = allocator } };
 }
 
 pub fn uuid_v4() Value {

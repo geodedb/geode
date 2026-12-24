@@ -4,6 +4,8 @@
 const std = @import("std");
 const value_types = @import("../value_types.zig");
 const Value = value_types.Value;
+const EvalError = value_types.EvalError;
+const read_budget = @import("../read_budget.zig");
 
 // ============================================================================
 // Three-valued Logic Functions
@@ -77,179 +79,83 @@ pub fn regexMatchClass(ch: u8, pat: []const u8, idx: *usize) bool {
     return if (neg) !hit else hit;
 }
 
-// CANARY: REQ=REQ-GQL-REGEX-FIX-001; FEATURE="RegexMatching"; ASPECT=OverflowPrevention; STATUS=TESTED; TEST=geodetestlab/specs/test_regex.yml; OWNER=eval; UPDATED=2026-01-09
-// Fixed integer overflow in greedy matching loops by using k+1 start and pre-decrement
-// Added support for [class]* quantifier pattern
-pub fn regexRec(s: []const u8, p: []const u8, si0: usize, pi0: usize, allow_suffix_end: bool) bool {
-    var si = si0;
-    var pi = pi0;
-    while (pi < p.len) {
-        const pc = p[pi];
-        if (pc == '.') {
-            if (pi + 1 < p.len and p[pi + 1] == '*') {
-                // Match .* - zero or more of any character (greedy)
-                // Try matching from longest to shortest to handle greedy semantics
-                // Use k+1 starting point to avoid underflow when decrementing
-                var k: usize = s.len + 1;
-                while (k > si) {
-                    k -= 1;
-                    if (regexRec(s, p, k, pi + 2, allow_suffix_end)) return true;
-                }
-                return false;
-            }
-            if (si >= s.len) return false;
-            si += 1;
-            pi += 1;
-            continue;
-        } else if (pc == '[') {
-            var i: usize = pi + 1;
-            while (i < p.len and p[i] != ']') : (i += 1) {}
-            if (i >= p.len) return false;
-            const class_end = i + 1; // Position after ']'
+// CANARY: REQ=REQ-APPSEC-REGEX-LINEAR; FEATURE="RegexMatching"; ASPECT=NoBacktracking; STATUS=TESTED; TEST=tests/test_appsec_hostile_values.zig; OWNER=security; UPDATED=2026-12-22
+/// The longest pattern `=~` takes.
+pub const max_pattern_len = 4096;
 
-            // Check for quantifiers after character class
-            if (class_end < p.len and p[class_end] == '*') {
-                // [class]* - match zero or more characters from class (greedy)
-                // Find how far we can extend matching the class
-                var match_end = si;
-                while (match_end < s.len) {
-                    var check_idx: usize = pi + 1;
-                    if (!regexMatchClass(s[match_end], p, &check_idx)) break;
-                    match_end += 1;
-                }
-                // Try matching from longest to shortest
-                var k: usize = match_end + 1;
-                while (k > si) {
-                    k -= 1;
-                    if (regexRec(s, p, k, class_end + 1, allow_suffix_end)) return true;
-                }
-                return false;
-            }
+/// Whether `s` matches the pattern: ^, $, ., .*, [..], [..]*, [..]+, \\
+/// escapes, and ? after any one of those that reads one byte (no
+/// alternation; a * or + after a plain byte is that byte).
+///
+/// The matcher keeps the set of places in `s` the pattern read so far can end
+/// at, so its work is the length of the pattern times that of the string. The
+/// matcher before it recursed: a pattern of `.*` runs took exponential time,
+/// and a long one overflowed the stack and aborted the server.
+pub fn matchSimplePattern(allocator: std.mem.Allocator, s: []const u8, pattern: []const u8) EvalError!bool {
+    if (pattern.len > max_pattern_len) return EvalError.InvalidArgs;
+    if (pattern.len == 0) return s.len == 0; // empty pattern matches empty string only
+    var p = pattern;
+    const anchor_start = p[0] == '^';
+    if (anchor_start) p = p[1..];
+    const anchor_end = p.len > 0 and p[p.len - 1] == '$';
+    if (anchor_end) p = p[0 .. p.len - 1];
 
-            if (si >= s.len) return false;
-            var idx: usize = pi + 1;
-            if (!regexMatchClass(s[si], p, &idx)) return false;
-            if (class_end < p.len and p[class_end] == '?') {
-                if (regexRec(s, p, si, class_end + 1, allow_suffix_end)) return true;
-            }
-            si += 1;
-            const opt_inc: usize = if (class_end < p.len and p[class_end] == '?') @as(usize, 1) else 0;
-            pi = class_end + opt_inc;
-            continue;
-        } else if (pc == '\\') {
-            var idx: usize = pi + 1;
-            const lit = regexEatEsc(p, &idx) orelse return false;
-            if (si >= s.len or s[si] != lit) return false;
-            si += 1;
-            pi = idx;
-            continue;
-        } else if (pc == '?') {
-            return false;
-        } else {
-            if (pi + 1 < p.len and p[pi + 1] == '?') {
-                if (regexRec(s, p, si, pi + 2, allow_suffix_end)) return true;
-                if (si >= s.len or s[si] != pc) return false;
-                si += 1;
-                pi += 2;
-                continue;
-            }
-            if (si >= s.len or s[si] != pc) return false;
-            si += 1;
-            pi += 1;
-        }
-    }
-    return allow_suffix_end or si == s.len;
-}
+    // at[i]: the pattern so far matches some text that ends before s[i].
+    const at = try allocator.alloc(bool, s.len + 1);
+    defer allocator.free(at);
+    @memset(at, !anchor_start);
+    at[0] = true;
 
-// ============================================================================
-// Pattern Matching Helpers
-// ============================================================================
-
-pub fn transformPlusQuantifier(pattern: []const u8, buf: *[256]u8) ![]const u8 {
-    // Transform [class]+ to [class][class]* for simpler matching
-    // This handles the + quantifier by expanding it to equivalent form
-    var write_idx: usize = 0;
     var i: usize = 0;
-
-    while (i < pattern.len) {
-        if (pattern[i] == '[') {
-            // Find the closing ]
-            var j = i + 1;
-            while (j < pattern.len and pattern[j] != ']') : (j += 1) {}
-
-            if (j < pattern.len) {
-                // Found complete character class
-                const class_end = j + 1;
-
-                // Check if followed by +
-                if (class_end < pattern.len and pattern[class_end] == '+') {
-                    // Transform [class]+ to [class][class]*
-                    const class_len = class_end - i; // Length of [class] including ]
-                    if (write_idx + class_len * 2 + 1 >= buf.len) return error.BufferTooSmall;
-
-                    // First copy: [class] - matches at least one
-                    @memcpy(buf[write_idx .. write_idx + class_len], pattern[i..class_end]);
-                    write_idx += class_len;
-
-                    // Second copy: [class]* - matches zero or more additional
-                    @memcpy(buf[write_idx .. write_idx + class_len], pattern[i..class_end]);
-                    write_idx += class_len;
-                    buf[write_idx] = '*'; // Append * after the ]
-                    write_idx += 1;
-
-                    i = class_end + 1; // Skip past the +
-                } else {
-                    // No +, copy as-is
-                    if (write_idx + class_end - i >= buf.len) return error.BufferTooSmall;
-                    @memcpy(buf[write_idx .. write_idx + (class_end - i)], pattern[i..class_end]);
-                    write_idx += class_end - i;
-                    i = class_end;
-                }
-            } else {
-                // Incomplete class, copy what we have
-                if (write_idx >= buf.len) return error.BufferTooSmall;
-                buf[write_idx] = pattern[i];
-                write_idx += 1;
+    while (i < p.len) {
+        try read_budget.check();
+        var one: ByteSet = .initEmpty();
+        var repeats = false; // the item may be followed by * or +
+        switch (p[i]) {
+            '.' => {
+                one = .initFull();
                 i += 1;
-            }
-        } else {
-            // Regular character, copy as-is
-            if (write_idx >= buf.len) return error.BufferTooSmall;
-            buf[write_idx] = pattern[i];
-            write_idx += 1;
-            i += 1;
+                repeats = i < p.len and p[i] == '*';
+            },
+            '[' => {
+                const close = std.mem.indexOfScalarPos(u8, p, i + 1, ']') orelse return false;
+                for (0..256) |c| {
+                    var idx = i + 1;
+                    one.setValue(c, regexMatchClass(@intCast(c), p, &idx));
+                }
+                i = close + 1;
+                repeats = i < p.len and (p[i] == '*' or p[i] == '+');
+            },
+            '\\' => {
+                i += 1;
+                one.set(regexEatEsc(p, &i) orelse return false);
+            },
+            '?' => return false,
+            else => |c| {
+                one.set(c);
+                i += 1;
+            },
         }
+        if (repeats) {
+            if (p[i] == '+') step(at, s, one, false);
+            for (s, 0..) |c, k| {
+                if (at[k] and one.isSet(c)) at[k + 1] = true;
+            }
+            i += 1;
+        } else if (i < p.len and p[i] == '?') {
+            step(at, s, one, true);
+            i += 1;
+        } else step(at, s, one, false);
     }
-
-    return buf[0..write_idx];
+    if (anchor_end) return at[s.len];
+    return std.mem.indexOfScalar(bool, at, true) != null;
 }
 
-pub fn matchSimplePattern(s: []const u8, p_in: []const u8) bool {
-    // Lightweight matcher: ^, $, ., .*, [..], escapes, '?' (no alternation)
-    // Transform + to equivalent pattern first
-    var buf: [256]u8 = undefined;
-    const p_transformed = transformPlusQuantifier(p_in, &buf) catch p_in;
+const ByteSet = std.StaticBitSet(256);
 
-    if (p_transformed.len == 0) return s.len == 0; // empty pattern matches empty string only
-    var p = p_transformed;
-    var anchor_start = false;
-    var anchor_end = false;
-    if (p.len > 0 and p[0] == '^') {
-        anchor_start = true;
-        p = p[1..];
-    }
-    // Lightweight matcher: ^, $, ., .*, [..], escapes, '?' (no alternation)
-    if (p.len > 0 and p[p.len - 1] == '$') {
-        anchor_end = true;
-        p = p[0 .. p.len - 1];
-    }
-    // Trivial wildcard-only pattern: ".*" or "" after removing anchors
-    if (p.len == 0) return !anchor_start or !anchor_end or s.len == 0; // "^$" matches empty only
-    if (p.len == 2 and p[0] == '.' and p[1] == '*') return true;
-
-    const allow_suffix_end = !anchor_end;
-    if (anchor_start) return regexRec(s, p, 0, 0, allow_suffix_end);
-    var start: usize = 0;
-    while (start <= s.len) : (start += 1) if (regexRec(s, p, start, 0, allow_suffix_end)) return true;
-    return false;
+/// Read one byte of `one`, or, when it is `optional`, none.
+fn step(at: []bool, s: []const u8, one: ByteSet, optional: bool) void {
+    var k = s.len;
+    while (k > 0) : (k -= 1) at[k] = (at[k - 1] and one.isSet(s[k - 1])) or (optional and at[k]);
+    at[0] = optional and at[0];
 }

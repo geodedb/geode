@@ -1052,6 +1052,14 @@ fn beginUserChange(allocator: std.mem.Allocator, username: []const u8, presence:
     return .{ .store_allocator = user_store.?.allocator, .writer = persistent_writer };
 }
 
+/// The version a new user's sessions start at. It never repeats for a name:
+/// sessions and cached decisions are matched by name and version, so a user
+/// dropped and created again at version 1 gave the old one's sessions back.
+/// Each change adds one, far slower than the microseconds this counts.
+pub fn firstAuthVersion() u64 {
+    return @intCast(@max(1, compat_microTimestamp()));
+}
+
 /// A new `User` owning `password_hash` (allocated with `store_allocator`).
 fn newUser(store_allocator: std.mem.Allocator, username: []const u8, password_hash: []const u8, email: []const u8, role: Role, password_reset_required: bool) !User {
     errdefer store_allocator.free(password_hash);
@@ -1066,7 +1074,7 @@ fn newUser(store_allocator: std.mem.Allocator, username: []const u8, password_ha
         .last_login = null,
         .active = true,
         .password_reset_required = password_reset_required,
-        .auth_version = 1,
+        .auth_version = firstAuthVersion(),
     };
 }
 
@@ -1074,9 +1082,13 @@ fn newUser(store_allocator: std.mem.Allocator, username: []const u8, password_ha
 /// The user is stored, so a cache that cannot take it is not an error: the
 /// persistent resolver loads it at its first use.
 fn cacheNewUser(allocator: std.mem.Allocator, change: UserChange, username: []const u8, user: User) void {
+    // The store gave the user its version. One that cannot be read here is
+    // read at the user's first use, as a cached version that differs is stale.
+    const stored_version = (resolvePersistentAuthVersion(username) catch null) orelse user.auth_version;
     user_store_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer user_store_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     var owned = user;
+    owned.auth_version = stored_version;
     if (user_store == null) user_store = UserCache.init(allocator, authCacheCapacity(allocator));
     if (user_store.?.allocator.ptr != change.store_allocator.ptr) {
         // The store was replaced while the change ran (tests only).
@@ -2336,13 +2348,12 @@ test "assignRole_changes_role_and_bumps_version" {
 
     const before = getUser("ru") orelse return error.TestSetupFailed;
     try testing.expectEqual(Role.User, before.role);
-    try testing.expectEqual(@as(u64, 1), before.auth_version);
 
     try assignRole(testing.allocator, "ru", .Admin);
 
     const after = getUser("ru") orelse return error.TestSetupFailed;
     try testing.expectEqual(Role.Admin, after.role);
-    try testing.expectEqual(@as(u64, 2), after.auth_version);
+    try testing.expectEqual(before.auth_version + 1, after.auth_version);
 }
 
 // CANARY: REQ=REQ-AUTH-ROLE-001; FEATURE="RoleAssignment"; ASPECT=Idempotent; STATUS=TESTED; TEST=assignRole_same_role_is_noop; OWNER=security; UPDATED=2026-05-11
@@ -2355,12 +2366,13 @@ test "assignRole_same_role_is_noop" {
 
     try createUser(testing.allocator, "ru2", "Persistence Test Passphrase", "ru2@x.com", .Admin, false);
 
+    const before = getUser("ru2") orelse return error.TestSetupFailed;
     try assignRole(testing.allocator, "ru2", .Admin);
 
     const u = getUser("ru2") orelse return error.TestSetupFailed;
     try testing.expectEqual(Role.Admin, u.role);
     // auth_version must not have been incremented (no-op path)
-    try testing.expectEqual(@as(u64, 1), u.auth_version);
+    try testing.expectEqual(before.auth_version, u.auth_version);
 }
 
 // CANARY: REQ=REQ-AUTH-ROLE-001; FEATURE="RoleAssignment"; ASPECT=ErrorHandling; STATUS=TESTED; TEST=assignRole_missing_user_returns_unauthenticated; OWNER=security; UPDATED=2026-05-11

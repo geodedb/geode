@@ -2,6 +2,45 @@
 
 ## [Unreleased] - Time-Series Audit and Gap Closure
 
+### Security
+
+Security hardening of request handling, access control, storage and command-line
+output. Upgrading is recommended for every deployment.
+
+- A message may be 64 KiB before the login, 16 MiB after it, and take at most
+  256 MiB of memory to decode (54000).
+- All requests of one user share a memory limit (53200): half of the memory of
+  the host or container unless `GEODE_USER_MEMORY_MB` says otherwise (0: no
+  limit). A backup may decompress to three quarters of the memory of the host
+  (`BackupArchiveTooLarge`; `GEODE_BACKUP_MAX_ARCHIVE_MB`).
+- Parameter, identifier, pattern and index-name validation is stricter.
+- Time series are kept per graph and tenant. **Upgrade note:** sessions on a
+  named graph or in a tenant no longer see points written before; see
+  [TIMESERIES.md](TIMESERIES.md).
+- `DROP USER` ends the user's sessions and removes the user's grants. **After
+  upgrading, review `SHOW GRANTS FOR` any user whose name was reused.**
+- Row policies are applied in more places, `DETACH DELETE`, totals, plans and
+  index listings among them.
+- New data files are readable by the server's user only.
+
+**Behaviour changes**
+
+- **Scheduled backups can stop.** A server whose admin still has to change the
+  password (`GEODE_ADMIN_PASSWORD` did not meet the policy, and the log says
+  FORCED RESET) refuses BACKUP until that is done. Change it before upgrading.
+- `audit.*`, `SHOW POLICIES`, `geode.auth.policy_list` and
+  `geode.rls.list_deny_policies` / `policy_count` need Admin.
+- An unknown role name is refused with 22023; it was stored as `user`.
+- Fulltext scores change for sessions in a tenant or under row policies: they
+  count only documents the session may see. The search then reads every match,
+  not the best ones, so a common word costs more.
+- `=~`: `[abc]?`, `\.?` and `.?` are optional wherever they stand, `+` works in
+  long patterns, and a pattern is at most 4096 bytes.
+- JSON access past 64 levels answers NULL.
+
+New tests: `test-appsec-fuzz`, `test-appsec-wire-fuzz` and the other
+`test-appsec-*` steps.
+
 ### Fixed
 
 - **Document imports with combining marks (SONNY-3055).** Hash canonical

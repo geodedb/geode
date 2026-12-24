@@ -9,7 +9,7 @@
 //! end-bound (in-memory and durable modes return identical slices) and the
 //! `series_cache` data-race fix (concurrent ingest).
 //!
-//! Store resolution in the dispatcher is `eval.getTimeseriesStoreForGraph(null)`
+//! Store resolution in the dispatcher is `ts_dispatch.scopeOf`
 //! → the global `g_timeseries_store`, so each test installs an in-process Store
 //! via `eval.setGlobalTimeseriesStore` (the server-boot wiring path).
 const std = @import("std");

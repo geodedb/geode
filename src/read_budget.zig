@@ -36,6 +36,7 @@
 //! `setBudgetBytesForTest`.
 
 const std = @import("std");
+const user_memory = @import("user_memory.zig");
 
 pub const env_var_name = "GEODE_READ_EXECUTOR_BUDGET_MB";
 pub const default_budget_mb: u64 = 8192;
@@ -123,6 +124,8 @@ pub const Scope = struct {
     live_bytes: u64 = 0,
     peak_bytes: u64 = 0,
     exceeded: bool = false,
+    /// The user whose account this statement is also charged to.
+    user: user_memory.Charge = .{},
     /// Per-stream (connection close) cancel flag captured at install time.
     cancel: ?*const std.atomic.Value(bool) = null,
     /// Per-reader (watchdog abort) cancel flag captured at install time.
@@ -146,6 +149,7 @@ pub fn beginScope(s: *Scope) void {
 }
 
 pub fn endScope(s: *Scope) void {
+    s.user.release();
     t_active = s.prev;
 }
 
@@ -187,7 +191,7 @@ pub fn charge(n: u64) void {
     const s = t_active orelse return;
     s.live_bytes +|= n;
     if (s.live_bytes > s.peak_bytes) s.peak_bytes = s.live_bytes;
-    if (s.live_bytes > s.budget_bytes) s.exceeded = true;
+    if (s.live_bytes > s.budget_bytes or !s.user.cover(s.live_bytes)) s.exceeded = true;
 }
 
 /// Credit `n` bytes back (freed) to the active scope (no-op without one).
@@ -196,6 +200,7 @@ pub fn charge(n: u64) void {
 pub fn credit(n: u64) void {
     const s = t_active orelse return;
     s.live_bytes -|= n;
+    _ = s.user.cover(s.live_bytes);
 }
 
 pub fn exceeded() bool {

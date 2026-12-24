@@ -606,6 +606,7 @@ pub fn initEvaluator() void {
         .findShortestPathFn = graph_algorithms.findShortestPath,
         .countPatternMatchesFn = graph_algorithms.countPatternMatches,
         .executePatternComprehensionFn = graph_algorithms.executePatternComprehension,
+        .timeseriesScopeFn = @import("execution/ts_dispatch.zig").activeScope,
     };
 
     eval.setExecutionCallbacks(callbacks);

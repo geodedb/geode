@@ -815,11 +815,10 @@ test "ALTER USER SET PASSWORD is handled by the wire intercept, not the GQL pars
 
     // The wire handler intercepts the statement text and dispatches to its own
     // handler; this is the code path a real ALTER USER SET PASSWORD executes.
-    try testing.expect(std.mem.indexOf(u8, handler_src, "fn parseAlterUserSetPassword(") != null);
     try testing.expect(std.mem.indexOf(u8, handler_src, "fn handleAlterUserSetPassword(") != null);
-    const intercept_call = std.mem.indexOf(u8, handler_src, "parseAlterUserSetPassword(query") orelse
+    const intercept_call = std.mem.indexOf(u8, handler_src, "proto_util.parseAlterUserSetPassword(gpa") orelse
         return error.WireInterceptMissing;
-    const handler_call = std.mem.indexOf(u8, handler_src, "handleAlterUserSetPassword(gpa") orelse
+    const handler_call = std.mem.indexOf(u8, handler_src, "handleAlterUserSetPassword(gpa, state, stream, parsed.username") orelse
         return error.WireHandlerCallMissing;
     try testing.expect(handler_call > intercept_call);
 

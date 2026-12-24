@@ -1012,6 +1012,35 @@ pub const UserStorageBackend = struct {
         return false;
     }
 
+    // CANARY: REQ=REQ-APPSEC-DROPPED-USER-GRANTS; FEATURE="PerGraphGrants"; ASPECT=GrantsGoWithUser; STATUS=TESTED; TEST=tests/test_appsec_auth_bypass.zig; OWNER=security; UPDATED=2026-12-22
+    /// Delete every stored per-graph grant of `user_id`.
+    fn removeGraphGrantsOf(self: *Self, user_id: u64) !void {
+        var doomed: std.ArrayList(u64) = .empty;
+        defer doomed.deinit(self.allocator);
+        var it = self.graph_grant_nodes.iterator();
+        while (it.next()) |e| {
+            if ((try getIntProp(self.store, e.value_ptr.*, "user_id", -1)) == safeI64(user_id)) try doomed.append(self.allocator, e.key_ptr.*);
+        }
+        for (doomed.items) |id| {
+            try self.deleteNodeChecked(self.graph_grant_nodes.get(id).?);
+            _ = self.graph_grant_nodes.remove(id);
+        }
+    }
+
+    /// The highest user id any stored grant names, a dropped user's included:
+    /// stores written before `removeUser` took the grants along hold those.
+    pub fn maxGrantedUserId(self: *Self) !u64 {
+        var max: u64 = 0;
+        for ([_]*const std.AutoHashMap(u64, u64){ &self.graph_grant_nodes, &self.fle_role_grant_nodes }) |map| {
+            var it = map.valueIterator();
+            while (it.next()) |node_id| {
+                const id = try getIntProp(self.store, node_id.*, "user_id", 0);
+                if (id > 0) max = @max(max, @as(u64, @intCast(id)));
+            }
+        }
+        return max;
+    }
+
     // CANARY: REQ=REQ-SONNY-6359-GRANT-READERS-LOCKED; FEATURE="GQL Auth DDL Persistence"; ASPECT=HasGraphGrantLocked; STATUS=TESTED; TEST=tests/test_sonny6359_auth_residuals.zig; OWNER=security; UPDATED=2026-11-12
     /// SONNY-1333: is the grant (user_id, graph_name, action) stored?
     /// SONNY-6359: under `auth_ddl_lock` (re-entrant: the GRANT / REVOKE
@@ -1338,7 +1367,7 @@ pub const UserStorageBackend = struct {
         _ = copyIntoField(&record.salt, salt);
         record.created_at = compat_milliTimestamp();
         record.updated_at = record.created_at;
-        record.auth_version = 1;
+        record.auth_version = @import("geode").user_management.firstAuthVersion();
 
         // SONNY-1333: a new record whose node could not be written leaves the
         // cache again. The chain counts cache entries and seals mapped nodes:
@@ -1446,7 +1475,7 @@ pub const UserStorageBackend = struct {
         const now = compat_milliTimestamp();
         if (is_new_record) {
             record.created_at = now;
-            record.auth_version = 1;
+            record.auth_version = @import("geode").user_management.firstAuthVersion();
         }
         if ((opts.bump_auth_version or password_hash_changed) and !is_new_record) {
             record.auth_version = record.auth_version + 1;
@@ -1539,6 +1568,8 @@ pub const UserStorageBackend = struct {
     /// memory first and the delete went unchecked: a node left behind was
     /// loaded again at the next start, and the sealed count did not match.
     pub fn removeUser(self: *Self, user_id: u64) !void {
+        // Before the user: a grant left behind names an id a later user gets.
+        try self.removeGraphGrantsOf(user_id);
         if (self.user_nodes.get(user_id)) |node_id| {
             try self.deleteNodeChecked(node_id);
             _ = self.user_nodes.remove(user_id);
@@ -2420,10 +2451,13 @@ test "persistUserWithHmac produces deterministic HMAC" {
     try testing.expectEqualStrings(&auth_hmac.hmacToHex(&userRecordHmac(&hmac_key, &record1)), hmac1);
     try testing.expectEqualStrings(&auth_hmac.hmacToHex(&userRecordHmac(&hmac_key, &record2)), hmac2);
 
-    // Equal input, equal HMAC: record2 with record1's timestamps is record1.
+    // Equal input, equal HMAC: record2 with record1's timestamps and auth
+    // version is record1.
     var record2_same_time = record2;
     record2_same_time.created_at = record1.created_at;
     record2_same_time.updated_at = record1.updated_at;
+    // Every new user starts at its own auth version (`firstAuthVersion`).
+    record2_same_time.auth_version = record1.auth_version;
     try testing.expectEqual(userRecordHmac(&hmac_key, &record1), userRecordHmac(&hmac_key, &record2_same_time));
     try testing.expectEqualStrings(hmac1, &auth_hmac.hmacToHex(&userRecordHmac(&hmac_key, &record2_same_time)));
 

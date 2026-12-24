@@ -420,7 +420,7 @@ pub fn main(proc_init: std.process.Init.Minimal) !void {
             while (i < R) : (i += 1) {
                 const s = samples[i % samples.len];
                 const p = pats[i % pats.len];
-                if (eval.matchSimplePattern(s, p)) cnt += 1;
+                if (try eval.matchSimplePattern(ally, s, p)) cnt += 1;
             }
             const t1 = @as(i128, std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toNanoseconds());
             try w.print("bench-eval: regex =~ R={d} -> {d} matches in {d} ns\n", .{ R, cnt, t1 - t0 });

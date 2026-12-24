@@ -92,17 +92,34 @@ pub const DynamicArray = struct {
         return switch (self.elem_type) {
             .int => self.data.len / 8,
             .bool => self.data.len,
-            .text => blk: {
-                var count: usize = 0;
-                var i: usize = 0;
-                while (i < self.data.len) {
-                    const len = std.mem.readInt(u32, self.data[i .. i + 4][0..4], .little);
-                    i += 4 + len;
-                    count += 1;
-                }
-                break :blk count;
-            },
+            .text => self.walkTexts().count,
             .decimal => self.data.len / 18,
+        };
+    }
+
+    /// The whole text elements at the start of `data`, and the bytes they
+    /// take. The lengths come from a client when a parameter is a binary
+    /// ARRAY: one past the end of the data aborted the server.
+    fn walkTexts(self: DynamicArray) struct { count: usize, end: usize } {
+        var count: usize = 0;
+        var i: usize = 0;
+        while (self.data.len - i >= 4) {
+            const len: usize = std.mem.readInt(u32, self.data[i..][0..4], .little);
+            if (len > self.data.len - i - 4) break;
+            i += 4 + len;
+            count += 1;
+        }
+        return .{ .count = count, .end = i };
+    }
+
+    // CANARY: REQ=REQ-APPSEC-HOSTILE-VALUES; FEATURE="Array"; ASPECT=WireBounds; STATUS=TESTED; TEST=tests/test_appsec_hostile_values.zig; OWNER=security; UPDATED=2026-12-22
+    /// Whether `data` is a whole number of elements.
+    pub fn wellFormed(self: DynamicArray) bool {
+        return switch (self.elem_type) {
+            .int => self.data.len % 8 == 0,
+            .bool => true,
+            .text => self.walkTexts().end == self.data.len,
+            .decimal => self.data.len % 18 == 0,
         };
     }
 
@@ -133,4 +150,14 @@ test "array operations" {
     std.testing.expect(arr.length() == 3) catch unreachable;
     std.testing.expect(arr.contains(@as(i64, 2))) catch unreachable;
     std.testing.expect(!arr.contains(@as(i64, 4))) catch unreachable;
+}
+
+test "a text array whose lengths run past its data" {
+    var data = [_]u8{ 1, 0, 0, 0, 'a', 0xff, 0xff, 0xff, 0xff, 'b' };
+    var arr: DynamicArray = .{ .elem_type = .text, .data = &data, .allocator = std.testing.allocator };
+    for (0..data.len + 1) |n| {
+        arr.data = data[0..n];
+        try std.testing.expectEqual(@as(usize, if (n >= 5) 1 else 0), arr.length());
+        try std.testing.expectEqual(n == 0 or n == 5, arr.wellFormed());
+    }
 }
