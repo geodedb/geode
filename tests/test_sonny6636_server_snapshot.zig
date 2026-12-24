@@ -84,6 +84,10 @@ const LibNet = struct {
     fn send(ptr: *anyopaque, to: u64, msg: raft_lib.Message) void {
         const ep: *Endpoint = @ptrCast(@alignCast(ptr));
         const net = ep.net;
+        // Drop traffic on a cut link before the test transport allocates a
+        // second copy of each chunk. The sender still streams the snapshot
+        // and the lagging peer still has to install it after the link heals.
+        if (net.cut[ep.id] or net.cut[to]) return;
         const copy = dupe(net.a, msg) catch return;
         net.queue.append(net.a, .{ .from = ep.id, .to = to, .msg = copy }) catch free(net.a, copy);
     }

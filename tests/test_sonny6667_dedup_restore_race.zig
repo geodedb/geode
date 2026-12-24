@@ -292,7 +292,14 @@ test "SONNY-6667: a coordinator shut down while its restore thread runs frees no
     for (two) |c| {
         c.raft.inner_mutex.lockUncancelable(io);
         defer c.raft.inner_mutex.unlock(io);
+        // A dial to the absent node can still hold AppendEntries from
+        // before compaction. If the listener starts during that dial, it
+        // can catch up from the queued log and never run a restore. No
+        // snapshots have been sent yet. Quiesce this producer under the
+        // Raft lock and discard its outstanding sends while 3 is offline.
+        c.raft_transport.stopOutboxDrain();
         try c.raft.inner.reportSnapshot(payload);
+        try c.raft_transport.startOutboxDrain();
     }
 
     // Node 3 starts behind it and is shut down, under CPU load, as soon as
