@@ -3005,8 +3005,7 @@ pub fn build(b: *std.Build) void {
 
     // SHOW CAPABILITIES truthful discovery-grade rows (Task 7 of the
     // hybrid-RAG audit spec, REQ-CAPABILITY-DISCOVERY-001). Drives
-    // admin_ddl.executeShowCapabilities directly (same function
-    // statement_handlers.executeShow calls for `.capabilities`) and asserts:
+    // the engine dispatcher and admin_ddl.executeShowCapabilities and asserts:
     // all 9 legacy row names survive unrenamed, `policy_ddl` is now `true`
     // (GAP-0858 durable policy DDL persistence), every new discovery row is
     // present and `true`, and the row count matches exactly.
@@ -3016,6 +3015,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     show_capabilities_tests.root_module.addImport("geode", root_mod);
+    show_capabilities_tests.root_module.addImport("logging", logging_mod);
     show_capabilities_tests.root_module.link_libc = true;
     const run_show_capabilities_tests = b.addRunArtifact(show_capabilities_tests);
     const show_capabilities_step = b.step("test-show-capabilities", "Run SHOW CAPABILITIES truthful discovery-grade row tests (Task 7)");

@@ -143,3 +143,28 @@ test "SHOW CAPABILITIES: row count equals expected total exactly" {
     const expected: usize = legacy_rows.len + new_rows.len + sonny_profile_rows.len;
     try std.testing.expectEqual(expected, res.rows.len);
 }
+
+test "SONNY-7101: engine discovery never clones tenant data, graph metadata still uses a snapshot" {
+    const testing = std.testing;
+    const harness = @import("node_scan_stream_harness.zig");
+    const store = geode.graph_store;
+    harness.silenceEngineLogs();
+    var h = try harness.Harness.init(testing.allocator);
+    defer h.deinit();
+    const aa = h.arena.allocator();
+    try h.seed(&.{"CREATE (:Document {title:'a'})"});
+    store.resetQueryReadSessionInitCount();
+    defer store.resetQueryReadSessionInitCount();
+    var version = try h.run("SHOW VERSION");
+    defer version.deinit(aa);
+    try testing.expectEqual(@as(usize, 1), version.rows.len);
+    var caps = try h.run("SHOW CAPABILITIES");
+    defer caps.deinit(aa);
+    try testing.expect(caps.rows.len > 0);
+    try testing.expectEqual(@as(u64, 0), store.getQueryReadSessionInitCount());
+
+    var tables = try h.run("SHOW TABLES");
+    defer tables.deinit(aa);
+    try testing.expect(tables.rows.len > 0);
+    try testing.expect(store.getQueryReadSessionInitCount() > 0);
+}

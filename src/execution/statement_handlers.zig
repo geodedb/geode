@@ -56,6 +56,15 @@ fn monoNanosNow() u64 {
 // Extracted statement handlers (SHOW, FOR, VALUES, EXPLAIN, PROFILE) from execution.zig for better modularity (M1 Phase 7)
 
 pub fn executeShow(allocator: std.mem.Allocator, s: ast.ShowStatement, context: ExecutionContext) !ExecutionResult {
+    // Lanning checks both engine constants on every readiness probe.
+    // Opening an unscoped read session here would hydrate and clone every
+    // tenant graph, even though neither result reads the catalog or store.
+    switch (s.show_type) {
+        .version => return admin_ddl.executeShowVersion(allocator),
+        .capabilities => return admin_ddl.executeShowCapabilities(allocator),
+        else => {},
+    }
+
     // M2: Get catalog from context via dependency injection
     const cat = getCatalog(allocator, context);
     const writable_store = graph_store.getWritableGlobalStore(allocator);
@@ -76,8 +85,7 @@ pub fn executeShow(allocator: std.mem.Allocator, s: ast.ShowStatement, context: 
         .users => return admin_ddl.executeShowUsers(allocator, context),
         .roles => return admin_ddl.executeShowRoles(allocator, context),
         .permissions => return admin_ddl.executeShowPermissions(allocator, s.target, context),
-        .version => return admin_ddl.executeShowVersion(allocator),
-        .capabilities => return admin_ddl.executeShowCapabilities(allocator),
+        .version, .capabilities => unreachable,
         // CANARY: REQ=REQ-DIST-SHOW-CLUSTER-STATUS; FEATURE="SHOW CLUSTER STATUS"; ASPECT=ShowDispatch; STATUS=TESTED; TEST=tests/test_show_cluster_status.zig; OWNER=distributed; UPDATED=2026-05-26
         // Early-return: cluster_status builds its own columns / rows from the
         // global ClusterCoordinator pointer rather than the catalog, so it
