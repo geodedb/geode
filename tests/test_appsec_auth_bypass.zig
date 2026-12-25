@@ -12,7 +12,8 @@
 //   - audit.* procedures ran for any user;
 //   - a role that does not exist was stored as `user`.
 //
-// A real `geode serve` over QUIC, and gRPC for the password statement.
+// A real `geode serve` over QUIC, and gRPC for the password statement (Debug
+// builds only: a release server serves no plaintext gRPC).
 //
 // CANARY: REQ=REQ-APPSEC-AUTH-BYPASS; FEATURE="AppSecFuzz"; ASPECT=Regression; STATUS=TESTED; TEST=tests/test_appsec_auth_bypass.zig; OWNER=security; UPDATED=2026-12-22
 const std = @import("std");
@@ -118,14 +119,18 @@ test "appsec: a login, its end and its role hold" {
             var s = try Session.open(addr, "quote", password, null, &failures);
             defer s.close();
             try s.does("ALTER USER quote " ++ change);
-            var g = try util.GrpcProtoClient.connect(gpa, grpc);
-            defer g.deinit();
-            var h = try g.hello(gpa, "quoteg", password);
-            defer h.deinit(gpa);
-            try testing.expect(h.success);
-            var r = try g.executeAndCollect(gpa, "ALTER USER quoteg " ++ change, util.emptyParams(), 10);
-            defer r.deinit(gpa);
-            for ([_][]const u8{ "quote", "quoteg" }) |who| {
+            // A release server refuses the plaintext gRPC client.
+            if (util.grpc_plaintext_served) {
+                var g = try util.GrpcProtoClient.connect(gpa, grpc);
+                defer g.deinit();
+                var h = try g.hello(gpa, "quoteg", password);
+                defer h.deinit(gpa);
+                try testing.expect(h.success);
+                var r = try g.executeAndCollect(gpa, "ALTER USER quoteg " ++ change, util.emptyParams(), 10);
+                defer r.deinit(gpa);
+            }
+            const changed: []const []const u8 = if (util.grpc_plaintext_served) &.{ "quote", "quoteg" } else &.{"quote"};
+            for (changed) |who| {
                 try expectLogin(addr, who, "Quoted ' Passphrase 2026", null, true, &failures);
                 try expectLogin(addr, who, "Quoted ", null, false, &failures);
             }

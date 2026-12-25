@@ -158,7 +158,7 @@ REQ-ANALYTICS-TEST-003,Anomaly Detection Tests,StatisticalAnalysis,IMPL,,,analyt
 REQ-API-DOCS-001,APIDocumentation,MetadataDerived,EXEMPT,,,tooling,2026-01-03,scripts/generate_api_docs.zig,1
 REQ-API-DOCS-002,APIDocumentation,BuildTarget,EXEMPT,,,tooling,2026-01-03,build.zig,6958
 REQ-APPSEC-AUDIT-PROC-ADMIN,AuditProcedures,AdminOnly,TESTED,,,audit,2026-12-22,src/execution/audit_dispatch.zig,208
-REQ-APPSEC-AUTH-BYPASS,AppSecFuzz,Regression,TESTED,,,security,2026-12-22,tests/test_appsec_auth_bypass.zig,17
+REQ-APPSEC-AUTH-BYPASS,AppSecFuzz,Regression,TESTED,,,security,2026-12-22,tests/test_appsec_auth_bypass.zig,18
 REQ-APPSEC-AUTO-INDEX-NAMES,GPS Metadata Isolation,IndexListings,TESTED,,,security,2026-12-22,src/execution/meta_dispatch.zig,459
 REQ-APPSEC-BACKUP-BOMB,Backup Restore,DecompressedSizeLimit,TESTED,,,security,2026-12-23,src/storage/backup.zig,1277
 REQ-APPSEC-BOUNDED-DECODE,WireProtocol,DecodeMemoryBound,TESTED,,,security,2026-12-22,src/server/request_decode.zig,9
