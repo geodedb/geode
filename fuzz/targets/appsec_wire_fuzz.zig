@@ -27,7 +27,7 @@ const Source = appsec.Source;
 const gpa = std.heap.smp_allocator;
 
 const password = "Correct Horse Battery Staple 41";
-const secret = "S3CR3T-appsec-7f3a91";
+const secret = "S3CR3T-appsec-7f3a91"; // gitleaks:allow -- marker the test looks for, not a credential
 const vault = "appsec_vault";
 const open_graph = "appsec_open";
 
