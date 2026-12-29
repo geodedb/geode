@@ -33,6 +33,8 @@ const property_tag_ext: u8 = 0x86;
 
 const ext_tag_list: u8 = 0xFE;
 
+/// A failed copy frees what it copied so far: a read whose budget ends in the
+/// middle of one is an ordinary answer.
 pub fn cloneExtValue(allocator: std.mem.Allocator, value: ExtValue) !ExtValue {
     return switch (value) {
         .Null => .{ .Null = {} },
@@ -76,31 +78,38 @@ pub fn cloneExtValue(allocator: std.mem.Allocator, value: ExtValue) !ExtValue {
             .dim = vec.dim,
             .data = try allocator.dupe(i32, vec.data),
         } },
-        .Hash => |h| .{ .Hash = .{
-            .alg = h.alg,
-            .digest = try allocator.dupe(u8, h.digest),
-            .salt = if (h.salt) |s| try allocator.dupe(u8, s) else null,
-            .params = h.params,
-        } },
-        .Url => |u| .{ .Url = .{
-            .scheme = try allocator.dupe(u8, u.scheme),
-            .host = try allocator.dupe(u8, u.host),
-            .port = u.port,
-            .path = try allocator.dupe(u8, u.path),
-            .query = if (u.query) |q| try allocator.dupe(u8, q) else null,
-            .fragment = if (u.fragment) |f| try allocator.dupe(u8, f) else null,
-        } },
+        .Hash => |h| blk: {
+            const digest = try allocator.dupe(u8, h.digest);
+            errdefer allocator.free(digest);
+            const salt = if (h.salt) |s| try allocator.dupe(u8, s) else null;
+            break :blk .{ .Hash = .{ .alg = h.alg, .digest = digest, .salt = salt, .params = h.params } };
+        },
+        .Url => |u| blk: {
+            const scheme = try allocator.dupe(u8, u.scheme);
+            errdefer allocator.free(scheme);
+            const host = try allocator.dupe(u8, u.host);
+            errdefer allocator.free(host);
+            const path = try allocator.dupe(u8, u.path);
+            errdefer allocator.free(path);
+            const query = if (u.query) |q| try allocator.dupe(u8, q) else null;
+            errdefer if (query) |q| allocator.free(q);
+            const fragment = if (u.fragment) |f| try allocator.dupe(u8, f) else null;
+            break :blk .{ .Url = .{ .scheme = scheme, .host = host, .port = u.port, .path = path, .query = query, .fragment = fragment } };
+        },
         .Domain => |d| blk: {
             const labels_copy = try allocator.alloc([]const u8, d.labels.len);
-            for (d.labels, 0..) |label, i| {
-                labels_copy[i] = try allocator.dupe(u8, label);
+            var filled: usize = 0;
+            errdefer {
+                for (labels_copy[0..filled]) |label| allocator.free(label);
+                allocator.free(labels_copy);
+            }
+            for (d.labels) |label| {
+                labels_copy[filled] = try allocator.dupe(u8, label);
+                filled += 1;
             }
             break :blk .{ .Domain = .{ .labels = labels_copy } };
         },
-        .Jsonb => |doc| .{ .Jsonb = .{
-            .data = try allocator.dupe(u8, doc.data),
-            .allocator = allocator,
-        } },
+        .Jsonb => |doc| .{ .Jsonb = .{ .data = try allocator.dupe(u8, doc.data) } },
         .Xml => |doc| .{ .Xml = .{ .data = try allocator.dupe(u8, doc.data) } },
         .BitString => |bs| .{ .BitString = .{
             .bytes = try allocator.dupe(u8, bs.bytes),
@@ -113,12 +122,17 @@ pub fn cloneExtValue(allocator: std.mem.Allocator, value: ExtValue) !ExtValue {
         .Array => |arr| .{ .Array = .{
             .elem_type = arr.elem_type,
             .data = try allocator.dupe(u8, arr.data),
-            .allocator = allocator,
         } },
         .List => |list| blk: {
             const copied = try allocator.alloc(ExtValue, list.len);
-            for (list, 0..) |item, i| {
-                copied[i] = try cloneExtValue(allocator, item);
+            var filled: usize = 0;
+            errdefer {
+                for (copied[0..filled]) |item| freeExtValue(allocator, item);
+                allocator.free(copied);
+            }
+            for (list) |item| {
+                copied[filled] = try cloneExtValue(allocator, item);
+                filled += 1;
             }
             break :blk .{ .List = copied };
         },
@@ -149,11 +163,11 @@ pub fn freeExtValue(allocator: std.mem.Allocator, value: ExtValue) void {
             if (u.fragment) |f| allocator.free(f);
         },
         .Domain => |d| url.Domain.deinit(d, allocator),
-        .Jsonb => |doc| jsonb.JsonbDocument.deinit(doc),
+        .Jsonb => |doc| jsonb.JsonbDocument.deinit(doc, allocator),
         .Xml => |doc| allocator.free(doc.data),
         .BitString => |bs| bitstring.BitString.deinit(bs, allocator),
         .VarBit => |bs| bitstring.BitString.deinit(bs, allocator),
-        .Array => |arr| arr.deinit(),
+        .Array => |arr| arr.deinit(allocator),
         .List => |list| {
             for (list) |item| {
                 freeExtValue(allocator, item);
@@ -172,7 +186,7 @@ pub fn freeValue(allocator: std.mem.Allocator, value: Value) void {
         .Varchar => |v| allocator.free(v.data),
         .Bytea => |b| allocator.free(b),
         .Json => |j| allocator.free(j),
-        .Jsonb => |doc| jsonb.JsonbDocument.deinit(doc),
+        .Jsonb => |doc| jsonb.JsonbDocument.deinit(doc, allocator),
         .Xml => |doc| allocator.free(doc.data),
         .Url => |u| {
             allocator.free(u.scheme);
@@ -241,7 +255,7 @@ pub fn valueToExtValue(allocator: std.mem.Allocator, value: Value) !ExtValue {
         .Interval => |i| .{ .Interval = i },
         .Bytea => |b| .{ .Bytea = try allocator.dupe(u8, b) },
         .Json => |j| .{ .Json = try allocator.dupe(u8, j) },
-        .Jsonb => |j| .{ .Jsonb = .{ .data = try allocator.dupe(u8, j.data), .allocator = allocator } },
+        .Jsonb => |j| .{ .Jsonb = .{ .data = try allocator.dupe(u8, j.data) } },
         .Xml => |x| .{ .Xml = .{ .data = try allocator.dupe(u8, x.data) } },
         .Url => |u| .{ .Url = .{
             .scheme = try allocator.dupe(u8, u.scheme),
@@ -967,7 +981,7 @@ fn parseArrayText(allocator: std.mem.Allocator, text: []const u8) !heap.Value {
         else => return error.InvalidParams,
     };
     if (array.items.len == 0) {
-        return .{ .Array = .{ .elem_type = .int, .data = try allocator.alloc(u8, 0), .allocator = allocator } };
+        return .{ .Array = .{ .elem_type = .int, .data = try allocator.alloc(u8, 0) } };
     }
 
     return switch (array.items[0]) {
@@ -985,17 +999,14 @@ fn parseArrayText(allocator: std.mem.Allocator, text: []const u8) !heap.Value {
         .string => .{ .Array = .{
             .elem_type = .text,
             .data = try encodeTextArrayData(allocator, array.items),
-            .allocator = allocator,
         } },
         .bool => .{ .Array = .{
             .elem_type = .bool,
             .data = try encodeBoolArrayData(allocator, array.items),
-            .allocator = allocator,
         } },
         .float => .{ .Array = .{
             .elem_type = .decimal,
             .data = try encodeDecimalArrayData(allocator, array.items),
-            .allocator = allocator,
         } },
         else => return error.InvalidParams,
     };
@@ -1003,7 +1014,7 @@ fn parseArrayText(allocator: std.mem.Allocator, text: []const u8) !heap.Value {
 
 fn extListToHeapValue(allocator: std.mem.Allocator, list: []const ExtValue) !heap.Value {
     if (list.len == 0) {
-        return .{ .Array = .{ .elem_type = .int, .data = try allocator.alloc(u8, 0), .allocator = allocator } };
+        return .{ .Array = .{ .elem_type = .int, .data = try allocator.alloc(u8, 0) } };
     }
 
     switch (list[0]) {
@@ -1030,7 +1041,7 @@ fn extListToHeapValue(allocator: std.mem.Allocator, list: []const ExtValue) !hea
                     else => return error.UnsupportedParamType,
                 };
             }
-            return .{ .Array = .{ .elem_type = .bool, .data = data, .allocator = allocator } };
+            return .{ .Array = .{ .elem_type = .bool, .data = data } };
         },
         .Str, .Text, .Char, .Varchar => {
             var data = std.ArrayList(u8).empty;
@@ -1048,7 +1059,7 @@ fn extListToHeapValue(allocator: std.mem.Allocator, list: []const ExtValue) !hea
                 try data.appendSlice(allocator, &len_buf);
                 try data.appendSlice(allocator, text);
             }
-            return .{ .Array = .{ .elem_type = .text, .data = try data.toOwnedSlice(allocator), .allocator = allocator } };
+            return .{ .Array = .{ .elem_type = .text, .data = try data.toOwnedSlice(allocator) } };
         },
         .Decimal => {
             const data = try allocator.alloc(u8, list.len * 18);
@@ -1064,7 +1075,7 @@ fn extListToHeapValue(allocator: std.mem.Allocator, list: []const ExtValue) !hea
                 std.mem.writeInt(i16, data[offset .. offset + 2][0..2], value.scale, .little);
                 offset += 2;
             }
-            return .{ .Array = .{ .elem_type = .decimal, .data = data, .allocator = allocator } };
+            return .{ .Array = .{ .elem_type = .decimal, .data = data } };
         },
         else => return error.UnsupportedParamType,
     }

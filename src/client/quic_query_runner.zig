@@ -256,7 +256,9 @@ pub fn consumeQueryWithTransport(
                 var arena = std.heap.ArenaAllocator.init(allocator);
                 defer arena.deinit();
                 const event = transport.nextEvent(arena.allocator(), opts.timeout_secs) catch |err| {
-                    if (err == error.EndOfStream or err == error.Timeout or err == error.WouldBlock) break;
+                    // A timeout is not the end of the result: the rows so far were
+                    // answered as if they were all.
+                    if (err == error.EndOfStream) break;
                     return err;
                 } orelse break;
 
@@ -279,7 +281,9 @@ pub fn consumeQueryWithTransport(
             // for the end of the result: a truncated answer, reported as a
             // success.
             const event = transport.nextEvent(arena.allocator(), opts.timeout_secs) catch |err| {
-                if (err == error.EndOfStream or err == error.Timeout or err == error.WouldBlock) break;
+                // A timeout is not the end of the result: the rows so far were
+                // answered as if they were all.
+                if (err == error.EndOfStream) break;
                 return err;
             } orelse return error.IncompleteResponse;
 
@@ -392,6 +396,8 @@ const FakeMessage = union(enum) {
         message: []const u8,
     },
     explain,
+    /// No answer in time.
+    timeout: anyerror,
 };
 
 const FakeProtocol = struct {
@@ -447,6 +453,7 @@ const FakeProtocol = struct {
                 .graph = "",
             } },
             .explain => .{ .execute = try buildExplainMessage(allocator) },
+            .timeout => |err| return err,
         };
     }
 };
@@ -541,6 +548,30 @@ test "collectQuery reads every inline page without sending a PULL" {
     try std.testing.expectEqual(@as(usize, 0), fake.pull_page_sizes.items.len);
     try std.testing.expectEqual(@as(usize, 1), fake.execute_queries.items.len);
     try std.testing.expectEqualStrings("RETURN 1", fake.execute_queries.items[0]);
+}
+
+test "collectQuery does not take a page that never comes for the end of the result" {
+    const allocator = std.testing.allocator;
+    // A server that keeps its pages for a PULL sends the schema alone.
+    for ([_]anyerror{ error.Timeout, error.WouldBlock }) |late| for ([_][]const FakeMessage{
+        &.{ .schema, .{ .timeout = late } },
+        &.{ .schema, .{ .execute_page = .{ .values = &.{ 1, 2 }, .final = false } }, .{ .timeout = late } },
+    }) |scripted| {
+        var fake = try FakeProtocol.init(allocator, scripted);
+        defer fake.deinit();
+        var client = ProtocolClient{
+            .context = &fake,
+            .sendClientMessageFn = FakeProtocol.sendClientMessage,
+            .readServerMessageFn = FakeProtocol.readServerMessage,
+        };
+        try std.testing.expectError(late, collectQuery(allocator, &client, .{
+            .session_id = "session-1",
+            .query_text = "RETURN 1",
+            .format = "json",
+            .page_size = 7,
+            .params = .empty,
+        }));
+    };
 }
 
 test "collectQuery skips pull when inline page is already final" {

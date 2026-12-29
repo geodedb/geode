@@ -212,6 +212,39 @@ test "SONNY-2692: edge vectors, expression policy: an edge to a hidden node is n
     try checkEdges(.expr_policy);
 }
 
+const ati = geode.index.advanced_types_index;
+
+const Compared = struct {
+    var chunks: usize = 0;
+    fn count(_: *ati.VectorIndexWrapper) void {
+        chunks += 1;
+    }
+};
+
+test "audit: a filtered knn() does not compare every vector again for each doubling" {
+    var s = try h.Session.init(.expr_policy);
+    defer s.deinit();
+    const aa = s.arena.allocator();
+    var f: h.Failures = .{};
+    try s.execAs(null, "CREATE INDEX doc_emb ON Doc (emb) USING vector");
+    try s.execAs(null, "FOR i IN range(1, 600) CREATE (:Doc {s: 'hidden', cls: 'secret', emb: vectorf32([0.0, i])})");
+    try s.execAs(null, "CREATE (:Doc {s: 'vok', cls: 'public', emb: vectorf32([0.0, 1000.0])})");
+    try s.execAs(null, "CREATE (:Doc {s: 'vfar', cls: 'public', emb: vectorf32([0.0, 2000.0])})");
+    const vok = [_]u64{try s.idOf("vok")};
+    try s.restrict("Hidden");
+
+    eval.resetKnnScanInvocations();
+    Compared.chunks = 0;
+    ati.test_before_compare_chunk = &Compared.count;
+    defer ati.test_before_compare_chunk = null;
+    try h.expectRows(&s, &f, "RETURN knn('emb', vectorf32([0.0, 0.0]), 1, 'l2') AS ids", &.{try idList(aa, &vok)});
+    std.debug.print("audit: {d} chunks compared\n", .{Compared.chunks});
+    try f.finish("expr_policy");
+    try testing.expectEqual(@as(usize, 0), eval.knnScanInvocationCount());
+    // Two rankings, each of at most two chunks.
+    try testing.expect(Compared.chunks > 0 and Compared.chunks <= 4);
+}
+
 // CANARY: REQ=REQ-SONNY-2692-KNN-EDGE-RLS; FEATURE="VectorKnn"; ASPECT=EdgeCandidateRls; STATUS=TESTED; TEST=tests/test_sonny2692_knn_rls.zig; OWNER=security; UPDATED=2026-09-26
 /// P13 (the SONNY-2686 security review): an edge's vector was a knn()
 /// candidate whenever both its endpoints were visible; the RLS policies of the

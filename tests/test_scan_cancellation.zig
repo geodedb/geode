@@ -14,12 +14,13 @@
 // adding lock churn that the edge phase's exclusive acquirers contend with.
 //
 // Contract pinned here:
-//   (a) CANCEL TOKEN: a scan whose `cancel_token` is set returns final=true on
-//       the next page WITHOUT materializing the rest of the slot list (it stops
+//   (a) CANCEL TOKEN: a scan whose `cancel_token` is set fails its next page
+//       with ReadQueryCancelled (GAP-0959: a short final page read as the whole
+//       result) WITHOUT materializing the rest of the slot list (it stops
 //       at the next batch boundary), and leaves NO read lock held (a subsequent
 //       EXCLUSIVE acquire succeeds immediately).
 //   (b) DEADLINE: a scan whose `deadline_mono_ns` is already in the past behaves
-//       the same — stops, releases, final=true.
+//       the same — stops, releases, fails with ReadQueryTimeout.
 //   (c) A scan with NO cancel/deadline still returns the correct full result
 //       (the cancellation hooks must not change normal scan semantics).
 //
@@ -167,12 +168,7 @@ test "scan stops + releases the read lock when the cancel token is set" {
 
     node_scan_stream.resetNodesMaterializedTotal();
 
-    var page = try stream.buildNextPage(aa, TARGET_COUNT);
-    defer page.result.deinit(aa);
-
-    // The page must be FINAL (the stream is terminating because its client is
-    // gone) so the handler tears the stream down instead of paging forever.
-    try testing.expect(page.final);
+    try testing.expectError(error.ReadQueryCancelled, stream.buildNextPage(aa, TARGET_COUNT));
 
     // It must NOT have materialized the whole posting list. With a batch size of
     // 512 a cancelled scan stops within ~one batch; assert well under the seed
@@ -221,10 +217,7 @@ test "scan stops + releases the read lock when the deadline has passed" {
     stream.deadline_mono_ns = nowNs() -| std.time.ns_per_s;
 
     node_scan_stream.resetNodesMaterializedTotal();
-    var page = try stream.buildNextPage(aa, TARGET_COUNT);
-    defer page.result.deinit(aa);
-
-    try testing.expect(page.final);
+    try testing.expectError(error.ReadQueryTimeout, stream.buildNextPage(aa, TARGET_COUNT));
     const materialized = node_scan_stream.getNodesMaterializedTotal();
     try testing.expect(materialized < SEED_NODES);
 

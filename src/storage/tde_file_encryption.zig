@@ -323,7 +323,7 @@ pub fn encryptWithTenantKey(allocator: std.mem.Allocator, plaintext: []const u8,
 
     // Derive tenant-specific key if tenant_id is provided
     const effective_key = if (tenant_id.len > 0)
-        deriveTenantFileKey(master_key, tenant_id)
+        try deriveTenantFileKey(master_key, tenant_id)
     else
         master_key;
 
@@ -349,7 +349,7 @@ pub fn decryptWithTenantKey(allocator: std.mem.Allocator, data: []const u8, tena
     const master_key = key_opt.?;
 
     const effective_key = if (tenant_id.len > 0)
-        deriveTenantFileKey(master_key, tenant_id)
+        try deriveTenantFileKey(master_key, tenant_id)
     else
         master_key;
 
@@ -358,7 +358,7 @@ pub fn decryptWithTenantKey(allocator: std.mem.Allocator, data: []const u8, tena
 
 /// Derive a per-tenant file encryption key using HKDF-SHA256.
 /// Uses distinct salt from FLE to ensure domain separation.
-fn deriveTenantFileKey(master_key: [KEY_BYTES]u8, tenant_id: []const u8) [KEY_BYTES]u8 {
+fn deriveTenantFileKey(master_key: [KEY_BYTES]u8, tenant_id: []const u8) ![KEY_BYTES]u8 {
     const salt = "geode-tde-tenant-salt-v1";
 
     // Build info string
@@ -372,9 +372,10 @@ fn deriveTenantFileKey(master_key: [KEY_BYTES]u8, tenant_id: []const u8) [KEY_BY
 
     // HKDF-Extract: PRK = HMAC-SHA256(salt, master_key)
     var prk: [32]u8 = [_]u8{0} ** 32;
-    // cb.Mac.hmac returns !usize; failure is not possible with well-formed
-    // fixed-size inputs but error-policy requires handling it.
-    _ = cb.Mac.hmac(.sha256, salt, &master_key, &prk) catch {};
+    defer cb.secureZero(&prk);
+    // error-policy: C — a failure (an OpenSSL provider that refuses, say) left
+    // the key all zeros, and the data would be encrypted under it.
+    _ = try cb.Mac.hmac(.sha256, salt, &master_key, &prk);
 
     // HKDF-Expand (single block, 32 bytes)
     var expand_input: [512 + 1]u8 = undefined;
@@ -382,9 +383,7 @@ fn deriveTenantFileKey(master_key: [KEY_BYTES]u8, tenant_id: []const u8) [KEY_BY
     expand_input[info.len] = 0x01;
 
     var derived: [KEY_BYTES]u8 = [_]u8{0} ** KEY_BYTES;
-    _ = cb.Mac.hmac(.sha256, &prk, expand_input[0 .. info.len + 1], &derived) catch {};
-
-    cb.secureZero(&prk);
+    _ = try cb.Mac.hmac(.sha256, &prk, expand_input[0 .. info.len + 1], &derived);
     return derived;
 }
 
@@ -441,8 +440,8 @@ test "tde detect unencrypted data" {
 test "deriveTenantFileKey - different tenants produce different keys" {
     const master: [KEY_BYTES]u8 = [_]u8{0x42} ** KEY_BYTES;
 
-    const key_a = deriveTenantFileKey(master, "alpha");
-    const key_b = deriveTenantFileKey(master, "beta");
+    const key_a = try deriveTenantFileKey(master, "alpha");
+    const key_b = try deriveTenantFileKey(master, "beta");
 
     try std.testing.expect(!std.mem.eql(u8, &key_a, &key_b));
 }
@@ -450,8 +449,8 @@ test "deriveTenantFileKey - different tenants produce different keys" {
 test "deriveTenantFileKey - deterministic for same inputs" {
     const master: [KEY_BYTES]u8 = [_]u8{0xAB} ** KEY_BYTES;
 
-    const key1 = deriveTenantFileKey(master, "tenant-123");
-    const key2 = deriveTenantFileKey(master, "tenant-123");
+    const key1 = try deriveTenantFileKey(master, "tenant-123");
+    const key2 = try deriveTenantFileKey(master, "tenant-123");
 
     try std.testing.expectEqualSlices(u8, &key1, &key2);
 }
@@ -460,8 +459,8 @@ test "per-tenant file encryption - cross-tenant isolation" {
     const master: [KEY_BYTES]u8 = [_]u8{0xCD} ** KEY_BYTES;
     const allocator = std.testing.allocator;
 
-    const key_a = deriveTenantFileKey(master, "tenant-a");
-    const key_b = deriveTenantFileKey(master, "tenant-b");
+    const key_a = try deriveTenantFileKey(master, "tenant-a");
+    const key_b = try deriveTenantFileKey(master, "tenant-b");
 
     const plaintext = "sensitive tenant data";
 

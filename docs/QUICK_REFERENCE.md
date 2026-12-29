@@ -292,7 +292,7 @@ curl http://localhost:9090/metrics
 ### Log Locations
 
 - Server logs: stderr or `--log-file`
-- Audit logs: `data_dir/audit/`
+- Audit logs: `<data dir>/<graph uuid>/audit.jsonl` (`__geode_security`, and the graphs in `GEODE_AUDIT_GRAPHS`)
 - WAL: `data_dir/wal/`
 
 ## Status Codes

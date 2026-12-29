@@ -32,6 +32,8 @@ Each response frame includes:
   executor) sends this frame after its first 10 rows: when those are all its
   rows it declares their combined type, as the executor would, and when more
   follow it declares each property column `ANY` (a bare node column `NODE`).
+  `MATCH (n:L) RETURN n` declares its column `NODE` also when no node matches,
+  on QUIC and gRPC, whether the stream or the executor answers.
 - `BINDINGS` — page of rows plus ordering + pagination metadata (not produced for PROFILE statements).
 - `EXPLAIN` — logical operator array JSON.
 - `PROFILE` — per‑operator metrics JSON (staged: emitted only after the first `PULL` following the SCHEMA line; no BINDINGS lines are sent in PROFILE mode).

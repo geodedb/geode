@@ -93,17 +93,13 @@ const Attr = logging.Attr;
 const SECURITY_GRAPH_NAME = graph_store.SECURITY_GRAPH_NAME;
 const HAS_ROLE_EDGE = "HAS_ROLE";
 
-// gap0900-read-write-deadlock: upper bound on how long the periodic HMAC
-// verify loop will spend trying to acquire the GLOBAL store EXCLUSIVE lock
-// before it gives up and retries on the next interval. The acquire uses
-// `acquireStoreWriteLockCancelable` (spins on tryLock, never registers a
-// pending writer), so exceeding this bound means the store is continuously
-// busy under shared load (heavy bulk ingest + checkpoint); skipping this
-// round keeps the loop from ever becoming a blocking writer that could wedge
-// the server. 2 s is generous for the brief windows the store lock is free
-// between shared acquires, yet bounded enough that a stuck verify is visible
-// in logs promptly.
-const VERIFY_LOCK_ACQUIRE_BOUND_NS: u64 = 2 * std.time.ns_per_s;
+pub const VerifyRound = enum(u8) { none, passed, mismatch, not_run };
+
+/// How long a reader of the stored security records waits for the security graph:
+/// longer than a checkpoint of this small graph takes on a busy disk.
+pub const SECURITY_READ_WAIT_NS: u64 = 10 * std.time.ns_per_s;
+/// A test shortens it.
+pub var security_read_wait_ns: u64 = SECURITY_READ_WAIT_NS;
 const geode_hkdf_config = auth_hmac.HkdfConfig{
     .salt = "geode-auth-hmac-v1",
     .info = "auth-chain-integrity",
@@ -207,6 +203,8 @@ pub const AuthGraphManager = struct {
     /// verifyChain then fails with AuthChainTampered even though no real
     /// tamper occurred.
     seal_mutex: std.Io.Mutex = std.Io.Mutex.init,
+    /// GAP-0959: how the last `runVerifyRound` ended.
+    last_verify_round: std.atomic.Value(VerifyRound) = .init(.none),
 
     const Self = @This();
 
@@ -314,45 +312,30 @@ pub const AuthGraphManager = struct {
         }
     }
 
-    /// Run one periodic-verification round: acquire the global store lock,
-    /// verify the HMAC chain, release.  Factored out of `periodicVerifyLoop`
-    /// so the deadlock regression test can drive a single round deterministically
-    /// (the loop's real cadence is in MINUTES).  Returns nothing — failures are
-    /// logged, matching the loop's fire-and-continue contract.
+    /// Run one periodic-verification round and record how it ended
+    /// (`last_verify_round`). Factored out of `periodicVerifyLoop` so tests can
+    /// drive a single round (the loop's real cadence is in MINUTES). Failures
+    /// are logged, matching the loop's fire-and-continue contract.
     ///
-    /// Acquire the EXCLUSIVE write lock before reading graph data.
+    /// GAP-0959: no other statement can make a round fail to run. It took the
+    /// store lock EXCLUSIVE within 2 s or skipped the round, and every read
+    /// held that lock shared, so a client that kept reads overlapping switched
+    /// the tamper detection off. What it reads is the security graph and the
+    /// record maps, so it excludes what changes those: the auth and policy DDL
+    /// (`auth_ddl_lock`), a seal under way (`seal_mutex`) and each write to the
+    /// graph (`holdSecurityGraphForWrite` takes it EXCLUSIVE), by holding the
+    /// graph's lock SHARED, which readers do not keep from it. The store lock is
+    /// held shared, against a restore. Of the structures all graphs share, the
+    /// label index is looked up under its own mutex, and a node is copied out
+    /// of the node cache under the cache's (`getNodePropertyOrError`); an
+    /// evicted node is freed only under its own graph's EXCLUSIVE lock.
     ///
-    /// verifyChain reads label_index (via getNodesByLabel) and node properties
-    /// (via getNodeProperty).  QUIC query handlers hold the SHARED lock
-    /// (lockShared) while executing MERGE statements that call addNodeLabel →
-    /// label_index.getOrPut(), which may rehash and free the old backing array.
-    /// Using acquireStoreLock() (shared) was insufficient: multiple shared-lock
-    /// holders run concurrently, so the verify thread and a query handler could
-    /// still race on label_index.  The exclusive write lock excludes all
-    /// shared-lock holders for the duration of the scan, which fully serialises
-    /// the verify read against any concurrent MERGE writes — preserving the
-    /// tamper detection guarantee.
+    /// gap0900-read-write-deadlock: it never waits for the store lock
+    /// EXCLUSIVE; as a pending writer it wedged ingest and checkpoint.
     ///
-    /// gap0900-read-write-deadlock: we MUST NOT use the blocking
-    /// `acquireStoreWriteLock()` here.  That primitive registers a pending writer
-    /// (Io.RwLock adds the `writer` count BEFORE parking), and
-    /// `lockSharedUncancelable` then refuses every NEW shared acquire until the
-    /// writer wins (writer-fair).  Under a heavy bulk ingest, an ingest worker
-    /// holding a PER-GRAPH shared lock can be blocked here trying to take the
-    /// global store lock SHARED, which prevents it releasing the per-graph lock,
-    /// which prevents the persistence-loop checkpoint (holding the global store
-    /// lock SHARED) from taking the per-graph EXCLUSIVE lock, which keeps the
-    /// global store lock SHARED held forever — so this exclusive acquire never
-    /// completes.  Classic three-actor lock-ordering deadlock that wedges the
-    /// whole server.
-    ///
-    /// `acquireStoreWriteLockCancelable` instead spins on `tryLock`, which only
-    /// succeeds when the lock is fully free and NEVER registers a pending writer.
-    /// A failed attempt leaves the lock state untouched, so concurrent shared
-    /// acquires (ingest + checkpoint) keep flowing and the cycle can never form.
-    /// If we can't grab the exclusive lock within the bound, we skip this verify
-    /// round and retry next interval (logged, never silent) rather than becoming
-    /// a blocking writer.
+    /// A login changes its user's record before it seals the chain, under no
+    /// lock that spans both. A mismatch is therefore checked again before it is
+    /// reported; tampering is still there then.
     // CANARY: REQ=REQ-SONNY-6352-AUTH-READERS-LOCKED; FEATURE="GQL Auth DDL Persistence"; ASPECT=VerifyRoundHoldsAuthDdlLock; STATUS=TESTED; TEST=tests/test_sonny6352_auth_verify_locking.zig; OWNER=security; UPDATED=2026-11-12
     /// SONNY-6352: `verifyChain` reads the role, policy and permission caches
     /// and `graph_grant_nodes`, which the auth DDL changes under
@@ -364,25 +347,47 @@ pub const AuthGraphManager = struct {
     pub fn runVerifyRound(self: *Self) void {
         const ddl_guard = geode.security.auth_ddl_lock.acquire();
         defer ddl_guard.release();
-        const deadline_ns = graph_store.monoNanosNowPub() + VERIFY_LOCK_ACQUIRE_BOUND_NS;
-        graph_store.acquireStoreWriteLockCancelable(deadline_ns) catch |lock_err| {
-            log.warn("Periodic HMAC verification skipped this round: could not acquire exclusive store lock within bound (retrying next interval)", &.{
-                Attr.string("error", @errorName(lock_err)),
-            });
-            return;
-        };
-        const verify_result = self.verifyChain(&self.hmac_key);
-        graph_store.releaseStoreWriteLock();
-        verify_result catch |err| {
-            // SONNY-6598: only a mismatch is a tampering signal.
-            if (isChainTamperVerdict(err)) {
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            self.verifyChainLocked() catch |err| {
+                if (!isChainTamperVerdict(err)) {
+                    self.last_verify_round.store(.not_run, .release);
+                    log.err("Periodic HMAC chain verification could not run this round (not a tampering verdict; retrying next interval)", &.{Attr.string("error", @errorName(err))});
+                    return;
+                }
+                if (tries < 3) {
+                    // error-policy: A — the chain is verified again, only sooner.
+                    std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(100), .awake) catch {};
+                    continue;
+                }
+                // SONNY-6598: only a mismatch is a tampering signal.
+                self.last_verify_round.store(.mismatch, .release);
                 log.err("PERIODIC HMAC CHECK FAILED - POSSIBLE TAMPERING", &.{Attr.string("error", @errorName(err))});
-            } else {
-                log.err("Periodic HMAC chain verification could not run this round (not a tampering verdict; retrying next interval)", &.{Attr.string("error", @errorName(err))});
-            }
-            return;
-        };
+                return;
+            };
+            break;
+        }
+        self.last_verify_round.store(.passed, .release);
         log.debug("Periodic HMAC chain verification passed", &.{});
+    }
+
+    fn verifyChainLocked(self: *Self) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        // A sealing thread holds the store lock already, so the store lock is
+        // only tried for while `seal_mutex` is held: a restore waiting for it
+        // EXCLUSIVE would close a circle.
+        while (true) {
+            self.seal_mutex.lockUncancelable(io);
+            if (graph_store.tryAcquireStoreLock()) break;
+            self.seal_mutex.unlock(io);
+            // error-policy: A — the loop looks again, only sooner.
+            io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        defer self.seal_mutex.unlock(io);
+        defer graph_store.releaseStoreLock();
+        const graph_lock = graph_store.acquireGraphReadLock(SECURITY_GRAPH_NAME);
+        defer graph_store.releaseGraphLock(graph_lock);
+        return self.verifyChain(&self.hmac_key);
     }
 
     /// Signal the periodic verification thread to stop and wait for it to finish.
@@ -2321,6 +2326,8 @@ pub const AuthGraphManager = struct {
     pub fn listGraphGrantsForUser(self: *Self, allocator: std.mem.Allocator, user_id: u64) ![]user_storage.UserStorageBackend.GraphGrantRecord {
         const ddl_guard = geode.security.auth_ddl_lock.acquire();
         defer ddl_guard.release();
+        const hold = try self.holdRecordsForRead();
+        defer hold.release();
         const all = try self.storage.listGraphGrants(allocator);
         defer allocator.free(all);
         var out: std.ArrayList(user_storage.UserStorageBackend.GraphGrantRecord) = .empty;
@@ -2477,12 +2484,30 @@ pub const AuthGraphManager = struct {
         return record.auth_version;
     }
 
+    // CANARY: REQ=REQ-MEM-ENG-GRANT-READERS; FEATURE="GQL Auth DDL Persistence"; ASPECT=GrantReadersHoldSecurityGraph; STATUS=TESTED; TEST=tests/test_audit_grant_readers.zig; OWNER=security; UPDATED=2026-12-24
+    /// Audit MEM-ENG: hold the security graph while stored grants are read
+    /// through pointers into its cache: a checkpoint of the graph, which does
+    /// not take `auth_ddl_lock`, frees nodes the cache evicted. The caller
+    /// holds `auth_ddl_lock`; that is the lock order. A graph that stays busy
+    /// is an error (retryable), never "no access" or a short list.
+    fn holdRecordsForRead(self: *Self) !geode.graph_storage_adapter.SecurityReadHold {
+        const adapter = graph_store.getGlobalAdapter() orelse return .{};
+        // Its first touch ends in a checkpoint of it, which needs it free.
+        self.storage.store.ensureGraphHydrated(SECURITY_GRAPH_NAME);
+        return adapter.holdSecurityGraphForRead(security_read_wait_ns) catch |err| switch (err) {
+            error.ReadQueryCancelled => error.SecurityStoreUnavailable,
+            else => err,
+        };
+    }
+
     // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-018; FEATURE="AuthDDLPersistence"; ASPECT=ListGraphGrants; STATUS=TESTED; TEST=geodetestlab/specs/geode_auth_ddl_persistence.yml; OWNER=security; UPDATED=2026-06-11
     /// List all persisted graph grants. Caller owns the returned slice.
     /// SONNY-6359: under `auth_ddl_lock` (see `listGraphGrantsForUser`).
     pub fn listGraphGrants(self: *Self, allocator: std.mem.Allocator) ![]user_storage.UserStorageBackend.GraphGrantRecord {
         const ddl_guard = geode.security.auth_ddl_lock.acquire();
         defer ddl_guard.release();
+        const hold = try self.holdRecordsForRead();
+        defer hold.release();
         return self.storage.listGraphGrants(allocator);
     }
 
@@ -2522,6 +2547,8 @@ pub const AuthGraphManager = struct {
         if (user_record.is_superuser) return true;
 
         const user_id = user_record.id;
+        const hold = try self.holdRecordsForRead();
+        defer hold.release();
 
         // Enumerate the in-memory grant id set and resolve each grant's
         // backing node properties. We deliberately mirror the lookup
@@ -2554,6 +2581,7 @@ pub const AuthGraphManager = struct {
                 .String => |s| s,
                 else => continue,
             };
+            if (user_storage.grant_name_read_hook) |hook| hook(stored_gname);
             if (!std.mem.eql(u8, stored_gname, graph_name)) continue;
 
             return true;
@@ -3111,14 +3139,8 @@ test "verifyChain fails after tampering with a user property" {
     try testing.expectError(error.RecordHmacMismatch, mgr.verifyChain(&hmac_key));
 }
 
-// gap0900-read-write-deadlock: the deadlock fix moved verifyChain behind the
-// non-blocking `acquireStoreWriteLockCancelable` in `runVerifyRound`. The
-// tamper-detection guarantee MUST survive that change: when runVerifyRound
-// acquires the lock (the uncontended test case always does) it must still run
-// verifyChain and observe tampering. runVerifyRound itself logs-and-returns on
-// failure (fire-and-continue, matching the loop), so we assert the underlying
-// verifyChain still rejects the tampered chain — which is what runVerifyRound
-// invokes under the lock.
+// gap0900-read-write-deadlock, GAP-0959: whatever locks `runVerifyRound`
+// takes, it must run verifyChain and observe tampering.
 test "runVerifyRound path: verifyChain still detects tampering after deadlock fix" {
     var store = try graph_store.GraphStore.init(testing.allocator);
     defer store.deinit();
@@ -3134,17 +3156,19 @@ test "runVerifyRound path: verifyChain still detects tampering after deadlock fi
     }
     mgr.hmac_key = hmac_key; // runVerifyRound reads self.hmac_key
 
-    // Clean chain verifies (the bound is generous and the lock is uncontended,
-    // so the cancelable acquire always succeeds here).
+    // Clean chain verifies.
     try mgr.verifyChain(&hmac_key);
     mgr.runVerifyRound(); // exercises the real acquire→verify→release body
+    try testing.expectEqual(VerifyRound.passed, mgr.last_verify_round.load(.acquire));
 
-    // Tamper, then confirm verifyChain (the function runVerifyRound calls under
-    // the exclusive lock) still detects it.
+    // Tamper, then confirm verifyChain (the function runVerifyRound calls)
+    // still detects it.
     var record = mgr.storage.getUser(result.user_id).?;
     record.is_superuser = false;
     try mgr.storage.user_cache.put(result.user_id, record);
     try testing.expectError(error.RecordHmacMismatch, mgr.verifyChain(&hmac_key));
+    mgr.runVerifyRound();
+    try testing.expectEqual(VerifyRound.mismatch, mgr.last_verify_round.load(.acquire));
 }
 
 // gap0900-read-write-deadlock: interval 0 must mean DISABLED, not a tight

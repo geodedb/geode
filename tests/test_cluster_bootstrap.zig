@@ -97,6 +97,19 @@ test "maybeStart errors when node_id is not a number" {
     try std.testing.expectError(error.InvalidNodeId, result);
 }
 
+test "maybeStart: GEODE_CLUSTER_PORT 0 or malformed is refused" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "0", "4242x", "65536" }) |port| {
+        var env = std.process.Environ.Map.init(a);
+        defer env.deinit();
+        try env.put("GEODE_CLUSTER_TOKEN", "tok");
+        try env.put("GEODE_NODE_ID", "1");
+        try env.put("GEODE_PEERS", "127.0.0.1:5001,127.0.0.1:5002");
+        try env.put("GEODE_CLUSTER_PORT", port);
+        try std.testing.expectError(error.InvalidClusterPort, cluster_bootstrap.maybeStart(a, env, null, &.{}, null, null, null));
+    }
+}
+
 test "maybeStart starts a coordinator when env is complete (single node, no peers)" {
     // CI doesn't pre-generate TLS certs in the test working directory and
     // QuicTransport refuses to start without them. Skip in CI (the cluster

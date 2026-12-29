@@ -6,7 +6,7 @@ and **verify** GAP claims.
 ## Build
 
 ```bash
-go build -o ./bin/canaryscan ./tools/canaryscan
+(cd tools/canaryscan && go build -o ../../bin/canaryscan .)
 ```
 
 ## Usage

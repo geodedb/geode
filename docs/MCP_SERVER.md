@@ -99,6 +99,21 @@ The `query` tool's `parameters` object maps each name to a JSON value:
 (a GQL MAP), nested up to 64 deep. Before SONNY-6586 an array or object
 was refused (`UnsupportedParamType`).
 
+The `query` tool keeps no state between calls: each call opens a session of
+its own on the endpoint and closes it when it has answered, on stdio and
+over HTTP alike (the HTTP `Mcp-Session-Id` names the MCP session, not a
+database session). A query whose effect would end with the call is refused
+with a tool error and not sent:
+
+| Query | Send instead, in one call |
+|---|---|
+| `USE GRAPH g`, `SESSION SET ...`, `SESSION RESET`, `SESSION CLOSE` with no other statement in the call | `USE GRAPH g; MATCH (n) RETURN n` |
+| `START TRANSACTION` / `BEGIN` without its `COMMIT` or `ROLLBACK`; a `COMMIT` or `ROLLBACK` alone | `START TRANSACTION; CREATE (:A); CREATE (:B); COMMIT` |
+
+Until 2026-12-22 they reported success, and the next call wrote to the
+default graph and committed at once. Regression: `zig build
+test-audit-txn-wire`.
+
 Before SONNY-6552 the lists were pretty-printed bare arrays,
 `resources/read` was a bare `{uri,mimeType,text}`, an unknown prompt or
 URI was a success carrying `{"error": ...}`, an unknown tool was

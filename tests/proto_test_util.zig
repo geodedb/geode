@@ -878,6 +878,8 @@ pub const UploadBackupResult = struct {
 };
 
 pub const QuicProtoClient = struct {
+    /// The identity `executeAndCollect` forwards (ExecuteRequest field 4).
+    principal_envelope_bytes: ?[]const u8 = null,
     allocator: std.mem.Allocator,
     client: quic.QuicClient,
     stream: *quic.QuicClientStream,
@@ -1829,6 +1831,7 @@ pub const QuicProtoClient = struct {
             .timeout_secs = query_timeout_secs,
             .page_size = page_size,
             .params = params,
+            .principal_envelope_bytes = self.principal_envelope_bytes,
         }) catch |err| {
             if (timing) |stats| stats.total_ns = compat_monoNs() -| total_start_ns;
             return err;
@@ -1866,6 +1869,10 @@ pub const QuicProtoClient = struct {
 };
 
 pub const GrpcProtoClient = struct {
+    /// The identity `executeAndCollect` forwards (ExecuteRequest field 4).
+    principal_envelope_bytes: ?[]const u8 = null,
+    /// The FLE role `helloWithTenant` names (HelloRequest.role).
+    fle_role: ?[]const u8 = null,
     allocator: std.mem.Allocator,
     stream: std.Io.net.Stream,
     session_id: []const u8 = "",
@@ -1958,7 +1965,7 @@ pub const GrpcProtoClient = struct {
             allocator,
             self.stream,
             try self.stream_ids.take(),
-            .{ .username = username, .password = password, .tenant_id = tenant },
+            .{ .username = username, .password = password, .tenant_id = tenant, .role = self.fle_role },
             .{},
         );
         defer {
@@ -2071,6 +2078,7 @@ pub const GrpcProtoClient = struct {
             .timeout_secs = 5,
             .page_size = page_size,
             .params = params,
+            .principal_envelope_bytes = self.principal_envelope_bytes,
         });
         defer result.deinit();
 

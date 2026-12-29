@@ -33,6 +33,7 @@ const query_arena = @import("../server/query_arena.zig");
 
 // Import helper functions used by statement handlers
 const getCatalog = execution.getCatalog;
+const checkBudgets = execution.checkBudgets;
 const executeMatchQueryWithParams = execution.executeMatchQueryWithParams;
 const executeStatementWithContext = execution.executeStatementWithContext;
 
@@ -865,6 +866,8 @@ fn expandForTable(allocator: std.mem.Allocator, header: ast.ForLoop, table: ForT
         rows.deinit(allocator);
     }
     for (table.rows) |row| {
+        // A row whose list is empty polls too.
+        try checkBudgets();
         // The request params ride along so a `$param` list resolves.
         const env = Env{
             .names = table.columns,
@@ -876,10 +879,13 @@ fn expandForTable(allocator: std.mem.Allocator, header: ast.ForLoop, table: ForT
         // SONNY-6449: a list the header computes is the statement's (its
         // scratch arena): the rows borrow its elements, and it leaked.
         const collection_value = try eval.evalExpr(value_utilities.lentAllocator(allocator), header.collection, env);
+        // Computing one list can take long.
+        try checkBudgets();
         const items = try forElements(allocator, collection_value);
         defer if (items.owned) allocator.free(items.values);
         try rows.ensureUnusedCapacity(allocator, items.values.len);
         for (items.values, 0..) |item, idx| {
+            try checkBudgets();
             const new_row = try allocator.alloc(Value, extra + row.len);
             var v: usize = 0;
             new_row[v] = item;

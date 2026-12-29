@@ -288,6 +288,7 @@ pub fn set(session: *execution.SessionState, graph: ?[]const u8) std.mem.Allocat
     const copy: ?[]const u8 = if (graph) |g| try session.allocator.dupe(u8, g) else null;
     if (session.graph) |old| session.allocator.free(old);
     session.graph = copy;
+    session.graph_chosen = true;
 }
 
 // CANARY: REQ=REQ-SONNY-3350-ROUND16-MINORS; FEATURE="GraphRBACEnforcement"; ASPECT=AuthorizeSnapshotRead; STATUS=TESTED; TEST=tests/test_sonny3350_round16_minors.zig; OWNER=security; UPDATED=2026-09-28

@@ -46,10 +46,20 @@ const testing = std.testing;
 const util = @import("proto_test_util.zig");
 const schema = @import("schema");
 const quic = @import("transport/quic");
+const proc = @import("proc_threads.zig");
+const max_threads = proc.max_threads;
+const ThreadSample = proc.ThreadSample;
+const sampleThreads = proc.sampleThreads;
+const ticksOf = proc.ticksOf;
+const busiest = proc.busiest;
+const StallWatch = @import("stall_watch").StallWatch;
 
 /// A comma join no binding of which survives its WHERE: 400^3 = 64 million
 /// bindings, each evaluated, so it runs for minutes and returns nothing.
 const join_query = "MATCH (a:KP), (c:KP), (d:KP) WHERE a.i + c.i + d.i < 0 RETURN a.i";
+
+/// 400^4 bindings: hours in any build.
+const long_join_query = "MATCH (a:KP), (c:KP), (d:KP), (e:KP) WHERE a.i + c.i + d.i + e.i < 0 RETURN a.i";
 
 /// Case 1's watchdog threshold, and how long after the client vanished the
 /// server must be idle: the threshold, plus the watchdog's 5 s tick, plus room
@@ -59,6 +69,12 @@ const join_query = "MATCH (a:KP), (c:KP), (d:KP) WHERE a.i + c.i + d.i < 0 RETUR
 /// client vanished, quiet or under load.
 const vanish_stall_ms = 10_000;
 const vanish_idle_deadline_ms: i64 = 30_000;
+
+/// Queued reads: the threshold, and the bound for both reads together. One
+/// window ends the first read at 20-25 s; a second window for the queued one
+/// would end it past 40 s.
+const queued_stall_ms = 20_000;
+const queued_idle_deadline_ms: i64 = 33_000;
 
 /// Case 2: well below the default 60 s watchdog.
 const close_idle_deadline_ms: i64 = 20_000;
@@ -91,66 +107,6 @@ fn procCpuTicks(pid: std.posix.pid_t) u64 {
         if (i == 15) break;
     }
     return total;
-}
-
-const ThreadSample = struct { tid: u32, ticks: u64, runnable: bool };
-const max_threads = 1024;
-
-/// One thread's CPU ticks so far and whether it is runnable (state R).
-fn threadStat(pid: std.posix.pid_t, tid: u32) ?ThreadSample {
-    var path_buf: [96]u8 = undefined;
-    const path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/task/{d}/stat", .{ pid, tid }) catch return null;
-    var buf: [1024]u8 = undefined;
-    const fd = std.c.open(path, .{});
-    if (fd < 0) return null;
-    defer _ = std.c.close(fd);
-    const got = std.c.read(fd, &buf, buf.len);
-    if (got <= 0) return null;
-    const text = buf[0..@intCast(got)];
-    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
-    var fields = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
-    const state = fields.next() orelse return null;
-    var i: usize = 4;
-    var total: u64 = 0;
-    while (fields.next()) |f| : (i += 1) {
-        if (i == 14 or i == 15) total += std.fmt.parseInt(u64, f, 10) catch 0;
-        if (i == 15) break;
-    }
-    return .{ .tid = tid, .ticks = total, .runnable = state[0] == 'R' };
-}
-
-/// Every thread of `pid` (up to `max_threads`).
-fn sampleThreads(pid: std.posix.pid_t, out: *[max_threads]ThreadSample) []ThreadSample {
-    var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/task", .{pid}) catch return out[0..0];
-    const dir = std.c.opendir(path) orelse return out[0..0];
-    defer _ = std.c.closedir(dir);
-    var n: usize = 0;
-    while (std.c.readdir(dir)) |ent| {
-        if (n == out.len) break;
-        const tid = std.fmt.parseInt(u32, std.mem.sliceTo(&ent.name, 0), 10) catch continue;
-        out[n] = threadStat(pid, tid) orelse continue;
-        n += 1;
-    }
-    return out[0..n];
-}
-
-fn ticksOf(samples: []const ThreadSample, tid: u32) ?ThreadSample {
-    for (samples) |s| if (s.tid == tid) return s;
-    return null;
-}
-
-const Busiest = struct { tid: u32, ticks: u64 };
-
-/// The thread that spent the most ticks between two samples, and how many.
-fn busiest(before: []const ThreadSample, after: []const ThreadSample) Busiest {
-    var best: Busiest = .{ .tid = 0, .ticks = 0 };
-    for (after) |a| {
-        const b = if (ticksOf(before, a.tid)) |s| s.ticks else 0;
-        const d = a.ticks -| b;
-        if (d > best.ticks) best = .{ .tid = a.tid, .ticks = d };
-    }
-    return best;
 }
 
 /// Milliseconds from `from_ms` until a one-second window in which no server
@@ -197,9 +153,13 @@ fn seed(allocator: std.mem.Allocator, addr: []const u8, pid: std.posix.pid_t) !v
 /// it itself) and confirm it is running: the server is busy a second later.
 /// Returns the thread running it (the busiest thread in that second).
 fn startJoin(client: *util.QuicProtoClient, pid: std.posix.pid_t) !u32 {
+    return startQuery(client, pid, join_query);
+}
+
+fn startQuery(client: *util.QuicProtoClient, pid: std.posix.pid_t, query: []const u8) !u32 {
     try client.writeMessage(.{ .execute = schema.ExecuteRequest{
         .session_id = client.session_id,
-        .query = join_query,
+        .query = query,
         .params = .empty,
     } });
     sleepMillis(1_000);
@@ -264,6 +224,42 @@ test "SONNY-6466 a client that vanishes without CONNECTION_CLOSE has its read ca
 
     // The bystander's connection was not cancelled with it.
     try expectAnswers(allocator, &bystander);
+}
+
+// CANARY: REQ=REQ-AUDIT-SI1-CANCEL-SCOPE; FEATURE="QUIC CANCEL"; ASPECT=WatchdogSticky; STATUS=TESTED; TEST=tests/test_sonny6466_abandoned_read_cancel.zig; OWNER=transport; UPDATED=2026-12-22
+test "SI-1 a vanished client's queued read gets no fresh stall window" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+
+    var stall_env_buf: [64]u8 = undefined;
+    const stall_env = try std.fmt.bufPrint(&stall_env_buf, "GEODE_QUIC_STALL_CANCEL_MS={d}", .{queued_stall_ms});
+    var server = try util.spawnServerRandom(allocator, &.{stall_env});
+    defer server.deinit();
+    const addr = server.getAddr();
+    const pid: std.posix.pid_t = server.child.id orelse return error.NoServerPid;
+    try seed(allocator, addr, pid);
+
+    var gone = try util.QuicProtoClient.connect(allocator, addr);
+    var hello = try gone.hello(allocator, util.defaultUsername(), util.defaultPassword());
+    hello.deinit(allocator);
+    var abandoned = false;
+    defer if (!abandoned) gone.abandon();
+    const join = schema.ExecuteRequest{ .session_id = gone.session_id, .query = join_query, .params = .empty };
+    var samples: [max_threads]ThreadSample = undefined;
+    const before = sampleThreads(pid, &samples);
+    try gone.writeMessage(.{ .execute = join });
+    const join_tid = try proc.waitForBusyThread(pid, before);
+    // A second long read queues behind the first, then the client crashes.
+    try gone.writeMessage(.{ .execute = join });
+    sleepMillis(1_000);
+    const left = nowMillis();
+    gone.abandon();
+    abandoned = true;
+
+    const idle_ms = idleAfter(pid, join_tid, left, 90_000);
+    std.debug.print("SI-1 (queued reads): idle after {?d} ms (bound {d} ms, stall threshold {d} ms)\n", .{ idle_ms, queued_idle_deadline_ms, queued_stall_ms });
+    try testing.expect(idle_ms != null);
+    try testing.expect(idle_ms.? <= queued_idle_deadline_ms);
 }
 
 /// One QUIC connection carrying several streams (`util.QuicProtoClient` pairs
@@ -354,4 +350,65 @@ test "SONNY-6466 a client that closes its connection stops a read running on a s
     defer hello2.deinit(allocator);
     try testing.expect(hello2.success);
     try expectAnswers(allocator, &alive);
+}
+
+// CANARY: REQ=REQ-AUDIT-2026-12-22-STALL-SETTING; FEATURE="QUIC Abandoned Read Cancellation"; ASPECT=ProcessWideThresholdFollowsSetting; STATUS=TESTED; TEST=tests/test_sonny6466_abandoned_read_cancel.zig; OWNER=transport; UPDATED=2026-12-23
+test "the watchdog over all connections asks at GEODE_QUIC_STALL_CANCEL_MS, at 60 s if that is less, and again every 30 s" {
+    const s = std.time.ns_per_s;
+    for ([_][2]u64{ .{ 1, 60 }, .{ 60, 60 }, .{ 61, 61 }, .{ 120, 120 }, .{ 3600, 3600 } }) |c| {
+        var watch = StallWatch.init(c[0] * s);
+        const at = c[1] * s;
+        try testing.expect(!watch.due(at - 1, 1));
+        try testing.expect(!watch.due(at, 0)); // nothing runs
+        try testing.expect(watch.due(at, 1));
+        try testing.expect(!watch.due(at + 5 * s, 1));
+        try testing.expect(watch.due(at + 30 * s, 1));
+        // A message was read: a new stall.
+        try testing.expect(!watch.due(0, 1));
+        try testing.expect(watch.due(at + 1, 1));
+    }
+}
+
+test "geode serve makes the request over all connections at a GEODE_QUIC_STALL_CANCEL_MS above 60 s, not at 60 s" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const setting_ms = 75_000;
+    var server = try util.spawnServerRandom(allocator, &.{"GEODE_QUIC_STALL_CANCEL_MS=75000"});
+    defer server.deinit();
+    const addr = server.getAddr();
+    const pid: std.posix.pid_t = server.child.id orelse return error.NoServerPid;
+    try seed(allocator, addr, pid);
+
+    // This watchdog counts the handlers of streams after a connection's first.
+    var conn = try MuxConn.connect(allocator, addr);
+    defer conn.client.closeGraceful(quic.app_error.no_error);
+    var first = try conn.openStream();
+    {
+        var hello = try first.hello(allocator, util.defaultUsername(), util.defaultPassword());
+        defer hello.deinit(allocator);
+        try expectAnswers(allocator, &first);
+    }
+    conn.releaseStream(&first);
+    sleepMillis(250);
+    var second = try conn.openStream();
+    defer conn.releaseStream(&second);
+    {
+        var hello = try second.hello(allocator, util.defaultUsername(), util.defaultPassword());
+        defer hello.deinit(allocator);
+    }
+    const sent = nowMillis();
+    _ = try startQuery(&second, pid, long_join_query);
+    // The request is judged by the server's log, not by the end of the read:
+    // not every loop of an executor asks whether it was cancelled.
+    const mark = "proto_reader stall detected: idle_ms=";
+    while (nowMillis() - sent < 2 * setting_ms) : (sleepMillis(1_000)) {
+        const text = try server.readLogTail(allocator, 1 << 20);
+        defer allocator.free(text);
+        const i = (std.mem.indexOf(u8, text, mark) orelse continue) + mark.len;
+        const idle_ms = try std.fmt.parseUnsigned(u64, std.mem.sliceTo(text[i..], ' '), 10);
+        if (idle_ms < setting_ms) std.debug.print("the reads were asked to stop after {d} ms, not {d}\n", .{ idle_ms, setting_ms });
+        try testing.expect(idle_ms >= setting_ms);
+        return;
+    }
+    return error.NoRequest;
 }

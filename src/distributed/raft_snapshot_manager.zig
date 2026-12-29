@@ -228,7 +228,7 @@ pub fn restoreDurableSnapshot(
 
         graph_storage_adapter.beginReplicatedRestore();
         defer graph_storage_adapter.endReplicatedRestore();
-        graph_store.acquireStoreWriteLock();
+        graph_store.acquireStoreWriteLockForRestore();
         defer graph_store.releaseStoreWriteLock();
         // SONNY-6749: requests take no store lock; no first touch builds
         // these graphs from the old files until they are reset, also when
@@ -243,7 +243,7 @@ pub fn restoreDurableSnapshot(
     } else {
         graph_storage_adapter.beginReplicatedRestore();
         defer graph_storage_adapter.endReplicatedRestore();
-        graph_store.acquireStoreWriteLock();
+        graph_store.acquireStoreWriteLockForRestore();
         defer graph_store.releaseStoreWriteLock();
         try dropGraphsNotIn(allocator, store, adapter, snap);
         try adapter.recordStoreRaftIndex(point);

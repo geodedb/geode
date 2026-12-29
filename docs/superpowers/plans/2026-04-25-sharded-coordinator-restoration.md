@@ -61,7 +61,7 @@ The first baseline attempt this session used a naive `sleep 5` before the first 
   echo "host=$(hostname) dataset=/data/home/benji/eagleg-topology-data-20" | tee -a "$BASELINE_LOG"
   echo "dataset-stats: $(ls /data/home/benji/eagleg-topology-data-20/*.jsonl | wc -l) files, $(wc -l /data/home/benji/eagleg-topology-data-20/*.jsonl | tail -1 | awk '{print $1}') lines" | tee -a "$BASELINE_LOG"
 
-  pkill -9 -f "geode serve --data-dir $SERVER_DATA" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf "$SERVER_DATA" && mkdir -p "$SERVER_DATA"
 
   GEODE_ADMIN_PASSWORD="Geode1234Abc" GEODE_GROUP_COMMIT=1 \
@@ -1060,7 +1060,7 @@ Under deterministic shard routing, the coordinator's workers should never trip w
 - [ ] **Step 7.1: Build release binary.**
 
   ```bash
-  pkill -9 -f "geode serve --data-dir /tmp/geode-" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf /tmp/geode-phase2-final
   zig build -Doptimize=ReleaseFast install 2>&1 | tail -3
   ```

@@ -58,17 +58,40 @@ fn duplicatePersistentUser(allocator: std.mem.Allocator, store: *geode.graph_sto
 /// ANOTHER thread yields `.unavailable`, which every callback reports as
 /// `SecurityStoreUnavailable` rather than reading the store unsynchronized or
 /// answering "no such user".
-fn beginResolverRead() error{SecurityStoreUnavailable}!geode.graph_store.StoreReadAccess {
+///
+/// RD-6: and `__geode_security` is held, so that no checkpoint frees a record
+/// this read points to. A graph that stays taken is `SecurityStoreUnavailable`
+/// too.
+fn beginResolverRead() error{SecurityStoreUnavailable}!ResolverRead {
     const access = geode.graph_store.beginStoreRead();
-    if (access == .unavailable) {
-        // ENG-3954 RC-4 (latent): count store-unavailable resolver reads so an
-        // operator can SEE the "we could not check" outcomes the rate limiter
-        // deliberately does not count against a lockout. A monotonic counter
-        // only — the locking protocol is unchanged.
-        _ = g_store_unavailable_total.fetchAdd(1, .monotonic);
-        return user_storage.UserStorageBackend.SecurityStoreUnavailable;
+    if (access == .unavailable) return storeUnavailable();
+    errdefer geode.graph_store.endStoreRead(access);
+    const adapter = geode.graph_store.getGlobalAdapter() orelse return .{ .access = access };
+    // Its first touch ends in a checkpoint of it, which needs the graph free.
+    geode.graph_store.getLiveGlobalStore(std.heap.c_allocator).ensureGraphHydrated(geode.graph_store.SECURITY_GRAPH_NAME);
+    const hold = adapter.holdSecurityGraphForRead(security_graph_wait_ns) catch return storeUnavailable();
+    return .{ .access = access, .hold = hold };
+}
+
+const ResolverRead = struct {
+    access: geode.graph_store.StoreReadAccess,
+    hold: geode.graph_storage_adapter.SecurityReadHold = .{},
+
+    fn end(self: ResolverRead) void {
+        self.hold.release();
+        geode.graph_store.endStoreRead(self.access);
     }
-    return access;
+};
+
+/// Longer than a checkpoint of this small graph takes on a busy disk.
+const security_graph_wait_ns = 10 * std.time.ns_per_s;
+
+/// ENG-3954 RC-4 (latent): count store-unavailable resolver reads so an
+/// operator can SEE the "we could not check" outcomes the rate limiter
+/// deliberately does not count against a lockout.
+fn storeUnavailable() error{SecurityStoreUnavailable} {
+    _ = g_store_unavailable_total.fetchAdd(1, .monotonic);
+    return user_storage.UserStorageBackend.SecurityStoreUnavailable;
 }
 
 /// ENG-3954 RC-4: monotonic count of resolver reads refused because the
@@ -99,8 +122,8 @@ pub fn lookupPersistentAuthUser(_: ?*anyopaque, allocator: std.mem.Allocator, us
     // persisted, re-armed the lockout on every retry. Report unavailability so
     // authenticate() can normalise it to error.AuthUnavailable.
     // CANARY: REQ=REQ-SEC-AUTH-UNAVAILABLE-003; FEATURE="AuthOutcomeClassification"; ASPECT=PersistentResolver; STATUS=TESTED; TEST=tests/test_auth_unavailable_classification.zig; OWNER=security; UPDATED=2026-08-30
-    const access = try beginResolverRead();
-    defer geode.graph_store.endStoreRead(access);
+    const read = try beginResolverRead();
+    defer read.end();
 
     const store = geode.graph_store.getLiveGlobalStore(allocator);
     const record = try user_storage.UserStorageBackend.findUserByUsernameInGraphChecked(store, username) orelse return null;
@@ -109,8 +132,8 @@ pub fn lookupPersistentAuthUser(_: ?*anyopaque, allocator: std.mem.Allocator, us
 
 pub fn persistentAuthUsersExist(_: ?*anyopaque) anyerror!bool {
     // Same reentrant gate as lookupPersistentAuthUser (ENG-3979).
-    const access = try beginResolverRead();
-    defer geode.graph_store.endStoreRead(access);
+    const read = try beginResolverRead();
+    defer read.end();
 
     const store = geode.graph_store.getLiveGlobalStore(std.heap.c_allocator);
     return user_storage.UserStorageBackend.hasUserRecordsInGraph(store);
@@ -121,8 +144,8 @@ pub fn lookupPersistentAuthVersion(_: ?*anyopaque, username: []const u8) anyerro
     // holder yields SecurityStoreUnavailable, which authenticate() normalises
     // to error.AuthUnavailable — the staleness probe must never silently read
     // the store unsynchronized to answer it.
-    const access = try beginResolverRead();
-    defer geode.graph_store.endStoreRead(access);
+    const read = try beginResolverRead();
+    defer read.end();
 
     const store = geode.graph_store.getLiveGlobalStore(std.heap.c_allocator);
     return user_storage.UserStorageBackend.findUserAuthVersionByUsernameInGraph(store, username);
@@ -130,8 +153,8 @@ pub fn lookupPersistentAuthVersion(_: ?*anyopaque, username: []const u8) anyerro
 
 pub fn listPersistentAuthUsers(_: ?*anyopaque, allocator: std.mem.Allocator) anyerror![]geode.user_management.User {
     // Same reentrant gate as lookupPersistentAuthUser (ENG-3979).
-    const access = try beginResolverRead();
-    defer geode.graph_store.endStoreRead(access);
+    const read = try beginResolverRead();
+    defer read.end();
 
     const store = geode.graph_store.getLiveGlobalStore(allocator);
     const records = try user_storage.UserStorageBackend.listUsersFromGraph(allocator, store);

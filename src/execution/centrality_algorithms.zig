@@ -1154,7 +1154,7 @@ pub fn executeSCC(allocator: std.mem.Allocator, store: *graph_store.GraphStore, 
             var out = try std.ArrayList(u64).initCapacity(alloc, 0);
             if ((try s.getOutgoingEdgeIdsOrError(node_id))) |out_edge_ids| {
                 for (out_edge_ids) |edge_id| {
-                    if (s.edges.get(edge_id)) |edge| {
+                    if (try s.getEdgeHydratedChecked(edge_id)) |edge| {
                         // SONNY-1318 / SONNY-2685: same visibility rule as getNeighbors.
                         if (!filter.edgeTraversable(s, edge)) continue;
                         try out.append(alloc, edge.to_id);

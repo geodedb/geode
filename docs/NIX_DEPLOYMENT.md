@@ -660,7 +660,7 @@ spec:
           name: geode-config
       - name: geode-logs
         emptyDir: {}
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 300
 
 ---
 # geode-service.yml

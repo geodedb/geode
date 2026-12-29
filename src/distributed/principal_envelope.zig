@@ -41,11 +41,16 @@
 
 const std = @import("std");
 const principal_mod = @import("../security/principal.zig");
+const logging = @import("logging");
+const log = logging.scoped("security");
 
 // Magic bytes that identify a GPS principal envelope blob.
 pub const MAGIC: [4]u8 = "GPSP".*;
 // Current serialization format version.
 pub const FORMAT_VERSION: u8 = 1;
+/// The longest user, role, tenant or graph name in an envelope: a server keeps
+/// them for the connection's life and in audit records.
+pub const max_name_bytes = 255;
 
 /// The subset of Principal fields that are meaningful across the cluster wire.
 /// Workers reconstruct an ExecutionContext principal from this.
@@ -67,6 +72,14 @@ pub const EnvelopeError = error{
     UnsupportedVersion,
     TruncatedEnvelope,
     InvalidSourceOrdinal,
+    /// A flag bit no version-1 sender sets.
+    UnknownFlags,
+    /// Bytes after the last field.
+    TrailingBytes,
+    /// No user name, or a name of no length.
+    MissingIdentity,
+    /// A name of more than `max_name_bytes`.
+    NameTooLong,
 };
 
 // ---------------------------------------------------------------------------
@@ -142,8 +155,14 @@ pub fn serialize(allocator: std.mem.Allocator, env: PrincipalEnvelope) ![]u8 {
 /// String slices inside the returned envelope are sub-slices of `bytes` — the
 /// caller must keep `bytes` alive as long as the envelope is used.
 /// If you need to own the strings independently, dupe them before freeing `bytes`.
-pub fn deserialize(bytes: []const u8) !PrincipalEnvelope {
-    resetStaticRoleBuffer();
+pub fn deserialize(bytes: []const u8) EnvelopeError!PrincipalEnvelope {
+    return deserializeInto(bytes, &static_role_buf);
+}
+
+/// `deserialize` with the caller's storage for the role names, which the
+/// envelope then borrows too.
+pub fn deserializeInto(bytes: []const u8, role_buf: *RoleBuffer) EnvelopeError!PrincipalEnvelope {
+    var used: usize = 0;
     var r = Reader.init(bytes);
 
     // Magic
@@ -156,6 +175,7 @@ pub fn deserialize(bytes: []const u8) !PrincipalEnvelope {
 
     // Flags
     const flags = try r.readByte();
+    if (flags & 0b1111_0000 != 0) return EnvelopeError.UnknownFlags;
     const has_user_id = (flags & 0b0001) != 0;
     const has_username = (flags & 0b0010) != 0;
     const has_tenant_id = (flags & 0b0100) != 0;
@@ -167,29 +187,8 @@ pub fn deserialize(bytes: []const u8) !PrincipalEnvelope {
     // Optional username
     const username: ?[]const u8 = if (has_username) try r.readLenPrefixedSlice() else null;
 
-    // roles[]
-    const roles_count = try r.readU32();
-    const roles_start = static_role_buf_used;
-    var ri: u32 = 0;
-    while (ri < roles_count) : (ri += 1) {
-        if (static_role_buf_used >= MAX_ROLES_STATIC) return EnvelopeError.TruncatedEnvelope;
-        const s = try r.readLenPrefixedSlice();
-        static_role_buf[static_role_buf_used] = s;
-        static_role_buf_used += 1;
-    }
-    const roles = static_role_buf[roles_start..static_role_buf_used];
-
-    // custom_roles[]
-    const custom_roles_count = try r.readU32();
-    const custom_roles_start = static_role_buf_used;
-    var ci: u32 = 0;
-    while (ci < custom_roles_count) : (ci += 1) {
-        if (static_role_buf_used >= MAX_ROLES_STATIC) return EnvelopeError.TruncatedEnvelope;
-        const s = try r.readLenPrefixedSlice();
-        static_role_buf[static_role_buf_used] = s;
-        static_role_buf_used += 1;
-    }
-    const custom_roles = static_role_buf[custom_roles_start..static_role_buf_used];
+    const roles = try readRoles(&r, role_buf, &used);
+    const custom_roles = try readRoles(&r, role_buf, &used);
 
     // Optional tenant_id
     const tenant_id: ?[]const u8 = if (has_tenant_id) try r.readLenPrefixedSlice() else null;
@@ -206,6 +205,7 @@ pub fn deserialize(bytes: []const u8) !PrincipalEnvelope {
     const source_ord = try r.readByte();
     const source = sourceFromOrdinal(source_ord) orelse
         return EnvelopeError.InvalidSourceOrdinal;
+    if (r.pos != bytes.len) return EnvelopeError.TrailingBytes;
 
     return .{
         .user_id = user_id,
@@ -218,6 +218,18 @@ pub fn deserialize(bytes: []const u8) !PrincipalEnvelope {
         .policy_version = policy_version,
         .source = source,
     };
+}
+
+fn readRoles(r: *Reader, role_buf: *RoleBuffer, used: *usize) EnvelopeError![]const []const u8 {
+    const start = used.*;
+    const count = try r.readU32();
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        if (used.* >= role_buf.len) return EnvelopeError.TruncatedEnvelope;
+        role_buf[used.*] = try r.readLenPrefixedSlice();
+        used.* += 1;
+    }
+    return role_buf[start..used.*];
 }
 
 /// Safe byte → PrincipalSource conversion.
@@ -255,15 +267,56 @@ fn sourceFromOrdinal(ord: u8) ?principal_mod.PrincipalSource {
 /// claim this identity through normal authentication paths. That reservation
 /// is the security invariant that makes this name check sufficient.
 ///
-/// FOLLOW-UP (separate PR, do NOT change here): add HMAC-SHA256 over the
-/// envelope bytes (key = GEODE_CLUSTER_TOKEN / GEODE_CLUSTER_TOKEN_PREVIOUS
-/// rotation via validateTokenWithRotation) so the envelope is cryptographically
-/// verified, not just connection-identity-based.
-/// Design: serializeAndSign(allocator, env, token) / deserializeAndVerify(bytes, token).
+/// The envelope carries no MAC of its own. It needs none: it travels inside a
+/// TLS connection whose HELLO proved the cluster token, so nobody else can
+/// change it on the way, and whoever holds the token could sign any envelope
+/// (docs/CLUSTER_WRITES.md, "Requests forwarded for a user").
 // CANARY: REQ=REQ-NEW8-ENVELOPE-TRUST; FEATURE="EnvelopeTrustGate"; ASPECT=PureFunction; STATUS=TESTED; TEST=tests/test_new8_envelope_trust.zig; OWNER=security; UPDATED=2026-06-26
 pub fn shouldTrustEnvelope(authenticated_user: ?[]const u8) bool {
     const u = authenticated_user orelse return false;
     return std.mem.eql(u8, u, "geode-cluster");
+}
+
+// CANARY: REQ=REQ-AUDIT-FORWARDED-IDENTITY; FEATURE="EnvelopeTrustGate"; ASPECT=DamagedEnvelopeRefused; STATUS=TESTED; TEST=tests/test_audit_forwarded_identity.zig; OWNER=security; UPDATED=2026-12-23
+/// Whom a request on `connection_user`'s connection runs as, by ExecuteRequest
+/// field 4 (`bytes`): null for the connection's own user, else the user a
+/// cluster peer forwards. The QUIC and the gRPC handler both ask here, before
+/// anything of the request runs.
+///
+/// Only a request without the field is the peer's own. With the field present,
+/// empty bytes included, it is a forwarded user's, and an envelope that is not
+/// whole is an error: the request must be refused, never run with the peer's
+/// rights. On any other connection the field is not read (NEW-8).
+///
+/// The result borrows from `bytes` and `role_buf`.
+pub fn forwardedPrincipal(connection_user: ?[]const u8, bytes: ?[]const u8, role_buf: *RoleBuffer) EnvelopeError!?principal_mod.Principal {
+    if (!shouldTrustEnvelope(connection_user)) return null;
+    const env = try deserializeInto(bytes orelse return null, role_buf);
+    // A principal without a name would count as the connection's user in places
+    // (`match_operations.rlsUsername`).
+    const username = env.username orelse return EnvelopeError.MissingIdentity;
+    if (username.len == 0) return EnvelopeError.MissingIdentity;
+    if (env.tenant_id) |t| if (t.len == 0) return EnvelopeError.MissingIdentity;
+    if (env.active_graph) |g| if (g.len == 0) return EnvelopeError.MissingIdentity;
+    var p = toPrincipal(&env);
+    // GPS rules can tell a forwarded request from a direct one.
+    p.source = .distributed_worker;
+    return p;
+}
+
+pub const refused_code = "28000";
+pub const refused_message = "The forwarded identity is damaged, incomplete or has a name of over 255 bytes; the request was not run";
+
+/// The audit record of a request refused for `err`.
+pub fn auditRefusal(allocator: std.mem.Allocator, connection_user: ?[]const u8, err: EnvelopeError) void {
+    log.warn("A cluster peer's request was refused: its forwarded identity is not whole", &.{logging.Attr.string("error", @errorName(err))});
+    @import("../security/audit.zig").logSecurityGraphEvent(allocator, .{
+        .event_type = .authentication_failure,
+        .action = "FORWARDED_IDENTITY",
+        .username = connection_user orelse "",
+        .details = @errorName(err),
+        .result_failure = true,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -342,47 +395,39 @@ const Reader = struct {
         return .{ .data = data, .pos = 0 };
     }
 
-    fn readBytes(self: *Reader, n: usize) ![]const u8 {
-        if (self.pos + n > self.data.len) return EnvelopeError.TruncatedEnvelope;
+    fn readBytes(self: *Reader, n: usize) EnvelopeError![]const u8 {
+        if (n > self.data.len - self.pos) return EnvelopeError.TruncatedEnvelope;
         const slice = self.data[self.pos .. self.pos + n];
         self.pos += n;
         return slice;
     }
 
-    fn readByte(self: *Reader) !u8 {
+    fn readByte(self: *Reader) EnvelopeError!u8 {
         const b = try self.readBytes(1);
         return b[0];
     }
 
-    fn readU32(self: *Reader) !u32 {
+    fn readU32(self: *Reader) EnvelopeError!u32 {
         const b = try self.readBytes(4);
         return std.mem.readInt(u32, b[0..4], .little);
     }
 
-    fn readU64(self: *Reader) !u64 {
+    fn readU64(self: *Reader) EnvelopeError!u64 {
         const b = try self.readBytes(8);
         return std.mem.readInt(u64, b[0..8], .little);
     }
 
-    fn readLenPrefixedSlice(self: *Reader) ![]const u8 {
-        const len = try self.readU32();
-        return try self.readBytes(len);
+    fn readLenPrefixedSlice(self: *Reader) EnvelopeError![]const u8 {
+        const name = try self.readBytes(try self.readU32());
+        return if (name.len > max_name_bytes) EnvelopeError.NameTooLong else name;
     }
 };
 
-// Static role buffer: good enough for unit tests and typical cluster RPCs where
-// a principal carries at most a handful of roles.
-//
-// Thread-safety note: this is threadlocal, so concurrent calls on different
-// threads are safe. Within a single thread, resetStaticRoleBuffer() is called
-// at the start of each deserialize() call so the buffer is always clean.
-// Production wiring (Phase 7) can switch to an allocator-based path if needed.
+// Far more roles than a principal has; an envelope with more is refused.
 const MAX_ROLES_STATIC = 64;
-threadlocal var static_role_buf: [MAX_ROLES_STATIC][]const u8 = undefined;
-threadlocal var static_role_buf_used: usize = 0;
+pub const RoleBuffer = [MAX_ROLES_STATIC][]const u8;
+/// `deserialize`'s: the roles it returns are valid until the thread's next call.
+threadlocal var static_role_buf: RoleBuffer = undefined;
 
-/// Reset the thread-local role buffer. Called automatically at the start of
-/// deserialize(); exposed for tests that call deserialize() in a tight loop.
-pub fn resetStaticRoleBuffer() void {
-    static_role_buf_used = 0;
-}
+/// Nothing to do since `deserialize` keeps no state between calls; tests call it.
+pub fn resetStaticRoleBuffer() void {}

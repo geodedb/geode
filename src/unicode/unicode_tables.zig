@@ -141,12 +141,29 @@ pub fn toUpperCase(cp: CodePoint) CodePoint {
     return cp; // No change
 }
 
-// Case-fold a UTF-8 string to uppercase for CNF
+/// Replaces every byte of `text` that is not part of a UTF-8 sequence by `?`.
+pub fn replaceOutsideUtf8(text: []u8) void {
+    if (std.unicode.utf8ValidateSlice(text)) return;
+    var i: usize = 0;
+    while (i < text.len) {
+        // error-policy: A — 0 has the byte replaced.
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 0;
+        if (len > 0 and i + len <= text.len and std.unicode.utf8ValidateSlice(text[i..][0..len])) {
+            i += len;
+        } else {
+            text[i] = '?';
+            i += 1;
+        }
+    }
+}
+
+// Case-fold a UTF-8 string to uppercase for CNF; error.InvalidUtf8 when it is
+// not one (a delimited name may hold any bytes)
 pub fn caseFoldToUpper(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var result = std.ArrayList(u8).initCapacity(allocator, input.len * 2) catch return error.OutOfMemory;
     errdefer result.deinit(allocator);
 
-    var iter = std.unicode.Utf8Iterator{ .bytes = input, .i = 0 };
+    var iter = (try std.unicode.Utf8View.init(input)).iterator();
     while (iter.nextCodepoint()) |cp| {
         const upper = toUpperCase(cp);
         var buf: [4]u8 = undefined;

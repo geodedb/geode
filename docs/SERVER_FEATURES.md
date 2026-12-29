@@ -197,6 +197,55 @@ or empty directory. Copy backup files to object storage with your own tool
 
 ---
 
+### 1.5 Stopping the Server
+
+`SIGTERM` or `SIGINT` stops the server cleanly: it accepts no new connection,
+gives open ones time to finish, writes every changed page to the data files and
+empties the write-ahead log. Check both the exit code and the output:
+
+| Exit code | Output | Meaning |
+|---|---|---|
+| 0 | `[shutdown] data flush complete` | Clean stop |
+| 74 | `[shutdown] ERROR: the data flush failed` | The data files could not be written (disk full, no write permission), nor in the retries over the next 10 seconds. The log line `clean-shutdown flush failed` names the cause. Also when a statement does not end after it was cancelled: the server waits for it for at most `GEODE_SHUTDOWN_DRAIN_TIMEOUT_MS` and 12 seconds (42 by default), then leaves the graphs it uses out of the flush (`a statement that does not end still holds a graph's lock`); the log names them |
+| 75 | `[shutdown] ERROR: durability flush exceeded` | The flush did not end within `GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS` |
+| 70 | `ACCEPTOR WEDGE` | The server ended itself because it took no more packets; nothing was flushed |
+| 137 | none | Killed from outside (`SIGKILL`), for example at the end of a grace period |
+
+After 70, 74, 75 or 137 the next start recovers from the write-ahead log. With
+the default `GEODE_WAL_SYNC=each_commit` committed writes are in that log. Remove
+the cause of a 74 first, and never delete the log. Before 2026-12-23 a stop could
+exit 0 after a failed or unfinished flush.
+
+**Grace period.** `docker stop` kills after 10 seconds and Kubernetes after 30
+unless told otherwise. A stop has three parts:
+
+| Part | Longest | With the default |
+|---|---|---|
+| Waits for connections, statements and LSP sessions, all together | `GEODE_SHUTDOWN_DRAIN_TIMEOUT_MS` + 12 s | 42 s |
+| Flush | `GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS`, counted from its start | 30 min |
+| Teardown, after the data is saved | `GEODE_SHUTDOWN_DRAIN_TIMEOUT_MS`, at least 5 s | 30 s |
+
+A write to the disk that is in progress when the stop begins is ended first; on
+an overloaded disk that alone can take seconds, on top of the first part.
+
+A statement that does not end, whatever it does, delays a stop by the first
+part at most: the server then writes its data and exits without waiting for it
+(`handler(s) were still running`). The graphs whose locks it still holds are not
+written (exit code 74); the next start replays their committed writes from the
+write-ahead log. An open transaction of such a session is not
+committed; the next start undoes it.
+
+So allow twice the drain limit, plus 12 s, plus the flush, which grows with the
+graphs and with what changed since the last checkpoint. The figure in `data flush
+complete (<n>ms, ...)` shows what your store needs; take the longest you have
+seen. A cluster member first stops its Raft threads, normally within a second.
+Five minutes leaves 228 s for the flush with the default drain limit. It is a
+starting point, not a limit that was measured:
+
+- Docker: `docker stop -t 300 <container>`
+- Compose: `stop_grace_period: 5m`
+- Kubernetes: `terminationGracePeriodSeconds: 300`
+
 ## 2. Transaction Management
 
 **Status (2026-11-11, SONNY-6298):** the server has no selectable isolation
@@ -384,11 +433,11 @@ SONNY-6298).
 ## 4. Query Planning & Cost-Based Optimization
 
 **Status (2026-11-11, SONNY-6298):** no cost-based plan choice reaches query
-execution. Planning phases 4–6 below (enumerate, cost, select) and the 4.2
-index-selection, join-ordering and adaptive re-planning text describe code no
-server path runs: `src/planner/cbo.zig` and `cost_model.zig` are compiled, but
-their only callers are tests (`zig build test-gap0867`), and no query's plan
-is chosen by them (`src/planner/pipeline.zig` and `cost_calibration.zig`,
+execution: no plans are enumerated, costed or chosen, joins are not reordered
+and nothing is re-planned. `src/planner/cbo.zig` is compiled, but its only
+callers are tests (`zig build test-gap0867`), and no query's plan is chosen by it
+(`src/planner/cost_model.zig`, which nothing imported, was removed 2026-12-23;
+`src/planner/pipeline.zig` and `cost_calibration.zig`,
 reached only by tests, were removed in SONNY-6555;
 `src/distributed/query_planner.zig` in SONNY-6563).
 Index use is rule-based (see 4.3).
@@ -403,9 +452,9 @@ Index use is rule-based (see 4.3).
 1. **Parse**: GQL → AST (106/106 named ISO conformance-suite cases; parse-only scope)
 2. **Validate**: Type checking, schema validation
 3. **Rewrite**: Predicate pushdown, constant folding
-4. **Enumerate**: Generate alternative plans
-5. **Cost**: Estimate execution cost
-6. **Select**: Choose lowest-cost plan
+
+Phases 4 to 6 (enumerate alternative plans, estimate their cost, choose the
+cheapest) are not implemented; see 4.2.
 
 **Path expansion** (SONNY-6540 item 6): variable-length patterns
 (`(a)-[*1..5]->(b)`) are expanded by the executor (the planned read's
@@ -416,49 +465,26 @@ and has been removed.
 
 ### 4.2 Cost-Based Optimizer (CBO)
 
-**Implementation**: `/src/planner/cbo.zig`, `/src/planner/cost_model.zig`
+**Status:** not implemented. No plan of a query is chosen by cost.
+
+**Implementation**: `/src/planner/cbo.zig` (statistics only)
 **CANARY**: `REQ-GQL-075`
 
-**Cost Model Components**:
+**Cost Model Components**: not implemented. `src/planner/cost_model.zig`, which
+held the cardinality, I/O, CPU and network formulas once listed here, was
+imported by nothing and was removed 2026-12-23. EXPLAIN shows the fixed
+per-operator costs of `src/planner/cost_explain.zig`.
 
-1. **Cardinality Estimation**:
+**Index Selection**: by rule, not by cost (4.3). `cbo.StatsRegistry`, which
+collects statistics, and `index_catalog.chooseIndexForPredicate` are run by
+`zig build test-gap0867` only; no query path calls them.
 
-   ```
-   selectivity(predicate) = matched_rows / total_rows
-   estimated_rows = input_rows × selectivity
-   ```
+**Join Ordering**: not implemented. There is no enumeration of join orders, and
+no code compares two orders by cost.
 
-2. **I/O Cost**:
-
-   ```
-   io_cost = pages_read × page_cost
-   page_cost = 1.0 (sequential) or 4.0 (random)
-   ```
-
-3. **CPU Cost**:
-
-   ```
-   cpu_cost = rows × tuple_cost × complexity
-   tuple_cost = 0.01 (per-row processing)
-   ```
-
-4. **Network Cost** (distributed):
-
-   ```
-   network_cost = bytes_transferred × network_latency
-   ```
-
-**Index Selection**:
-
-- Automatic selection based on query predicates
-- Cost comparison: sequential scan vs index scan
-- Considers index type, cardinality, clustering
-
-**Join Ordering**:
-
-- Dynamic programming for small queries (<10 tables)
-- Greedy heuristic for large queries
-- Bushy trees for complex joins
+**`GEODE_ENABLE_QUERY_OPTIMIZER`** turns on a cache of plans
+(`query_plan_cache.SharedQueryOptimizer`). Its hints are passed to the executor
+(`ExecutionContext.optimizer_hints`), which does not read them.
 
 **Adaptive Re-planning**: not implemented. `src/planner/adaptive_replan.zig`
 (a threshold counter driven only by the synthetic `pipeline.runPipeline`) did
@@ -579,7 +605,7 @@ result success or failure); a CDC_CONTROL frame writes one with action
 `CDC_CONTROL`, and a refused frame an `access_denied` record.
 
 | Procedure | Answer |
-|---|---|
+| --- | --- |
 | `cdc.enable()` | Starts the engine (idempotent). `status = 'enabled'`. |
 | `cdc.disable()` | Stops and frees the engine (idempotent). `status = 'disabled'`. |
 | `cdc.status()` | `enabled` (an engine exists), `streaming` (it runs), `event_count` (the retained change events the session may read: its tenant's, or every tenant's for an unscoped session in permissive mode; SONNY-7111). |
@@ -1018,47 +1044,23 @@ location, device fingerprint, behavioral history) are planned, not wired.
 
 ### 7.5 Audit Logging
 
-**Implementation**: `/src/security/audit.zig`
+**Implementation**: `src/security/audit.zig`, `src/server/query_audit.zig`;
+reference: [AUDIT_LOGGING.md](AUDIT_LOGGING.md)
 
-**Event Types**:
+What is recorded:
 
-- Authentication: login, logout, failed attempts
-- Authorization: permission checks, policy violations
-- Data access: SELECT, INSERT, UPDATE, DELETE
-- Schema changes: CREATE, ALTER, DROP
-- Security: key rotation, policy updates
+- Always: security events (user, role, grant and policy changes, TDE and
+  tenant administration, backup and restore) in the `__geode_security`
+  graph's log, `<data dir>/<graph uuid>/audit.jsonl`.
+- When `GEODE_AUDIT_GRAPHS` lists the graph: every statement run on it, in
+  that graph's log, with the end of each transaction. Off by default. A record
+  names the user, tenant, session, graph, kind of statement, result and row
+  count, never the statement's text or a hash of it.
 
-**Audit Record**:
-
-```zig
-pub const AuditRecord = struct {
-    timestamp: i64,
-    user_id: []const u8,
-    session_id: []const u8,
-    client_ip: []const u8,
-    event_type: AuditEventType,
-    entity_type: ?EntityType,
-    entity_id: ?u64,
-    operation: ?Operation,
-    success: bool,
-    error_message: ?[]const u8,
-    metadata: StringHashMap([]const u8),
-};
-```
-
-**Storage Backends**:
-
-- Local file (JSON lines)
-- Syslog (RFC 5424)
-- Elasticsearch
-- Splunk
-- AWS CloudWatch Logs
-
-**Performance**:
-
-- Async logging: <5μs overhead
-- Buffered writes: 10,000 events/sec
-- Automatic log rotation
+Each log is a local JSON Lines file with a hash chain and Ed25519-signed
+digests, checked with `geode audit verify`. The server sends audit records
+nowhere else (no syslog, Elasticsearch, Splunk or CloudWatch), writes them on
+the thread that serves the statement, and rotates the files without deleting any.
 
 ---
 
@@ -1152,6 +1154,11 @@ membership is the static `--peers` list. See
 - Random read (pages): 10-50k IOPS
 - Sequential scan: 500-2000 MB/s
 
+**Shutdown** (see [Stopping the Server](#15-stopping-the-server)):
+
+- `GEODE_SHUTDOWN_DRAIN_TIMEOUT_MS` (default 30000): how long a stop waits for open connections
+- `GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS` (default 1800000, at least 5000): how long the flush may take before the server exits with 75
+
 **Network**:
 
 - QUIC overhead: <5% of bandwidth
@@ -1227,7 +1234,10 @@ The server reads none of `GEODE_PAGE_SIZE`, `GEODE_DISK_ENCRYPTION`,
 
 - `--persist-interval <ms>` (default 30000): the persistence tick. Every tick
   syncs the WAL and runs a light (O(dirty)) checkpoint, which flushes the
-  dirty pages and truncates the WAL. This is the checkpoint cadence; nothing
+  dirty pages and truncates the WAL. It goes through the graph's 16 shards one
+  after the other and lets waiting writers in between two of them once it has
+  held the graph for 10 ms, so a write waits for a shard or two, not for the
+  whole checkpoint. This is the checkpoint cadence; nothing
   else turns it off. A tick that cannot checkpoint is counted
   (`adapter_checkpoint_failures_total` in the runtime metrics) and logged at
   ERROR once per distinct cause, again at most every 10 minutes while the
@@ -1255,13 +1265,19 @@ The server reads none of `GEODE_WAL_ENCRYPTION`, `GEODE_WAL_SEGMENT_SIZE`,
 **Network**:
 
 - `GEODE_PORT`: QUIC port when `--listen` is not given (binds `0.0.0.0:<port>`; default 3141; an invalid value refuses startup)
-- `GEODE_METRICS_PORT` / `GEODE_METRICS_BIND`: Prometheus `/metrics` and `/health` listener (off when the port is unset)
+- `GEODE_METRICS_PORT` / `GEODE_METRICS_BIND`: Prometheus `/metrics` and `/health` listener (off when the port is unset or empty; an invalid value refuses startup). In Kubernetes a service named `geode-metrics` makes the kubelet set `GEODE_METRICS_PORT=tcp://<address>:<port>` in every pod of its namespace: set `enableServiceLinks: false` in the pod spec, or set the variable there yourself
+- `GEODE_QUIC_HELLO_READ_TIMEOUT_MS` (default 5000; 1000 before 2026-12-22): from the opening of a connection's first stream until a HELLO authenticates it, not counting the server's own password check; PINGs and refused logins do not extend it, and a HELLO that had arrived by then is still answered. Until it has authenticated a connection holds one of `GEODE_QUIC_CONNECTION_ADMISSION_THREADS` admission threads (default 4096); past that number new connections are refused
+- `GEODE_QUIC_MAX_LOGINS_PER_IP` (default: a quarter of `GEODE_QUIC_CONNECTION_ADMISSION_THREADS`, at least 64, so 1024 unless changed): connections of one client address that have not logged in yet (the addresses of an IPv6 /64 count as one, except in `fe80::/64` and `64:ff9b::/96`, where each counts by itself); one more is closed at once, with one warning in the log. A connection that has logged in is not counted. A login takes well under a second, so clients behind one NAT address or proxy reach it only when about a thousand of them connect at the same moment, after a network failure for example; those refused must try again. When more users than that share an address, set it to the number that may reconnect at once, and `GEODE_QUIC_CONNECTION_ADMISSION_THREADS` to several times that; at or above the number of admission threads it has no effect. A value that is not a positive integer refuses startup
+- QUIC key updates have no variable: a connection whose client updates its keys far more often than its packets need is closed within seconds. One that has not opened a stream yet is not looked at. An update costs the server about 2 microseconds and the client one packet, so such a client needs some 500,000 packets a second to keep one core busy: limit packet floods in front of the server
+- `GEODE_GRPC_MAX_CONNS_PER_IP`, `GEODE_GRPC_HANDSHAKE_TIMEOUT_MS`, `GEODE_GRPC_LOGIN_TIMEOUT_MS`, `GEODE_GRPC_WRITE_TIMEOUT_MS`: see [GRPC_TRANSPORT.md](GRPC_TRANSPORT.md#connection-limits)
 
 The listen address and the TLS certificate are options, not variables:
 `--listen <host:port>`, `--cert <path>`, `--key <path>`.
 
 **Security**:
 
+- `GEODE_AUDIT_GRAPHS`: the graphs whose statements are audited, comma separated, `*` for every user graph; unset or empty: none (see [AUDIT_LOGGING.md](AUDIT_LOGGING.md#statement-auditing-geode_audit_graphs))
+- `GEODE_AUDIT_ROTATE_BYTES` (default 104857600; 0: never), `GEODE_AUDIT_MAX_BYTES` (default 0: no limit): size at which an audit log is rotated, and the most one user graph's log may take before the graph's statements are refused; a rotation size of 0 or above the limit refuses startup (see [AUDIT_LOGGING.md](AUDIT_LOGGING.md#limiting-the-size-geode_audit_max_bytes))
 - `GEODE_AUDIT_LOG_PATH`: Audit log file (default `<data dir>/audit.jsonl`)
 - `GEODE_ENABLE_MFA`: MFA feature flag (`src/util/feature_flags.zig`)
 
@@ -1269,6 +1285,93 @@ Corrected 2026-11-12 (SONNY-6435): the server reads none of `CDC_ENABLED`,
 `CDC_SINKS`, `CDC_BATCH_SIZE`, `CDC_ADAPTIVE_FLUSH`, `GEODE_LISTEN_ADDR`,
 `GEODE_LISTEN_PORT`, `GEODE_TLS_CERT`, `GEODE_TLS_KEY`, `GEODE_MFA_ENABLED`
 or `GEODE_KMS_PROVIDER`; it has no KMS provider setting (section 7.2).
+
+### Number Variables
+
+These settings are environment variables only. Each takes a whole number without
+a unit; a name ending in `_MS` is in milliseconds. `geode serve` refuses to start
+(exit 2) on any other value, such as `10s` or `10`, and on one outside the
+range, and names the variable. Out of a range marked "adjusted" it takes the
+nearest value in it and prints a warning that says which. An empty variable
+counts as unset. The defaults are those of a release build.
+
+| Variable | Default | Range | Meaning |
+| ---------- | --------- | ------- | --------- |
+| `GEODE_METRICS_PORT` | unset | 1 to 65535 | port of the Prometheus `/metrics` and `/health` listener (`GEODE_METRICS_BIND` is its address); unset, there is none |
+| `GEODE_QUIC_POLL_WORKERS` | 16 | 1 to 64 | threads that poll the QUIC endpoint |
+| `GEODE_QUIC_STREAM_WORKERS` | 64 | 2 to 64 | stream worker threads |
+| `GEODE_QUIC_STREAM_QUEUE_CAPACITY` | 8192 | 64 to 65536 | streams that wait for a worker |
+| `GEODE_QUIC_STREAM_IDLE_REAP_MS` | 0 | 0 to 3600000 | an idle stream is closed after this time; 0 = with its connection (`--idle-timeout`) |
+| `GEODE_QUIC_ACCEPTOR_WORKERS` | 64 | 2 to 64 | threads that accept connections |
+| `GEODE_QUIC_CONNECTION_WORKERS` | 64 | 2 to 64 | connection worker threads |
+| `GEODE_QUIC_CONNECTION_ADMISSION_THREADS` | 4096 | 2 to 4096 | threads that admit connections (HELLO) |
+| `GEODE_QUIC_ADMISSION_STACK_MB` | 8 | 8 to 536870912, adjusted | stack of an admission thread, MiB |
+| `GEODE_QUIC_MAX_GLOBAL_STREAM_THREADS` | 1024 | 1 to 65536 | stream threads in all |
+| `GEODE_QUIC_DETACHED_FIRST_STREAM_THREADS` | 256 | 1 to 65536 | threads for the first streams of connections |
+| `GEODE_QUIC_COOPERATIVE_FIRST_STREAM_WORKERS` | 512 | 1 to 512, adjusted | workers of the cooperative first-stream scheduler |
+| `GEODE_QUIC_MUTATION_ADMISSION_CAP` | 80 | 1 to 512 | shard-parallel `MERGE` statements admitted at once |
+| `GEODE_QUIC_STALL_CANCEL_MS` | 60000 | 1000 to 3600000, adjusted | the reads of a connection that has read no message for this long are cancelled (57014) |
+| `GEODE_QUIC_HELLO_READ_TIMEOUT_MS` | 5000 | 1 to 9223372036854 | time from a QUIC stream's opening to its login |
+| `GEODE_QUIC_DESTROY_BATCH` | 64 | 0 to 1000000 | closed connections freed per poll cycle; 0 = the QUIC library's own rule |
+| `GEODE_QUIC_DRAIN_PACKETS` | 0 | 0 to 1000000 | packets read from the socket per poll cycle; 0 = the QUIC library's own rule |
+| `GEODE_QUIC_INITIAL_BUDGET` | 0 | 0 to 1000000 | new connections handled per poll cycle; 0 = the QUIC library's own rule |
+| `GEODE_QUIC_PARALLEL_WORKERS` | 0 | 0 to 64 | threads that serialize results; 0 = none |
+| `GEODE_QUIC_PARALLEL_QUEUE_CAPACITY` | 4096 | 64 to 4294967295 | queue of those threads |
+| `GEODE_ACCEPTOR_WATCHDOG_RX_BYTES` | 1 | 1 to 18446744073709551615 | bytes waiting in the UDP socket at which the watchdog suspects a stuck acceptor |
+| `GEODE_ACCEPTOR_WATCHDOG_DEADLINE_MS` | 30000 | 1000 to 600000, adjusted | time without progress after which it ends the process |
+| `GEODE_LSP_LOGIN_TIMEOUT_MS` | 30000 | 100 to 3600000 | a connection to the LSP listener that has not logged in by then is closed |
+| `GEODE_LSP_IDLE_TIMEOUT_MS` | 28800000 | 0 to 9223372036854 | an LSP session that sends no message for this long is closed; 0 = none is |
+| `GEODE_LSP_MAX_LOGINS` | 32 | 1 to 1024 | LSP connections that have not logged in; one more closes one of the address that has most, the oldest that sent no password first, never one whose password is being checked |
+| `GEODE_LSP_MAX_SESSIONS` | 256 | 1 to 4096 | logged-in LSP sessions; more connections are closed, and a login beyond it is refused |
+| `GEODE_LSP_MAX_SESSIONS_PER_USER` | 64 | 1 to 4096 | logged-in LSP sessions of one user; a login beyond it is refused |
+| `GEODE_DATA_DIR_LOCK_TIMEOUT_MS` | 15000 | 0 to 600000 | wait for another process to release the data directory; 0 = do not wait |
+| `GEODE_SHUTDOWN_DRAIN_TIMEOUT_MS` | 30000 | 0 to 86400000 | a stopping server waits this long for running requests |
+| `GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS` | 1800000 | 5000 to 86400000 | a stopping server that has not written its data by then exits |
+| `GEODE_SCAN_QUERY_TIMEOUT_MS` | 300000 | 0 to 9223372036854 | time limit of a read over QUIC or gRPC, its waits and the fetching of its pages included (57014); 0 = none |
+| `GEODE_SCAN_SNAPSHOT_MAX_BYTES` | 67108864 | 1 to 18446744073709551615 | bytes of changed nodes kept for one running read, four times that for all (53200) |
+| `GEODE_SCAN_CURSOR_IDLE_SECONDS` | 60 | 1 to 9223372036 | a streamed read whose next page is not fetched for this long ends (24000), seconds |
+| `GEODE_SCAN_CURSORS_PER_USER` | 256 | 1 to 4294967295 | streamed reads of one user that may wait for a fetch |
+| `GEODE_SCAN_CURSORS_PER_GRAPH` | 1024 | 1 to 4294967295 | streamed reads of one graph that may |
+| `GEODE_GRAPH_WRITE_LOCK_TIMEOUT_MS` | 120000 | 0 to 9223372036854 | wait of a write for the statements that run on its graph (40001) |
+| `GEODE_INLINE_RESULTS_MAX_ROWS` | 1000 | 0 to 4294967295 | rows per page sent with the answer to a query; 0 = 1000 |
+| `GEODE_MATCH_MAX_RESULTS` | unset | 1 to 18446744073709551615 | most rows of one MATCH; unset = no limit |
+| `GEODE_MATCH_MAX_FRONTIER` | unset | 1 to 18446744073709551615 | most paths a MATCH keeps while it expands; unset = no limit |
+| `GEODE_READ_EXECUTOR_BUDGET_MB` | 8192 | 0 to 17592186044415 | memory of one read, MiB; 0 = no limit |
+| `GEODE_WRITE_EXECUTOR_BUDGET_MB` | 8192 | 0 to 17592186044415 | memory of one write statement, with what the transaction it runs in holds already, and of all sessions' open transactions and running write statements together (a transaction whose changes need no more than 1 MiB to undo is not refused for the others), MiB; past it 53200; 0 = no limit |
+| `GEODE_AST_CACHE_SIZE` | 2048 | 0 to 4294967295 | parsed statements kept; 0 = none |
+| `GEODE_AST_CACHE_BYTES` | 268435456 | 0 to 18446744073709551615 | memory of those statements, bytes; 0 = no limit |
+| `GEODE_PLAN_CACHE_SIZE` | 512 | 0 to 4294967295 | plans kept; 0 = none |
+| `GEODE_BUFFER_POOL_PAGES` | 1024 | 1 to 4294967295 | buffer pool pages per shard |
+| `GEODE_NODE_CACHE_ENTRIES` | 1000000 | 0 to 18446744073709551615 | nodes cached |
+| `GEODE_ADJ_CACHE_ENTRIES` | 1000000 | 0 to 18446744073709551615 | adjacency lists cached |
+| `GEODE_EDGE_CACHE_ENTRIES` | 1000000 | 0 to 18446744073709551615 | edges cached |
+| `GEODE_CHECKPOINT_OPS` | 50000 | 0 to 18446744073709551615 | bulk operations that start a checkpoint (see Checkpoints) |
+| `GEODE_CHECKPOINT_INTERVAL_MS` | 60000 | 0 to 9223372036854 | time that starts one (see Checkpoints) |
+| `GEODE_CHECKPOINT_MAX_PENDING` | 4 x `GEODE_CHECKPOINT_OPS` | 0 to 18446744073709551615 | bulk operations pending at which writers wait for a checkpoint |
+| `GEODE_GROUP_COMMIT_COALESCE_US` | 500 | 0 to 5000, adjusted | a group commit waits this long for more writes, microseconds |
+| `GEODE_GROUP_COMMIT_ACTIVE_SHARDS` | 16 | 1 to 16 | shards that group commit writes to at once |
+| `GEODE_HYDRATION_SCAN_WORKERS` | CPUs, at most 16 | 1 to 16 | threads that read a graph when it is opened |
+| `GEODE_HYDRATION_MERGE_WORKERS` | CPUs, at most 4 | 1 to 4294967295 | threads that build its indexes; 1 = one after another |
+| `GEODE_HYDRATION_INFLIGHT_SHARDS` | 3 | 1 to 4294967295 | shards in work at once while a graph is opened |
+| `GEODE_TS_RETENTION_DAYS` | 0 | 0 to 106751991167 | time-series points older than this are dropped; 0 = none are |
+| `GEODE_CDC_STREAM_RETAIN` | 100000 | 1 to 4294967295 | events kept per change stream |
+| `GEODE_CDC_MALFORMED_SNAPSHOT_INTERVAL` | 100 | 1 to 10000 | one in this many malformed records is kept for diagnosis |
+| `GEODE_AUTH_CACHE_SIZE` | 256 | 0 to 4294967295 | verified logins cached; 0 = none |
+| `GEODE_PASSWORD_MIN_LENGTH` | 20 | 20 to 256, adjusted | shortest password ([USER_AUTH.md](USER_AUTH.md)) |
+| `GEODE_PASSWORD_MIN_WORDS` | 3 | 2 to 128, adjusted | fewest words of a passphrase |
+| `GEODE_RAFT_SNAPSHOT_ENTRIES` | 10000 | 0 to 18446744073709551615 | Raft log entries that start a snapshot |
+| `GEODE_RAFT_SNAPSHOT_BYTES` | 67108864 | 0 to 18446744073709551615 | Raft log bytes that start a snapshot |
+| `GEODE_RAFT_DEAD_CONN_REAP_MS` | 30000 | 0 to 9223372036854 | a silent peer connection is dropped after this time |
+| `GEODE_CLUSTER_INBOUND_IDLE_MS` | 30000 | 1 to 9223372036854 | an idle incoming peer connection is closed after this time |
+| `GEODE_CDC_MALFORMED_WARN_PCT` | 0.05 | above 0, below 1 | share of malformed change records at which a warning is logged |
+| `GEODE_CDC_MALFORMED_ABORT_PCT` | 0.5 | above the one before, below 1 | share at which capture stops |
+
+The variables behind an option (`GEODE_PORT`, `GEODE_LSP_PORT`,
+`GEODE_CLUSTER_PORT`, `GEODE_QUIC_MAX_CONNECTIONS`,
+`GEODE_AUTH_RATE_MAX_ATTEMPTS`, `GEODE_AUTH_RATE_LOCKOUT_SECS`,
+`GEODE_AUTH_RATE_IP_MAX_ATTEMPTS`) are refused in the same way;
+`geode serve --help` lists the options. A
+`--persist-interval` under 100 ms is 100 ms, with a warning.
 
 ### Configuration File
 
@@ -1289,8 +1392,12 @@ idle_timeout = "300000"  # milliseconds
 ```
 
 Also read: `listen_grpc`, `persist_interval`, `idle_in_transaction_timeout`,
+`transaction_timeout` (milliseconds a transaction may be open in all, QUIC and
+gRPC; `"0"`, the default, is no limit),
 `grpc_session_idle_timeout`, `grpc_max_sessions_per_principal` and
-`require_capability_profile`. There are no `[server]`, `[storage]`, `[wal]`,
+`require_capability_profile`. Numbers may be quoted or not. A timeout or limit
+that is not a whole number (`"10s"`) stops the start with exit 2, as it does on
+the command line. There are no `[server]`, `[storage]`, `[wal]`,
 `[cdc]` or `[security]` sections (corrected 2026-11-12, SONNY-6435).
 
 ---

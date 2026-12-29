@@ -6,15 +6,17 @@
 //! already stored stayed plaintext on disk, and nothing migrated them (the
 //! storage callback `fle_commands.migrateEncrypt` ran through was never
 //! set). This walks the stored records of the field's type through the
-//! graph store and writes every plaintext string value back: the store's
-//! write primitive seals it under the one FLE record identity
-//! (`fle_integration.sealStoredString`, SONNY-6335/6347), the identity every
-//! reader decrypts under, so the value reads as before for a permitted role.
+//! graph store and writes every plaintext value back, whatever its type: the
+//! store's write primitive seals it (`fle_values.seal`), so the value reads
+//! as before, with its type, for a permitted role.
 //!
-//!   * Which records: nodes whose FIRST label is the type (the label a value
-//!     is encrypted under) and relationships of the type, in one graph (the
-//!     procedure's graph argument, `default` without one; never an internal
-//!     graph, and only one the caller may bind).
+//!   * Which records: nodes carrying the type at any position among their
+//!     labels and relationships of the type, in one graph (the procedure's
+//!     graph argument, `default` without one; never an internal graph, and
+//!     only one the caller may bind). A node with two labels that configure
+//!     the field is sealed under the one `fle_values` names; a
+//!     value sealed under any type already is left, and one an older build
+//!     sealed twice is unwrapped (`repaired`).
 //!   * Tenancy: only records the session's tenant sees
 //!     (`tenant_visibility.passesTenantFilter*`); a tenant named by the
 //!     caller must be the session's own when it has one (else 42501).
@@ -28,7 +30,8 @@
 //!     tombstoned slab blobs, including the copies an update before the
 //!     migration left) and the graph is checkpointed in full, which writes
 //!     the cleared pages and truncates the WAL that held the old images
-//!     (`StorageAdapter.scrubGraphDeadSpace`). It runs under the request's
+//!     (`StorageAdapter.scrubGraphDeadSpace`), and the graph's hydration
+//!     snapshot of property values is removed. It runs under the request's
 //!     write lock on the graph (held as it is) or takes it.
 //!   * Not left on disk: graph-storage keeps a replaced value's bytes in
 //!     the tombstoned slot it moves out of (the undo needs them), so a plain
@@ -51,6 +54,8 @@
 //!     once the batch's writes have committed. A crash between a value's removal and
 //!     its write is repaired from the journal at the next server start
 //!     (`recoverAtStartup`) or the next run.
+//!   * Indexes: a full-text or vector index on another label of a migrated
+//!     node that held the old value is rebuilt after the statement.
 //!   * Resumable: a value already sealed is recognized (authenticated, not
 //!     by shape) and skipped, so a run cut short is finished by running it
 //!     again, and running it twice changes nothing. The writes are not part
@@ -59,11 +64,16 @@
 //!     with the counts.
 //!
 //! Not inside an explicit transaction (refused: the batches commit as they
-//! go). A non-string value of the field is left (FLE encrypts strings).
+//! go). A value that cannot be sealed (`FleValueNotEncodable`: it does not
+//! survive the property codec, counted `non_string`; `FleValueTooLarge`: over
+//! 64 KiB, counted `too_large`) is left and logged with its record's id, the
+//! run goes on, and reports `complete = false`.
 
 const std = @import("std");
 const graph_store = @import("../graph_store.zig");
 const fle_integration = @import("../fle_integration.zig");
+const fle_values = @import("../fle_values.zig");
+const property_mutation = @import("property_mutation.zig");
 const tenant_visibility = @import("tenant_visibility.zig");
 const match_operations = @import("match_operations.zig");
 const statement_undo = @import("../statement_undo.zig");
@@ -92,12 +102,22 @@ pub const Report = struct {
     encrypted: u64 = 0,
     /// Values already sealed (an earlier run, or written after configureField).
     already_encrypted: u64 = 0,
-    /// Values that are not strings.
+    /// Values sealed twice, written back sealed once: a build before the
+    /// 2026-12-22 audit took the envelope of a value that is no string, or
+    /// that another label governs, for plaintext.
+    repaired: u64 = 0,
+    /// Values that are not strings and cannot be sealed: still plaintext.
     non_string: u64 = 0,
+    /// Values over `fle_values.max_value_bytes`: still plaintext.
+    too_large: u64 = 0,
     /// Records of other tenants.
     skipped_tenant: u64 = 0,
+    /// Of those, values not sealed: a session of that tenant migrates them.
+    foreign_plaintext: u64 = 0,
     /// Nodes the session's row policies hide.
     skipped_rls: u64 = 0,
+    /// Of those, values not sealed.
+    hidden_plaintext: u64 = 0,
     batches: u64 = 0,
     /// SONNY-6692: the graph's dead space was overwritten and checkpointed
     /// (always for a persisted store; an in-memory one writes no files).
@@ -106,10 +126,15 @@ pub const Report = struct {
     dead_pages_zeroed: u64 = 0,
     dead_bytes_zeroed: u64 = 0,
 
-    /// Every value the session could migrate is sealed, and nothing of
-    /// the old values is left in the data directory.
+    /// Values of the field the run found and left in plaintext.
+    pub fn valuesLeft(self: Report) u64 {
+        return self.non_string + self.too_large + self.foreign_plaintext + self.hidden_plaintext;
+    }
+
+    /// Every value of the field in the graph is sealed, and nothing of the
+    /// old values is left in the data directory.
     pub fn complete(self: Report) bool {
-        return self.skipped_rls == 0 and self.scrubbed;
+        return self.skipped_rls == 0 and self.valuesLeft() == 0 and self.scrubbed;
     }
 };
 
@@ -133,6 +158,7 @@ const Pending = struct {
     kind: Kind,
     id: u64,
     envelope: []u8,
+    repair: bool = false,
 };
 
 pub const journal_file_name = "fle_migration.journal";
@@ -148,6 +174,10 @@ pub fn migrateField(allocator: std.mem.Allocator, store: *graph_store.GraphStore
     if (graph_store.getGlobalAdapter()) |adapter| {
         if (adapter.config.sync_mode != .sync_each_commit) return error.MigrationNeedsDurableCommits;
     }
+
+    // An open transaction's undo would store its old value, plaintext, again.
+    // The statement holds the graph's write lock, so none opens meanwhile.
+    try graph_store.refuseIfClaimed(opts.graph);
 
     // The batches are their own unit of undo: a failure keeps what is done.
     statement_undo.suspendCapture();
@@ -192,7 +222,9 @@ pub fn migrateField(allocator: std.mem.Allocator, store: *graph_store.GraphStore
         Attr.string("field", opts.field_name),
         Attr.uint("encrypted", report.encrypted),
         Attr.uint("already_encrypted", report.already_encrypted),
+        Attr.uint("repaired", report.repaired),
         Attr.uint("skipped_rls", report.skipped_rls),
+        Attr.uint("values_left", report.valuesLeft()),
         Attr.uint("batches", report.batches),
     });
     return report;
@@ -209,7 +241,8 @@ fn runBatch(allocator: std.mem.Allocator, store: *graph_store.GraphStore, opts: 
     if (data_dir) |dir| try writeJournal(allocator, dir, opts.field_name, batch.items);
     for (batch.items) |p| {
         try replaceValue(store, p.kind, p.id, opts.field_name, p.envelope);
-        report.encrypted += 1;
+        if (p.repair) report.repaired += 1 else report.encrypted += 1;
+        if (p.kind == .node) try property_mutation.queueIndexRebuildsForSealed(store, p.id, opts.field_name);
     }
     // Each write committed (fsynced): the journal is no longer needed.
     if (data_dir) |dir| try removeJournal(allocator, dir);
@@ -234,68 +267,73 @@ fn replaceValue(store: *graph_store.GraphStore, kind: Kind, id: u64, field: []co
 }
 
 fn collectRecord(allocator: std.mem.Allocator, store: *graph_store.GraphStore, kind: Kind, id: u64, opts: Options, report: *Report, batch: *std.ArrayListUnmanaged(Pending)) !void {
-    // What the record is, copied before any write changes it.
-    var tenant_buf: [256]u8 = undefined;
-    var tenant: []const u8 = undefined;
-    var stored: []u8 = undefined;
-    switch (kind) {
-        .node => {
+    var edge: graph_store.Edge = undefined;
+    var owner: fle_values.Owner = undefined;
+    const value = switch (kind) {
+        .node => blk: {
             const node = (try store.getNodePtrHydratedChecked(id)) orelse return;
-            if (node.labels.len == 0 or !std.mem.eql(u8, node.labels[0], opts.type_name)) return;
-            const value = node.properties.get(opts.field_name) orelse return;
+            const carries = for (node.labels) |l| {
+                if (std.mem.eql(u8, l, opts.type_name)) break true;
+            } else false;
+            if (!carries) return;
+            const v = node.properties.get(opts.field_name) orelse return;
             report.scanned += 1;
             if (!tenant_visibility.passesTenantFilter(node.*, opts.tenant)) {
                 report.skipped_tenant += 1;
+                if (v != .Null and !try fle_values.isSealed(allocator, fle_values.nodeOwner(node), opts.field_name, v)) report.foreign_plaintext += 1;
                 return;
             }
             if (!match_operations.nodeVisibleUnderSessionRls(allocator, node.*)) {
                 report.skipped_rls += 1;
+                if (v != .Null and !try fle_values.isSealed(allocator, fle_values.nodeOwner(node), opts.field_name, v)) report.hidden_plaintext += 1;
                 return;
             }
-            if (value != .String) {
-                report.non_string += 1;
-                return;
-            }
-            tenant = try copyInto(&tenant_buf, node.tenant_id);
-            stored = try allocator.dupe(u8, value.String);
+            owner = fle_values.nodeOwner(node);
+            break :blk v;
         },
-        .edge => {
-            const edge = (try store.getEdgePtrHydratedChecked(id)) orelse return;
+        .edge => blk: {
+            edge = ((try store.getEdgePtrHydratedChecked(id)) orelse return).*;
             if (!std.mem.eql(u8, edge.label, opts.type_name)) return;
-            const value = edge.properties.get(opts.field_name) orelse return;
+            const v = edge.properties.get(opts.field_name) orelse return;
             report.scanned += 1;
-            if (!tenant_visibility.passesTenantFilterEdge(edge.*, opts.tenant)) {
+            if (!tenant_visibility.passesTenantFilterEdge(edge, opts.tenant)) {
                 report.skipped_tenant += 1;
+                if (v != .Null and !try fle_values.isSealed(allocator, fle_values.edgeOwner(&edge), opts.field_name, v)) report.foreign_plaintext += 1;
                 return;
             }
-            if (value != .String) {
-                report.non_string += 1;
-                return;
-            }
-            tenant = try copyInto(&tenant_buf, edge.tenant_id);
-            stored = try allocator.dupe(u8, value.String);
+            owner = fle_values.edgeOwner(&edge);
+            break :blk v;
         },
+    };
+    if (value == .Null) return;
+    if (try fle_values.innerEnvelope(allocator, owner, opts.field_name, value)) |inner| {
+        errdefer allocator.free(inner);
+        return batch.append(allocator, .{ .kind = kind, .id = id, .envelope = inner, .repair = true });
     }
-    defer {
-        std.crypto.secureZero(u8, stored);
-        allocator.free(stored);
-    }
-    const entity: fle_integration.EntityKind = if (kind == .node) .node else .edge;
-    if (try fle_integration.storedStringIsEnvelope(allocator, entity, opts.type_name, opts.field_name, stored, id, tenant)) {
+    // Nothing is written until the batch runs, so the record stays as read.
+    const sealed = fle_values.seal(allocator, owner, opts.field_name, value) catch |err| switch (err) {
+        error.FleValueNotEncodable, error.FleValueTooLarge => {
+            log.warn("FLE migrate-encrypt: a value cannot be sealed and stays plaintext", &.{
+                Attr.string("graph", opts.graph),
+                Attr.string("record", @tagName(kind)),
+                Attr.uint("id", id),
+                Attr.string("type", opts.type_name),
+                Attr.string("field", opts.field_name),
+                Attr.string("reason", if (err == error.FleValueTooLarge) "over 65536 bytes" else "a type that cannot be encoded"),
+            });
+            if (err == error.FleValueTooLarge) report.too_large += 1 else report.non_string += 1;
+            return;
+        },
+        else => return err,
+    };
+    const envelope = sealed.owned orelse {
+        // Unchanged: sealed already (or the field was unconfigured meanwhile).
+        if (!try fle_values.isSealed(allocator, owner, opts.field_name, value)) return error.FieldNotEncrypted;
         report.already_encrypted += 1;
         return;
-    }
-    const sealed = try fle_integration.encryptStoredString(allocator, entity, opts.type_name, opts.field_name, stored, id, tenant);
-    // Not encrypted (the field is no longer configured): leave it.
-    if (sealed.ptr == stored.ptr) return;
-    errdefer allocator.free(sealed);
-    try batch.append(allocator, .{ .kind = kind, .id = id, .envelope = @constCast(sealed) });
-}
-
-fn copyInto(buf: []u8, s: []const u8) ![]const u8 {
-    if (s.len > buf.len) return error.TenantIdTooLong;
-    @memcpy(buf[0..s.len], s);
-    return buf[0..s.len];
+    };
+    errdefer allocator.free(envelope);
+    try batch.append(allocator, .{ .kind = kind, .id = id, .envelope = @constCast(envelope) });
 }
 
 // ---------------------------------------------------------------------------

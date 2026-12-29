@@ -36,10 +36,12 @@ FAILED=0
 WORK_DIR="$(mktemp -d /tmp/geode-backup-test.XXXXXX)"
 DATA_DIR="$WORK_DIR/data"
 BACKUP_DIR="$WORK_DIR/backups"
-LISTEN="127.0.0.1:8443"
+# A random port and password: nothing here can write to another server.
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/lib/throwaway_server.sh"
+LISTEN="127.0.0.1:$(free_port)"
 BIN="./zig-out/bin/geode"
 ADMIN_USER="geode"
-ADMIN_PW="Gap Backup Restore Itest Passphrase"
+ADMIN_PW="$(random_passphrase)"
 export GEODE_ADMIN_PASSWORD="$ADMIN_PW"
 TLS="--insecure-tls-skip-verify"
 AUTH=(--user "$ADMIN_USER" --password "$ADMIN_PW")
@@ -98,9 +100,12 @@ zig build >/dev/null 2>&1 || { echo "build failed"; exit 1; }
 mkdir -p "$DATA_DIR" "$BACKUP_DIR"
 
 echo "Starting server (insecure TLS for test)..."
-$BIN serve --listen "$LISTEN" --data_dir "$DATA_DIR" $TLS >"$WORK_DIR/server.log" 2>&1 &
+$BIN serve --listen "$LISTEN" --data_dir "$DATA_DIR" --lsp-port=0 >"$WORK_DIR/server.log" 2>&1 &
 SERVER_PID=$!
-sleep 2
+for _ in $(seq 1 120); do
+    grep -qs "server ready" "$WORK_DIR/server.log" && break
+    sleep 1
+done
 
 if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo -e "${RED}Server failed to start${NC}"; cat "$WORK_DIR/server.log"; exit 1

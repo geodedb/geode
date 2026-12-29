@@ -2,11 +2,11 @@ const std = @import("std");
 const logging = @import("logging");
 const undo_log = logging.scoped("txn_undo_log");
 const graph_store = @import("graph_store.zig");
+const graph_storage_adapter = @import("storage/graph_storage_adapter.zig");
 const property_codec = @import("property_value_codec.zig");
 const statement_undo = @import("statement_undo.zig");
 const txn_durable_undo = @import("txn_durable_undo.zig");
-// CANARY: REQ=REQ-TXN-UNDO-SERVER-014; FEATURE="TransactionUndoLog"; ASPECT=GraphCommonImport; STATUS=TESTED; TEST=geodetestlab/specs/transaction_state_basic.yml; OWNER=engine; UPDATED=2025-12-23
-const graph_common = @import("types/graph_common.zig");
+const undo_conflicts = @import("undo_conflicts.zig");
 
 // CANARY: REQ=REQ-TXN-UNDO-001; FEATURE="TransactionUndoLog"; ASPECT=UndoLogCore; STATUS=TESTED; TEST=geodetestlab/specs/transaction_state_basic.yml; OWNER=engine; UPDATED=2025-12-23
 // Transaction undo log for proper ROLLBACK support in CLI mode
@@ -203,6 +203,10 @@ const ThreadTxnState = struct {
 
 threadlocal var t_txn_state: ThreadTxnState = .{};
 
+/// The transaction this thread committed with `commitDeferRebuilds` and whose
+/// index rebuilds it has not flushed yet (0: none).
+threadlocal var t_unflushed_txn: u64 = 0;
+
 var g_next_txn_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
 
 fn allocTxnId() u64 {
@@ -231,6 +235,16 @@ fn threadTxn() u64 {
     return if (t_txn_state.active) t_txn_state.txn_id else 0;
 }
 
+// CANARY: REQ=REQ-AUDIT-PR3-REBUILD-QUEUE; FEATURE="VectorIndex"; ASPECT=RebuildOwnedByTxn; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-22
+/// An advanced-index rebuild owed by transaction `txn_id`, which its COMMIT
+/// runs; 0 once it is nobody's (it failed, or its transaction ended without
+/// running it), and then the next COMMIT of any session, or the next write to
+/// the index, runs it.
+const PendingRebuild = struct {
+    txn_id: u64,
+    name: []const u8,
+};
+
 /// Transaction undo log that persists across CLI invocations
 pub const UndoLog = struct {
     allocator: std.mem.Allocator,
@@ -240,7 +254,9 @@ pub const UndoLog = struct {
     entry_txns: std.ArrayListUnmanaged(u64) = .empty,
     active: bool,
     savepoints: std.ArrayListUnmanaged(Savepoint) = .empty,
-    pending_advanced_index_rebuilds: std.StringHashMapUnmanaged(void) = .{},
+    pending_advanced_index_rebuilds: std.ArrayListUnmanaged(PendingRebuild) = .empty,
+    /// How many entries of other transactions `closeGapsLocked` has moved.
+    entries_moved: u64 = 0,
     /// R1: serialises every mutation of `entries`, `entry_txns`,
     /// `savepoints`, and `pending_advanced_index_rebuilds`.
     list_mutex: std.Io.Mutex = std.Io.Mutex.init,
@@ -252,57 +268,197 @@ pub const UndoLog = struct {
             .entry_txns = .empty,
             .active = false,
             .savepoints = .empty,
-            .pending_advanced_index_rebuilds = .{},
+            .pending_advanced_index_rebuilds = .empty,
             .list_mutex = std.Io.Mutex.init,
         };
     }
 
+    /// Queue a rebuild of `index_name` for the COMMIT of the calling
+    /// thread's transaction. Nothing outside one.
     pub fn queueAdvancedIndexRebuild(self: *UndoLog, index_name: []const u8) !void {
-        if (!self.active) return;
-        self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-        // SONNY-3381: an index queued already keeps its key; the copy made
-        // for a second write to it was dropped by `put` unfreed (a leak per
-        // repeated write to an indexed property inside a transaction).
-        const gop = try self.pending_advanced_index_rebuilds.getOrPut(self.allocator, index_name);
-        if (gop.found_existing) return;
-        gop.key_ptr.* = self.allocator.dupe(u8, index_name) catch |err| {
-            self.pending_advanced_index_rebuilds.removeByPtr(gop.key_ptr);
-            return err;
-        };
+        const txn_id = threadTxn();
+        if (txn_id == 0) return;
+        try self.queueRebuildFor(txn_id, index_name);
     }
 
+    fn queueRebuildFor(self: *UndoLog, txn_id: u64, index_name: []const u8) !void {
+        self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        for (self.pending_advanced_index_rebuilds.items) |p| {
+            if (p.txn_id == txn_id and std.mem.eql(u8, p.name, index_name)) return;
+        }
+        try self.pending_advanced_index_rebuilds.ensureUnusedCapacity(self.allocator, 1);
+        const name = try self.allocator.dupe(u8, index_name);
+        self.pending_advanced_index_rebuilds.appendAssumeCapacity(.{ .txn_id = txn_id, .name = name });
+    }
+
+    /// The transaction whose rebuilds the calling thread flushes: its open
+    /// one, or the one `commitDeferRebuilds` just ended.
+    fn flushingTxn() u64 {
+        const open = threadTxn();
+        return if (open != 0) open else t_unflushed_txn;
+    }
+
+    fn countRebuildsOf(self: *UndoLog, txn_id: u64) usize {
+        self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        var n: usize = 0;
+        for (self.pending_advanced_index_rebuilds.items) |p| {
+            if (p.txn_id == txn_id or p.txn_id == 0) n += 1;
+        }
+        return n;
+    }
+
+    /// Take the oldest rebuild `txn_id`, or nobody, owes, and the others of
+    /// the same index with it. The caller owns the name. Allocates nothing.
+    fn takeRebuildOf(self: *UndoLog, txn_id: u64) ?[]const u8 {
+        self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        for (self.pending_advanced_index_rebuilds.items, 0..) |p, i| {
+            if (p.txn_id != txn_id and p.txn_id != 0) continue;
+            const name = self.pending_advanced_index_rebuilds.orderedRemove(i).name;
+            self.dropRebuildsLocked(txn_id, name);
+            self.dropRebuildsLocked(0, name);
+            return name;
+        }
+        return null;
+    }
+
+    fn dropRebuildsLocked(self: *UndoLog, txn_id: u64, name: []const u8) void {
+        const list = &self.pending_advanced_index_rebuilds;
+        var i: usize = list.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (list.items[i].txn_id != txn_id or !std.mem.eql(u8, list.items[i].name, name)) continue;
+            self.allocator.free(list.orderedRemove(i).name);
+        }
+    }
+
+    /// Run the rebuilds the calling thread's transaction owes, in place, from
+    /// `store`. For a caller that holds the graph's lock (or is alone).
     pub fn flushPendingRebuilds(self: *UndoLog, store: *graph_store.GraphStore) void {
-        const index_manager = @import("index/index_manager.zig").getGlobalIndexManager() orelse return;
-        // Snapshot the pending-rebuild keys under the lock, then run the
-        // actual rebuild work without holding it (index_manager has its own
-        // locking and rebuilds can be long).
-        self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        var keys: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer keys.deinit(self.allocator);
-        keys.ensureTotalCapacity(self.allocator, self.pending_advanced_index_rebuilds.count()) catch {};
-        var iter = self.pending_advanced_index_rebuilds.keyIterator();
-        while (iter.next()) |key_ptr| {
-            keys.append(self.allocator, key_ptr.*) catch {};
-        }
-        self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-        for (keys.items) |name| {
-            index_manager.rebuildAdvancedIndex(store, name) catch {};
-        }
-        self.clearPendingRebuilds();
+        self.flushRebuilds(.{ .in_place = store });
     }
 
-    pub fn clearPendingRebuilds(self: *UndoLog) void {
+    // CANARY: REQ=REQ-AUDIT-PR4-COMMIT-REBUILD-LOCK; FEATURE="VectorIndex"; ASPECT=CommitFlushUnlocked; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-22
+    /// `flushPendingRebuilds` for a caller that holds NO graph lock (a
+    /// transport's COMMIT, after `commitDeferRebuilds` and the release of its
+    /// write lock): each rebuild reads the store under the SHARED graph lock
+    /// and builds with none. `graph_name` is the transaction's graph.
+    pub fn flushPendingRebuildsUnlocked(self: *UndoLog, graph_name: []const u8) void {
+        self.flushRebuilds(.{ .unlocked = graph_name });
+    }
+
+    const FlushMode = union(enum) { in_place: *graph_store.GraphStore, unlocked: []const u8 };
+
+    /// Each name is taken out of the queue before its rebuild starts, so a
+    /// write queued meanwhile is queued again and stays; `list_mutex` is not
+    /// held while an index builds. A rebuild that fails goes back.
+    fn flushRebuilds(self: *UndoLog, mode: FlushMode) void {
+        const manager = @import("index/index_manager.zig").getGlobalIndexManager() orelse return;
+        const txn_id = flushingTxn();
+        defer if (threadTxn() == 0) {
+            t_unflushed_txn = 0;
+        };
+        // Bounded: a rebuild that fails again is not taken again here.
+        for (0..self.countRebuildsOf(txn_id)) |_| {
+            const name = self.takeRebuildOf(txn_id) orelse return;
+            defer self.allocator.free(name);
+            const failure: ?anyerror = switch (mode) {
+                .in_place => |store| if (manager.rebuildAdvancedIndex(store, name)) |_| null else |err| err,
+                .unlocked => |graph| if (manager.rebuildAdvancedIndexUnlocked(self.allocator, graph, name)) |_| null else |err| err,
+            };
+            if (failure) |err| _ = self.keepFailedRebuild(name, err);
+        }
+    }
+
+    // CANARY: REQ=REQ-AUDIT-S2-REBUILD-RETRY; FEATURE="VectorIndex"; ASPECT=FailedRebuildKept; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-22
+    /// Log a rebuild that failed and return what the client is told.
+    ///
+    /// One that failed before its build began left the index as it was, stale:
+    /// it is queued for the next COMMIT or the next write to the index. One
+    /// that failed later took the index out (SONNY-6594): it serves nothing
+    /// stale and has nothing to rebuild; its next use builds it from the
+    /// catalog.
+    fn keepFailedRebuild(self: *UndoLog, name: []const u8, err: anyerror) []const u8 {
+        const manager = @import("index/index_manager.zig").getGlobalIndexManager() orelse return index_backfill_failed_flag;
+        const registered = manager.hasAdvancedIndexNamed(name);
+        undo_log.warn("an advanced index rebuild failed", &.{
+            logging.Attr.string("index", name),
+            logging.Attr.string("error", @errorName(err)),
+            logging.Attr.string("next", if (registered) "retried by the next COMMIT, or the next write to the index" else "the index is out of use until it is built again"),
+        });
+        if (!registered) return index_backfill_failed_flag;
+        self.queueRebuildFor(0, name) catch |queue_err| {
+            undo_log.err("an advanced index stays stale until it is rebuilt: its rebuild could not be queued again", &.{
+                logging.Attr.string("index", name),
+                logging.Attr.string("error", @errorName(queue_err)),
+            });
+        };
+        return index_rebuild_pending_flag;
+    }
+
+    /// COMMIT of a transaction by a statement, whose handler holds the graph's
+    /// write lock and runs `queue` (`ExecutionContext.pending_index_rebuilds`)
+    /// after it lets the lock go: the transaction's rebuilds move there. With
+    /// no queue they run here, as `commit` does.
+    pub fn commitInStatement(
+        self: *UndoLog,
+        store: *graph_store.GraphStore,
+        queue: ?*std.StringHashMap(void),
+        queue_allocator: std.mem.Allocator,
+    ) error{TxnCommitRecordFailed}!void {
+        const q = queue orelse return self.commit(store);
+        const txn_id = threadTxn();
+        try self.commitDeferRebuilds();
+        defer t_unflushed_txn = 0;
+        for (0..self.countRebuildsOf(txn_id)) |_| {
+            const name = self.takeRebuildOf(txn_id) orelse return;
+            defer self.allocator.free(name);
+            handOver(q, queue_allocator, name) catch |err| {
+                _ = self.keepFailedRebuild(name, err);
+            };
+        }
+    }
+
+    fn handOver(queue: *std.StringHashMap(void), allocator: std.mem.Allocator, name: []const u8) !void {
+        if (queue.contains(name)) return;
+        const copy = try allocator.dupe(u8, name);
+        errdefer allocator.free(copy);
+        try queue.put(copy, {});
+    }
+
+    /// Transaction `txn_id` ended without running its rebuilds: drop them
+    /// (`.drop`: its changes were all undone, and its writes had left the
+    /// indexes alone), or leave them to the next COMMIT.
+    fn releaseRebuildsOf(self: *UndoLog, txn_id: u64, how: enum { drop, keep }) void {
+        if (txn_id == 0) return;
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-        self.clearPendingRebuildsLocked();
+        const list = &self.pending_advanced_index_rebuilds;
+        var kept: usize = 0;
+        for (list.items, 0..) |p, i| {
+            var next = p;
+            if (p.txn_id == txn_id) {
+                if (how == .drop or owedIn(list.items[0..kept], p.name) or owedIn(list.items[i + 1 ..], p.name)) {
+                    self.allocator.free(p.name);
+                    continue;
+                }
+                next.txn_id = 0;
+            }
+            list.items[kept] = next;
+            kept += 1;
+        }
+        list.shrinkRetainingCapacity(kept);
+    }
+
+    fn owedIn(rebuilds: []const PendingRebuild, name: []const u8) bool {
+        for (rebuilds) |p| if (p.txn_id == 0 and std.mem.eql(u8, p.name, name)) return true;
+        return false;
     }
 
     fn clearPendingRebuildsLocked(self: *UndoLog) void {
-        var iter = self.pending_advanced_index_rebuilds.keyIterator();
-        while (iter.next()) |key_ptr| {
-            self.allocator.free(key_ptr.*);
-        }
+        for (self.pending_advanced_index_rebuilds.items) |p| self.allocator.free(p.name);
         self.pending_advanced_index_rebuilds.clearRetainingCapacity();
     }
 
@@ -325,6 +481,7 @@ pub const UndoLog = struct {
     }
 
     pub fn clear(self: *UndoLog) void {
+        undo_conflicts.live.clear();
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         self.clearLocked();
@@ -389,13 +546,10 @@ pub const UndoLog = struct {
     pub fn commit(self: *UndoLog, store: ?*graph_store.GraphStore) error{TxnCommitRecordFailed}!void {
         try markDurableCommit();
         notifyCdcTxnCommitted(threadTxn()); // SONNY-7111
-        if (store) |s| {
-            self.flushPendingRebuilds(s);
-        } else {
-            self.clearPendingRebuilds();
-        }
+        if (store) |s| self.flushPendingRebuilds(s);
 
-        // This thread's transaction only: its entries and its savepoints.
+        // This thread's transaction only: its entries, its savepoints, and
+        // the rebuilds nothing ran.
         self.discardTxn(threadTxn());
 
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -404,14 +558,35 @@ pub const UndoLog = struct {
         if (self.entries.items.len == 0) self.active = false;
     }
 
+    // CANARY: REQ=REQ-AUDIT-COMMIT-OUTCOME; FEATURE="TransactionManagement"; ASPECT=FailedCommitAnswer; STATUS=TESTED; TEST=tests/test_sonny3031_session_commit_failure.zig; OWNER=storage; UPDATED=2026-12-24
+    /// The calling thread's transaction could not be committed: undo it, and
+    /// return the error its COMMIT answers. 40000 says that nothing of it is
+    /// stored, so it is 40003 when a change could not be undone.
+    ///
+    /// `failed`: the engine's commit, or the durable undo log's COMMITTED
+    /// record. The engine takes a failed commit back itself, and with that
+    /// log the undo allows for it (`beginAbortedReplay`). Without the log,
+    /// which a server always has, the undo finds those changes gone and
+    /// reports them: 40000 then too, the graph refusing access (58000).
+    pub fn rollbackFailedCommit(self: *UndoLog, store: *graph_store.GraphStore, failed: enum { engine_commit, commit_record }) error{ SessionCommitFailed, RollbackIncomplete } {
+        self.rollback(store) catch |err| {
+            undo_log.err("the rollback after a failed commit could not undo every change", &.{logging.Attr.string("error", @errorName(err))});
+            if (failed == .engine_commit and txn_durable_undo.current() == null) return error.SessionCommitFailed;
+            return error.RollbackIncomplete;
+        };
+        return error.SessionCommitFailed;
+    }
+
     /// GAP-0511: Commit transaction state (clear entries, savepoints, deactivate)
-    /// WITHOUT flushing pending index rebuilds. Caller is responsible for calling
-    /// flushPendingRebuilds separately -- typically after releasing the write lock
-    /// to avoid blocking other connections during the O(N) index population scan.
+    /// WITHOUT flushing pending index rebuilds. The caller flushes them on this
+    /// thread (`flushPendingRebuildsUnlocked` once it released the write lock),
+    /// so other connections are not blocked while the indexes build.
     pub fn commitDeferRebuilds(self: *UndoLog) error{TxnCommitRecordFailed}!void {
         try markDurableCommit(); // SONNY-2979: as in `commit`
-        notifyCdcTxnCommitted(threadTxn()); // SONNY-7111
-        self.discardTxn(threadTxn());
+        const txn_id = threadTxn();
+        notifyCdcTxnCommitted(txn_id); // SONNY-7111
+        self.forgetTxn(txn_id);
+        t_unflushed_txn = txn_id;
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         t_txn_state = .{};
@@ -442,10 +617,17 @@ pub const UndoLog = struct {
 
     /// SONNY-2799: forget transaction `txn_id` without undoing it: its
     /// entries and its savepoints. For a transaction that committed, or one
-    /// whose session went away with no store to undo it on. 0 is none.
+    /// whose session went away with no store to undo it on. 0 is none. The
+    /// index rebuilds it still owes are left to the next COMMIT.
     pub fn discardTxn(self: *UndoLog, txn_id: u64) void {
+        self.forgetTxn(txn_id);
+        self.releaseRebuildsOf(txn_id, .keep);
+    }
+
+    fn forgetTxn(self: *UndoLog, txn_id: u64) void {
         if (txn_id == 0) return;
         notifyCdcTxnTruncated(txn_id, 0); // SONNY-7111: uncommitted events go too
+        undo_conflicts.live.end(txn_id);
         self.purgeEntriesForTxn(txn_id);
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -481,17 +663,31 @@ pub const UndoLog = struct {
     fn takeNewestOwnLocked(self: *UndoLog, txn_id: u64, count: usize) !std.ArrayListUnmanaged(UndoEntry) {
         var taken: std.ArrayListUnmanaged(UndoEntry) = .empty;
         try taken.ensureTotalCapacity(self.allocator, count);
-        var remaining = count;
         var i: usize = self.entries.items.len;
-        while (remaining > 0 and i > 0) {
+        while (taken.items.len < count and i > 0) {
             i -= 1;
-            if (self.entry_txns.items[i] != txn_id) continue;
-            taken.appendAssumeCapacity(self.entries.items[i]);
-            _ = self.entries.orderedRemove(i);
-            _ = self.entry_txns.orderedRemove(i);
-            remaining -= 1;
+            if (self.entry_txns.items[i] == txn_id) taken.appendAssumeCapacity(self.entries.items[i]);
         }
+        self.closeGapsLocked(txn_id, i);
         return taken;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-PR9-UNDO-COMPACTION; FEATURE="TransactionUndoLog"; ASPECT=OnePassCompaction; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=engine; UPDATED=2026-12-22
+    /// Remove (without freeing) transaction `txn_id`'s entries from position
+    /// `from` on, in one pass that keeps the others' order. An ordered remove
+    /// per entry moved every later entry each time, under `list_mutex`, which
+    /// every session's writes take. Caller MUST hold `list_mutex`.
+    fn closeGapsLocked(self: *UndoLog, txn_id: u64, from: usize) void {
+        var kept = from;
+        for (self.entries.items[from..], self.entry_txns.items[from..]) |entry, t| {
+            if (t == txn_id) continue;
+            self.entries.items[kept] = entry;
+            self.entry_txns.items[kept] = t;
+            kept += 1;
+            self.entries_moved += 1;
+        }
+        self.entries.shrinkRetainingCapacity(kept);
+        self.entry_txns.shrinkRetainingCapacity(kept);
     }
 
     /// Undo `entries` in order, freeing each.
@@ -502,7 +698,17 @@ pub const UndoLog = struct {
     /// undone, silently skipping the rest of the transaction. Afterwards
     /// `error.RollbackIncomplete` reports that the transaction is partly
     /// applied.
-    fn undoAndFree(self: *UndoLog, store: *graph_store.GraphStore, entries: []const UndoEntry) error{RollbackIncomplete}!void {
+    ///
+    /// No other session has changed what they changed (`undo_conflicts`).
+    ///
+    /// `graphs`: the ones they changed. When the transaction could not be
+    /// undone whole, or an engine commit in one of them failed (true is
+    /// returned: `graph_storage_adapter.beginAbortedReplay`), it stays in the
+    /// durable undo log for the restart, which undoes it.
+    fn undoAndFree(self: *UndoLog, store: *graph_store.GraphStore, entries: []const UndoEntry, graphs: txn_durable_undo.Graphs) error{RollbackIncomplete}!bool {
+        const kept_before = txn_durable_undo.threadTxnKept();
+        const taken_back = graph_storage_adapter.beginAbortedReplay(&graphs);
+        defer if (taken_back) graph_storage_adapter.endAbortedReplay();
         // SONNY-3348 (round 18, I1): the undo's own writes are neither
         // recorded in a statement's undo record nor refused by the write
         // fence a failed statement raised (a transaction body's rollback runs
@@ -514,7 +720,7 @@ pub const UndoLog = struct {
         defer repair.finish(store);
         var complete = true;
         for (entries) |entry| {
-            (if (statement_undo.takeTestUndoFailure()) error.InjectedUndoFailure else self.undoEntry(store, entry, &repair)) catch |err| {
+            (if (statement_undo.takeTestUndoFailure()) error.InjectedUndoFailure else undoEntryLogged(store, entry, &repair)) catch |err| {
                 complete = false;
                 _ = statement_undo.replay_failures_total.fetchAdd(1, .monotonic);
                 undo_log.err("transaction undo: an entry could not be undone; the transaction is partly applied", &.{logging.Attr.string("error", @errorName(err))});
@@ -523,7 +729,10 @@ pub const UndoLog = struct {
             self.freeEntry(entry);
             self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         }
-        if (!complete) return error.RollbackIncomplete;
+        if (complete and !taken_back) return false;
+        txn_durable_undo.keepThreadTxnForRestart(graphs, error.RollbackIncomplete);
+        if (!taken_back or kept_before) return error.RollbackIncomplete;
+        return true;
     }
 
     /// Remove (and free) all entries whose tag matches `txn_id`.  Caller
@@ -531,15 +740,10 @@ pub const UndoLog = struct {
     fn purgeEntriesForTxn(self: *UndoLog, txn_id: u64) void {
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-        var i: usize = self.entries.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (self.entry_txns.items[i] == txn_id) {
-                self.freeEntry(self.entries.items[i]);
-                _ = self.entries.orderedRemove(i);
-                _ = self.entry_txns.orderedRemove(i);
-            }
+        for (self.entries.items, self.entry_txns.items) |entry, t| {
+            if (t == txn_id) self.freeEntry(entry);
         }
+        self.closeGapsLocked(txn_id, 0);
     }
 
     // CANARY: REQ=REQ-TXN-SAVEPOINT-002; FEATURE="TransactionSavepoints"; ASPECT=CreateSavepoint; STATUS=IMPL; OWNER=engine; UPDATED=2026-04-01
@@ -554,6 +758,7 @@ pub const UndoLog = struct {
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
 
+        undo_conflicts.live.savepoint(txn_id);
         const own = self.countOwnLocked(txn_id);
         for (self.savepoints.items) |*sp| {
             if (sp.txn_id == txn_id and std.mem.eql(u8, sp.name, name)) {
@@ -610,7 +815,9 @@ pub const UndoLog = struct {
         self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
 
         notifyCdcTxnTruncated(txn_id, keep); // SONNY-7111
-        try self.undoAndFree(store, undo_now.items);
+        const graphs = txn_durable_undo.Graphs.of(store, undo_now.items);
+        statement_undo.refundTxn(txn_id, undo_now.items);
+        _ = try self.undoAndFree(store, undo_now.items, graphs);
     }
 
     /// Append an already-constructed undo entry under the list mutex and
@@ -627,9 +834,11 @@ pub const UndoLog = struct {
         try self.entry_txns.append(self.allocator, txn_id);
     }
 
-    /// Log creation of a node (undo = delete it)
+    /// Log creation of a node (undo = delete it).
+    /// The record of an open statement has it, and joins this log with it.
     pub fn logCreateNode(self: *UndoLog, node_id: u64, graph_name: ?[]const u8) !void {
         if (threadTxn() == 0) return; // SONNY-2799: only inside a transaction
+        if (statement_undo.capturing()) return;
         const gname = graph_name orelse "default";
         const entry: UndoEntry = .{ .CreateNode = .{
             .node_id = node_id,
@@ -638,9 +847,10 @@ pub const UndoLog = struct {
         try self.appendEntryLocked(entry);
     }
 
-    /// Log creation of an edge (undo = delete it)
+    /// Log creation of an edge (undo = delete it). As `logCreateNode`.
     pub fn logCreateEdge(self: *UndoLog, edge_id: u64, graph_name: ?[]const u8) !void {
         if (threadTxn() == 0) return; // SONNY-2799: only inside a transaction
+        if (statement_undo.capturing()) return;
         const gname = graph_name orelse "default";
         const entry: UndoEntry = .{ .CreateEdge = .{
             .edge_id = edge_id,
@@ -773,6 +983,7 @@ pub const UndoLog = struct {
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         var owned_entries = self.takeNewestOwnLocked(txn_id, self.countOwnLocked(txn_id)) catch |err| {
             self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+            txn_durable_undo.keepThreadTxnForRestart(.ofTxn(txn_id), err);
             return err;
         };
         defer owned_entries.deinit(self.allocator);
@@ -783,60 +994,17 @@ pub const UndoLog = struct {
         notifyCdcTxnTruncated(txn_id, 0); // SONNY-7111
         // SONNY-3348 (round 19, m3): the transaction is over either way.
         defer t_txn_state = .{};
+        defer undo_conflicts.live.end(txn_id);
         // SONNY-2979: then its undo is committed in the engine and the
         // durable undo log records the rollback (before the line above).
         defer txn_durable_undo.markThreadRolledBack();
-        try self.undoAndFree(store, owned_entries.items);
-    }
-
-    // CANARY: REQ=REQ-TXN-UNDO-SERVER-015; FEATURE="TransactionUndoLog"; ASPECT=RollbackGraphStore; STATUS=TESTED; TEST=geodetestlab/specs/transaction_state_basic.yml; OWNER=engine; UPDATED=2025-12-23
-    /// Rollback all changes using GraphStore (for server-side execution)
-    /// The storage parameter is kept for API compatibility but each entry looks up its own graph
-    pub fn rollbackGraphStore(self: *UndoLog, storage: *graph_common.GraphStore) void {
-        _ = storage; // Kept for API compatibility, but we look up per-entry graph
-        // SONNY-2799: as `rollback`: this thread's transaction, and none for 0.
-        const txn_id = threadTxn();
-        if (txn_id == 0) return;
-        // SONNY-3348 (round 18): see `rollback`.
-        statement_undo.suspendCapture();
-        defer statement_undo.resumeCapture();
-
-        self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        var owned_entries = self.takeNewestOwnLocked(txn_id, self.countOwnLocked(txn_id)) catch {
-            self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-            std.log.err("rollbackGraphStore: out of memory; the transaction is left as it was", .{});
-            return;
-        };
-        defer owned_entries.deinit(self.allocator);
-        self.dropSavepointsLocked(txn_id, 0);
-        if (self.entries.items.len == 0) self.active = false;
-        self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-
-        notifyCdcTxnTruncated(txn_id, 0); // SONNY-7111
-        // SONNY-3381: the indexes kept beside the store, after the undo.
-        const store = graph_store.getGlobalStore(self.allocator);
-        var repair = IndexRepair.init(self.allocator);
-        defer repair.finish(store);
-        for (owned_entries.items) |entry| {
-            self.undoEntryGraphStore(store, entry, &repair);
-            self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            self.freeEntry(entry);
-            self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-        }
-
-        txn_durable_undo.markThreadRolledBack(); // SONNY-2979: as in `rollback`
-        t_txn_state = .{};
-    }
-
-    fn undoEntryGraphStore(self: *UndoLog, store: *graph_store.GraphStore, entry: UndoEntry, repair: *IndexRepair) void {
-        self.undoEntry(store, entry, repair) catch |err| {
-            std.log.err("rollbackGraphStore failed: {}", .{err});
-        };
-    }
-
-    fn undoEntry(self: *UndoLog, store: *graph_store.GraphStore, entry: UndoEntry, repair: ?*IndexRepair) !void {
-        _ = self;
-        try undoEntryLogged(store, entry, repair);
+        errdefer self.releaseRebuildsOf(txn_id, .keep);
+        const graphs = txn_durable_undo.Graphs.of(store, owned_entries.items);
+        // Kept for the restart: its rebuilds are left to the next COMMIT.
+        if (try self.undoAndFree(store, owned_entries.items, graphs)) return self.releaseRebuildsOf(txn_id, .keep);
+        // A failed statement, or a savepoint's rollback, was not undone whole.
+        if (txn_durable_undo.threadTxnKept()) return error.RollbackIncomplete;
+        self.releaseRebuildsOf(txn_id, .drop);
     }
 
     // CANARY: REQ=REQ-SONNY-3059-UNDO-ALL-CHANGES; FEATURE="TransactionUndoLog"; ASPECT=AdoptStatementRecord; STATUS=TESTED; TEST=tests/test_sonny3348_statement_undo.zig; OWNER=engine; UPDATED=2026-09-29
@@ -870,6 +1038,7 @@ pub const UndoLog = struct {
 /// SONNY-2979: write the durable undo log's COMMITTED record of the calling
 /// thread's transaction (none when it logged no entry).
 fn markDurableCommit() error{TxnCommitRecordFailed}!void {
+    if (@import("builtin").is_test and statement_undo.test_fail_commit_record.swap(false, .acq_rel)) return error.TxnCommitRecordFailed;
     txn_durable_undo.markThreadCommitted() catch |err| {
         undo_log.err("could not write the COMMITTED record of a transaction to the durable undo log; the COMMIT fails and the transaction is rolled back", &.{logging.Attr.string("error", @errorName(err))});
         return error.TxnCommitRecordFailed;
@@ -1030,9 +1199,10 @@ pub fn cloneEntry(allocator: std.mem.Allocator, entry: UndoEntry) !UndoEntry {
 /// setters, which change the in-memory store only: the engine kept the
 /// transaction's value, and the next start read it back.) An entity the
 /// change was on that no longer exists (a node an earlier undo deleted) is
-/// skipped, and so is a delete whose entity is still there (the delete
-/// never happened). The caller suspends the statement record and the write
-/// fence (`statement_undo.suspendCapture`).
+/// skipped, and so is a deleted relationship one of whose nodes no longer
+/// exists. A deleted entity that is there (the delete never happened, or an
+/// earlier undo of it was cut short) gets what it lacks. The caller suspends
+/// the statement record and the write fence (`statement_undo.suspendCapture`).
 ///
 /// SONNY-6594 (1): an entity whose body cannot be READ is neither: the undo
 /// fails with the read's error (the caller reports the rollback incomplete,
@@ -1060,6 +1230,9 @@ pub fn undoEntryLogged(store: *graph_store.GraphStore, entry: UndoEntry, repair:
                 try store.setNodeProperty(e.node_id, e.key, pv);
             } else {
                 store.removeNodeProperty(e.node_id, e.key);
+                // It returns no error: a failed one left the property.
+                const node = (try store.getNodePtrHydratedChecked(e.node_id)) orelse return;
+                if (node.properties.get(e.key) != null) return error.PropertyNotRemoved;
             }
         },
         .RemoveNodeProperty => |e| {
@@ -1076,6 +1249,8 @@ pub fn undoEntryLogged(store: *graph_store.GraphStore, entry: UndoEntry, repair:
                 try store.setEdgeProperty(e.edge_id, e.key, pv);
             } else {
                 store.removeEdgeProperty(e.edge_id, e.key);
+                const edge = (try store.getEdgeHydratedChecked(e.edge_id)) orelse return;
+                if (edge.properties.get(e.key) != null) return error.PropertyNotRemoved;
             }
         },
         .RemoveEdgeProperty => |e| {
@@ -1085,7 +1260,7 @@ pub fn undoEntryLogged(store: *graph_store.GraphStore, entry: UndoEntry, repair:
             try store.setEdgeProperty(e.edge_id, e.old_value.key, pv);
         },
         .DeleteNode => |e| {
-            if (try store.nodeExistsForUndo(e.node_id)) return;
+            if (try store.nodeExistsForUndo(e.node_id)) return completeNode(store, e);
             const tenant = if (e.tenant_id.len > 0) e.tenant_id else graph_store.DEFAULT_TENANT_ID;
             try store.createNodeWithReservedIdGraphAndTenant(e.node_id, e.labels, e.graph_name, tenant);
             for (e.properties) |prop| {
@@ -1095,8 +1270,14 @@ pub fn undoEntryLogged(store: *graph_store.GraphStore, entry: UndoEntry, repair:
             }
         },
         .DeleteEdge => |e| {
-            if (try store.edgeExistsForUndo(e.edge_id)) return;
             const tenant = if (e.tenant_id.len > 0) e.tenant_id else graph_store.DEFAULT_TENANT_ID;
+            if (try store.edgeExistsForUndo(e.edge_id)) {
+                const edge = (try store.getEdgeHydratedChecked(e.edge_id)) orelse return;
+                if (std.mem.eql(u8, edge.tenant_id, tenant)) return completeEdge(store, e);
+                // Its tenant is written after its id: restored again whole.
+                try store.deleteEdgeChecked(e.edge_id);
+            }
+            if (!(try store.nodeExistsForUndo(e.from_id)) or !(try store.nodeExistsForUndo(e.to_id))) return;
             try store.restoreDeletedEdge(e.edge_id, e.from_id, e.to_id, e.label, e.graph_name, tenant);
             for (e.properties) |prop| {
                 const pv = try prop.toPropertyValue(store.allocator);
@@ -1112,6 +1293,35 @@ pub fn undoEntryLogged(store: *graph_store.GraphStore, entry: UndoEntry, repair:
             if (!(try store.nodeExistsForUndo(e.node_id))) return;
             try store.addNodeLabel(e.node_id, e.label);
         },
+    }
+}
+
+/// Deleted node `e` is there: add the labels and properties it lacks (its
+/// restore was cut short by a crash).
+fn completeNode(store: *graph_store.GraphStore, e: @FieldType(UndoEntry, "DeleteNode")) !void {
+    for (e.labels) |label| {
+        const node = (try store.getNodePtrHydratedChecked(e.node_id)) orelse return;
+        for (node.labels) |l| {
+            if (std.mem.eql(u8, l, label)) break;
+        } else try store.addNodeLabel(e.node_id, label);
+    }
+    for (e.properties) |prop| {
+        const node = (try store.getNodePtrHydratedChecked(e.node_id)) orelse return;
+        if (node.properties.get(prop.key) != null) continue;
+        const pv = try prop.toPropertyValue(store.allocator);
+        defer if (prop.value_type == 5) property_codec.freePropertyValue(store.allocator, pv);
+        try store.setNodeProperty(e.node_id, prop.key, pv);
+    }
+}
+
+/// `completeNode` for a deleted relationship.
+fn completeEdge(store: *graph_store.GraphStore, e: @FieldType(UndoEntry, "DeleteEdge")) !void {
+    for (e.properties) |prop| {
+        const edge = (try store.getEdgeHydratedChecked(e.edge_id)) orelse return;
+        if (edge.properties.get(prop.key) != null) continue;
+        const pv = try prop.toPropertyValue(store.allocator);
+        defer if (prop.value_type == 5) property_codec.freePropertyValue(store.allocator, pv);
+        try store.setEdgeProperty(e.edge_id, prop.key, pv);
     }
 }
 
@@ -1324,13 +1534,75 @@ pub fn getGlobalUndoLog(allocator: std.mem.Allocator) *UndoLog {
 /// the store (`execution/undo_index_repair.zig`), so a rebuild a transaction
 /// queued for it (`UndoLog.queueAdvancedIndexRebuild`) is done by that one.
 /// Dropped BEFORE the rebuild reads the store: a write queued after this is
-/// queued again. ROLLBACK left its transaction's queued rebuilds behind for
-/// the next COMMIT of any session to run.
+/// queued again.
 pub fn dropPendingAdvancedIndexRebuild(index_name: []const u8) void {
     const log = if (global_undo_log) |*l| l else return;
     log.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer log.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-    if (log.pending_advanced_index_rebuilds.fetchRemove(index_name)) |kv| log.allocator.free(kv.key);
+    const list = &log.pending_advanced_index_rebuilds;
+    var i: usize = list.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (std.mem.eql(u8, list.items[i].name, index_name)) log.allocator.free(list.orderedRemove(i).name);
+    }
+}
+
+/// SONNY-6607 (3): the flagger finding a statement's result carries when an
+/// index backfill run after it failed. The statement has committed (its
+/// catalog row is written) before the backfill runs, so it is not failed;
+/// the client is told instead. A literal, so a result that does not own its
+/// flags can carry it.
+pub const index_backfill_failed_flag = "IndexBackfillFailed: an index this statement created or changed could not be built (its backfill failed; see the server log). The index is not in use until it is rebuilt: the next query that needs it rebuilds it";
+
+/// The finding when the rebuild failed before it began: the index is as it was.
+pub const index_rebuild_pending_flag = "IndexRebuildPending: an index this statement changed could not be rebuilt yet (see the server log). The index still answers, without this statement's changes, until the next write to it or the next COMMIT rebuilds it";
+
+/// A transport's rebuild after a statement failed (`UndoLog.keepFailedRebuild`):
+/// log it, keep what can be retried, and return the finding for the client.
+pub fn keepFailedAdvancedIndexRebuild(allocator: std.mem.Allocator, index_name: []const u8, err: anyerror) []const u8 {
+    return getGlobalUndoLog(allocator).keepFailedRebuild(index_name, err);
+}
+
+// CANARY: REQ=REQ-AUDIT-I4-OWED-REBUILD; FEATURE="VectorIndex"; ASPECT=RetriedByNextWrite; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-22
+/// Whether one of the indexes `names` is owed a rebuild that failed
+/// (`keepFailedAdvancedIndexRebuild`). A workload that never sends COMMIT has
+/// only its next write to run it.
+pub fn anyOwedRebuild(names: []const []u8) bool {
+    const undo = if (global_undo_log) |*l| l else return false;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    undo.list_mutex.lockUncancelable(io);
+    defer undo.list_mutex.unlock(io);
+    for (undo.pending_advanced_index_rebuilds.items) |p| {
+        if (p.txn_id != 0) continue;
+        for (names) |n| if (std.mem.eql(u8, p.name, n)) return true;
+    }
+    return false;
+}
+
+// CANARY: REQ=REQ-AUDIT-I3-KNN-OWN-TXN; FEATURE="VectorKnn"; ASPECT=ScanWhileTxnOwesRebuild; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-23
+/// Whether the calling thread's transaction owes `index_name` a rebuild: the
+/// index lacks what the transaction wrote.
+pub fn threadOwesRebuild(index_name: []const u8) bool {
+    const undo = if (global_undo_log) |*l| l else return false;
+    const txn_id = threadTxn();
+    if (txn_id == 0) return false;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    undo.list_mutex.lockUncancelable(io);
+    defer undo.list_mutex.unlock(io);
+    for (undo.pending_advanced_index_rebuilds.items) |p| {
+        if (p.txn_id == txn_id and std.mem.eql(u8, p.name, index_name)) return true;
+    }
+    return false;
+}
+
+/// The caller is about to rebuild `index_name` from the store: the rebuild it
+/// was owed is this one.
+pub fn takeOwedRebuild(index_name: []const u8) void {
+    const undo = if (global_undo_log) |*l| l else return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    undo.list_mutex.lockUncancelable(io);
+    defer undo.list_mutex.unlock(io);
+    undo.dropRebuildsLocked(0, index_name);
 }
 
 pub fn deinitGlobalUndoLog() void {
@@ -1339,6 +1611,7 @@ pub fn deinitGlobalUndoLog() void {
         global_undo_log = null;
     }
     t_txn_state = .{};
+    t_unflushed_txn = 0;
 }
 
 // SONNY-6325: the undo log's file persistence (saveUndoLog, loadUndoLog,

@@ -217,6 +217,7 @@ make verify-fast
 docker run -d \
   --name geode-prod \
   --restart=unless-stopped \
+  --stop-timeout 300 \
   -p 8443:8443/udp \
   -v /var/lib/geode:/data \
   -v /etc/geode/certs:/certs:ro \
@@ -227,6 +228,11 @@ docker run -d \
   --listen 0.0.0.0:8443 \
   --log-level warn
 ```
+
+Docker kills a container 10 seconds after `docker stop` unless told otherwise; the
+server may need longer to save its data. See
+[Stopping the Server](../SERVER_FEATURES.md#15-stopping-the-server) for the time
+needed and the exit codes.
 
 ### Docker Compose (Single Node)
 
@@ -245,6 +251,7 @@ services:
       - ./certs:/certs:ro
     command: ["serve", "--data-dir", "/data", "--log-level", "info", "--max-connections", "1000"]
     restart: unless-stopped
+    stop_grace_period: 5m
     healthcheck:
       test: ["CMD", "geode", "query", "RETURN 1", "--server", "127.0.0.1:8443"]
       interval: 30s

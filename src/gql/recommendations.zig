@@ -1,14 +1,19 @@
 // Context-aware GQL recommendation engine
 // Analyzes parsed GQL AST and produces Information/Hint diagnostics suggesting
-// Geode-specific features (FLE annotations, indexes, graph algorithms, functions).
+// Geode-specific features (field-level encryption, indexes, graph algorithms, functions).
 
 const std = @import("std");
 const ast = @import("ast.zig");
 const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
+
+/// Bytes of source looked at, for the tests that hold the work to a multiple
+/// of the text's length.
+pub threadlocal var scan_steps: u64 = 0;
 
 pub const SensitivityLevel = enum {
-    high, // password, secret, token, etc. → suggest @encrypted
-    medium, // email, phone, address, etc. → suggest @searchable
+    high, // password, secret, token, etc. → suggest encrypting it
+    medium, // email, phone, address, etc. → suggest encrypting it
 };
 
 pub const Severity = enum {
@@ -51,81 +56,92 @@ fn isWordByte(c: u8) bool {
 pub fn locate(source: []const u8, token: []const u8, nth: usize) ?SourceSpan {
     const word = token.len > 0 and isWordByte(token[0]);
     var seen: usize = 0;
-    var line: u32 = 0;
-    var line_start: usize = 0;
-    var i: usize = 0;
-    while (i < source.len) {
-        const c = source[i];
-        if (c == '\n') {
-            line += 1;
-            i += 1;
-            line_start = i;
-            continue;
-        }
-        // Comments: // and -- to the end of the line, /* ... */.
-        if (i + 1 < source.len and ((c == '/' and source[i + 1] == '/') or (c == '-' and source[i + 1] == '-'))) {
-            while (i < source.len and source[i] != '\n') i += 1;
-            continue;
-        }
-        if (i + 1 < source.len and c == '/' and source[i + 1] == '*') {
-            i += 2;
-            while (i < source.len and !(source[i] == '*' and i + 1 < source.len and source[i + 1] == '/')) {
-                if (source[i] == '\n') {
-                    line += 1;
-                    line_start = i + 1;
-                }
-                i += 1;
-            }
-            i = @min(source.len, i + 2);
-            continue;
-        }
-        // String literals: '...' and "...", with backslash escapes and
-        // doubled quotes.
-        if (c == '\'' or c == '"') {
-            i += 1;
-            while (i < source.len) {
-                if (source[i] == '\\') {
-                    i += 2;
-                    continue;
-                }
-                if (source[i] == '\n') {
-                    line += 1;
-                    line_start = i + 1;
-                }
-                if (source[i] == c) {
-                    if (i + 1 < source.len and source[i + 1] == c) {
-                        i += 2;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if (std.ascii.isWhitespace(c)) {
-            i += 1;
-            continue;
-        }
-        if (token.len == 0) return .{ .line = line, .column = @intCast(i - line_start), .end_column = @intCast(i - line_start) };
+    var scan: Scanner = .{ .source = source };
+    while (scan.next()) |i| {
+        if (token.len == 0) return scan.span(i);
         const fits = i + token.len <= source.len and std.ascii.eqlIgnoreCase(source[i .. i + token.len], token);
         const bounded = !word or ((i == 0 or !isWordByte(source[i - 1])) and (i + token.len == source.len or !isWordByte(source[i + token.len])));
         if (fits and bounded) {
-            if (seen == nth) return .{ .line = line, .column = @intCast(i - line_start), .end_column = @intCast(i + token.len - line_start) };
+            if (seen == nth) return scan.span(i + token.len);
             seen += 1;
-            i += token.len;
-            continue;
-        }
-        // Step over the rest of a word so a token never matches inside one.
-        if (isWordByte(c)) {
-            while (i < source.len and isWordByte(source[i])) i += 1;
-        } else {
-            i += 1;
-        }
+            scan.i += token.len;
+        } else scan.i = scan.tokenEnd();
     }
     return null;
 }
+
+/// Walks the tokens (words, and other characters one by one) of a source
+/// outside string literals and comments.
+const Scanner = struct {
+    source: []const u8,
+    i: usize = 0,
+    line: u32 = 0,
+    line_start: usize = 0,
+
+    fn span(self: *const Scanner, end: usize) SourceSpan {
+        return .{ .line = self.line, .column = @intCast(self.i - self.line_start), .end_column = @intCast(end - self.line_start) };
+    }
+
+    /// The end of the token at `i`: a token never matches inside a word.
+    fn tokenEnd(self: *const Scanner) usize {
+        var end = self.i + 1;
+        if (isWordByte(self.source[self.i])) {
+            while (end < self.source.len and isWordByte(self.source[end])) end += 1;
+        }
+        if (builtin.is_test) scan_steps += end - self.i;
+        return end;
+    }
+
+    /// The start of the next token, from `i` on.
+    fn next(self: *Scanner) ?usize {
+        const source = self.source;
+        const from = self.i;
+        defer if (builtin.is_test) {
+            scan_steps += self.i -| from;
+        };
+        while (self.i < source.len) {
+            const c = source[self.i];
+            const after: u8 = if (self.i + 1 < source.len) source[self.i + 1] else 0;
+            if (c == '\n') {
+                self.newline();
+                self.i += 1;
+            } else if ((c == '/' and after == '/') or (c == '-' and after == '-')) {
+                while (self.i < source.len and source[self.i] != '\n') self.i += 1;
+            } else if (c == '/' and after == '*') {
+                self.i += 2;
+                while (self.i < source.len and !(source[self.i] == '*' and self.i + 1 < source.len and source[self.i + 1] == '/')) {
+                    if (source[self.i] == '\n') self.newline();
+                    self.i += 1;
+                }
+                self.i = @min(source.len, self.i + 2);
+            } else if (c == '\'' or c == '"') {
+                // With backslash escapes and doubled quotes.
+                self.i += 1;
+                while (self.i < source.len) {
+                    if (source[self.i] == '\\') {
+                        self.i += 2;
+                        continue;
+                    }
+                    if (source[self.i] == '\n') self.newline();
+                    if (source[self.i] == c) {
+                        if (self.i + 1 >= source.len or source[self.i + 1] != c) break;
+                        self.i += 1;
+                    }
+                    self.i += 1;
+                }
+                self.i += 1;
+            } else if (std.ascii.isWhitespace(c)) {
+                self.i += 1;
+            } else return self.i;
+        }
+        return null;
+    }
+
+    fn newline(self: *Scanner) void {
+        self.line += 1;
+        self.line_start = self.i + 1;
+    }
+};
 
 /// Maps variable names to their labels from graph patterns.
 const LabelMap = std.StringHashMap([]const u8);
@@ -172,18 +188,62 @@ pub const RecommendationEngine = struct {
     /// statement positions either).
     pub fn analyzeSource(self: *RecommendationEngine, program: ast.Program, source: []const u8) ![]const Recommendation {
         _ = try self.analyze(program);
+        if (self.results.items.len == 0) return self.results.items;
         const fallback = locate(source, "", 0) orelse SourceSpan{ .line = 0, .column = 0, .end_column = 0 };
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        // Which recommendations wait for each anchor, then one pass over the
+        // source: a search for each would read it as often as there are any.
+        const Waiting = struct { recs: std.ArrayList(usize) = .empty, placed: usize = 0 };
+        var waiting: std.StringHashMapUnmanaged(Waiting) = .empty;
+        var longest: usize = 0;
         for (self.results.items, 0..) |*rec, i| {
-            var nth: usize = 0;
-            for (self.results.items[0..i]) |prev| {
-                if (std.ascii.eqlIgnoreCase(prev.anchor, rec.anchor)) nth += 1;
+            place(rec, fallback);
+            if (rec.anchor.len == 0) continue;
+            const key = try std.ascii.allocLowerString(a, rec.anchor);
+            const entry = try waiting.getOrPut(a, key);
+            if (entry.found_existing) a.free(key) else entry.value_ptr.* = .{};
+            try entry.value_ptr.recs.append(a, i);
+            longest = @max(longest, rec.anchor.len);
+        }
+        const key = try a.alloc(u8, longest);
+        var scan: Scanner = .{ .source = source };
+        while (scan.next()) |i| {
+            const end = scan.tokenEnd();
+            if (end - i <= longest) if (waiting.getPtr(std.ascii.lowerString(key, source[i..end]))) |w| {
+                if (w.placed < w.recs.items.len) {
+                    place(&self.results.items[w.recs.items[w.placed]], scan.span(end));
+                    w.placed += 1;
+                }
+            };
+            scan.i = end;
+        }
+        // An anchor that is not one token (a delimited name with a blank) is
+        // not met above. A few are searched for.
+        var searches: usize = 16;
+        var it = waiting.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.placed > 0 or isOneToken(entry.key_ptr.*)) continue;
+            for (entry.value_ptr.recs.items, 0..) |rec, nth| {
+                if (searches == 0) return self.results.items;
+                searches -= 1;
+                place(&self.results.items[rec], locate(source, entry.key_ptr.*, nth) orelse break);
             }
-            const span = (if (rec.anchor.len > 0) locate(source, rec.anchor, nth) else null) orelse fallback;
-            rec.line = span.line;
-            rec.column = span.column;
-            rec.end_column = span.end_column;
         }
         return self.results.items;
+    }
+
+    fn place(rec: *Recommendation, span: SourceSpan) void {
+        rec.line = span.line;
+        rec.column = span.column;
+        rec.end_column = span.end_column;
+    }
+
+    fn isOneToken(token: []const u8) bool {
+        if (token.len == 1) return true;
+        for (token) |c| if (!isWordByte(c)) return false;
+        return true;
     }
 
     fn analyzeStatement(self: *RecommendationEngine, stmt: ast.Statement) !void {
@@ -288,7 +348,7 @@ pub const RecommendationEngine = struct {
             if (isSensitivePropertyName(prop.key)) |level| {
                 switch (level) {
                     .high => {
-                        const msg = try std.fmt.allocPrint(self.allocator, "Property '{s}' may contain sensitive data. Consider using @encrypted annotation for field-level encryption.", .{prop.key});
+                        const msg = try std.fmt.allocPrint(self.allocator, "Property '{s}' may contain sensitive data. Encrypt it with CALL geode.fle.configureField('<label>', '{s}', {{visibility: ['<role>']}}).", .{ prop.key, prop.key });
                         try self.appendOwned(.{
                             .line = 0,
                             .column = 0,
@@ -299,7 +359,7 @@ pub const RecommendationEngine = struct {
                         });
                     },
                     .medium => {
-                        const msg = try std.fmt.allocPrint(self.allocator, "Property '{s}' may contain personal data. Consider using @searchable annotation for encrypted but searchable storage.", .{prop.key});
+                        const msg = try std.fmt.allocPrint(self.allocator, "Property '{s}' may contain personal data. Encrypt it with CALL geode.fle.configureField('<label>', '{s}', {{visibility: ['<role>']}}).", .{ prop.key, prop.key });
                         try self.appendOwned(.{
                             .line = 0,
                             .column = 0,
@@ -349,7 +409,7 @@ pub const RecommendationEngine = struct {
 
                 switch (level) {
                     .high => {
-                        const msg = try std.fmt.allocPrint(self.allocator, "Field '{s}' in graph type '{s}' may contain sensitive data. Consider adding @encrypted annotation.", .{ field.name, cgt.name });
+                        const msg = try std.fmt.allocPrint(self.allocator, "Field '{s}' in graph type '{s}' may contain sensitive data. Encrypt it with CALL geode.fle.configureField('<label>', '{s}', {{visibility: ['<role>']}}).", .{ field.name, cgt.name, field.name });
                         try self.appendOwned(.{
                             .line = 0,
                             .column = 0,
@@ -360,7 +420,7 @@ pub const RecommendationEngine = struct {
                         });
                     },
                     .medium => {
-                        const msg = try std.fmt.allocPrint(self.allocator, "Field '{s}' in graph type '{s}' may contain personal data. Consider adding @searchable annotation.", .{ field.name, cgt.name });
+                        const msg = try std.fmt.allocPrint(self.allocator, "Field '{s}' in graph type '{s}' may contain personal data. Encrypt it with CALL geode.fle.configureField('<label>', '{s}', {{visibility: ['<role>']}}).", .{ field.name, cgt.name, field.name });
                         try self.appendOwned(.{
                             .line = 0,
                             .column = 0,

@@ -169,13 +169,9 @@ test "GAP-0818 gate: unverified principal end-to-end - tenant provider serves no
     srv.auth = st;
     const ctx = srv.callerContext();
 
-    var doc = features.DocumentType{
-        .uri = "file:///t.gql",
-        .text = "MATCH (n:",
-        .version = 1,
-        .allocator = alloc,
-    };
-    const items = try features.provideCompletion(alloc, &doc, 0, 9, &sp_b, ctx);
+    const doc = try features.DocumentType.init(alloc, "file:///t.gql", "MATCH (n:", 1);
+    defer doc.deinit();
+    const items = try features.provideCompletion(alloc, doc, 0, 9, &sp_b, ctx);
     defer {
         // Denied-tenant fallback serves only the STATIC branches: keyword /
         // function / procedure `detail` strings are allocPrint'd; the TYPE

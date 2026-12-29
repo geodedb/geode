@@ -464,7 +464,9 @@ fn handleAddAttributePolicy(
     try cluster_mod.gateUnreplicatedWrite();
     try installAttributePolicy(engine, graph, label, row_property, attribute_key);
     persistRestriction(.attribute, graph, label, row_property, attribute_key) catch |err| {
-        engine.deletePolicy(attributePolicyId(graph, label, row_property, attribute_key)) catch {};
+        // error-policy: B — the primary error is returned; the policy is then
+        // enforced until a restart, and stored nowhere.
+        engine.deletePolicy(attributePolicyId(graph, label, row_property, attribute_key)) catch |undo| log.err("a policy that could not be stored could not be taken out either", &.{ Attr.string("graph", graph), Attr.string("label", label), Attr.string("error", @errorName(undo)) });
         return err;
     };
 
