@@ -492,7 +492,10 @@ def generate_report(results: list[BenchmarkResult], output_format: str = "text")
 def main():
     parser = argparse.ArgumentParser(description="Geode Benchmark Query Suite")
     parser.add_argument("--host", default="localhost", help="Geode server host")
-    parser.add_argument("--port", type=int, default=3141, help="Geode server port")
+    parser.add_argument("--port", type=int, required=True, help="Geode server port")
+    parser.add_argument(
+        "--allow-writes", action="store_true", help="also run the write category, which creates and deletes data"
+    )
     parser.add_argument("--geode", default="./zig-out/bin/geode", help="Path to geode binary")
     parser.add_argument(
         "--category",
@@ -513,6 +516,9 @@ def main():
         benchmarks = ALL_BENCHMARKS
     else:
         benchmarks = [b for b in ALL_BENCHMARKS if b.category == args.category]
+
+    if not args.allow_writes:
+        benchmarks = [b for b in benchmarks if b.category != "write"]
 
     # Update runs
     for b in benchmarks:

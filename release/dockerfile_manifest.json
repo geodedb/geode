@@ -19,7 +19,7 @@
         "This Dockerfile is used by GoReleaser to build release Docker images.",
         "The binary is copied from the GoReleaser build context."
       ],
-      "base_image": "debian:bookworm-slim",
+      "base_image": "debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c",
       "shell": [
         "/bin/bash",
         "-o",
@@ -62,7 +62,7 @@
         "Smaller image size using Alpine Linux.",
         "The binary is copied from the GoReleaser build context (musl-linked)."
       ],
-      "base_image": "alpine:3.24",
+      "base_image": "alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",
       "package_manager": "apk",
       "runtime_packages": [
         "ca-certificates",
@@ -100,7 +100,7 @@
         "The binary is copied from the GoReleaser build context.",
         "Requires NVIDIA Container Toolkit on the host system."
       ],
-      "base_image": "nvidia/cuda:13.4.2-runtime-ubuntu24.04",
+      "base_image": "nvidia/cuda:13.4.2-runtime-ubuntu24.04@sha256:6eb1cce4caa426c4aea6c7f05b8c6acbc6972341f18276676d35399975d9fc54",
       "package_manager": "apt",
       "runtime_packages": [
         "ca-certificates",

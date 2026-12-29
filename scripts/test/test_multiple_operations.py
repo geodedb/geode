@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Test multiple operations with embedded server"""
+"""Test multiple operations against a throwaway server"""
 
+import os
 import subprocess
 import sys
+
+# Queries go to a server of this script's own, through `gq`.
+if "TS_PORT" not in os.environ:
+    _wrapper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib", "with_throwaway_server.sh")
+    os.chdir(os.path.join(os.path.dirname(_wrapper), "..", ".."))
+    os.execvp("bash", ["bash", _wrapper, sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
 
 
 def run_query(query, expect_exit_code=0):
     cmd = [
-        "/home/benji/src/gl/devnw/codepros/geode/zig-out/bin/geode",
-        "query",
-        "--server 127.0.0.1:3141 --insecure",
+        "gq",
         query,
     ]
 

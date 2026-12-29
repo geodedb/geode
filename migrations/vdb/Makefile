@@ -5,9 +5,14 @@ GEODE_CLI = ../../zig-out/bin/geode
 MIGRATION_DIR = .
 MIGRATIONS = 001_base_entities.gql 004_dns.gql 006_core.gql 011_auth.gql 015_orgs.gql
 
+# Every query goes to the server GEODE_DSN names; there is no default. These
+# targets create data, and clean deletes it.
+QUERY = $(GEODE_CLI) query --dsn "$(or $(GEODE_DSN),$(error set GEODE_DSN to the server these targets may write to))"
+
 .PHONY: help list validate run-all run-migration clean test-queries
 
 help:
+	@echo "Set GEODE_DSN to the server to use; clean also needs CONFIRM_CLEAN=1."
 	@echo "VDB Graph Migrations"
 	@echo "===================="
 	@echo ""
@@ -39,7 +44,7 @@ validate:
 	@for migration in $(MIGRATIONS); do \
 		echo "Checking $$migration..."; \
 		if [ -f "$(GEODE_CLI)" ]; then \
-			$(GEODE_CLI) query --dry-run < $$migration > /dev/null 2>&1 && \
+			$(QUERY) --dry-run < $$migration > /dev/null 2>&1 && \
 			echo "  ✓ $$migration syntax valid" || \
 			echo "  ✗ $$migration syntax error"; \
 		else \
@@ -56,7 +61,7 @@ run-all:
 	fi
 	@for migration in $(MIGRATIONS); do \
 		echo "Running $$migration..."; \
-		$(GEODE_CLI) query < $$migration && \
+		$(QUERY) - < $$migration && \
 		echo "  ✓ $$migration completed" || \
 		echo "  ✗ $$migration failed"; \
 	done
@@ -77,7 +82,7 @@ run-migration:
 		exit 1; \
 	fi
 	@echo "Running migration: $(MIGRATION)"
-	@$(GEODE_CLI) query < $(MIGRATION)
+	@$(QUERY) - < $(MIGRATION)
 
 test-queries:
 	@echo "Running example queries from migrations..."
@@ -88,21 +93,25 @@ test-queries:
 
 	@echo ""
 	@echo "Testing DNS hierarchy queries..."
-	@echo "CALL create_domain('mail.google.com.');" | $(GEODE_CLI) query
-	@echo "MATCH (d:Domain WHERE d.name = 'mail.google.com.') RETURN d;" | $(GEODE_CLI) query
+	@echo "CALL create_domain('mail.google.com.');" | $(QUERY) -
+	@echo "MATCH (d:Domain WHERE d.name = 'mail.google.com.') RETURN d;" | $(QUERY) -
 
 	@echo ""
 	@echo "Testing organization queries..."
-	@echo "MATCH (org:Organization WHERE org.acronym = 'IETF') RETURN org.name, org.founded;" | $(GEODE_CLI) query
+	@echo "MATCH (org:Organization WHERE org.acronym = 'IETF') RETURN org.name, org.founded;" | $(QUERY) -
 
 	@echo ""
 	@echo "Testing entity queries..."
-	@echo "MATCH (e:Entity) RETURN count(e) AS entity_count;" | $(GEODE_CLI) query
+	@echo "MATCH (e:Entity) RETURN count(e) AS entity_count;" | $(QUERY) -
 
 clean:
+	@if [ "$(CONFIRM_CLEAN)" != "1" ]; then \
+		echo "clean deletes every Domain, Organization and Account node; set CONFIRM_CLEAN=1"; \
+		exit 1; \
+	fi
 	@echo "Cleaning up test data..."
 	@if [ -f "$(GEODE_CLI)" ]; then \
-		echo "MATCH (n) WHERE n:Domain OR n:Organization OR n:Account DETACH DELETE n;" | $(GEODE_CLI) query; \
+		echo "MATCH (n) WHERE n:Domain OR n:Organization OR n:Account DETACH DELETE n;" | $(QUERY) -; \
 		echo "Test data cleaned"; \
 	else \
 		echo "Geode CLI not found, cannot clean data"; \
@@ -120,22 +129,22 @@ docs:
 example-entities:
 	@echo "Running base entities example..."
 	@if [ -f "$(GEODE_CLI)" ]; then \
-		echo "CREATE (test:Entity {id: gen_random_uuid(), metadata: {name: 'test_entity'}});" | $(GEODE_CLI) query; \
-		echo "MATCH (e:Entity) WHERE e.metadata.name = 'test_entity' RETURN e;" | $(GEODE_CLI) query; \
+		echo "CREATE (test:Entity {id: gen_random_uuid(), metadata: {name: 'test_entity'}});" | $(QUERY) -; \
+		echo "MATCH (e:Entity) WHERE e.metadata.name = 'test_entity' RETURN e;" | $(QUERY) -; \
 	fi
 
 example-dns:
 	@echo "Running DNS hierarchy example..."
 	@if [ -f "$(GEODE_CLI)" ]; then \
-		echo "CALL create_domain('www.example.com.');" | $(GEODE_CLI) query; \
-		echo "MATCH path = (d:Domain WHERE d.name = 'www.example.com.')-[:SUBDOMAIN_OF*]->(root) RETURN path;" | $(GEODE_CLI) query; \
+		echo "CALL create_domain('www.example.com.');" | $(QUERY) -; \
+		echo "MATCH path = (d:Domain WHERE d.name = 'www.example.com.')-[:SUBDOMAIN_OF*]->(root) RETURN path;" | $(QUERY) -; \
 	fi
 
 example-auth:
 	@echo "Running authentication example..."
 	@if [ -f "$(GEODE_CLI)" ]; then \
-		echo "CALL create_account('testuser', 'test@example.com', 'hashed_password', ['user']);" | $(GEODE_CLI) query; \
-		echo "MATCH (a:Account WHERE a.username = 'testuser')-[:HAS_ROLE]->(r:Role) RETURN a.username, r.name;" | $(GEODE_CLI) query; \
+		echo "CALL create_account('testuser', 'test@example.com', 'hashed_password', ['user']);" | $(QUERY) -; \
+		echo "MATCH (a:Account WHERE a.username = 'testuser')-[:HAS_ROLE]->(r:Role) RETURN a.username, r.name;" | $(QUERY) -; \
 	fi
 
 # Development targets
@@ -159,9 +168,9 @@ dev-shell:
 export-schema:
 	@echo "Exporting graph schema..."
 	@if [ -f "$(GEODE_CLI)" ]; then \
-		echo "SHOW LABELS;" | $(GEODE_CLI) query > schema_labels.txt; \
-		echo "SHOW EDGE_TYPES;" | $(GEODE_CLI) query > schema_edges.txt; \
-		echo "SHOW CONSTRAINTS;" | $(GEODE_CLI) query > schema_constraints.txt; \
+		echo "SHOW LABELS;" | $(QUERY) - > schema_labels.txt; \
+		echo "SHOW EDGE_TYPES;" | $(QUERY) - > schema_edges.txt; \
+		echo "SHOW CONSTRAINTS;" | $(QUERY) - > schema_constraints.txt; \
 		echo "Schema exported to schema_*.txt files"; \
 	fi
 
@@ -171,8 +180,8 @@ perf-test:
 	@if [ -f "$(GEODE_CLI)" ]; then \
 		echo "Creating test data..."; \
 		for i in {1..100}; do \
-			echo "CALL create_domain('test$$i.example.com.');" | $(GEODE_CLI) query > /dev/null; \
+			echo "CALL create_domain('test$$i.example.com.');" | $(QUERY) - > /dev/null; \
 		done; \
 		echo "Testing query performance..."; \
-		time echo "MATCH (d:Domain) RETURN count(d);" | $(GEODE_CLI) query; \
+		time echo "MATCH (d:Domain) RETURN count(d);" | $(QUERY) -; \
 	fi
