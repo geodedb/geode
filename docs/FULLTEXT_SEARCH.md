@@ -214,6 +214,9 @@ After an index exists, ordinary write paths keep it current automatically:
   index maintenance (an undo of `SET n:L`, a replicated apply) does not
   surface the node either.
 - **Delete** — deleting a node removes it from the index.
+- **Multi-node CREATE** — every node gets its own posting even when all
+  nodes use the same text parameter. `zig build test-sonny779-fts-ingest`
+  checks this on live graphs, after a rebuild and after restart.
 - **Bulk-MERGE fast path** — `MERGE` statements shaped for the connection-thread
   fast path (`executeBulkSimpleMerge` in `quic_connection_handler.zig`, and its
   concurrent `/*+BATCH*/` sibling `executeBatchSimpleMerge`) are also

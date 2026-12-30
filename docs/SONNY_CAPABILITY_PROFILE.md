@@ -90,8 +90,8 @@ the 36 profile additions are appended.
 | 37 | `vector_generation_rollback` | `false` | vector/index |
 | 38 | `vector_build_bounded` | `false` | vector/index |
 | 39 | `vector_index_restart_rebuild` | `true` | vector/index |
-| 40 | `bulk_vector_index_maintenance` | `false` | vector/index |
-| 41 | `bulk_create_fts_maintenance` | `false` | retrieval/FTS |
+| 40 | `bulk_vector_index_maintenance` | `true` | vector/index |
+| 41 | `bulk_create_fts_maintenance` | `true` | retrieval/FTS |
 | 42 | `bulk_delete_batch` | `false` | execution/storage |
 | 43 | `index_build_telemetry` | `false` | monitoring/index |
 | 44 | `retrieval_ready` | `false` | retrieval |
@@ -127,8 +127,10 @@ The profile's query-planning requirements are represented by `explain`,
 `fts_search`, `fts_row_visibility`, `fts_rebuild`, `fts_strict_tenancy`,
 `fts_multi_graph`, and `bulk_create_fts_maintenance` jointly own the BM25
 surface, row authorization, graph isolation, rebuild, and ingest-maintenance
-contract. A true search row alone does not satisfy the profile while the new
-isolation and maintenance rows remain false.
+contract. `bulk_create_fts_maintenance` covers parameterized multi-node
+CREATE and the connection's CREATE and MERGE paths. Tests check visibility
+before a rebuild, across graphs and after restart. Run
+`zig build test-sonny779-fts-ingest test-sonny6591-fts-write-paths test-fts-bulk-merge-maintenance`.
 
 `fts_multi_graph` is true since SONNY-7103: a fulltext index is its graph's
 own (created, searched, rebuilt and dropped in the session's graph), two
@@ -142,7 +144,11 @@ graph's node (`zig build test-sonny7103-fts-multi-graph`).
 `vector_generation_rollback`, `vector_build_bounded`,
 `vector_index_restart_rebuild`, and `bulk_vector_index_maintenance` cover
 selection, authorization, deletion, lifecycle, bounded construction, restart,
-and ingest maintenance. `vector_index_restart_rebuild` is true (ENG-4649): an
+and ingest maintenance. `bulk_vector_index_maintenance` covers CREATE,
+MERGE and `/*+BATCH*/` MERGE. `test-sonny6595-vector-write-paths` queries
+the index immediately after each write and checks dimension rejection and
+restart on both transports. Generation management and build bounds have
+their own rows. `vector_index_restart_rebuild` is true (ENG-4649): an
 HNSW index is rebuilt after a restart from its catalog row with its persisted
 metric and the durable engine's nodes, and answers `knn()` for every stored node
 over QUIC and gRPC (`zig build test-advanced-index-restart`,

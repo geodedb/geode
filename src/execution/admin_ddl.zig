@@ -396,8 +396,12 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         // Evidence: `zig build test-advanced-index-restart` +
         // `test-sonny6595-vector-write-paths`.
         .{ .name = "vector_index_restart_rebuild", .value = .{ .boolean = true } },
-        .{ .name = "bulk_vector_index_maintenance", .value = .{ .boolean = false } },
-        .{ .name = "bulk_create_fts_maintenance", .value = .{ .boolean = false } },
+        // SONNY-779, SONNY-6591, SONNY-6595. Verify fast and regular
+        // CREATE and MERGE, parameterized batches, live queries and restart:
+        // test-sonny6595-vector-write-paths, test-sonny6591-fts-write-paths,
+        // test-sonny779-fts-ingest and test-fts-bulk-merge-maintenance.
+        .{ .name = "bulk_vector_index_maintenance", .value = .{ .boolean = true } },
+        .{ .name = "bulk_create_fts_maintenance", .value = .{ .boolean = true } },
         .{ .name = "bulk_delete_batch", .value = .{ .boolean = false } },
         .{ .name = "index_build_telemetry", .value = .{ .boolean = false } },
         .{ .name = "retrieval_ready", .value = .{ .boolean = false } },

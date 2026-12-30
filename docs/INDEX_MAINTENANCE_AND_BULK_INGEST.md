@@ -259,6 +259,18 @@ worse than the honest full rebuild.
 
 ---
 
+## Checking bulk ingestion
+
+| Write | Immediate checks | Repeat after restart |
+| --- | --- | --- |
+| Bulk CREATE, MERGE and `/*+BATCH*/` MERGE | Search for the new text and ask for the nearest neighbor of the written vector | Repeat both queries against the same graph |
+
+`zig build test-sonny6591-fts-write-paths test-sonny6595-vector-write-paths`
+runs these checks over QUIC and gRPC. `test-sonny779-fts-ingest` also
+checks multi-node CREATE with a shared text parameter across graphs and
+after an explicit rebuild. A passing result establishes index maintenance.
+It makes no guarantee about how long a rebuild can take.
+
 ## Choosing an index type
 
 | GQL spelling | Runtime index | Notes |

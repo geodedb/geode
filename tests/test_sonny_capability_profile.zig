@@ -70,8 +70,8 @@ const expected_rows = [_]ExpectedRow{
     // ENG-4649: was "false"; HNSW indexes come back after a restart with their
     // metric and contents (test-advanced-index-restart, test-sonny6595-vector-write-paths).
     .{ .name = "vector_index_restart_rebuild", .value = "true" },
-    .{ .name = "bulk_vector_index_maintenance", .value = "false" },
-    .{ .name = "bulk_create_fts_maintenance", .value = "false" },
+    .{ .name = "bulk_vector_index_maintenance", .value = "true" },
+    .{ .name = "bulk_create_fts_maintenance", .value = "true" },
     .{ .name = "bulk_delete_batch", .value = "false" },
     .{ .name = "index_build_telemetry", .value = "false" },
     .{ .name = "retrieval_ready", .value = "false" },
