@@ -2194,8 +2194,26 @@ pub const BufferedProtoReader = struct {
         return self.conn_id;
     }
 
+    // SONNY-668: dedicated stream loops and cooperative owners must use
+    // the same cancellation lifetime, including on dispatch errors.
+    pub fn beginStatement(self: *BufferedProtoReader) void {
+        // A watchdog or CANCEL belongs to the statement being executed.
+        // A packet can already be buffered while the previous one runs.
+        // The dispatcher is serial per reader and joins that statement's
+        // workers before this boundary. Keep transport shutdown sticky.
+        self.cancel_requested.store(false, .release);
+        self.recordActivity();
+        read_budget.setStreamCancelSource(self.stream.shutdown_requested);
+        read_budget.setWatchdogCancelSource(&self.cancel_requested);
+    }
+
+    pub fn endStatement() void {
+        read_budget.setStreamCancelSource(null);
+        read_budget.setWatchdogCancelSource(null);
+    }
+
     /// GAP-ENT-0045 registry callback: the stall watchdog requests abort of
-    /// this reader's in-flight executor (set-once; polled by read_budget).
+    /// this reader's in-flight executor (latched per statement and polled by read_budget).
     fn registryRequestCancel(ptr: *anyopaque) void {
         const self: *BufferedProtoReader = @ptrCast(@alignCast(ptr));
         self.cancel_requested.store(true, .release);
@@ -4041,16 +4059,6 @@ fn runStreamQueryLoopWithReader(
     peer_ip: []const u8,
 ) void {
     _ = transport;
-    // GAP-ENT-0045: wire the executor cancel sources for every query this
-    // stream handler dispatches — the transport's connection-close flag
-    // (set the instant the client disconnects / resets / is idle-reaped;
-    // the same source the node-scan streaming cancel binds) plus this
-    // reader's watchdog abort flag. Cleared on handler exit (threads are
-    // pooled; a stale thread-local would cancel an unrelated stream).
-    read_budget.setStreamCancelSource(stream.shutdown_requested);
-    read_budget.setWatchdogCancelSource(&line_reader.cancel_requested);
-    defer read_budget.setStreamCancelSource(null);
-    defer read_budget.setWatchdogCancelSource(null);
     while (true) {
         const packet_opt = line_reader.nextMessage() catch |err| {
             if (isIdleStreamReadError(err)) return;
@@ -4080,6 +4088,8 @@ fn runStreamQueryLoopWithReader(
             continue;
         };
 
+        line_reader.beginStatement();
+        defer BufferedProtoReader.endStatement();
         {
             // OTel transport request instrumentation. op_name is "QUERY" for
             // all requests at this layer; Task 10 will refine per parsed type.
@@ -4751,14 +4761,8 @@ fn processFirstStreamPacket(
         return true;
     };
 
-    // GAP-ENT-0045: cooperative first-stream owners service MANY streams on
-    // one thread — install this packet's cancel sources for the duration of
-    // its dispatch only, and clear them before the owner moves to the next
-    // stream (a stale thread-local would cancel an unrelated stream's query).
-    read_budget.setStreamCancelSource(stream.shutdown_requested);
-    read_budget.setWatchdogCancelSource(&line_reader.cancel_requested);
-    defer read_budget.setStreamCancelSource(null);
-    defer read_budget.setWatchdogCancelSource(null);
+    line_reader.beginStatement();
+    defer BufferedProtoReader.endStatement();
 
     {
         const om = @import("otel_metrics");

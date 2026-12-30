@@ -9823,6 +9823,18 @@ pub fn build(b: *std.Build) void {
         proto_reap_mod.linkSystemLibrary("dl", .{});
     }
     proto_reap_mod.addOptions("openssl_config", openssl_options);
+    const sonny668_mod = b.createModule(.{
+        .root_source_file = b.path("tests/test_sonny668_statement_cancel.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    sonny668_mod.addImport("reader_root", proto_reap_mod);
+    sonny668_mod.addImport("geode", root_mod);
+    sonny668_mod.addImport("transport/quic", proto_reap_mod.import_table.get("transport/quic").?);
+    const run_sonny668 = b.addRunArtifact(b.addTest(.{ .root_module = sonny668_mod }));
+    b.step("test-sonny668-statement-cancel", "SONNY-668: cancellation across successive QUIC statements").dependOn(&run_sonny668.step);
+    shardDep(test_step, &run_sonny668.step, 1, test_shard_loads, test_shard_index);
+
     const proto_reap_tests = b.addTest(.{
         .root_module = proto_reap_mod,
         .filters = &.{"proto_reader_idle_connection_reap_deadline_regression"},
