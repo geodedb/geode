@@ -456,7 +456,7 @@ pub fn flushQueuedRebuilds(catalog: *catalog_mod.Catalog) void {
         rebuildOrRequestAgain(arena.allocator(), catalog, q.graph, q.index) catch |err| switch (err) {
             // Dropped since it was queued: nothing left to answer for.
             Error.IndexNotFound => {},
-            else => log.err("fulltext index '{s}' could not be rebuilt after a REMOVE: {}; it answers for the removed text until rebuilt", .{ q.index, err }),
+            else => log.err("fulltext index '{s}' could not be repaired after a write: {}; search results may be stale until rebuilt", .{ q.index, err }),
         };
     }
 }
@@ -716,16 +716,9 @@ fn armLabelRegistry(
 ///     the store (`.String` only), tokenize with the property name as the field
 ///     tag, concatenate into ONE document, and `indexNode(name, node_id, doc)`.
 ///
-/// Errors: a missing index (`IndexNotFound`) on EITHER leg — delete or
-/// create/update — is tolerated (logged at debug). The create/update leg's
-/// tolerance closes review Finding 1 (2026-08-29 rebuild-race hardening
-/// round): `noteWriteDuringRebuild`'s pre-check has a documented TOCTOU
-/// window against `beginRebuild`+`dropIndex` (see fts_storage_adapter.zig's
-/// `rebuilds` field doc), so a write can pass the pre-check and still find
-/// the engine gone by the time `indexNode` runs — an expected under-rebuild
-/// condition the feature absorbs via the rebuild's post-backfill drain, not a
-/// real failure. Other engine errors are SURFACED so a failing index on a
-/// committed user write is visible rather than silently dropped.
+/// A missing document is harmless on delete. If the engine disappears
+/// during indexing, re-check the rebuild window and schedule repair if
+/// the drain has already closed. Propagate other engine errors.
 pub fn maintainFulltextOnWrite(
     scratch: std.mem.Allocator,
     graph_name: ?[]const u8,
@@ -785,28 +778,44 @@ pub fn maintainFulltextOnWrite(
             }
 
             if (op == .create or op == .upsert or op == .update) {
-                // Tolerate a missing engine (IndexNotFound) here too: the
-                // `noteWriteDuringRebuild` pre-check above has a documented
-                // TOCTOU window against `beginRebuild`+`dropIndex` (see
-                // fts_storage_adapter.zig's `rebuilds` field doc) — this
-                // write can pass the pre-check and then find the engine gone
-                // by the time `indexNode` runs. That is the expected
-                // under-rebuild condition the feature absorbs (the node was
-                // already queued or will be picked up by the rebuild's
-                // post-backfill drain), not a real failure. Mirror the
-                // delete leg above; only IndexNotFound is swallowed, every
-                // other error still propagates. The returned bool (whether it
-                // actually indexed) is not needed here — this is a per-write
-                // maintenance hook, not a bulk count — so discard it.
                 _ = indexNodeDocument(scratch, store, fa, spec.name, node_id, spec.properties, op == .create) catch |err| switch (err) {
                     adapter_mod.Error.IndexNotFound => blk: {
-                        log.debug("fulltext maintain create/update: index '{s}' not found for node {d} (rebuild race) — skipping, drain will reindex", .{ spec.name, node_id });
+                        // A rebuild may have started since the pre-check. Its
+                        // drain only knows about ids actually queued.
+                        if (!fa.noteWriteDuringRebuild(spec.name, node_id)) {
+                            try queueRebuild(gname, spec.name);
+                        }
                         break :blk false;
                     },
                     else => return err,
                 };
             }
         }
+    }
+}
+
+/// Batch CREATE writes all nodes before indexing any of them. A failed
+/// insert can leave a prefix indexed and a suffix untouched. Reconcile
+/// every covering index from store state after statement undo, including
+/// indexes we did not reach. Queue entries own their names and coalesce
+/// per graph/index, independently of the statement scratch allocator.
+// CANARY: REQ=REQ-SONNY-779-FTS-BATCH; FEATURE="Batch CREATE fulltext maintenance"; ASPECT=FailureRepair; STATUS=TESTED; TEST=tests/test_fts_bulk_merge_maintenance.zig; OWNER=fts; UPDATED=2026-12-30
+pub fn maintainFulltextBatch(
+    scratch: std.mem.Allocator,
+    graph_name: []const u8,
+    node_ids: []const u64,
+    labels: []const []const u8,
+) !void {
+    for (node_ids) |node_id| {
+        maintainFulltextOnWrite(scratch, graph_name, node_id, labels, .create) catch |err| {
+            const adapter = graph_store.getGlobalAdapter() orelse return err;
+            const mg = adapter.lookupManagedGraph(graph_name) catch return err;
+            for (labels) |label| {
+                const specs = mg.coveringFtsIndexes(label) orelse continue;
+                for (specs) |spec| try queueRebuild(graph_name, spec.name);
+            }
+            return err;
+        };
     }
 }
 

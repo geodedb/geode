@@ -441,3 +441,69 @@ test "maintainFulltextOnWrite for a nonexistent node id stays a clean no-op" {
     defer res.deinit(aa);
     try testing.expectEqual(@as(usize, 0), res.rows.len);
 }
+
+test "batch CREATE propagates an allocation failure and repairs every covering index" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const aa = h.arena.allocator();
+    const graph = graph_store.DEFAULT_GRAPH_NAME;
+    const adapter = graph_store.getGlobalAdapter() orelse return error.TestUnexpectedResult;
+    const store = graph_store.getGlobalStore(h.allocator);
+    const catalog = try execution.ensureCatalogInstance(h.allocator);
+    const indexes = [_][]const u8{ "bulk_body_idx", "bulk_title_idx" };
+    for (indexes, [_][]const u8{ "body", "title" }) |name, property| {
+        try execution.fts_index_ops.createFulltextIndex(h.allocator, graph, name, "BulkDoc", &.{property});
+    }
+    const props = [_]adapter_mod.StorageAdapter.PropKV{
+        .{ .key = "body", .value = .{ .String = "searchable widget" } },
+        .{ .key = "title", .value = .{ .String = "widget handbook" } },
+    };
+    const id = (try adapter.bulkMergeNodeWithReservedId(
+        graph,
+        store.reserveNodeId(),
+        "BulkDoc",
+        "doc_key",
+        .{ .Int = 42 },
+        &props,
+        false,
+    )).id;
+
+    // Only the maintenance scratch allocator is exhausted. The repair
+    // queue owns its names independently of the failed statement.
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, execution.fts_index_ops.maintainFulltextBatch(
+        failing.allocator(),
+        graph,
+        &.{id},
+        &.{ "Unrelated", "BulkDoc" },
+    ));
+    execution.fts_index_ops.flushQueuedRebuilds(catalog);
+    for (indexes) |name| {
+        const query = try std.fmt.allocPrint(aa, "CALL geode.fts.search('{s}', 'widget')", .{name});
+        var res = try h.runQuery(query);
+        defer res.deinit(aa);
+        try testing.expectEqual(@as(usize, 1), res.rows.len);
+    }
+}
+
+test "batch CREATE repairs a missing engine when the rebuild drain closed" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const aa = h.arena.allocator();
+    const graph = graph_store.DEFAULT_GRAPH_NAME;
+    const adapter = graph_store.getGlobalAdapter() orelse return error.TestUnexpectedResult;
+    try execution.fts_index_ops.createFulltextIndex(h.allocator, graph, "bulk_body_idx", "BulkDoc", &.{"body"});
+    const mg = try adapter.getOrCreateGraph(graph);
+    const fa = mg.fts_adapter orelse return error.TestUnexpectedResult;
+
+    // Keep the definition in the catalog and remove only the live engine.
+    // There is no outstanding drain to pick up a missed write.
+    try fa.dropIndex("bulk_body_idx");
+    const before = execution.batchCreateInvocations();
+    var created = try h.runQuery("CREATE (:BulkDoc {body:'widget one'}), (:BulkDoc {body:'widget two'}), (:BulkDoc {body:'widget three'})");
+    defer created.deinit(aa);
+    try testing.expect(execution.batchCreateInvocations() > before);
+    var res = try h.runQuery("CALL geode.fts.search('bulk_body_idx', 'widget')");
+    defer res.deinit(aa);
+    try testing.expectEqual(@as(usize, 3), res.rows.len);
+}
