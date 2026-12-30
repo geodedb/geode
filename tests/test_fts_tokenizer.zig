@@ -3,6 +3,28 @@ const geode = @import("geode");
 const tok = geode.index.fts_tokenizer;
 const fts = geode.index.fts_storage;
 
+// CANARY: REQ=REQ-SONNY-6519-NFC; FEATURE="FTS NFC"; ASPECT=VersionedTermPrimitive; STATUS=TESTED; TEST=tests/test_fts_tokenizer.zig; OWNER=index; UPDATED=2026-12-30
+test "test_v2_term_normalization_canonical_equivalence" {
+    const a = std.testing.allocator;
+    const pairs = [_][2][]const u8{
+        .{ "\u{AC00}\u{AC01}", "\u{1100}\u{1161}\u{1100}\u{1161}\u{11A8}" },
+        .{ "\u{1E69}", "s\u{0323}\u{0307}" },
+        .{ "\u{1E69}", "s\u{0307}\u{0323}" },
+        .{ "caf\u{00E9}", "cafe\u{0301}" },
+    };
+    for (pairs) |pair| {
+        const first = try tok.normalizeTermV2(a, pair[0]);
+        defer a.free(first);
+        const second = try tok.normalizeTermV2(a, pair[1]);
+        defer a.free(second);
+        try std.testing.expectEqualStrings(first, second);
+        try std.testing.expect(first.len > 0);
+        const again = try tok.normalizeTermV2(a, first);
+        defer a.free(again);
+        try std.testing.expectEqualStrings(first, again);
+    }
+}
+
 fn findTerm(postings: []fts.TermPosting, term: []const u8) ?fts.TermPosting {
     for (postings) |p| {
         if (std.mem.eql(u8, p.term, term)) return p;
@@ -12,6 +34,37 @@ fn findTerm(postings: []fts.TermPosting, term: []const u8) ?fts.TermPosting {
 
 fn hasTerm(postings: []fts.TermPosting, term: []const u8) bool {
     return findTerm(postings, term) != null;
+}
+
+test "test_v2_unicode_boundaries_offsets_and_invalid_utf8" {
+    const a = std.testing.allocator;
+    const text = "the \u{AC00}\u{AC01}, \u{1100}\u{1161}\u{1100}\u{1161}\u{11A8}! cafe\u{0301}";
+    const tokens = try tok.tokenizeOrderedV2(a, text);
+    defer tok.freeOrderedTokens(a, tokens);
+    try std.testing.expectEqual(@as(usize, 3), tokens.len);
+    try std.testing.expectEqualStrings(tokens[0].term, tokens[1].term);
+    try std.testing.expectEqualStrings("caf\u{00E9}", tokens[2].term);
+    for (tokens, 0..) |token, i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i + 1)), token.ordinal);
+        const normalized = try tok.normalizeTermV2(a, text[token.byte_start..token.byte_end]);
+        defer a.free(normalized);
+        try std.testing.expectEqualStrings(token.term, normalized);
+    }
+    try std.testing.expectError(error.InvalidUtf8, tok.tokenizeOrderedV2(a, "bad\xff"));
+}
+
+fn exerciseV2AllocationFailures(a: std.mem.Allocator) !void {
+    const postings = try tok.tokenizeV2(a, "caf\u{00E9} cafe\u{0301} river river", "body");
+    defer tok.freeTermPostings(a, postings);
+    try std.testing.expectEqual(@as(usize, 2), postings.len);
+    try std.testing.expectEqualStrings("caf\u{00E9}", postings[0].term);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, postings[0].positions);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 3 }, postings[1].positions);
+    for (postings) |p| try std.testing.expectEqualStrings("body", p.field.?);
+}
+
+test "test_v2_grouping_and_allocation_failure_cleanup" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseV2AllocationFailures, .{});
 }
 
 // Case 1: stopword removal + term set.
