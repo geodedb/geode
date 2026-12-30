@@ -307,3 +307,35 @@ test "SONNY-779 coverage distinguishes missing and empty indexes and scopes tena
     try t.expectEqual(@as(f64, 0), empty.rows[0][6].Double);
     try t.expectEqual(@as(f64, 0), empty.rows[0][7].Double);
 }
+
+test "SONNY-808 named parameters bind exact strings for both retrieval procedures" {
+    h.execution.initEvaluator();
+    var s = try h.Session.init(.persisted);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    try s.execAs(null, null, pair);
+    try s.execAs(null, null, fts);
+    try s.execAs(null, null, vec);
+
+    const ready_call = "CALL geode.retrieval.ready($spec)";
+    s.ctx.query_param_names = &.{"spec"};
+    s.ctx.query_param_values = &.{.{ .Str = full }};
+    var verdict = try s.runWith(a, ready_call);
+    defer verdict.deinit(a);
+    try t.expect(verdict.rows[0][0].Bool);
+    s.ctx.query_param_values = &.{.{ .Int = 1 }};
+    try t.expectError(error.TypeMismatch, s.run(ready_call));
+    s.ctx.query_param_values = &.{.{ .Str = "{}" }};
+    try t.expectError(error.InvalidArgs, s.run(ready_call));
+
+    const detail_call = "CALL geode.retrieval.coverage($category,$field)";
+    s.ctx.query_param_names = &.{ "field", "category" };
+    s.ctx.query_param_values = &.{ .{ .Str = "emb" }, .{ .Str = "Doc" } };
+    var report = try s.runWith(a, detail_call);
+    defer report.deinit(a);
+    try t.expectEqual(@as(usize, 1), report.rows.len);
+    try t.expectEqualStrings("vectors", report.rows[0][3].Str);
+    try t.expectEqual(@as(f64, 1), report.rows[0][2].Double);
+    s.ctx.query_param_values = &.{ .{ .Bool = true }, .{ .Str = "Doc" } };
+    try t.expectError(error.TypeMismatch, s.run(detail_call));
+}

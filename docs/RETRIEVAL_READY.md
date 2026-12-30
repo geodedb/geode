@@ -37,7 +37,11 @@ CALL geode.retrieval.ready('{
 }')
 ```
 
-Run the statements independently. A quote inside the outer string is doubled.
+Run the statements independently. In the example above, write each
+single quote inside the JSON twice. For applications, pass the JSON string
+as a named parameter to `CALL geode.retrieval.ready($spec)`. Pass strings
+for each selector in `CALL geode.retrieval.coverage($label,$property)`.
+Bound arguments require no additional GQL quoting.
 The first query returns one row per full-text or vector index for that label
 and property. A missing index yields a `missing` row and zero coverage. The
 generation is populated only for a live vector index. The denominator includes
