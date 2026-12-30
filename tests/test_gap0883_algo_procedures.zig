@@ -697,3 +697,64 @@ test "GAP-0514 P3: graph statistics procedures return real values through CALL" 
     try testing.expect(std.math.isFinite(coeff));
     try testing.expect(coeff >= 0 and coeff <= 1);
 }
+
+// CANARY: REQ=REQ-SONNY-6515; FEATURE="ClosenessScratchReuse"; ASPECT=DisconnectedTraversal; STATUS=TESTED; TEST=tests/test_gap0883_algo_procedures.zig; OWNER=graph; UPDATED=2026-12-30
+test "SONNY-6515: closeness scratch is cleared between disconnected sources" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const aa = h.arena.allocator();
+    var setup = try h.runQuery("INSERT (a:P {name: 'a'}), (b:P {name: 'b'}), (c:P {name: 'c'}), (d:P {name: 'd'}), (a)-[:L]->(b), (b)-[:L]->(c)");
+    setup.deinit(aa);
+    var res = try h.runQuery("CALL algo.closeness.stream()");
+    defer res.deinit(aa);
+    var scores = try collectScores(testing.allocator, res);
+    defer scores.deinit();
+    try testing.expectEqual(@as(usize, 4), scores.count());
+    try testing.expectApproxEqAbs(@as(f64, 2.0 / 3.0), scores.get(try h.idByName("a")).?, 0.00001);
+    try testing.expectApproxEqAbs(@as(f64, 1), scores.get(try h.idByName("b")).?, 0.00001);
+    try testing.expectApproxEqAbs(@as(f64, 2.0 / 3.0), scores.get(try h.idByName("c")).?, 0.00001);
+    try testing.expectEqual(@as(f64, 0), scores.get(try h.idByName("d")).?);
+}
+
+const AllocationCounter = struct {
+    parent: std.mem.Allocator,
+    count: usize = 0,
+    fn allocator(self: *AllocationCounter) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *AllocationCounter = @ptrCast(@alignCast(ctx));
+        self.count += 1;
+        return self.parent.rawAlloc(len, a, ra);
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *AllocationCounter = @ptrCast(@alignCast(ctx));
+        return self.parent.rawResize(m, a, n, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *AllocationCounter = @ptrCast(@alignCast(ctx));
+        return self.parent.rawRemap(m, a, n, ra);
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *AllocationCounter = @ptrCast(@alignCast(ctx));
+        self.parent.rawFree(m, a, ra);
+    }
+};
+
+test "SONNY-6515: real closeness executor allocation measurement" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    _ = try seedTwoTriangles(&h);
+    var counter = AllocationCounter{ .parent = h.arena.allocator() };
+    const allocator = counter.allocator();
+    var parsed = try geode.parseGql("CALL algo.closeness.stream()", allocator);
+    defer parsed.deinit();
+    counter.count = 0;
+    var result = try execution.executeStatementWithContext(allocator, parsed.program.statements[0], h.ctx);
+    defer result.deinit(allocator);
+    try testing.expectEqual(@as(usize, 6), result.rows.len);
+    // Original per-source scratch measured 38 calls; reused scratch measured 28.
+    // This checks allocation work, not a wall-clock performance claim.
+    std.debug.print("SONNY-6515 real closeness executor allocations: {d}\n", .{counter.count});
+    try testing.expect(counter.count <= 28);
+}
