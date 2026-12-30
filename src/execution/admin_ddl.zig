@@ -386,7 +386,10 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         .{ .name = "embedding_space_pinning", .value = .{ .boolean = true } },
         .{ .name = "vector_index_generations", .value = .{ .boolean = false } },
         .{ .name = "vector_generation_rollback", .value = .{ .boolean = false } },
-        .{ .name = "vector_build_bounded", .value = .{ .boolean = false } },
+        // SONNY-779: the same chunk and byte limits cover private builds,
+        // synchronous repairs and lazy reloads. Poll stream cancellation in
+        // both the snapshot and insertion loops (test-sonny779-vector-budget).
+        .{ .name = "vector_build_bounded", .value = .{ .boolean = true } },
         // ENG-4649: an HNSW index comes back after a restart (SIGKILL or
         // checkpointed SIGTERM) from its persisted catalog row, with its
         // persisted metric, repopulated from the durable engine rather than the

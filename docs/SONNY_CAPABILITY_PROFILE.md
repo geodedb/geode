@@ -88,7 +88,7 @@ the 36 profile additions are appended.
 | 35 | `embedding_space_pinning` | `true` | vector/index |
 | 36 | `vector_index_generations` | `false` | vector/index |
 | 37 | `vector_generation_rollback` | `false` | vector/index |
-| 38 | `vector_build_bounded` | `false` | vector/index |
+| 38 | `vector_build_bounded` | `true` | vector/index |
 | 39 | `vector_index_restart_rebuild` | `true` | vector/index |
 | 40 | `bulk_vector_index_maintenance` | `true` | vector/index |
 | 41 | `bulk_create_fts_maintenance` | `true` | retrieval/FTS |
@@ -152,8 +152,12 @@ their own rows. `vector_index_restart_rebuild` is true (ENG-4649): an
 HNSW index is rebuilt after a restart from its catalog row with its persisted
 metric and the durable engine's nodes, and answers `knn()` for every stored node
 over QUIC and gRPC (`zig build test-advanced-index-restart`,
-`test-sonny6595-vector-write-paths`). The rebuild is lazy and unbounded, which
-`vector_build_bounded` (false) covers. `knn_filtered_ann_pushdown` is optional and gated, but
+`test-sonny6595-vector-write-paths`). Lazy, synchronous and non-blocking
+builds share the same memory and cancellation controls. See
+[vector build limits](INDEX_MAINTENANCE_AND_BULK_INGEST.md#vector-build-limits),
+`test-sonny779-vector-budget` and `test-sonny6607-index-backfill-warning`.
+This capability does not promise that a particular corpus fits in memory.
+`knn_filtered_ann_pushdown` is optional and gated, but
 its false value still requires a security-safe, recall-budgeted alternative;
 an arbitrary scan fallback is not automatically acceptable.
 

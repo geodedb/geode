@@ -408,6 +408,9 @@ pub const AdvancedIndexManager = struct {
 
 /// Wrapper for HNSW vector index with our VectorF32 types
 pub const VectorIndexWrapper = struct {
+    // Optional forwarding allocator owned by a shadow-built index. It is
+    // detached from all transient state before this wrapper becomes live.
+    build_port: ?*@import("vector_build.zig").Port = null,
     allocator: std.mem.Allocator,
     hnsw_index: ?hnsw.Hnsw,
     metric: DistanceMetric,
@@ -468,6 +471,11 @@ pub const VectorIndexWrapper = struct {
             self.hnsw_index = null;
         }
         self.ids.deinit(self.allocator);
+        if (self.build_port) |p| {
+            const child = p.child;
+            self.build_port = null;
+            child.destroy(p);
+        }
     }
 
     /// geode#875 RC-1: is `node_id` already present in the HNSW graph?

@@ -740,6 +740,8 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // executor aborted because its materialization working set crossed the
         // configured budget — a loud, clean refusal instead of the OOM killer.
         // 53200 = SQLSTATE out_of_memory (class 53, insufficient resources).
+        error.VectorBuildBudgetExceeded => .{ .code = "53200", .message = "VectorBuildBudgetExceeded: the vector index exceeded the memory limit for this build. Use smaller chunks or review GEODE_VECTOR_BUILD_BUDGET_MB before retrying." },
+        error.VectorBuildCancelled => .{ .code = "57014", .message = "VectorBuildCancelled: the vector index build was canceled. Check the index status before retrying." },
         error.WriteQueryBudgetExceeded => .{ .code = "53200", .message = "WriteQueryBudgetExceeded: this write query's working set exceeded GEODE_WRITE_EXECUTOR_BUDGET_MB (default 8192; 0 disables) and was aborted before exhausting server memory. The statement's changes were undone (its undo record counts against the same budget). Narrow the MATCH (single-node indexed-equality point writes run engine-direct) or raise the budget" },
         // GAP-ENT-0044 (T5, 2026-07-05 live OOM): the read executor's
         // materialization working set crossed the configured budget — a loud,

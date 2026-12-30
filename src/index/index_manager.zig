@@ -42,6 +42,15 @@ const fulltext = @import("fulltext.zig");
 const hnsw = @import("hnsw_lib");
 const rtree = @import("rtree_lib");
 const advanced_types = @import("advanced_types_index.zig");
+const vector_build = @import("vector_build.zig");
+
+pub const VectorBuildStats = struct {
+    chunks: usize = 0,
+    largest_chunk: usize = 0,
+    setup_bytes: usize = 0,
+    peak_bytes: usize = 0,
+    entities: usize = 0,
+};
 const jsonb_inverted = @import("jsonb_inverted.zig");
 const domain_trie = @import("domain_trie.zig");
 const vector_index = @import("vector_index.zig");
@@ -2604,6 +2613,21 @@ pub const IndexManager = struct {
         store: *graph_store.GraphStore,
         index_name: []const u8,
     ) !usize {
+        var stats = VectorBuildStats{};
+        return self.rebuildAdvancedIndexWithLimits(store, index_name, vector_build.Limits.configured(), &stats);
+    }
+
+    /// A synchronous backfill and the convergence pass after a concurrent
+    /// mutation use the same limits as the non-blocking build. The caller
+    /// already holds the graph lock, so these reads must not take it again.
+    pub fn rebuildAdvancedIndexWithLimits(
+        self: *IndexManager,
+        store: *graph_store.GraphStore,
+        index_name: []const u8,
+        limits: vector_build.Limits,
+        stats: *VectorBuildStats,
+    ) !usize {
+        stats.* = .{};
         self.rebuild_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.rebuild_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         const meta = self.advanced_property_indexes.get(index_name) orelse return 0;
@@ -2613,6 +2637,29 @@ pub const IndexManager = struct {
         _ = self.requestRebuildAgain(index_name);
         const index_name_copy = try self.allocator.dupe(u8, index_name);
         defer self.allocator.free(index_name_copy);
+        if (meta.index_type == .vector_f32) {
+            const slot = self.advanced_vector_indexes.getPtr(index_name) orelse return error.IndexNotFound;
+            const old = slot.*;
+            const shadow = self.makeVectorShadow(self.allocator, .{
+                .locked_store = store,
+                .graph_name = meta.graph,
+                .index_graph = meta.graph,
+                .label = meta.label,
+                .property = meta.property,
+                .dimension = old.dimension,
+                .metric = old.metric,
+            }, limits, stats) catch |err| {
+                // Recover from the catalog on demand. A repair may follow
+                // a mutation, so serving the old wrapper can lose rows.
+                _ = self.dropAdvancedIndexLocked(index_name_copy, .vector_f32) catch false;
+                return err;
+            };
+            slot.* = shadow;
+            self.retireVectorWrapperLocked(old);
+            self.statistics.total_entries += stats.entities;
+            self.statistics.rebuild_count += 1;
+            return stats.entities;
+        }
         const label_copy = try self.allocator.dupe(u8, meta.label);
         defer self.allocator.free(label_copy);
         const property_copy = try self.allocator.dupe(u8, meta.property);
@@ -2630,15 +2677,6 @@ pub const IndexManager = struct {
         // to a concurrent reader: it either pins the old wrapper (and the drop
         // waits for it) or is refused until the new one is registered.
         switch (index_type) {
-            .vector_f32 => {
-                const dimension: u16 = if (self.advanced_vector_indexes.get(index_name)) |wrapper| wrapper.dimension else 0;
-                const metric = if (self.advanced_vector_indexes.get(index_name)) |wrapper| wrapper.metric else advanced_types.VectorIndexWrapper.DistanceMetric.l2;
-                // The drop releases the old wrapper's entries from
-                // `statistics.total_entries`; the repopulate below adds the new
-                // ones. No double-count either way.
-                _ = try self.dropAdvancedIndexLocked(index_name, .vector_f32);
-                try self.createAdvancedVectorIndex(index_name_copy, dimension, metric);
-            },
             .spatial_geographic => {
                 _ = try self.dropAdvancedIndexLocked(index_name, .spatial_geographic);
                 try self.createAdvancedSpatialIndex(index_name_copy);
@@ -2692,11 +2730,9 @@ pub const IndexManager = struct {
     /// This variant instead:
     ///   1. arms the rebuild window (a concurrent rebuild of the same index is
     ///      refused rather than racing for the same swap slot),
-    ///   2. takes the SHARED lock only long enough to COPY out every
-    ///      (entity id, vector) pair — a hydrating scan plus an N x dim memcpy,
-    ///      trivial next to the graph build — and RELEASES it,
-    ///   3. builds a SHADOW `VectorIndexWrapper` from the copies with NO graph
-    ///      lock held (`batchInsert` takes the HNSW write lock once),
+    ///   2. copies IDs under the shared lock, then hydrates bounded chunks,
+    ///   3. adds each chunk to a private shadow without holding the graph
+    ///      lock and polls for cancellation between insertion groups,
     ///   4. swaps the shadow in under `rebuild_mutex` — readers keep seeing the
     ///      OLD, fully populated index right up to the swap — and
     ///   5. disarms the window and re-applies the ids written while it was
@@ -2713,6 +2749,19 @@ pub const IndexManager = struct {
         graph_name: []const u8,
         index_name: []const u8,
     ) !usize {
+        var stats = VectorBuildStats{};
+        return self.rebuildVectorWithLimits(allocator, graph_name, index_name, vector_build.Limits.configured(), &stats);
+    }
+
+    pub fn rebuildVectorWithLimits(
+        self: *IndexManager,
+        allocator: Allocator,
+        graph_name: []const u8,
+        index_name: []const u8,
+        limits: vector_build.Limits,
+        stats: *VectorBuildStats,
+    ) !usize {
+        stats.* = .{};
         const io = std.Io.Threaded.global_single_threaded.io();
 
         // Snapshot the metadata we need under `rebuild_mutex` — a concurrent
@@ -2735,6 +2784,7 @@ pub const IndexManager = struct {
                     label_copy = try self.allocator.dupe(u8, meta.label);
                     errdefer self.allocator.free(label_copy.?);
                     property_copy = try self.allocator.dupe(u8, meta.property);
+                    errdefer self.allocator.free(property_copy.?);
                     index_graph_copy = try self.allocator.dupe(u8, meta.graph);
                     if (self.advanced_vector_indexes.get(index_name)) |w| {
                         dimension = w.dimension;
@@ -2753,7 +2803,7 @@ pub const IndexManager = struct {
         if (!is_vector) {
             const lock = graph_store.acquireGraphReadLockTagged(graph_name, .misc);
             defer graph_store.releaseGraphLock(lock);
-            return self.rebuildAdvancedIndexCounted(graph_store.getGlobalStore(allocator), index_name);
+            return self.rebuildAdvancedIndexWithLimits(graph_store.getGlobalStore(allocator), index_name, limits, stats);
         }
 
         const label = label_copy.?;
@@ -2772,62 +2822,20 @@ pub const IndexManager = struct {
         // that needs it rebuilds it from the catalog row.
         errdefer _ = self.dropAdvancedIndex(index_name, .vector_f32) catch false;
 
-        // --- 1. Snapshot under the SHARED lock: ids plus a COPY of every
-        //        indexed vector, into one flat owned buffer.
-        var ids: std.ArrayListUnmanaged(u64) = .empty;
-        defer ids.deinit(allocator);
-        var flat: std.ArrayListUnmanaged(f32) = .empty;
-        defer flat.deinit(allocator);
-        {
-            const lock = graph_store.acquireGraphReadLockTagged(graph_name, .misc);
-            defer graph_store.releaseGraphLock(lock);
-            const store = graph_store.getGlobalStore(allocator);
-
-            // geode#875 RC-2 (bounded-cache-safe): enumerate the COMPLETE
-            // persisted id set and hydrate each body — the resident map alone
-            // misses evicted / cold entities (it is EMPTY after a restart).
-            const node_ids = try store.getAllNodes(allocator);
-            defer allocator.free(node_ids);
-            for (node_ids) |nid| {
-                // SONNY-6594 (2): a body that cannot be read fails the build
-                // (it was skipped, and the index served without the row).
-                const node = (try store.getNodePtrHydratedChecked(nid)) orelse continue;
-                if (index_graph.len > 0 and !std.mem.eql(u8, node.graph_name, index_graph)) continue; // SONNY-6703
-                if (!nodeHasLabel(node.labels, label)) continue;
-                const prop = node.properties.get(property) orelse continue;
-                try self.snapshotVectorRow(allocator, prop, node.id, &dimension, &ids, &flat);
-            }
-
-            const edge_ids = try store.allEdgeIds(allocator);
-            defer allocator.free(edge_ids);
-            for (edge_ids) |eid| {
-                const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                if (index_graph.len > 0 and !std.mem.eql(u8, edge.graph_name, index_graph)) continue; // SONNY-6703
-                if (!std.mem.eql(u8, edge.label, label)) continue;
-                const prop = edge.properties.get(property) orelse continue;
-                try self.snapshotVectorRow(allocator, prop, edge.id, &dimension, &ids, &flat);
-            }
-        }
-        // --- The graph lock is RELEASED. Everything below is lock-free, so an
-        //     EXCLUSIVE writer can acquire immediately instead of spinning for
-        //     the whole build.
-
-        // --- 2/3. Build the shadow wrapper. The live wrapper is untouched, so
-        //     readers keep seeing the fully populated old index.
-        const shadow = try self.allocator.create(advanced_types.VectorIndexWrapper);
-        errdefer self.allocator.destroy(shadow);
-        shadow.* = try advanced_types.VectorIndexWrapper.init(self.allocator, dimension, metric);
+        const shadow = try self.makeVectorShadow(allocator, .{
+            .graph_name = graph_name,
+            .index_graph = index_graph,
+            .label = label,
+            .property = property,
+            .dimension = dimension,
+            .metric = metric,
+        }, limits, stats);
         var shadow_owned = true;
-        errdefer if (shadow_owned) shadow.deinit();
-
-        if (ids.items.len > 0 and dimension > 0) {
-            const rows = try allocator.alloc([]const f32, ids.items.len);
-            defer allocator.free(rows);
-            for (rows, 0..) |*row, i| row.* = flat.items[i * dimension ..][0..dimension];
-            try shadow.batchInsert(ids.items, rows);
-        }
-        const indexed = ids.items.len;
-
+        defer if (shadow_owned) {
+            shadow.deinit();
+            self.allocator.destroy(shadow);
+        };
+        const indexed = stats.entities;
         if (comptime @import("builtin").is_test) {
             if (test_vector_rebuild_before_swap) |hook| hook(index_name);
         }
@@ -2858,9 +2866,6 @@ pub const IndexManager = struct {
             } else {
                 // DROP INDEX won the race while we were building: discard the
                 // shadow rather than resurrecting a dropped index.
-                shadow.deinit();
-                shadow_owned = false;
-                self.allocator.destroy(shadow);
                 return 0;
             }
         }
@@ -2901,10 +2906,130 @@ pub const IndexManager = struct {
         if (again) {
             const lock = graph_store.acquireGraphReadLockTagged(graph_name, .misc);
             defer graph_store.releaseGraphLock(lock);
-            return self.rebuildAdvancedIndexCounted(graph_store.getGlobalStore(allocator), index_name);
+            return self.rebuildAdvancedIndexWithLimits(graph_store.getGlobalStore(allocator), index_name, limits, stats);
         }
 
         return indexed;
+    }
+
+    const VectorSource = struct {
+        graph_name: []const u8,
+        index_graph: []const u8,
+        label: []const u8,
+        property: []const u8,
+        dimension: u16,
+        metric: advanced_types.VectorIndexWrapper.DistanceMetric,
+        // A synchronous rebuild already holds the caller's graph lock.
+        locked_store: ?*graph_store.GraphStore = null,
+    };
+
+    fn makeVectorShadow(
+        self: *IndexManager,
+        allocator: Allocator,
+        source: VectorSource,
+        limits: vector_build.Limits,
+        stats: *VectorBuildStats,
+    ) !*advanced_types.VectorIndexWrapper {
+        var budget = vector_build.Budget{ .limit = limits.bytes };
+        defer stats.peak_bytes = budget.peak;
+        try budget.check();
+        var scratch = vector_build.Port{ .child = allocator, .budget = &budget };
+        return self.fillVectorShadow(scratch.allocator(), source, limits, stats, &budget) catch |err| {
+            if (budget.refused) return error.VectorBuildBudgetExceeded;
+            return err;
+        };
+    }
+
+    fn fillVectorShadow(
+        self: *IndexManager,
+        scratch: Allocator,
+        source: VectorSource,
+        limits: vector_build.Limits,
+        stats: *VectorBuildStats,
+        budget: *vector_build.Budget,
+    ) !*advanced_types.VectorIndexWrapper {
+        const shadow = try self.allocator.create(advanced_types.VectorIndexWrapper);
+        errdefer self.allocator.destroy(shadow);
+        {
+            const port = try self.allocator.create(vector_build.Port);
+            errdefer self.allocator.destroy(port);
+            port.* = .{ .child = self.allocator, .budget = budget };
+            shadow.* = try advanced_types.VectorIndexWrapper.init(port.allocator(), source.dimension, source.metric);
+            shadow.build_port = port;
+        }
+        errdefer shadow.deinit();
+        stats.setup_bytes = budget.peak;
+        var dimension = source.dimension;
+        var ids: std.ArrayListUnmanaged(u64) = .empty;
+        defer ids.deinit(scratch);
+        var flat: std.ArrayListUnmanaged(f32) = .empty;
+        defer flat.deinit(scratch);
+
+        // Snapshot identifiers only. Never retain a graph pointer across a
+        // lock release. In particular, a concurrently removed row can vanish
+        // between copying its ID and reading its values.
+        for ([_]bool{ false, true }) |edges| {
+            try budget.check();
+            const keys = blk: {
+                const lock = if (source.locked_store == null) graph_store.acquireGraphReadLockTagged(source.graph_name, .misc) else null;
+                defer if (lock) |held| graph_store.releaseGraphLock(held);
+                const store = source.locked_store orelse graph_store.getGlobalStore(self.allocator);
+                break :blk if (edges) try store.allEdgeIds(scratch) else try store.getAllNodes(scratch);
+            };
+            defer scratch.free(keys);
+            const chunk = std.math.clamp(limits.chunk, 1, 65536);
+            var start: usize = 0;
+            while (start < keys.len) {
+                try budget.check();
+                const end = start + @min(chunk, keys.len - start);
+                ids.clearRetainingCapacity();
+                flat.clearRetainingCapacity();
+                {
+                    const lock = if (source.locked_store == null) graph_store.acquireGraphReadLockTagged(source.graph_name, .misc) else null;
+                    defer if (lock) |held| graph_store.releaseGraphLock(held);
+                    const store = source.locked_store orelse graph_store.getGlobalStore(self.allocator);
+                    for (keys[start..end]) |id| {
+                        try budget.check();
+                        const prop = if (!edges) blk: {
+                            const node = try store.getNodePtrHydratedChecked(id) orelse continue;
+                            if (source.index_graph.len > 0 and !std.mem.eql(u8, node.graph_name, source.index_graph)) continue;
+                            if (!nodeHasLabel(node.labels, source.label)) continue;
+                            break :blk node.properties.get(source.property) orelse continue;
+                        } else blk: {
+                            const edge = try store.getEdgePtrHydratedChecked(id) orelse continue;
+                            if (source.index_graph.len > 0 and !std.mem.eql(u8, edge.graph_name, source.index_graph)) continue;
+                            if (!std.mem.eql(u8, edge.label, source.label)) continue;
+                            break :blk edge.properties.get(source.property) orelse continue;
+                        };
+                        try snapshotVectorRow(scratch, prop, id, &dimension, &ids, &flat);
+                    }
+                }
+                start = end;
+                stats.chunks += 1;
+                stats.largest_chunk = @max(stats.largest_chunk, ids.items.len);
+                if (dimension == 0) continue;
+                // A large snapshot chunk must not postpone a disconnection
+                // until every HNSW insert in it has finished.
+                var rows: [32][]const f32 = undefined;
+                var first: usize = 0;
+                while (first < ids.items.len) {
+                    try budget.check();
+                    const len = @min(rows.len, ids.items.len - first);
+                    for (rows[0..len], first..) |*r, i| r.* = flat.items[i * dimension ..][0..dimension];
+                    try shadow.batchInsert(ids.items[first..][0..len], rows[0..len]);
+                    stats.entities += len;
+                    if (comptime @import("builtin").is_test) {
+                        if (test_vector_build_after_group) |hook| hook();
+                    }
+                    first += len;
+                }
+            }
+        }
+        try budget.check();
+        // The allocation port lives as long as this index. No transient
+        // allocator, cancellation or budget reference survives publication.
+        shadow.build_port.?.budget = null;
+        return shadow;
     }
 
     /// Copy one entity's indexed vector into the flat snapshot buffer. The
@@ -2912,7 +3037,6 @@ pub const IndexManager = struct {
     /// none yet (a deferred-init wrapper); a row of a different dimension is
     /// skipped rather than aborting the whole rebuild.
     fn snapshotVectorRow(
-        self: *IndexManager,
         allocator: std.mem.Allocator,
         prop: graph_store.PropertyValue,
         entity_id: u64,
@@ -2920,8 +3044,8 @@ pub const IndexManager = struct {
         ids: *std.ArrayListUnmanaged(u64),
         flat: *std.ArrayListUnmanaged(f32),
     ) !void {
-        const vec = vectorFromPropertyValue(self.allocator, prop) orelse return;
-        defer if (vec.owned) |data| self.allocator.free(data);
+        const vec = try vectorFromPropertyValueChecked(allocator, prop) orelse return;
+        defer if (vec.owned) |data| allocator.free(data);
         if (dimension.* == 0) dimension.* = vec.value.dim;
         if (vec.value.dim != dimension.*) {
             // error-policy: B — a dimension-mismatched row cannot enter an HNSW
@@ -3164,6 +3288,7 @@ pub const IndexManager = struct {
 /// `rebuildAdvancedVectorIndexNonBlocking` after the shadow is built from its
 /// snapshot and before it is swapped in, with no graph lock and no
 /// `rebuild_mutex` held.
+pub var test_vector_build_after_group: ?*const fn () void = null;
 pub var test_vector_rebuild_before_swap: ?*const fn (index_name: []const u8) void = null;
 
 pub fn ensureGlobalIndexManager(allocator: std.mem.Allocator) !*IndexManager {
@@ -3294,6 +3419,10 @@ fn numericExtListDim(items: []const eval_extended.ExtValue) ?u16 {
 }
 
 fn vectorFromPropertyValue(allocator: std.mem.Allocator, prop: graph_store.PropertyValue) ?OwnedVector {
+    return vectorFromPropertyValueChecked(allocator, prop) catch null;
+}
+
+fn vectorFromPropertyValueChecked(allocator: std.mem.Allocator, prop: graph_store.PropertyValue) !?OwnedVector {
     const ext = switch (prop) {
         .ExtValue => |value| value,
         else => return null,
@@ -3302,7 +3431,7 @@ fn vectorFromPropertyValue(allocator: std.mem.Allocator, prop: graph_store.Prope
     return switch (ext) {
         .VectorF32 => |vec| .{ .value = .{ .dim = vec.dim, .data = vec.data } },
         .VectorI32 => |vec| blk: {
-            const converted = allocator.alloc(f32, @intCast(vec.dim)) catch return null;
+            const converted = try allocator.alloc(f32, @intCast(vec.dim));
             for (vec.data, 0..) |item, i| converted[i] = @floatFromInt(item);
             break :blk .{
                 .value = .{ .dim = vec.dim, .data = converted },
@@ -3314,7 +3443,7 @@ fn vectorFromPropertyValue(allocator: std.mem.Allocator, prop: graph_store.Prope
         // scan (geode#877 (b)) — the compounded silent empty result.
         .List => |items| blk: {
             const dim = numericExtListDim(items) orelse break :blk null;
-            const converted = allocator.alloc(f32, dim) catch break :blk null;
+            const converted = try allocator.alloc(f32, dim);
             for (items, 0..) |item, i| {
                 converted[i] = @floatCast(numericExtValueAsF64(item).?);
             }

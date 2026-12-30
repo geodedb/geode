@@ -73,3 +73,38 @@ test "SONNY-6607 (3): CREATE INDEX over gRPC whose backfill cannot read a body r
         try testing.expect(mentions(list, "IndexBackfillFailed"));
     }
 }
+
+// CANARY: REQ=REQ-SONNY-779-INDEX-BUDGET; FEATURE="VectorIndex"; ASPECT=BackfillStatus; STATUS=TESTED; TEST=tests/test_sonny6607_index_backfill_warning.zig; OWNER=index; UPDATED=2026-12-30
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "SONNY-779 committed DDL reports a budget refusal, then a search can rebuild from the catalog" {
+    var f: fx.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const ga = f.ga();
+    const s = try f.session("budget779");
+    const var_name = "GEODE_VECTOR_BUILD_BUDGET_MB";
+    const saved = if (std.c.getenv(var_name)) |v| try ga.dupeZ(u8, std.mem.span(v)) else null;
+    defer _ = if (saved) |v| setenv(var_name, v, 1) else unsetenv(var_name);
+
+    // The vectors alone exceed 1 MiB on any host, even before the graph,
+    // worker pool, copied values, identifiers or temporary search memory.
+    const literal = "[" ++ "1.0," ** 8191 ++ "1.0]";
+    const create = "CREATE (:Budget779 {emb779: vectorf32('" ++ literal ++ "')})";
+    for (0..34) |_| try fx.expectRuns(ga, s, create);
+    try testing.expectEqual(@as(c_int, 0), setenv(var_name, "1", 1));
+    const report = (try findings(ga, s, "CREATE INDEX low779 ON Budget779 (emb779) USING vector WITH (metric = 'l2')")) orelse return error.DDLFailed;
+    try testing.expect(mentions(report, "IndexBackfillFailed"));
+    const m = geode.index_manager.getGlobalIndexManager().?;
+    const graph = graph_store.DEFAULT_GRAPH_NAME;
+    try testing.expect(!m.hasAdvancedVectorIndexForPropertyInGraph(graph, "emb779"));
+
+    const search = "UNWIND knn('emb779', vectorf32('" ++ literal ++ "'), 1, 'l2') AS rid RETURN rid";
+    const check = @import("sonny7103_fixture.zig").expectRows;
+    try check(ga, s, "scan after refusal", search, 1);
+    try testing.expect(!m.hasAdvancedVectorIndexForPropertyInGraph(graph, "emb779"));
+    try testing.expectEqual(@as(c_int, 0), setenv(var_name, "64", 1));
+    try check(ga, s, "catalog recovery", search, 1);
+    try testing.expect(m.hasAdvancedVectorIndexForPropertyInGraph(graph, "emb779"));
+}

@@ -144,11 +144,10 @@ mirroring the `fts-storage` rebuild window):
 
 1. arm a rebuild window for the index (a second concurrent rebuild of the same
    index is refused with `error.RebuildInProgress`),
-2. take the shared graph lock only long enough to **copy out** every
-   `(entity id, vector)` pair — a hydrating scan plus an `N x dim` memcpy — and
-   release it,
-3. build a **shadow** `VectorIndexWrapper` from the copies with **no graph lock
-   held** (`Hnsw.batchInsert` takes the HNSW write lock once for the batch),
+2. copy identifiers under the graph read lock, then hold it only while
+   loading each chunk of matching nodes or edges,
+3. insert that chunk into a private index with the graph lock released,
+   checking for cancellation between groups of at most 32 inserts,
 4. swap the shadow in under `rebuild_mutex`, and
 5. disarm the window and re-apply the writes it captured, skipping ids the
    shadow already carries.
@@ -166,22 +165,45 @@ being lost against the pre-write snapshot.
   (spatial, network, interval, jsonb, domain) keep the in-place rebuild under
   the shared graph lock — they are cheap to build, but a very large one will
   still hold that lock for its scan.
-* The snapshot pass itself still takes the shared graph lock, so a writer on the
-  **same graph** can be delayed by that pass. It is a scan plus a memcpy, not an
-  HNSW build.
-* The backfill is not restartable or cancellable. A client disconnect does not
-  stop it.
-* Swapping the shadow in deinits the old wrapper while a concurrent `knn` reader
-  may still hold a pointer to it. This hazard is **unchanged** from the previous
-  drop-and-recreate shape (readers and the rebuild both hold the graph lock
-  SHARED, which does not exclude them from each other); closing it needs
-  refcounted index handles, as `fts_storage_adapter` has.
+* A writer can wait for the identifier scan or the current chunk. A
+  synchronous repair or converging rebuild already holds its caller's
+  lock and keeps it for the operation.
+* The old wrapper stays alive until the last pinned reader releases it.
+  A restart starts a new build from the catalog and stored rows.
 * There is no progress reporting. `SHOW INDEXES` lists the index as soon as the
   catalog row exists, which is **before** the backfill completes — presence in
   `SHOW INDEXES` is not a statement about the index being populated.
 
 Operational advice: run `CREATE INDEX` on large labels during a maintenance
 window, or on a graph that is not taking concurrent writes.
+
+### Vector build limits
+
+Each vector index build has a separate memory allowance.
+`GEODE_VECTOR_BUILD_BUDGET_MB` defaults to 2048 MiB. Zero disables the
+limit. `GEODE_VECTOR_BUILD_CHUNK` defaults to 65,536 identifiers, with
+values limited to 1 through 65,536. Smaller chunks reduce temporary copies
+and the time writers can wait for each snapshot.
+
+The meter counts live allocations for identifier arrays, vector copies,
+the replacement HNSW index, its worker pool allocations and construction
+scratch. It does not reserve process memory or include the original index,
+thread stacks, resident graph or concurrent builds. Leave space for all
+of them. A limit below the size of the replacement index cannot be fixed
+by reducing chunk size alone.
+
+A refused build (`VectorBuildBudgetExceeded`, SQLSTATE 53200) or a canceled
+build (`VectorBuildCancelled`, 57014) discards private work and removes the
+potentially stale runtime index. If the creation statement has already
+committed, its result includes an `IndexBackfillFailed` warning. Check
+the server log for the specific reason. The catalog entry still exists.
+A later search can retry from the durable rows. Under continued memory
+pressure a search may use a slower scan subject to normal read limits.
+A disconnected caller does not trigger a replacement scan.
+
+Run `zig build test-sonny779-vector-budget test-sonny6607-index-backfill-warning`
+to check cancellation during insertion, exact refusal and recovery, a
+committed creation with insufficient memory, and the next search.
 
 ---
 

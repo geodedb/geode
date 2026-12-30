@@ -3442,6 +3442,9 @@ fn evalVectorKnn(allocator: std.mem.Allocator, args: []*ast.Expr, env: Env) Eval
     const knn_graph = (try currentKnnScanScope()).graph;
     @import("execution/statement_dispatcher.zig")
         .ensureAdvancedVectorIndexForPropertyInGraph(allocator, knn_graph, property_name) catch |err| {
+        // A memory refusal can fall back to a bounded scan. A canceled
+        // request must stop, including on the first search after restart.
+        if (err == error.VectorBuildCancelled) return EvalError.ReadQueryCancelled;
         const logging = @import("logging");
         logging.scoped("eval").warn("knn: the vector index for the property could not be rebuilt; answering by a scan", &.{
             logging.Attr.string("property", property_name),
