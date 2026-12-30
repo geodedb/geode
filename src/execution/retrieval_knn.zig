@@ -75,7 +75,30 @@ pub fn check(arena: std.mem.Allocator, q: ast.Query, index: *stats.Index) !bool 
     if (parts.len == 0 or parts.len > 4096) return false;
     const data = try arena.alloc(f32, parts.len);
     for (parts, data) |p, *value| value.* = literal(p.*) orelse return false;
-    return eval.probeKnnIndex(arena, index.key, index.selection.property, .{ .data = data, .dim = @intCast(data.len) }, @intCast(call[2].Int), call[3].String) catch |err| switch (err) {
+    return search(arena, index, data, @intCast(call[2].Int), call[3].String);
+}
+
+/// A fixed nonzero query exercises the selected index at the approved
+/// dimension. No source embeddings or query strings are needed. Use the
+/// same read filters, storage generation and result checks as literal KNN.
+pub const Sample = struct {
+    label: []const u8,
+    property: []const u8,
+    dimension: usize,
+    metric: []const u8,
+
+    pub fn run(self: Sample, arena: std.mem.Allocator, index: *stats.Index) !bool {
+        if (!index.stable() or !eq(u8, self.label, index.selection.label) or !eq(u8, self.property, index.selection.property)) return false;
+        if (self.dimension == 0 or self.dimension > 4096) return false;
+        const data = try arena.alloc(f32, self.dimension);
+        @memset(data, 0);
+        data[0] = 1;
+        return search(arena, index, data, 1, self.metric);
+    }
+};
+
+fn search(arena: std.mem.Allocator, index: *stats.Index, data: []f32, k: usize, metric: []const u8) !bool {
+    return eval.probeKnnIndex(arena, index.key, index.selection.property, .{ .data = data, .dim = @intCast(data.len) }, k, metric) catch |err| switch (err) {
         error.OutOfMemory, error.ReadQueryCancelled, error.ReadQueryBudgetExceeded, error.TenantScopeRequired => return err,
         else => return false,
     };

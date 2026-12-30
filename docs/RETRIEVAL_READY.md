@@ -85,6 +85,24 @@ read with its usual row filters. It cannot run a general statement from a
 probe or substitute a full scan. The procedure honors read cancellation
 and the read memory budget.
 
+### Check a large vector index without copying an embedding
+
+Keep the text search in `plan_probes`. Instead of including a second literal
+query, add this top-level field using the approved embedding settings.
+
+```json
+"knn_probe": {"label":"Doc","property":"emb","dimension":4096,"metric":"l2"}
+```
+
+Geode builds a vector with the first component set to one and the others
+set to zero. It asks the selected index for one visible neighbor. The
+label, property, dimension (1–4,096) and metric (`l2`, `cosine` or `dot`)
+must match. The sample occupies one of the eight probe slots and runs
+alongside the required literal probes. It checks index availability and
+visibility. Measure search relevance separately on approved examples.
+Older versions can reject the field. Keep the previous edition active if
+the check is unavailable.
+
 ## If a check fails
 
 Keep the previous approved edition serving. For `min_node_count`,

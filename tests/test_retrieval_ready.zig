@@ -85,15 +85,25 @@ test "SONNY-779 strict tenants see only authorized rows, edges, probe results an
     const before = geode.tenancy.isStrictTenancy();
     geode.tenancy.setStrictTenancy(true);
     defer geode.tenancy.setStrictTenancy(before);
+    const aa = s.arena.allocator();
+    const shaped = try with(aa, full, "\"plan_probes\"", try with(aa, shape, "4096", "2"));
+    try t.expectError(error.TenantScopeRequired, ready(&s, shaped));
     try t.expectError(error.TenantScopeRequired, ready(&s, full));
     try t.expectError(error.TenantScopeRequired, s.run(coverage));
     s.ctx.tenant_id = h.tenant_a;
+    try requireReady(&s, shaped);
     var one = try ready(&s, full);
     defer one.deinit(a);
     try t.expect(one.rows[0][0].Bool);
     try t.expectEqual(@as(i64, 2), one.rows[0][2].Int);
     try t.expectEqual(@as(i64, 1), one.rows[0][3].Int);
     s.ctx.tenant_id = h.tenant_b;
+    // The text hit in this tenant cannot be paired with the other
+    // tenant's vectors, even when both tenants use the same index.
+    var no_neighbor = try ready(&s, shaped);
+    defer no_neighbor.deinit(a);
+    try fails(no_neighbor, "plan_probe");
+    try t.expect(!no_neighbor.rows[0][8].Bool);
     var two = try ready(&s, full);
     defer two.deinit(a);
     try fails(two, "min_node_count");
@@ -234,6 +244,7 @@ test "SONNY-779 RLS applies to node and edge counts, both indexes and the actual
     const live = try s.run(knn);
     try t.expectEqual(@as(usize, 1), live.rows.len);
     try requireReady(&s, try with(aa, full, fquery, knn));
+    try requireReady(&s, try with(aa, full, "\"plan_probes\"", try with(aa, shape, "4096", "2")));
     const limited = try with(aa, full, "kestrel", "peregrine");
     var denied = try ready(&s, limited);
     defer denied.deinit(a);
@@ -338,4 +349,43 @@ test "SONNY-808 named parameters bind exact strings for both retrieval procedure
     try t.expectEqual(@as(f64, 1), report.rows[0][2].Double);
     s.ctx.query_param_values = &.{ .{ .Bool = true }, .{ .Str = "Doc" } };
     try t.expectError(error.TypeMismatch, s.run(detail_call));
+}
+
+const shape = "\"knn_probe\":{\"label\":\"Doc\",\"property\":\"emb\",\"dimension\":4096,\"metric\":\"l2\"},\"plan_probes\"";
+test "SONNY-779 run a 4096-dimensional live KNN check without uploading source embeddings" {
+    h.execution.initEvaluator();
+    var s = try h.Session.init(.persisted);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    const aa = s.arena.allocator();
+    const basis = "1" ++ ",0" ** 4095;
+    const docs = try with(aa, try with(aa, pair, "0.0,2.0", basis), "1.0,2.0", basis);
+    for ([_][]const u8{ docs, fts, vec }) |stmt| try s.execAs(null, null, stmt);
+    const spec = try with(aa, full, "\"plan_probes\"", shape);
+    try requireReady(&s, spec);
+    for ([_][]const u8{
+        try with(aa, shape, "4096", "4095"),
+        try with(aa, shape, "l2", "cosine"),
+        try with(aa, shape, "Doc", "Other"),
+        try with(aa, shape, "emb", "unrelated"),
+    }) |wrong| {
+        var rejected = try ready(&s, try with(aa, full, "\"plan_probes\"", wrong));
+        defer rejected.deinit(a);
+        try fails(rejected, "plan_probe");
+    }
+    const eight = ("\"" ++ fquery ++ "\",") ** 7 ++ "\"" ++ fquery ++ "\"";
+    try t.expectError(error.InvalidArgs, ready(&s, try with(aa, spec, "\"" ++ fquery ++ "\"", eight)));
+    var missing = try ready(&s, try with(aa, spec, "\"" ++ fquery ++ "\"", ""));
+    defer missing.deinit(a);
+    try fails(missing, "plan_probe");
+    var no_text = try ready(&s, try with(aa, spec, "kestrel", "badger"));
+    defer no_text.deinit(a);
+    try fails(no_text, "plan_probe");
+    for ([_][]const u8{
+        try with(aa, shape, "4096", "4097"),
+        try with(aa, shape, "4096", "0"),
+        try with(aa, shape, "l2", "guess"),
+        try with(aa, shape, "emb", ""),
+    }) |invalid| try t.expectError(error.InvalidArgs, ready(&s, try with(aa, full, "\"plan_probes\"", invalid)));
+    try requireReady(&s, spec);
 }

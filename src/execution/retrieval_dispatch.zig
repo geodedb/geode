@@ -26,6 +26,7 @@ const Spec = struct {
     expected_node_digest: ?[]const u8 = null,
     expected_edge_digest: ?[]const u8 = null,
     expected_vector_generation: ?i64 = null,
+    knn_probe: ?@import("retrieval_knn.zig").Sample = null,
     plan_probes: []const []const u8 = &.{},
 
     fn validate(self: Spec) !void {
@@ -33,6 +34,12 @@ const Spec = struct {
         try nameCheck(self.fts_index);
         try nameCheck(self.vector_index);
         if (self.labels.len == 0 or self.labels.len > 64 or self.plan_probes.len > 8) return error.InvalidArgs;
+        if (self.knn_probe) |sample| {
+            if (self.plan_probes.len == 8 or sample.dimension == 0 or sample.dimension > 4096) return error.InvalidArgs;
+            try nameCheck(sample.label);
+            try nameCheck(sample.property);
+            if (!eq(u8, sample.metric, "l2") and !eq(u8, sample.metric, "cosine") and !eq(u8, sample.metric, "dot")) return error.InvalidArgs;
+        }
         for (self.labels, 0..) |label, i| {
             try nameCheck(label);
             for (self.labels[0..i]) |other| if (eq(u8, label, other)) return error.InvalidArgs;
@@ -162,6 +169,11 @@ fn verdict(a: Allocator, scratch: Allocator, ctx: Context, input: []const u8) !R
     for (spec.plan_probes) |query| {
         try reads.check();
         if (!try probe(scratch, ctx, query, text, vector)) probes = false;
+    }
+    if (spec.knn_probe) |basis| {
+        try reads.check();
+        const hit = if (vector) |index| try basis.run(scratch, index) else false;
+        if (!hit) probes = false;
     }
     if (!probes) try reasons.append(scratch, "plan_probe");
     if (text) |index| if (index.state == .live and !index.verifyText(ctx)) try reasons.append(scratch, "fts changed during probe");
