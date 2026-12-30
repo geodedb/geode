@@ -80,6 +80,84 @@ const Harness = struct {
     }
 };
 
+// CANARY: REQ=REQ-SONNY-779-FTS-BACKFILL; FEATURE="FullText"; ASPECT=RecoverableBackfill; STATUS=TESTED; TEST=tests/test_fts_rebuild.zig; OWNER=fts; UPDATED=2026-12-30
+test "SONNY-779 failed backfill cannot certify an empty index and retry restores search" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const aa = h.arena.allocator();
+    var inserted = try h.runQuery("INSERT (:ImportDoc {body: 'orchard orchard meadow'})");
+    inserted.deinit(aa);
+    const fts = execution.fts_index_ops;
+    const graph = graph_store.DEFAULT_GRAPH_NAME;
+    // The first allocation owns the sorted node IDs. Exhaust the scratch
+    // budget while preparing the text, with the new engine already open.
+    var limited = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    const attempt = fts.createFulltextIndex(limited.allocator(), graph, "import_idx", "ImportDoc", &.{"body"});
+    try testing.expect(limited.has_induced_failure);
+    try testing.expectError(error.OutOfMemory, attempt);
+    try fts.createFulltextIndex(h.allocator, graph, "import_idx", "ImportDoc", &.{"body"});
+    var result = try h.runQuery("CALL geode.fts.search('import_idx', 'orchard')");
+    defer result.deinit(aa);
+    try testing.expectEqual(@as(usize, 1), result.rows.len);
+}
+
+fn allocatePostings(allocator: std.mem.Allocator) !void {
+    const tokenizer = geode.index.fts_tokenizer;
+    const postings = try tokenizer.tokenize(allocator, "orchard orchard meadow", "body");
+    defer tokenizer.freeTermPostings(allocator, postings);
+    try testing.expectEqual(@as(usize, 2), postings.len);
+    try testing.expectEqualStrings("orchard", postings[0].term);
+    try testing.expectEqualStrings("body", postings[0].field.?);
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, postings[0].positions);
+    try testing.expectEqualStrings("meadow", postings[1].term);
+}
+
+test "SONNY-779 grouped terms and partial postings unwind at each allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, allocatePostings, .{});
+}
+
+test "SONNY-779 first text during rebuild is searchable and counted once" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const aa = h.arena.allocator();
+    // The original row has no text to index. Its ID appears in the label
+    // snapshot, but cannot already have a posting when SET supplies the text.
+    var inserted = try h.runQuery("INSERT (:FirstTextDoc {k: 1})");
+    inserted.deinit(aa);
+    try execution.fts_index_ops.createFulltextIndex(h.allocator, graph_store.DEFAULT_GRAPH_NAME, "first_text_idx", "FirstTextDoc", &.{"body"});
+
+    const Hook = struct {
+        var harness: *Harness = undefined;
+        var fired: bool = false;
+        var failure: ?anyerror = null;
+        fn run(index_name: []const u8) void {
+            if (!std.mem.eql(u8, index_name, "first_text_idx") or fired) return;
+            fired = true;
+            var result = harness.runQuery("MATCH (n:FirstTextDoc) SET n.body = 'firsttextzebra'") catch |err| {
+                failure = err;
+                return;
+            };
+            result.deinit(harness.arena.allocator());
+        }
+    };
+    Hook.harness = &h;
+    Hook.fired = false;
+    Hook.failure = null;
+    execution.fts_index_ops.rebuild_backfilled_hook = &Hook.run;
+    defer {
+        execution.fts_index_ops.rebuild_backfilled_hook = null;
+        Hook.harness = undefined;
+    }
+    const catalog = execution.getCatalogInstanceIfPresent() orelse return error.NoCatalog;
+    const indexed = try execution.fts_index_ops.rebuildFulltextIndex(h.allocator, catalog, graph_store.DEFAULT_GRAPH_NAME, "first_text_idx");
+    if (Hook.failure) |err| return err;
+    try testing.expect(Hook.fired);
+    try testing.expectEqual(@as(u64, 1), indexed);
+    var result = try h.runQuery("CALL geode.fts.search('first_text_idx', 'firsttextzebra')");
+    defer result.deinit(aa);
+    try testing.expectEqual(@as(usize, 1), result.rows.len);
+}
+
 test "geode.fts.rebuild reindexes nodes missed by out-of-band writes" {
     var h = try Harness.init(testing.allocator);
     defer h.deinit();

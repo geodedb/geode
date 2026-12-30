@@ -30,6 +30,11 @@
 - **Server restore status (SONNY-6300).** Use the returned job ID with
   `geode restore --server <addr> --job <id>` to check a staged restore
   after a timeout. See [server restore](USAGE.md) for retention limits.
+- **Full-text rebuilds (SONNY-779).** A document that gains its first
+  searchable text during a rebuild now appears once in the index and in
+  the coverage count. Creating or rebuilding an index reports errors
+  when processing documents or flushing the index fails. Retry the
+  operation after resolving the error.
 - **MERGE endpoint resolution (SONNY-3241, SONNY-2806).** Reuse a live
   holder's uniqueness check and invalidate reader snapshots on shard
   writes. See the [concurrency measurements](performance/2026-12-21-merge-readers.md).

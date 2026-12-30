@@ -102,17 +102,19 @@ pub fn tokenize(allocator: std.mem.Allocator, text: []const u8, field: ?[]const 
         const nfc = try geode_unicode.nfcNormalize(allocator, raw);
         defer allocator.free(nfc);
         const folded = try geode_unicode.foldCase(allocator, nfc);
-        defer allocator.free(folded);
+        var grouped = false;
+        defer if (!grouped) allocator.free(folded);
 
         if (folded.len == 0) continue; // dropped: normalizes to empty
 
         const gop = try groups.getOrPut(folded);
         if (!gop.found_existing) {
-            // Dupe the key so it survives `folded` being freed; record order.
-            const key = try allocator.dupe(u8, folded);
-            gop.key_ptr.* = key;
+            // The map now owns the normalized key. Initialize its list
+            // before the next fallible operation so cleanup can always
+            // visit every entry, including on allocation failure.
+            grouped = true;
             gop.value_ptr.* = .empty;
-            try order.append(allocator, key);
+            try order.append(allocator, folded);
         }
         try gop.value_ptr.append(allocator, position);
     }
@@ -135,13 +137,11 @@ pub fn tokenize(allocator: std.mem.Allocator, text: []const u8, field: ?[]const 
         // Positions are appended in raw-stream order, hence already strictly
         // ascending; sort defensively to satisfy the fts_storage contract.
         const positions = try allocator.dupe(u32, positions_list.items);
+        errdefer allocator.free(positions);
         std.mem.sort(u32, positions, {}, std.sort.asc(u32));
 
         const term_copy = try allocator.dupe(u8, key);
-        errdefer {
-            allocator.free(term_copy);
-            allocator.free(positions);
-        }
+        errdefer allocator.free(term_copy);
 
         var field_copy: ?[]const u8 = null;
         if (field) |f| {

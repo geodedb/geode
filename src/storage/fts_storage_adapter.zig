@@ -142,8 +142,8 @@ pub const FtsStorageAdapter = struct {
     /// skip that write on a `true` return. The rebuild's backfill phase does
     /// NOT consult this map (it re-reads current store state directly);
     /// only the POST-backfill drain in `fts_index_ops.rebuildFulltextIndex`
-    /// does, via `endRebuild`, reindexing every pending id NOT already
-    /// covered by the backfill snapshot with a plain `.create`-style write —
+    /// does. It asks indexNodeIfAbsent about every queued id. An id in the
+    /// label snapshot may have had no text until the queued write.
     /// NEVER delete-then-reindex (fts-storage tombstones are permanent per
     /// doc_id, so a stray delete on a doc_id backfill just wrote would
     /// permanently hide it). A node deleted mid-rebuild whose id ends up
