@@ -35,15 +35,52 @@ const cases = [_]Case{
     .{ .q = "MATCH (n:C6525) WITH n, n.t AS t WHERE n.k IN (MATCH (m:C6525) WHERE m.t = t AND m.k > 1 RETURN m.k) RETURN n.k AS k", .want = &.{ "2", "3", "4" } },
     // Two levels deep: the innermost reads the outermost row.
     .{ .q = "MATCH (n:C6525) WHERE n.k IN (MATCH (m:C6525) WHERE m.k IN (MATCH (o:C6525) WHERE o.t = n.t RETURN o.k) RETURN m.k) RETURN n.k AS k", .want = &.{ "1", "2", "3", "4" } },
-    // The subquery's own pattern binding a variable of the outer row: its
-    // pattern would have to join with the row (ISO 14.4 SR 5 c), GR 1),
-    // which no executor does; refused with 0A000 (error.Unsupported), never
-    // matched afresh (it answered every row).
-    .{ .q = "MATCH (n:C6525) WHERE 'x' IN (MATCH (n)-[:L6525]->(o) RETURN o.s) RETURN n.k AS k", .err = error.Unsupported },
+    // SONNY-6537. A repeated pattern variable constrains the nested MATCH
+    // to the incoming row. An unrelated node with the same label must not
+    // match just because the same edge exists elsewhere in the graph.
+    .{ .q = "MATCH (n:C6525) WHERE 'x' IN (MATCH (n)-[:L6525]->(o) RETURN o.s) RETURN n.k AS k", .want = &.{"1"}, .subquery_runs = 4 },
+    .{ .q = "MATCH (n:C6525) WHERE 'x' NOT IN (MATCH (n)-[:L6525]->(o) RETURN o.s) RETURN n.k AS k", .want = &.{ "2", "3", "4" } },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (MATCH (n:C6525) RETURN n.k) RETURN n.k AS k", .want = &.{"1"} },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (MATCH (n:D6525) RETURN 1) RETURN n.k AS k", .want = &.{} },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (MATCH (n {k: 2}) RETURN 1) RETURN n.k AS k", .want = &.{"2"} },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (MATCH (n:C6525) WHERE n.k = 3 RETURN 1) RETURN n.k AS k", .want = &.{"3"} },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (MATCH (o:D6525)<-[:L6525]-(n) RETURN 1) RETURN n.k AS k", .want = &.{"1"} },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (MATCH (n)-[:L6525]->(o) RETURN 1 LIMIT 0) RETURN n.k AS k", .want = &.{} },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (MATCH (n)-[:L6525]->(o) RETURN 1 OFFSET 1) RETURN n.k AS k", .want = &.{} },
     .{ .q = "MATCH (n:C6525) WHERE 1 IN (UNWIND [1] AS n RETURN n) RETURN n.k AS k", .err = error.Unsupported },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (FOR n IN [1] RETURN n) RETURN n.k AS k", .err = error.Unsupported },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (LET n = 1 RETURN n) RETURN n.k AS k", .err = error.Unsupported },
+    .{ .q = "MATCH (n:C6525) WHERE n.k IN (LET x = n.k RETURN x AS v) RETURN n.k AS k", .want = &.{ "1", "2", "3", "4" } },
+    .{ .q = "MATCH (n:C6525) WHERE n.k IN (LET x = n.k MATCH (n)-[:L6525]->(o) RETURN x AS v) RETURN n.k AS k", .want = &.{"1"} },
+    .{ .q = "MATCH (n:C6525) WHERE n.k IN (LET x = n.k MATCH (n)-[:L6525]->(o) RETURN x AS v LIMIT 0) RETURN n.k AS k", .want = &.{} },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (MATCH (n)-[:L6525]->(o) RETURN count(o)) RETURN n.k AS k", .want = &.{"1"} },
+    .{ .q = "MATCH (n:C6525) WHERE 0 IN (MATCH (n)-[:L6525]->(o) RETURN count(o)) RETURN n.k AS k", .want = &.{ "2", "3", "4" } },
+    .{ .q = "MATCH (n:C6525) WHERE n.k IN (LET x = n.k MATCH (n) RETURN x AS v) RETURN n.k AS k", .want = &.{ "1", "2", "3", "4" } },
+    // Incoming row variables can appear in the projection, target, or both
+    // ends of a hop. A request parameter stays a separate input.
+    .{ .q = "MATCH (n:C6525) WHERE n.k IN (MATCH (n)-[:L6525]->(o) WHERE n.k >= $lo RETURN n.k) RETURN n.k AS k", .params = &.{.{ .name = "lo", .value = .{ .Int = 1 } }}, .want = &.{"1"} },
+    .{ .q = "MATCH (n:C6525) WHERE 'x' IN (MATCH (n)-[:L6525]->(o) WHERE n.k >= $lo RETURN o.s) RETURN n.k AS k", .params = &.{.{ .name = "lo", .value = .{ .Int = 2 } }}, .want = &.{} },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (MATCH (n)-[:L6525]->(n) RETURN 1) RETURN n.k AS k", .want = &.{} },
+    .{ .q = "MATCH (n:C6525) WHERE 1 NOT IN (MATCH (n)-[:L6525]->(o) RETURN 1 LIMIT 0) RETURN n.k AS k", .want = &.{ "1", "2", "3", "4" } },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (MATCH (n:C6525) RETURN 1 LIMIT $maximum) RETURN n.k AS k", .params = &.{.{ .name = "maximum", .value = .{ .Int = 0 } }}, .want = &.{} },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (MATCH (n:C6525) WHERE n.k IS NOT NULL RETURN 1 OFFSET 1) RETURN n.k AS k", .want = &.{} },
+    .{ .q = "MATCH (n:C6525) WHERE 'x' IN (MATCH (n)-[:L6525]->(o) WITH n, o RETURN o.s) RETURN n.k AS k", .want = &.{"1"} },
+    .{ .q = "MATCH (n:C6525) WITH n AS renamed WHERE 'x' IN (MATCH (renamed)-[:L6525]->(o) RETURN o.s) RETURN renamed.k AS k", .want = &.{"1"} },
+    .{ .q = "MATCH (n:C6525) WHERE 'x' IN (MATCH (m:C6525) WHERE m.k IN (MATCH (n)-[:L6525]->(o) RETURN n.k) RETURN 'x') RETURN n.k AS k", .want = &.{"1"} },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (MATCH (o:D6525) RETURN 1 LIMIT 0) RETURN n.k AS k", .want = &.{}, .subquery_runs = 1 },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (MATCH (o:D6525) RETURN 1 OFFSET 1) RETURN n.k AS k", .want = &.{}, .subquery_runs = 1 },
+    // The outer variable can also appear after a local iteration. A zero
+    // cardinality FOR contributes no rows. Windows cover the joined result.
+    .{ .q = "MATCH (n:C6525) WHERE 'x' IN (FOR flag IN [1] MATCH (n)-[:L6525]->(o) RETURN o.s) RETURN n.k AS k", .want = &.{"1"} },
+    .{ .q = "MATCH (n:C6525) WHERE 'x' IN (FOR flag IN [] MATCH (n)-[:L6525]->(o) RETURN o.s) RETURN n.k AS k", .want = &.{} },
+    .{ .q = "MATCH (n:C6525) WHERE 2 IN (FOR flag IN [1, 2] MATCH (n)-[:L6525]->(o) RETURN flag OFFSET 1 LIMIT 1) RETURN n.k AS k", .want = &.{"1"} },
+    .{ .q = "MATCH (n:C6525) WHERE 'x' IN (UNWIND [1] AS flag MATCH (n)-[:L6525]->(o) RETURN o.s) RETURN n.k AS k", .want = &.{"1"} },
+    .{ .q = "MATCH (n:C6525) WHERE 'x' IN (UNWIND [] AS flag MATCH (n)-[:L6525]->(o) RETURN o.s) RETURN n.k AS k", .want = &.{} },
+    .{ .q = "MATCH (n:C6525) WHERE 'x' IN (MATCH (n)-[:L6525]->(o) WITH o MATCH (target:D6525) RETURN target.s) RETURN n.k AS k", .want = &.{"1"} },
+    .{ .q = "MATCH (n:C6525) WHERE n.k IN (FOR x IN [n.k] RETURN x) RETURN n.k AS k", .want = &.{ "1", "2", "3", "4" } },
+    .{ .q = "MATCH (n:C6525) WHERE 'x' IN (MATCH (n)-[:L6525]->(o) WITH o RETURN o.s LIMIT 0) RETURN n.k AS k", .want = &.{} },
     // A correlated subquery runs once per outer row.
     .{ .q = "MATCH (n:C6525) WHERE n.k IN (MATCH (m:C6525) WHERE m.t = n.t RETURN m.k) RETURN n.k AS k", .want = &.{ "1", "2", "3", "4" }, .subquery_runs = 4 },
-    // An uncorrelated subquery answers as before.
     // An uncorrelated subquery answers as before, and runs once for the
     // statement, not once per row; so does one that reads only a request
     // parameter.

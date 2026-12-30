@@ -115,10 +115,12 @@ pub const Names = struct {
     /// The names its own parts bind (pattern elements, UNWIND, FOR, LET,
     /// a path variable), outside its expressions.
     bound: std.StringHashMapUnmanaged(void) = .empty,
+    definitions: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn deinit(n: *Names, allocator: std.mem.Allocator) void {
         n.set.deinit(allocator);
         n.bound.deinit(allocator);
+        n.definitions.deinit(allocator);
     }
 
     pub fn has(n: *const Names, name: []const u8) bool {
@@ -165,6 +167,11 @@ const Collector = struct {
         try c.names.bound.put(c.alloc, s, {});
     }
 
+    fn define(c: *Collector, s: []const u8) error{OutOfMemory}!void {
+        try c.bind(s);
+        try c.names.definitions.put(c.alloc, s, {});
+    }
+
     fn bindPattern(c: *Collector, p: ast.GraphPattern) error{OutOfMemory}!void {
         for (p.chains) |ch| {
             if (ch.name) |n| try c.bind(n);
@@ -188,16 +195,24 @@ const Collector = struct {
             if (q.create_pattern) |p| try c.bindPattern(p);
             if (q.merge_statement) |m| try c.bindPattern(m.pattern);
             if (q.path_variable) |p| try c.bind(p);
-            if (q.unwind_clause) |u| try c.bind(u.variable);
-            for (q.inline_let_bindings) |b| try c.bind(b.variable);
+            if (q.unwind_clause) |u| try c.define(u.variable);
+            for (q.inline_let_bindings) |b| try c.define(b.variable);
+            // Leading GQL LET is lowered to an initial projection by the parser.
+            // Its aliases must participate in outer-name collision detection.
+            const initial = q.initial_with orelse if (q.is_initial_with) q.with_clause else null;
+            if (initial) |projection| {
+                for (projection.items) |item| {
+                    if (item.alias) |name| try c.define(name);
+                }
+            }
             if (q.for_statement) |f| {
-                try c.bind(f.variable);
-                if (f.ordinality_var) |v| try c.bind(v);
-                if (f.offset_var) |v| try c.bind(v);
+                try c.define(f.variable);
+                if (f.ordinality_var) |v| try c.define(v);
+                if (f.offset_var) |v| try c.define(v);
                 for (f.nested) |loop| {
-                    try c.bind(loop.variable);
-                    if (loop.ordinality_var) |v| try c.bind(v);
-                    if (loop.offset_var) |v| try c.bind(v);
+                    try c.define(loop.variable);
+                    if (loop.ordinality_var) |v| try c.define(v);
+                    if (loop.offset_var) |v| try c.define(v);
                 }
                 if (f.body) |b| try todo.append(c.alloc, b);
             }

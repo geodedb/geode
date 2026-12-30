@@ -776,12 +776,15 @@ fn continueChain(allocator: std.mem.Allocator, current_result_in: ExecutionResul
         return chainFinalAggregate(allocator, current_result, next_query_ptr, context);
     }
 
-    // If current result has no rows, still execute next query once with empty bindings
+    // Empty input has no working record to extend. All whole-table stages
+    // and aggregates that can produce a row have already been handled.
     if (current_result.rows.len == 0) {
-        const next_result = try executeQueryChainWithBindings(allocator, next_query_ptr.*, context, &.{}, &.{});
+        const columns = try generateUniqueColumnNames(allocator, chain_final_query.ret.items);
+        errdefer freeColumnNames(allocator, columns);
+        const rows = try allocator.alloc([]Value, 0);
         current_live = false;
         releasePart(allocator, &current_result);
-        return next_result;
+        return .{ .columns = columns, .rows = rows, .flags = .empty };
     }
 
     // Now execute the next query with the current result as bindings
@@ -859,6 +862,33 @@ fn continueChain(allocator: std.mem.Allocator, current_result_in: ExecutionResul
 }
 
 // Helper function to execute a query with pre-existing bindings from a previous query
+// CANARY: REQ=REQ-SONNY-6537; FEATURE="Correlated subqueries"; ASPECT=PatternJoin; STATUS=TESTED; TEST=tests/test_sonny6525_correlated_subquery.zig; OWNER=execution; UPDATED=2026-12-30
+/// Run the nested read over the already resolved working record. A FOR
+/// or UNWIND must expand the record before a MATCH sees the bindings.
+/// Neither clause may create a row from an empty list.
+pub fn executeBoundSubquery(allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext) anyerror!ExecutionResult {
+    if (query_traits.isQueryMutating(&q)) return error.WriteClauseNotApplied;
+    const names = context.query_param_names;
+    const values = context.query_param_values;
+    const incoming = [_][]Value{@constCast(values)};
+    if (q.for_statement) |fr| {
+        if (fr.body) |body| {
+            if (query_traits.isQueryMutating(body)) return error.WriteClauseNotApplied;
+            return runReadForBody(allocator, fr.*, body, names, &incoming, context);
+        }
+        return statement_handlers.executeForReturn(allocator, fr.*, names, &incoming, context);
+    }
+    if (q.unwind_clause) |clause| {
+        var body = q;
+        body.unwind_clause = null;
+        const iteration: ast.ForStatement = .{ .variable = clause.variable, .collection = clause.list_expr, .body = &body };
+        return runReadForBody(allocator, iteration, &body, names, &incoming, context);
+    }
+    // The context also carries the bindings as query parameters. The
+    // chain appends its own row values when combining parameters below.
+    return executeQueryChainWithBindings(allocator, q, context, names, values);
+}
+
 fn executeQueryChainWithBindings(allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext, binding_names: []const []const u8, binding_values: []const Value) anyerror!ExecutionResult {
     // Check if this query also has a next_query (multi-level chaining)
     if (q.next_query) |next_query_ptr| {
@@ -1024,6 +1054,7 @@ pub fn executeQueryWithBindingsImpl(allocator: std.mem.Allocator, q: ast.Query, 
                 // path variable, an OPTIONAL MATCH or a name bound to anything
                 // but a node go to the matcher, which joins on the binding.
                 if (node_pattern.name == null or node_pattern.labels.len != 0 or node_pattern.props != null or
+                    q.initial_with != null or q.is_initial_with or q.inline_let_bindings.len != 0 or
                     chain.name != null or q.path_variable != null or chain.is_optional or chain.is_shortest)
                 {
                     all_vars_bound = false;
@@ -1229,7 +1260,7 @@ pub fn executeQueryWithBindingsImpl(allocator: std.mem.Allocator, q: ast.Query, 
     // C1). It went to the legacy executor with the WITH read as a projection
     // of the matched rows: the MATCH variables read NULL and a WHERE on the
     // WITH's values matched nothing.
-    if (write_shape.bindsInitialWithRead(q)) return executeWithInitialWith(allocator, q, context, combined.names, combined.values, .query);
+    if (write_shape.bindsInitialWithRead(q)) return executeWithInitialWith(allocator, q, context, combined.names, combined.values, .bindings);
     // Extract current graph from session context for graph-isolated query execution
     const current_graph = if (context.session_state) |session| session.graph else null;
     return executeMatchQueryImpl(allocator, q, combined.names, combined.values, &.{}, current_graph);
@@ -2380,7 +2411,7 @@ fn executeWithInitialWith(
     context: ExecutionContext,
     resolved_param_names: []const []const u8,
     resolved_param_values: []const Value,
-    comptime via: enum { legacy, query },
+    comptime via: enum { legacy, query, bindings },
 ) anyerror!ExecutionResult {
     const exec_ctx: *ExecutionContext = @constCast(&context);
     const wc = q.initial_with.?;
@@ -2440,6 +2471,9 @@ fn executeWithInitialWith(
     part_ctx.query_param_values = values;
     var result = switch (via) {
         .legacy => try executeLegacyQueryWithResolvedParams(allocator, part, part_ctx, names, values),
+        // A leading LET adds its aliases to the incoming record. Preserve
+        // that record when matching the rest of the correlated read.
+        .bindings => try executeQueryWithBindingsImpl(allocator, part, part_ctx, names, values),
         .query => blk: {
             // Its LET and CTE are among the parameters already.
             part.let_bindings = &.{};
