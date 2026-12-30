@@ -17,8 +17,18 @@ test "SONNY-3368 repeated independent starts reuse one label scan, with fresh pr
         var s = try harness.Session.init(mode);
         defer s.deinit();
         try s.seed();
+        geode.graph_store.resetTestOutgoingReads();
+        const before = geode.graph_store.testScanBoxes();
         try check(&s, "MATCH (a:G)-[:R]->(b), (c:G), (d:G), (e:G {i: -1}) RETURN a.i", 0, 1);
+        try testing.expectEqual(@as(u64, 0), geode.graph_store.testOutgoingReads());
+        try testing.expectEqual(before, geode.graph_store.testScanBoxes());
         try check(&s, "MATCH (a:G)-[:R]->(b), (c:G), (d:G {i: 4}) RETURN a.i, c.i", 100, 1);
+        try testing.expect(geode.graph_store.testOutgoingReads() > 0);
+        geode.graph_store.resetTestOutgoingReads();
+        try check(&s, "MATCH (a:G)-[:R]->(b), (e:G {i: 888}) RETURN count(*) AS n", 1, 1);
+        try testing.expectEqual(@as(u64, 0), geode.graph_store.testOutgoingReads());
+        try check(&s, "MATCH (a:G)-[:R]->(b), (e:G {i: 2+2}) RETURN a.i", 10, 1);
+        try check(&s, "MATCH (a:G)-[:R]->(b), (e:G {i: 1}), (f:G {i: 2}) RETURN a.i", 10, 1);
         // The first filtered start is never the source of an unfiltered one.
         try check(&s, "MATCH (a:G {i: 2})-[:R]->(b), (c:G), (d:G {i: 5}) RETURN c.i", 10, 2);
         try check(&s, "MATCH (a:G)-[:R]->(b), (c:Q), (d:G {i: 3}) RETURN a.i, c.i", 40, 2);

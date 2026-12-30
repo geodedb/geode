@@ -63,119 +63,12 @@ const vanish_idle_deadline_ms: i64 = 30_000;
 /// Case 2: well below the default 60 s watchdog.
 const close_idle_deadline_ms: i64 = 20_000;
 
-fn nowMillis() i64 {
-    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
-}
+const reader_idle = @import("reader_idle.zig");
+const nowMillis = reader_idle.nowMillis;
+const sleepMillis = reader_idle.sleepMillis;
+const procCpuTicks = reader_idle.procCpuTicks;
+const idleAfter = reader_idle.idleAfter;
 
-fn sleepMillis(ms: u64) void {
-    std.Io.Threaded.global_single_threaded.io().sleep(.fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms), .awake) catch {};
-}
-
-/// Process `pid`'s CPU time so far (user + system), in clock ticks (1/100 s).
-fn procCpuTicks(pid: std.posix.pid_t) u64 {
-    var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/stat", .{pid}) catch return 0;
-    var buf: [1024]u8 = undefined;
-    const fd = std.c.open(path, .{});
-    if (fd < 0) return 0;
-    defer _ = std.c.close(fd);
-    const got = std.c.read(fd, &buf, buf.len);
-    if (got <= 0) return 0;
-    const text = buf[0..@intCast(got)];
-    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return 0;
-    var fields = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
-    var i: usize = 3;
-    var total: u64 = 0;
-    while (fields.next()) |f| : (i += 1) {
-        if (i == 14 or i == 15) total += std.fmt.parseInt(u64, f, 10) catch 0;
-        if (i == 15) break;
-    }
-    return total;
-}
-
-const ThreadSample = struct { tid: u32, ticks: u64, runnable: bool };
-const max_threads = 1024;
-
-/// One thread's CPU ticks so far and whether it is runnable (state R).
-fn threadStat(pid: std.posix.pid_t, tid: u32) ?ThreadSample {
-    var path_buf: [96]u8 = undefined;
-    const path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/task/{d}/stat", .{ pid, tid }) catch return null;
-    var buf: [1024]u8 = undefined;
-    const fd = std.c.open(path, .{});
-    if (fd < 0) return null;
-    defer _ = std.c.close(fd);
-    const got = std.c.read(fd, &buf, buf.len);
-    if (got <= 0) return null;
-    const text = buf[0..@intCast(got)];
-    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
-    var fields = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
-    const state = fields.next() orelse return null;
-    var i: usize = 4;
-    var total: u64 = 0;
-    while (fields.next()) |f| : (i += 1) {
-        if (i == 14 or i == 15) total += std.fmt.parseInt(u64, f, 10) catch 0;
-        if (i == 15) break;
-    }
-    return .{ .tid = tid, .ticks = total, .runnable = state[0] == 'R' };
-}
-
-/// Every thread of `pid` (up to `max_threads`).
-fn sampleThreads(pid: std.posix.pid_t, out: *[max_threads]ThreadSample) []ThreadSample {
-    var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/task", .{pid}) catch return out[0..0];
-    const dir = std.c.opendir(path) orelse return out[0..0];
-    defer _ = std.c.closedir(dir);
-    var n: usize = 0;
-    while (std.c.readdir(dir)) |ent| {
-        if (n == out.len) break;
-        const tid = std.fmt.parseInt(u32, std.mem.sliceTo(&ent.name, 0), 10) catch continue;
-        out[n] = threadStat(pid, tid) orelse continue;
-        n += 1;
-    }
-    return out[0..n];
-}
-
-fn ticksOf(samples: []const ThreadSample, tid: u32) ?ThreadSample {
-    for (samples) |s| if (s.tid == tid) return s;
-    return null;
-}
-
-const Busiest = struct { tid: u32, ticks: u64 };
-
-/// The thread that spent the most ticks between two samples, and how many.
-fn busiest(before: []const ThreadSample, after: []const ThreadSample) Busiest {
-    var best: Busiest = .{ .tid = 0, .ticks = 0 };
-    for (after) |a| {
-        const b = if (ticksOf(before, a.tid)) |s| s.ticks else 0;
-        const d = a.ticks -| b;
-        if (d > best.ticks) best = .{ .tid = a.tid, .ticks = d };
-    }
-    return best;
-}
-
-/// Milliseconds from `from_ms` until a one-second window in which no server
-/// thread spent 30 ticks (a running join spends 80-110 on its one thread;
-/// an idle server's threads 0-4 each) and `hot_tid` -- the thread that ran
-/// the join, if any -- is not runnable; null if that did not happen within
-/// `limit_ms`.
-fn idleAfter(pid: std.posix.pid_t, hot_tid: ?u32, from_ms: i64, limit_ms: i64) ?i64 {
-    var a: [max_threads]ThreadSample = undefined;
-    var b: [max_threads]ThreadSample = undefined;
-    var prev = sampleThreads(pid, &a);
-    var use_b = true;
-    while (nowMillis() - from_ms < limit_ms) {
-        sleepMillis(1_000);
-        const now = sampleThreads(pid, if (use_b) &b else &a);
-        const top = busiest(prev, now);
-        const hot_running = if (hot_tid) |t| (if (ticksOf(now, t)) |s| s.runnable else false) else false;
-        if (top.ticks < 30 and !hot_running) return nowMillis() - from_ms;
-        prev = now;
-        use_b = !use_b;
-    }
-    return null;
-}
-
-/// Seed 400 :KP nodes and wait for the server to go idle afterwards.
 fn seed(allocator: std.mem.Allocator, addr: []const u8, pid: std.posix.pid_t) !void {
     {
         var client = try util.QuicProtoClient.connect(allocator, addr);
@@ -203,16 +96,15 @@ fn startJoin(client: *util.QuicProtoClient, pid: std.posix.pid_t) !u32 {
         .params = .empty,
     } });
     sleepMillis(1_000);
-    var a: [max_threads]ThreadSample = undefined;
-    var b: [max_threads]ThreadSample = undefined;
-    const before = sampleThreads(pid, &a);
+    var window = reader_idle.Window{};
+    try window.capture(pid);
     const busy_from = procCpuTicks(pid);
     sleepMillis(1_000);
     const busy_ticks = procCpuTicks(pid) -| busy_from;
-    const top = busiest(before, sampleThreads(pid, &b));
+    const worker = try window.worker(pid);
     if (busy_ticks < 50) std.debug.print("SONNY-6466: the join spent only {d} ticks in its second second\n", .{busy_ticks});
     try testing.expect(busy_ticks >= 50);
-    return top.tid;
+    return worker;
 }
 
 fn expectAnswers(allocator: std.mem.Allocator, client: *util.QuicProtoClient) !void {

@@ -656,29 +656,7 @@ fn resetPeak(pid: std.posix.pid_t) void {
     _ = std.c.write(fd, "5", 1);
 }
 
-/// Process `pid`'s CPU time so far (user + system), in clock ticks.
-fn procCpuTicks(pid: std.posix.pid_t) u64 {
-    var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/stat", .{pid}) catch return 0;
-    var buf: [1024]u8 = undefined;
-    const fd = std.c.open(path, .{});
-    if (fd < 0) return 0;
-    defer _ = std.c.close(fd);
-    const got = std.c.read(fd, &buf, buf.len);
-    if (got <= 0) return 0;
-    const text = buf[0..@intCast(got)];
-    // After the command's closing parenthesis: state is field 3, utime 14,
-    // stime 15.
-    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return 0;
-    var fields = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
-    var i: usize = 3;
-    var total: u64 = 0;
-    while (fields.next()) |f| : (i += 1) {
-        if (i == 14 or i == 15) total += std.fmt.parseInt(u64, f, 10) catch 0;
-        if (i == 15) break;
-    }
-    return total;
-}
+const reader_idle = @import("reader_idle.zig");
 
 fn nowMillis() i64 {
     var ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
@@ -836,28 +814,26 @@ test "round 4b-1c over QUIC: flat server memory for a WHERE that keeps nothing, 
         var client = try util.QuicProtoClient.connect(allocator, addr);
         var hello = try client.hello(allocator, util.defaultUsername(), util.defaultPassword());
         hello.deinit(allocator);
-        const left = nowMillis();
+        var window = reader_idle.Window{};
+        try window.capture(server_pid);
+        const left = reader_idle.nowMillis();
         try client.writeMessage(.{ .execute = schema.ExecuteRequest{
             .session_id = client.session_id,
             .query = "MATCH (a:KP)-[:KE]->(b), (c:KP), (d:KP)-[:NOPE]->(z) RETURN a.i",
             .params = .empty,
         } });
         sleepMillis(1_000);
+        // Before closing, verify the join was active and identify its
+        // worker. Keep the 30-second deadline from dispatch, including
+        // the first second. The server's other polling threads can
+        // together spend more than 30 ticks while the join is idle.
+        const worker = window.worker(server_pid) catch |err| {
+            client.deinit();
+            return err;
+        };
         client.deinit();
-        var idle_after: ?i64 = null;
-        var prev = procCpuTicks(server_pid);
-        while (nowMillis() - left < 30_000) {
-            sleepMillis(1_000);
-            const now_t = procCpuTicks(server_pid);
-            // Clock ticks are 1/100 s: a join still running spends about
-            // 100 a second.
-            if (now_t -| prev < 30) {
-                idle_after = nowMillis() - left;
-                break;
-            }
-            prev = now_t;
-        }
-        if (idle_after) |ms| std.debug.print("{s}: the server was idle {d} ms after the client left\n", .{ name, ms }) else try failures.append(aa, try std.fmt.allocPrint(aa, "{s}: the server was still busy 30 s after the client left", .{name}));
+        const idle_after = reader_idle.idleAfter(server_pid, worker, left, 30000);
+        if (idle_after) |ms| std.debug.print("{s}: the reader was idle {d} ms after dispatch\n", .{ name, ms }) else try failures.append(aa, try std.fmt.allocPrint(aa, "{s}: the server was still busy 30 s after the client left", .{name}));
         var alive = try util.QuicProtoClient.connect(allocator, addr);
         defer alive.deinit();
         var hello2 = try alive.hello(allocator, util.defaultUsername(), util.defaultPassword());

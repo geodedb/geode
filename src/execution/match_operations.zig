@@ -5627,6 +5627,38 @@ const MultiChainJoin = struct {
         return null;
     }
 
+    /// A mandatory, single-label node constrained by one literal must
+    /// appear in this same scan or the entire join is empty. Stay on the
+    /// ordinary executor for optional chains, bound or computed conditions,
+    /// and predicates on the initial hop whose failures must propagate.
+    fn requiredLiteral(q: ast.Query, label: []const u8) ?[]ast.Property {
+        const initial = q.match.chains[0];
+        if (initial.is_optional or initial.hops.len != 1) return null;
+        const hop = initial.hops[0];
+        if (hop.rel.props != null or hop.right.props != null) return null;
+        var need: ?[]ast.Property = null;
+        for (q.match.chains[1..]) |chain| {
+            if (chain.is_optional or chain.hops.len != 0) return null;
+            const p = chain.head orelse return null;
+            if (p.labels.len != 1 or !std.mem.eql(u8, p.labels[0], label)) return null;
+            const props = p.props orelse continue;
+            if (need != null or props.len != 1) return null;
+            switch (props[0].value.*) {
+                .Int, .String, .Bool => {},
+                .Unary => |u| if (u.op != .Neg or u.expr.* != .Int or u.expr.Int == std.math.minInt(i64)) return null,
+                else => return null,
+            }
+            need = props;
+        }
+        return need;
+    }
+
+    fn labelAnchor(store: *const graph_store.GraphStore, id: u64, tenant: ?[]const u8, row: *std.StringHashMap(rls.Value)) !?*graph_store.Node {
+        const node = (try store.getNodePtrForScan(id)) orelse return null;
+        if (!passesTenantFilter(node.*, tenant) or !passesRLSFilter(row, node.*)) return null;
+        return node;
+    }
+
     /// May the statement bind `node` to `pattern`? `scratch` holds what
     /// evaluating the pattern's property values allocates.
     fn nodeFits(self: MultiChainJoin, scratch: std.mem.Allocator, node: *graph_store.Node, pattern: ast.NodePattern) !bool {
@@ -6493,14 +6525,36 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
             var label_node_ids = try store.getNodesByLabels(allocator, filter_graph, left_labels, storageTenantFilter(filter_tenant));
             defer label_node_ids.deinit(allocator);
 
-            for (label_node_ids.items) |node_id| {
-                const left_node = (try store.getNodePtrForScan(node_id)) orelse continue;
-                // GAP-0846 follow-up: per-row hierarchy-aware tenant compensator for
-                // the relaxed storageTenantFilter() label scan (anchor node).
-                if (!passesTenantFilter(left_node.*, filter_tenant)) continue;
-                // GAP-0510: Filter by RLS denied labels
-                if (!passesRLSFilter(&rls_row_local, left_node.*)) continue;
-                // BUG-731: honor the anchor's inline property predicate.
+            // SONNY-3368: reuse the authorized label scan before allocating
+            // path bindings. An empty mandatory start can avoid all edge
+            // reads. A possible hit still goes through the ordinary join.
+            const probe = if (first_label) |lbl| MultiChainJoin.requiredLiteral(q, lbl) else null;
+            var anchors = label_node_ids.items;
+            if (probe) |props| {
+                // A failed probe retains no node snapshots in the graph
+                // cache. A possible hit defers all bindings to the normal
+                // executor, so borrowed values never outlive this arena.
+                var scratch = std.heap.ArenaAllocator.init(allocator);
+                defer scratch.deinit();
+                var possible = false;
+                for (anchors, 0..) |id, i| {
+                    if (i % MultiChainJoin.poll_every == 0) try MultiChainJoin.poll();
+                    defer {
+                        rls_row_local.clearRetainingCapacity();
+                        _ = scratch.reset(.retain_capacity);
+                    }
+                    var node = (try store.snapshotForProbe(&scratch, id)) orelse continue;
+                    if (!passesTenantFilter(node, filter_tenant) or !passesRLSFilter(&rls_row_local, node)) continue;
+                    if (try nodeMatchesProps(scratch.allocator(), &node, props, prop_env)) {
+                        possible = true;
+                        break;
+                    }
+                }
+                if (!possible) anchors = anchors[0..0];
+            }
+            for (anchors, 0..) |id, i| {
+                if (i % MultiChainJoin.poll_every == 0) try MultiChainJoin.poll();
+                const left_node = (try MultiChainJoin.labelAnchor(store, id, filter_tenant, &rls_row_local)) orelse continue;
                 if (!try nodeMatchesProps(allocator, left_node, left_props, prop_env)) continue;
                 if (first_label != null) try first_nodes.append(allocator, left_node);
 
