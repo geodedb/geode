@@ -12778,6 +12778,7 @@ pub fn build(b: *std.Build) void {
     // SONNY-6606: the SONNY-6589 follow-ups. Each a real server or binary
     // except (2) and (6), which drive the GraphStore and the LSP auth state.
     inline for (.{
+        .{ "tests/test_appsec_hostile_values.zig", "test-appsec-hostile-values", "Run the hostile value regression (binary parameters that are no value of their type, overflowing casts and negations, =~ patterns, unwritten memory in domain_labels: refused or answered, and the server lives; a real server over QUIC)" },
         .{ "tests/test_sonny6606_meta_schema_scope.zig", "test-sonny6606-meta-schema-scope", "Run SONNY-6606 item 1 regression (db.labels, db.relationshipTypes, db.propertyKeys and SHOW TABLES list the session graph's schema only, never another graph's or __geode_security's, for an admin and a readonly user on a real server)" },
         .{ "tests/test_sonny6606_broken_graph_logs.zig", "test-sonny6606-broken-graph-logs", "Run SONNY-6606 item 3 regression (a graph whose manifest cannot be read is reported once per boot, not at every registry save and full checkpoint)" },
         .{ "tests/test_sonny6606_backup_handshake_timeout.zig", "test-sonny6606-backup-handshake-timeout", "Run SONNY-6606 item 4 regression (backup create and restore --server give up on a server that does not answer the QUIC handshake within --timeout, not after geode-client-zig's fixed 30 s)" },
