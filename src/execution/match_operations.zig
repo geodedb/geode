@@ -5607,6 +5607,25 @@ const MultiChainJoin = struct {
     filter_tenant: ?[]const u8,
     prop_env: Env,
     path_mode: ast.PathMode,
+    first_scan: ?LabelScan,
+
+    const LabelScan = struct {
+        label: []const u8,
+        nodes: []const *graph_store.Node,
+    };
+
+    // Only retain the first chain's complete scan if another chain can
+    // use it. Never derive it from the matched edges: some starts have
+    // no neighbors, and others have several.
+    fn repeatedLabel(q: ast.Query, first: ast.NodePattern) ?[]const u8 {
+        if (first.props != null or first.labels.len != 1) return null;
+        const name = first.labels[0];
+        for (q.match.chains[1..]) |chain| {
+            const start = if (chain.hops.len > 0) chain.hops[0].left else chain.head orelse continue;
+            if (start.labels.len == 1 and std.mem.eql(u8, name, start.labels[0])) return name;
+        }
+        return null;
+    }
 
     /// May the statement bind `node` to `pattern`? `scratch` holds what
     /// evaluating the pattern's property values allocates.
@@ -5616,6 +5635,28 @@ const MultiChainJoin = struct {
         if (!passesRLSFilter(self.rls_row, node.*)) return false;
         if (!matchesLabels(node, pattern.labels)) return false;
         return try nodeMatchesProps(scratch, node, pattern.props, self.prop_env);
+    }
+
+    // Filter a previously authorized, unqualified start on the exact same
+    // label. Re-evaluate the new pattern's own properties for every row,
+    // preserving scan order and budget polling.
+    fn selectFromLabel(
+        self: MultiChainJoin,
+        pattern: ast.NodePattern,
+        nodes: []const *graph_store.Node,
+        out: *std.ArrayList(*graph_store.Node),
+    ) !void {
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        for (nodes, 0..) |node, i| {
+            if (i % poll_every == 0) {
+                try poll();
+                _ = scratch.reset(.retain_capacity);
+            }
+            if (pattern.props == null or try self.nodeFits(scratch.allocator(), node, pattern)) {
+                try out.append(self.allocator, node);
+            }
+        }
     }
 
     /// Every node the session may see that `pattern` matches.
@@ -5896,6 +5937,14 @@ const MultiChainJoin = struct {
             for (start_cands) |*c| if (c.*) |*list| list.deinit(self.allocator);
             self.allocator.free(start_cands);
         }
+        // CANARY: REQ=REQ-SONNY-3368-BOUNDED-JOIN; FEATURE="MultiChainRelationshipMatch"; ASPECT=RepeatedStart; STATUS=TESTED; TEST=tests/test_sonny3368_repeated_start.zig; OWNER=engine; UPDATED=2026-12-30
+        // All independent starts share the same graph, tenant, row policy,
+        // and read snapshot for this join. Borrow the first unrestricted
+        // candidate list for each single label only until the join ends.
+        // A property-filtered or multi-label list is never a valid source.
+        var by_label: std.StringHashMapUnmanaged([]const *graph_store.Node) = .empty;
+        defer by_label.deinit(self.allocator);
+        if (self.first_scan) |scan| try by_label.put(self.allocator, scan.label, scan.nodes);
         for (steps, 0..) |step, i| {
             const start = switch (step) {
                 .start => |p| p,
@@ -5904,7 +5953,17 @@ const MultiChainJoin = struct {
             if (start.name) |name| if (bindsBefore(B, &seeds[0], steps[0..i], name)) continue;
             var cands: std.ArrayList(*graph_store.Node) = .empty;
             errdefer cands.deinit(self.allocator);
-            try self.candidates(start, &cands);
+            try poll();
+            const label = if (start.labels.len == 1) start.labels[0] else null;
+            const prior = if (label) |name| by_label.get(name) else null;
+            if (prior) |nodes| {
+                try self.selectFromLabel(start, nodes, &cands);
+            } else {
+                try self.candidates(start, &cands);
+                if (start.props == null and cands.items.len != 0) {
+                    if (label) |name| try by_label.put(self.allocator, name, cands.items);
+                }
+            }
             start_cands[i] = cands;
             if (cands.items.len == 0) return;
         }
@@ -6350,6 +6409,9 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
     }
 
     const first_chain = q.match.chains[0];
+    var first_label: ?[]const u8 = null;
+    var first_nodes: std.ArrayList(*graph_store.Node) = .empty;
+    defer first_nodes.deinit(allocator);
     // Synthetic key for tracking the rightmost node across hops (supports anonymous intermediates)
     const chain_last_right_key = "__chain_last_right__";
     const needs_hop_tracking = first_chain.hops.len > 1;
@@ -6427,6 +6489,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
         // CANARY: REQ=REQ-AUTO-INDEX-SCAN-002; FEATURE="AutoIdIndex"; ASPECT=RelationshipLabelIndexScan; STATUS=TESTED; TEST=geodetestlab/specs/geode_graph_algorithms.yml; OWNER=engine; UPDATED=2026-06-11
         // Find all matching relationships using label_index when labels are present
         else if (left_labels.len > 0) {
+            first_label = MultiChainJoin.repeatedLabel(q, hop.left);
             var label_node_ids = try store.getNodesByLabels(allocator, filter_graph, left_labels, storageTenantFilter(filter_tenant));
             defer label_node_ids.deinit(allocator);
 
@@ -6439,6 +6502,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                 if (!passesRLSFilter(&rls_row_local, left_node.*)) continue;
                 // BUG-731: honor the anchor's inline property predicate.
                 if (!try nodeMatchesProps(allocator, left_node, left_props, prop_env)) continue;
+                if (first_label != null) try first_nodes.append(allocator, left_node);
 
                 // Zero-copy edge iteration: use getOutgoingEdgeIds/getIncomingEdgeIds
                 // to avoid allocating a temporary Edge slice per node.
@@ -6689,6 +6753,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
             }
         }
     } else if (first_chain.head) |node_pattern| {
+        first_label = MultiChainJoin.repeatedLabel(q, node_pattern);
         // First chain is just a node pattern - use label_index when labels are present
         if (node_pattern.labels.len > 0) {
             var label_node_ids = try store.getNodesByLabels(allocator, filter_graph, node_pattern.labels, storageTenantFilter(filter_tenant));
@@ -6702,6 +6767,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                 if (!passesTenantFilter(node.*, filter_tenant)) continue;
                 if (!passesRLSFilter(&rls_row_local, node.*)) continue;
                 if (!try nodeMatchesProps(allocator, node, node_pattern.props, prop_env)) continue;
+                if (first_label != null) try first_nodes.append(allocator, node);
                 var binding = MatchBinding.init(allocator);
                 errdefer binding.deinit();
                 if (node_pattern.name) |v| try binding.vars.put(v, node);
@@ -6739,6 +6805,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
     // earlier chain bound is the node it reaches.
     const join = MultiChainJoin{
         .allocator = allocator,
+        .first_scan = if (first_label) |label| .{ .label = label, .nodes = first_nodes.items } else null,
         .store = store,
         .nodes = &node_cache,
         .scope = &hop_scope,
