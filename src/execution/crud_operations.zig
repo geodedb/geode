@@ -1433,14 +1433,7 @@ fn executeBatchCreateHomogeneous(
     // respects the fts engine's owning-thread contract. Cheap-exits per node
     // when no FTS index covers `labels`.
     if (template_props.len > 0 and labels.len > 0) {
-        for (slot_ids) |node_id| {
-            fts_index_ops.maintainFulltextOnWrite(allocator, target_graph, node_id, labels, .create) catch |err| {
-                log.warn("fts maintain (batch CREATE) failed", &.{
-                    Attr.uint("node_id", node_id),
-                    Attr.string("error", @errorName(err)),
-                });
-            };
-        }
+        try fts_index_ops.maintainFulltextBatch(allocator, target_graph, slot_ids, labels);
     }
 
     // Auto-create indexes for the label(s) once for the whole batch.
