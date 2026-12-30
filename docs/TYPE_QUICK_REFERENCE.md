@@ -88,12 +88,24 @@ decimal_mul(a, b)                                      -- Multiplication
 decimal_div(a, b)                                      -- Division (banker's rounding)
 ```
 
+`sqrt`, `pow` (also `power`), `sin`, `cos`, `tan`, `asin`, `acos`,
+`atan`, `atan2`, `log`, `log10`, `exp`, `degrees`, `radians`, `pi`
+and `e` return `DOUBLE`. Clients that need a fixed scale should request
+the rounding and precision explicitly. Keep the decimal arithmetic above
+for exact quantities.
+
 ### String Functions
 
 ```text
-trim(text)                            -- Remove whitespace
-lower(text) / upper(text)             -- Case conversion
+trim(text)                            -- Remove U+0020 SPACE from both ends
+ltrim(text) / rtrim(text)             -- Remove spaces on the left or right
+lower(text) / upper(text)             -- Unicode default full case conversion
 ```
+
+Default trims preserve tabs, line breaks and nonbreaking spaces.
+Case conversion uses Unicode 15.1 full mappings with contextual final
+sigma and NFC normalization. It can change length. For example,
+`upper('Straße')` yields `STRASSE`. Language-specific mappings do not apply.
 
 ### Temporal Functions
 

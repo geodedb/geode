@@ -439,10 +439,11 @@ fn checkConversions(s: *Session, f: *Failures) !void {
     try expectFail(s, f, "RETURN CAST('1e400' AS FLOAT) AS x", &.{}, error.NumericOutOfRange);
     try expectFail(s, f, "RETURN CAST('-inf' AS REAL) AS x", &.{}, error.InvalidCast);
     try expectValue(s, f, "RETURN CAST('2.5' AS DOUBLE) AS x", "2.5d");
-    // degrees and radians.
-    try expectFail(s, f, "RETURN degrees(1e33) AS x", &.{}, error.DecimalOverflow);
-    try expectFail(s, f, "RETURN radians(1e35) AS x", &.{}, error.DecimalOverflow);
-    try expectValue(s, f, "RETURN radians(180) AS x", "3.141593m");
+    // SONNY-6538: degrees and radians return approximate numeric values,
+    // not DECIMAL; large finite results must not hit the decimal range limit.
+    try expectValue(s, f, "RETURN degrees(1e33) AS x", "5.729577951308232e34d");
+    try expectValue(s, f, "RETURN radians(1e35) AS x", "1.7453292519943295e33d");
+    try expectValue(s, f, "RETURN radians(180) AS x", "3.141592653589793d");
     // A JSON number past the decimal is its double.
     try expectValue(s, f, "RETURN json('{\"a\": 1e300}').a AS x", "1e300d");
     try expectValue(s, f, "RETURN json('{\"a\": 1.5}').a AS x", "1.500000m");

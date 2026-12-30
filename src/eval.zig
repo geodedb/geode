@@ -816,12 +816,23 @@ pub fn evalBinary(alloc: std.mem.Allocator, op: ast.BinOp, l: Value, r: Value) E
         .Mul => blk3: {
             // NULL * anything = NULL (GQL/SQL semantics)
             if (l == .Null or r == .Null) break :blk3 .{ .Null = {} };
-            if (l == .Int and r == .Int) {
-                const result_tuple = @mulWithOverflow(l.Int, r.Int);
-                if (result_tuple[1] != 0) {
-                    return EvalError.IntegerOverflow;
+            const left_integer: ?i64 = switch (l) {
+                .SmallInt => |v| v,
+                .Int => |v| v,
+                .BigInt => |v| v,
+                else => null,
+            };
+            const right_integer: ?i64 = switch (r) {
+                .SmallInt => |v| v,
+                .Int => |v| v,
+                .BigInt => |v| v,
+                else => null,
+            };
+            if (left_integer) |left| {
+                if (right_integer) |right| {
+                    const product = std.math.mul(i64, left, right) catch return EvalError.IntegerOverflow;
+                    break :blk3 .{ .Int = product };
                 }
-                break :blk3 .{ .Int = result_tuple[0] };
             }
             if ((l == .Decimal and r == .Int) or (l == .Int and r == .Decimal) or (l == .Decimal and r == .Decimal)) {
                 const ld = toDec(l);
@@ -4589,23 +4600,31 @@ fn tryBasicFunction(allocator: std.mem.Allocator, function_name: []const u8, arg
         return heapValueToEvalValue(result);
     } else if (std.ascii.eqlIgnoreCase(function_name, "log10")) {
         // CANARY: REQ=REQ-GQL-LOG10-001; FEATURE="MathFunctions"; ASPECT=Log10; STATUS=TESTED; TEST=geodetestlab/specs/geode_advanced_math_algorithms.yml; OWNER=eval; UPDATED=2025-12-24
-        // log10(x) = log(x) / log(10)
-        switch (first_arg) {
+        // Preserve typed numeric parameters when promoting to approximate math.
+        const log_arg: Value = switch (first_arg) {
+            .SmallInt => |i| .{ .Double = @floatFromInt(i) },
+            .BigInt => |i| .{ .Double = @floatFromInt(i) },
+            .Real => |x| .{ .Double = x },
+            else => first_arg,
+        };
+        switch (log_arg) {
             .Int => |i| {
                 if (i <= 0) return EvalError.NumericOutOfRange;
                 const f: f64 = @floatFromInt(i);
                 const log10_result = @log10(f);
-                return Value{ .Decimal = .{ .coeff = @intFromFloat(log10_result * float_to_decimal_scale_f64), .scale = 6 } };
+                return Value{ .Double = log10_result };
             },
             .Decimal => |d| {
                 const f: f64 = @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10.0, @floatFromInt(d.scale));
                 if (f <= 0) return EvalError.NumericOutOfRange;
                 const log10_result = @log10(f);
-                return Value{ .Decimal = .{ .coeff = @intFromFloat(log10_result * float_to_decimal_scale_f64), .scale = 6 } };
+                return Value{ .Double = log10_result };
             },
             .Double => |f| {
                 if (f <= 0) return EvalError.NumericOutOfRange;
-                return Value{ .Decimal = .{ .coeff = try call_handlers.roundedScale6(@log10(f)), .scale = 6 } };
+                const result = @log10(f);
+                if (!std.math.isFinite(result)) return EvalError.NumericOutOfRange;
+                return Value{ .Double = result };
             },
             // SONNY-6518: 20.22 SR 12 (LOG(10, x)), GR 8 a), b): NULL is
             // NULL, x <= 0 is 22003, a value that is no number 22G03 (each

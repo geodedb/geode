@@ -2,12 +2,27 @@
 
 ## [Unreleased] - Time-Series Audit and Gap Closure
 
+### Breaking changes
+
+- **Approximate numeric results (SONNY-6538).** Square root, power,
+  trigonometric, exponential and logarithmic functions, degree and
+  radian conversions, `pi()` and `e()` return `DOUBLE`. Update result
+  decoders that expect a decimal with six fractional digits. Exact
+  decimal arithmetic is unchanged.
+- **String functions (SONNY-6539).** `trim`, `ltrim` and `rtrim` remove
+  only U+0020 SPACE by default. `upper` and `lower` apply Unicode full
+  mappings and normalize the result. Allow for changes in output length
+  and review any saved values computed with ASCII casing.
+
 ### Fixed
 
 - **Correlated reads (SONNY-6537).** A nested `MATCH` can reuse an outer
   node in `IN` and `NOT IN`. Pattern filters, iterations and result
   windows apply to each incoming record. Defining an existing field
   again in `LET`, `FOR` or `UNWIND` still raises an error.
+- **Zoned casts (SONNY-6520).** Date, time and timestamp casts extract
+  the stored UTC timestamp. Converting an offset time to a local time
+  applies its signed displacement and wraps across midnight.
 
 - **Document imports with combining marks (SONNY-3055).** Hash canonical
   strings directly after normalization. Repeating normalization on an
