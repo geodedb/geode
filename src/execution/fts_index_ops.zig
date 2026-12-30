@@ -110,11 +110,10 @@ pub fn createFulltextIndex(
     // already-failing path; the backfill error below is what propagates.
     errdefer fa.dropIndex(index_name) catch {};
 
-    // Task 4 (geode-vectorization-and-reranking): backfill now reports how
-    // many nodes it actually indexed. `createFulltextIndex` still returns
-    // `!void` and has no result surface for the count, so discard it —
-    // behavior here is unchanged from before Task 4.
-    _ = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa, null);
+    // Register the live writer only after the complete initial backfill
+    // is durable. Any failure drops the partial engine so CREATE can retry.
+    _ = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa);
+    try fa.flush(index_name);
 
     // A4b: record (label → this index) so the node write-maintenance hook can
     // find covering indexes on CREATE/SET/DELETE. Done AFTER backfill so the
@@ -124,12 +123,6 @@ pub fn createFulltextIndex(
     // clear). Uses the adapter allocator so the registry's owned strings share
     // the ManagedGraph lifetime, mirroring `dropFulltextFacade`.
     try mg.addFtsLabelIndex(adapter.allocator, label, index_name, properties);
-
-    // Durability + segment formation. The same-process search path sees memtable
-    // writes without this, but a flush hardens the WAL into a segment.
-    fa.flush(index_name) catch |err| {
-        log.warn("fulltext backfill flush failed for '{s}': {}", .{ index_name, err });
-    };
 }
 
 /// Copies of an index's label and properties into `label_out` / `props_out`,
@@ -260,8 +253,6 @@ pub fn rebuildFulltextIndex(
     const store = graph_store.getGlobalStore(graph_store.global_allocator());
     var created = false;
     errdefer if (created) fa.dropIndex(index_name) catch {};
-    var snapshot: []u64 = &[_]u64{};
-    defer allocator.free(snapshot);
 
     // CANARY: REQ=REQ-SONNY-6368-REBUILD-AGAIN; FEATURE="FullText"; ASPECT=RebuildPasses; STATUS=TESTED; TEST=tests/test_sonny6368_index_maintenance.zig; OWNER=fts; UPDATED=2026-11-12
     // SONNY-6368: one pass per iteration. An undo whose index repair found
@@ -280,16 +271,7 @@ pub fn rebuildFulltextIndex(
         try fa.createIndex(index_name);
         created = true;
 
-        // Snapshot the label's node ids EXACTLY ONCE per pass: this is both
-        // backfill's input and the drain's exclusion set below (see
-        // `backfillExistingNodes`' `node_ids_override` doc comment for why a
-        // second independent read would corrupt that exclusion set).
-        allocator.free(snapshot);
-        snapshot = &[_]u64{};
-        const raw_snapshot = store.getNodesByLabel(graph_name, label) orelse &[_]u64{};
-        snapshot = try allocator.dupe(u64, raw_snapshot);
-
-        const count = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa, snapshot);
+        const count = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa);
         if (rebuild_backfilled_hook) |hook| hook(index_name);
 
         // Clearing the rebuild flag (on the last pass) allows live writes to
@@ -302,57 +284,22 @@ pub fn rebuildFulltextIndex(
     drained = true;
     defer allocator.free(pending);
 
-    // Drain: reindex every write queued during the window whose id is NOT
-    // already covered by the snapshot backfill above just processed.
-    //
-    // NEVER delete-then-reindex here — fts-storage tombstones are permanent
-    // per doc_id (the engine is append-only + tombstone-based), so a stray
-    // `deleteNode` call on a doc_id that was never actually written into
-    // THIS fresh post-drop engine would be a meaningless no-op at best, and
-    // on a doc_id backfill DID write would PERMANENTLY hide it — same
-    // rationale as the SET-chokepoint comment on `maintainFulltextOnWrite`.
-    // Plain `.create`-style `indexNodeDocument` is safe here specifically
-    // BECAUSE this loop only ever fires for ids EXCLUDED from the snapshot —
-    // ids backfill never wrote a first posting for in this fresh engine.
-    //
-    // A node IN the snapshot whose properties changed mid-backfill keeps
-    // backfill's (possibly stale) read of them — that residual staleness is
-    // the SAME documented invariant as elsewhere in this file: verify FTS
-    // visibility with a canary query after a bulk/ingestion operation rather
-    // than assuming instantaneous consistency mid-write.
-    var snapshot_set: std.AutoHashMapUnmanaged(u64, void) = .{};
-    defer snapshot_set.deinit(allocator);
-    try snapshot_set.ensureTotalCapacity(allocator, @intCast(snapshot.len));
-    for (snapshot) |nid| snapshot_set.putAssumeCapacity(nid, {});
-
-    // The rebuild flag is clear: live writes resume while this drain
-    // processes its snapshot. Both the drain and live create hooks append
-    // only if the engine has not indexed the id, under the same writer lock,
-    // so a delayed notification cannot double the document's postings.
-    //
-    // An in-snapshot delete still leaves a stale posting until a later
-    // rebuild: the snapshot exclusion below skips that queued id. Search-hit
-    // resolution drops ids absent from the live store, so the stale posting
-    // is not returned to a caller. Mid-backfill updates retain the documented
-    // snapshot-staleness behavior above.
-    // Task 4 (geode-vectorization-and-reranking): count only drained ids that
-    // were ACTUALLY indexed — `indexNodeDocument` returns `false` (not an
-    // error) for a node whose id vanished by drain time or that carried no
-    // indexable text, mirroring exactly what `backfillExistingNodes` counts.
+    // CANARY: REQ=REQ-SONNY-779-FTS-DRAIN; FEATURE="FullText"; ASPECT=FirstTextDuringRebuild; STATUS=TESTED; TEST=tests/test_fts_rebuild.zig; OWNER=fts; UPDATED=2026-12-30
+    // A label snapshot includes rows that had no indexable text. A queued
+    // write may have supplied their first text after the backfill passed.
+    // Consult the fresh engine for every queued id. indexNodeIfAbsent
+    // serializes the presence check with live writes and counts only actual
+    // additions. This also avoids a second copy and a hash set of all ids.
+    // An existing posting is still subject to snapshot staleness on update.
+    // A deleted row is omitted by live hit resolution.
     var drain_count: usize = 0;
     for (pending) |nid| {
-        if (snapshot_set.contains(nid)) continue; // backfill already indexed current state
-        const indexed = indexNodeDocument(allocator, store, fa, index_name, nid, properties, true) catch |err| blk: {
-            log.warn("rebuild drain reindex failed for node {}: {}", .{ nid, err });
-            break :blk false;
-        };
+        const indexed = try indexNodeDocument(allocator, store, fa, index_name, nid, properties, true);
         if (indexed) drain_count += 1;
     }
 
+    try fa.flush(index_name);
     try mg.addFtsLabelIndex(adapter.allocator, label, index_name, properties); // idempotent re-arm
-    fa.flush(index_name) catch |err| {
-        log.warn("fulltext rebuild flush failed for '{s}': {}", .{ index_name, err });
-    };
 
     return @intCast(backfill_count + drain_count);
 }
@@ -538,25 +485,11 @@ pub fn validateTextProperty(
 
 /// Backfill loop, factored out so the create path stays readable.
 ///
-/// `node_ids_override`: when non-null, backfill THESE ids instead of doing
-/// its own `store.getNodesByLabel` read. Task 3 (geode-vectorization-and-
-/// reranking) uses this from `rebuildFulltextIndex`, which must snapshot the
-/// label's node ids EXACTLY ONCE — that single read is both backfill's input
-/// AND the post-backfill drain's exclusion set. A second independent read
-/// here (this function doing its own `getNodesByLabel` call) could observe a
-/// DIFFERENT (longer) id list than the caller's snapshot if a write raced in
-/// between the two reads, corrupting the drain's "already covered by
-/// backfill" check. `createFulltextIndex` passes
-/// `null` (unchanged behavior — no drain phase follows their backfill).
-///
-/// Returns the count of nodes actually submitted to `fa.indexNode`
-/// SUCCESSFULLY — nodes carrying `label` are NOT all counted; a node with no
-/// indexed property present, an empty string, or every indexed property
-/// non-string produces an empty `doc_terms` and is skipped (not counted), and
-/// a node whose `fa.indexNode` call itself errors is logged and not counted
-/// either (Task 4, geode-vectorization-and-reranking: previously callers
-/// reported `store.getNodesByLabel(...).len`, which over-counted by including
-/// exactly these skipped nodes).
+/// Each pass sorts a single owned copy of the label membership. Presence
+/// in the rebuilt index is decided by the adapter under its writer lock.
+/// Count only newly indexed documents. Missing, empty, non-string and
+/// stopword-only properties contribute no terms. A read, tokenization or
+/// index failure aborts the operation so no partial count signals success.
 fn backfillExistingNodes(
     allocator: std.mem.Allocator,
     graph_name: []const u8,
@@ -564,12 +497,11 @@ fn backfillExistingNodes(
     label: []const u8,
     properties: []const []const u8,
     fa: *adapter_mod.FtsStorageAdapter,
-    node_ids_override: ?[]const u64,
 ) !usize {
     const store = graph_store.getGlobalStore(graph_store.global_allocator());
 
     // Borrowed posting list of node ids for this (graph, label); null = no nodes.
-    const raw_node_ids = node_ids_override orelse (store.getNodesByLabel(graph_name, label) orelse return 0);
+    const raw_node_ids = store.getNodesByLabel(graph_name, label) orelse return 0;
 
     // Sort ids ASCENDING before indexing (on an owned copy — the store slice is
     // borrowed). The adapter's segment-order guard force-flushes the memtable
@@ -613,10 +545,7 @@ fn backfillExistingNodes(
 
             // Tokenize with the property name as the field tag so multi-property
             // indexes can be searched per-field later.
-            const postings = tokenizer.tokenize(allocator, text, prop) catch |err| {
-                log.warn("fulltext backfill tokenize failed (node {d}, prop '{s}'): {}", .{ node_id, prop, err });
-                continue;
-            };
+            const postings = try tokenizer.tokenize(allocator, text, prop);
             // Empty result (all stopwords / no tokens): tokenize returns the
             // static empty slice — nothing to move, and freeing a zero-length
             // slice is a no-op, but skip to keep the move/free path uniform.
@@ -632,11 +561,7 @@ fn backfillExistingNodes(
 
         if (doc_terms.items.len == 0) continue; // nothing indexable on this node
 
-        if (fa.indexNodeIfAbsent(index_name, node_id, doc_terms.items)) |indexed| {
-            if (indexed) indexed_count += 1;
-        } else |err| {
-            log.warn("fulltext backfill indexNode failed (node {d}): {}", .{ node_id, err });
-        }
+        if (try fa.indexNodeIfAbsent(index_name, node_id, doc_terms.items)) indexed_count += 1;
     }
 
     return indexed_count;
@@ -827,17 +752,9 @@ pub fn maintainFulltextOnWrite(
             // `spec.name` is currently rebuilding, queue this node id
             // instead of touching the engine at all — for BOTH legs below.
             // There may be NO engine right now (mid drop→create), and even
-            // once a fresh one exists, a write landing here ahead of
-            // backfill's snapshot read would get double-indexed once
-            // backfill (also) picks the node up. The rebuild's post-backfill
-            // drain reindexes every queued id NOT already covered by its
-            // backfill snapshot, reading current store state — so a delete
-            // arriving here for an id that ends up pending is handled
-            // correctly too, with no special casing needed: the drain's
-            // write naturally no-ops for a node that no longer exists (see
-            // fts_storage_adapter.zig's `rebuilds` field doc for the full
-            // model, including a documented narrow-race residual this
-            // pre-check alone does not fully close).
+            // once a fresh engine exists the drain will submit the write
+            // only when the id has no posting there. Label membership is
+            // insufficient to know whether backfill indexed any text.
             if (fa.noteWriteDuringRebuild(spec.name, node_id)) continue;
 
             // Drop stale postings for update/delete. Tolerate a missing engine
@@ -980,7 +897,8 @@ fn indexNodeDocument(
                     else => continue, // only string is indexable for FTS
                 };
                 if (text.len == 0) continue;
-                try raw_props.append(allocator, .{ .key = prop, .text = try allocator.dupe(u8, text) });
+                try raw_props.ensureUnusedCapacity(allocator, 1);
+                raw_props.appendAssumeCapacity(.{ .key = prop, .text = try allocator.dupe(u8, text) });
             }
         }
     }
@@ -1007,7 +925,8 @@ fn indexNodeDocument(
                 else => continue, // only string is indexable for FTS
             };
             if (text.len == 0) continue;
-            try raw_props.append(allocator, .{ .key = prop, .text = try allocator.dupe(u8, text) });
+            try raw_props.ensureUnusedCapacity(allocator, 1);
+            raw_props.appendAssumeCapacity(.{ .key = prop, .text = try allocator.dupe(u8, text) });
         }
     }
 
@@ -1015,10 +934,7 @@ fn indexNodeDocument(
     // all happen here, OUTSIDE the shard lock and on our own owned copies —
     // exactly the "release before fa.indexNode" contract.
     for (raw_props.items) |rp| {
-        const postings = tokenizer.tokenize(allocator, rp.text, rp.key) catch |err| {
-            log.warn("fulltext maintain tokenize failed (node {d}, prop '{s}'): {}", .{ node_id, rp.key, err });
-            continue;
-        };
+        const postings = try tokenizer.tokenize(allocator, rp.text, rp.key);
         if (postings.len == 0) continue;
         doc_terms.appendSlice(allocator, postings) catch |err| {
             tokenizer.freeTermPostings(allocator, postings);
