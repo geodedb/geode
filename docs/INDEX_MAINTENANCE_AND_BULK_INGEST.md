@@ -293,6 +293,40 @@ checks multi-node CREATE with a shared text parameter across graphs and
 after an explicit rebuild. A passing result establishes index maintenance.
 It makes no guarantee about how long a rebuild can take.
 
+## Deleting a batch
+
+On a standalone server, submit an autocommit batch over QUIC or gRPC with
+the marker at the start of the statement text. Supply each reference as a
+query parameter.
+
+```sql
+/*+BATCH*/ MATCH (a:Doc {ref: $one}) DELETE a;
+MATCH (b:Doc {ref: $two}) DELETE b
+```
+
+Use one label and the same key throughout. Each statement matches one
+node pattern, tests one property and deletes the named variable. Keys may
+also be integer or string literals. All matches count, even if a key has
+multiple rows. The executor checks the entire program and looks up each
+match under the caller's normal graph and row rules. It keeps one set of
+matched node IDs, checks for attached edges and deletes the group in one
+statement undo scope. A linked target refuses the whole group.
+
+Read `update_counts.nodes_deleted`. Duplicates count once and absent keys
+count zero. Replaying a successful deletion returns zero if no matching
+nodes were created in the meantime. Use immutable generation keys if a
+later writer could reuse a reference. Memory for the staged union grows
+with the number of distinct matches. `GEODE_WRITE_EXECUTOR_BUDGET_MB`
+covers the retained ID set and the per-statement query memory. A budget
+refusal leaves the group unapplied. Run `zig build test-sonny779-batch-delete
+test-sonny779-delete-controls` to check both transports, tenant isolation,
+cancellation, budget refusal and restart.
+
+Other statements, including `DETACH`, relationships, additional predicates
+and return projections, follow their original execution paths. Use an
+explicit transaction for mixed statements that need to succeed together.
+The marker does not change the rules of an open transaction or a cluster.
+
 ## Choosing an index type
 
 | GQL spelling | Runtime index | Notes |

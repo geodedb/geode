@@ -7908,6 +7908,7 @@ fn handleClientMessage(
             const request_principal = execution.session_graph.requestPrincipal(&principal_for_request);
 
             var exec_context = execution.ExecutionContext{
+                .batch_requested = std.mem.startsWith(u8, query_text, "/*+BATCH*/"),
                 .catalog = catalog,
                 .user = state.authenticated_user,
                 .role = role,
@@ -8186,9 +8187,7 @@ fn handleClientMessage(
             // returns false (no response sent, no side effects) when it cannot
             // batch — group-commit disabled or any statement is not a simple
             // node MERGE — and we fall through to the normal dispatch.
-            const BATCH_SENTINEL = "/*+BATCH*/";
-            const batch_requested = std.mem.startsWith(u8, query_text, BATCH_SENTINEL);
-            if (batch_requested and
+            if (exec_context.batch_requested and
                 is_mutation and
                 node_merge_writes_ok and
                 node_fast_paths_ok and

@@ -5144,6 +5144,55 @@ fn deleteStatementReturn(
     return match_operations.projectReturnBeforeDelete(allocator, q, &bindings.rows, context.query_param_names, context.query_param_values, .{ .node_ids = targets.node_ids, .edge_ids = targets.edge_ids, .detach = d.detach });
 }
 
+/// SONNY-779: group only homogeneous standalone deletes in an existing
+/// statement scope. Each MATCH retains its own binding, index selection,
+/// graph and actor. Stage the union before checking eligibility, so a
+/// linked target cannot leave any earlier delete or search change behind.
+pub fn executeDeleteBatch(allocator: std.mem.Allocator, statements: []const ast.Statement, current_graph: ?[]const u8, context: ExecutionContext) !ExecutionResult {
+    if (!@import("batch_delete.zig").eligible(statements)) return error.WriteClauseNotApplied;
+    if (try clusterWriteRole() != .standalone) return error.ClusterWriteNotReplicable;
+    _ = try tenantFilterFromContext(context);
+    const write_window = read_budget.beginWriteWindow();
+    defer read_budget.endWriteWindow(write_window);
+    // The matching queries below are reads inside one write. Account the
+    // retained identifiers and each short-lived result in the same write
+    // budget. The metered allocator never reaches the store or the reply.
+    var scope = write_budget.Scope.init();
+    write_budget.beginScope(&scope);
+    defer write_budget.endScope(&scope);
+    var meter = write_budget.MeteredAllocator{ .inner = allocator };
+    applyDeleteBatch(allocator, meter.allocator(), statements, current_graph, context) catch |err| {
+        if (scope.exceeded and err == error.OutOfMemory) return error.WriteQueryBudgetExceeded;
+        return err;
+    };
+    try write_budget.check();
+    return .{
+        .columns = try allocator.alloc([]const u8, 0),
+        .rows = try allocator.alloc([]Value, 0),
+        .flags = .empty,
+    };
+}
+
+fn applyDeleteBatch(allocator: std.mem.Allocator, scratch: std.mem.Allocator, statements: []const ast.Statement, current_graph: ?[]const u8, context: ExecutionContext) !void {
+    var seen = std.AutoHashMap(u64, void).init(scratch);
+    defer seen.deinit();
+    var ids: std.ArrayList(u64) = .empty;
+    defer ids.deinit(scratch);
+    for (statements) |*statement| {
+        try write_budget.check();
+        const d = statement.Delete;
+        const targets = try resolveDeleteTargets(scratch, d, d.match_clause.?, context);
+        defer targets.deinit(scratch);
+        if (targets.edge_ids.len != 0) return error.WriteClauseNotApplied;
+        for (targets.node_ids) |id| {
+            try write_budget.check();
+            if (!(try seen.getOrPut(id)).found_existing) try ids.append(scratch, id);
+        }
+    }
+    try write_budget.check();
+    _ = try deleteElements(allocator, ids.items, &.{}, false, current_graph);
+}
+
 // CANARY: REQ=REQ-MULTI-GRAPH-DELETE-001; FEATURE="MultiGraphIsolation"; ASPECT=DeleteGraphFilter; STATUS=TESTED; TEST=geodetestlab/specs/multi_graph.yml; OWNER=engine; UPDATED=2025-12-24
 pub fn executeDelete(allocator: std.mem.Allocator, d: ast.DeleteStatement, current_graph: ?[]const u8, context: ExecutionContext) !ExecutionResult {
     // Cluster write routing: in cluster mode the DELETE is ordered through Raft on
