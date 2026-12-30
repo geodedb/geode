@@ -611,10 +611,6 @@ const logic_helpers = @import("eval/logic_helpers.zig");
 const and3 = logic_helpers.and3;
 const or3 = logic_helpers.or3;
 const xor3 = logic_helpers.xor3;
-const regexEatEsc = logic_helpers.regexEatEsc;
-const regexMatchClass = logic_helpers.regexMatchClass;
-const regexRec = logic_helpers.regexRec;
-const transformPlusQuantifier = logic_helpers.transformPlusQuantifier;
 pub const matchSimplePattern = logic_helpers.matchSimplePattern;
 
 // CANARY: REQ=REQ-REFACTOR-EVAL-003; FEATURE="EvalRefactoring"; ASPECT=StringHelpersImport; STATUS=TESTED; OWNER=refactor; UPDATED=2026-01-30
@@ -1166,7 +1162,7 @@ pub fn evalBinary(alloc: std.mem.Allocator, op: ast.BinOp, l: Value, r: Value) E
             const pattern = r.Str;
 
             // Use the existing matchSimplePattern function
-            const matched = matchSimplePattern(input, pattern);
+            const matched = try matchSimplePattern(alloc, input, pattern);
 
             const result = if (op == .RegexMatch) matched else !matched;
             break :blk7 .{ .Bool = result };

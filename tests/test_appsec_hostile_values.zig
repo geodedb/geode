@@ -43,8 +43,69 @@ test "appsec: domain_labels answers the labels, not unwritten memory" {
     try testing.expectEqual(geode.types.arrays.DynamicArray.ElemType.text, labels.Array.elem_type);
     try testing.expectEqualStrings("\x01\x00\x00\x00a\x03\x00\x00\x00bcd\x03\x00\x00\x00com", labels.Array.data);
 }
+const regex_cases = [_]Case{
+    .{ .q = "RETURN '' =~ '^" ++ "a?" ** 2000 ++ "$' AS n", .want = "true;" },
+    .{ .q = "RETURN '" ++ "a" ** 90 ++ "' =~ '^" ++ ".*" ** 30 ++ "b$' AS n", .want = "false;" },
+    .{ .q = "RETURN 'a' =~ '" ++ "a?" ** 20000 ++ "' AS n", .want = "!22023" },
+};
 
-const all_cases = label_cases;
+fn matches(s: []const u8, pattern: []const u8) !bool {
+    const answer = try geode.eval.evalBinary(gpa, .RegexMatch, .{ .Str = s }, .{ .Str = pattern });
+    return answer.Bool;
+}
+
+test "appsec: =~ matches what it says" {
+    const M = struct { s: []const u8, p: []const u8, want: bool };
+    var wrong: usize = 0;
+    for ([_]M{
+        .{ .s = "", .p = "", .want = true },
+        .{ .s = "a", .p = "", .want = false },
+        .{ .s = "", .p = "^$", .want = true },
+        .{ .s = "a", .p = "^$", .want = false },
+        .{ .s = "xay", .p = "a", .want = true },
+        .{ .s = "xay", .p = "^a", .want = false },
+        .{ .s = "xay", .p = "a$", .want = false },
+        .{ .s = "xay", .p = "^x.y$", .want = true },
+        .{ .s = "xy", .p = "^x.y$", .want = false },
+        .{ .s = "xy", .p = "^x.?y$", .want = true },
+        .{ .s = "xay", .p = "^x.?y$", .want = true },
+        .{ .s = "xaay", .p = "^x.?y$", .want = false },
+        .{ .s = "xy", .p = "^x.*y$", .want = true },
+        .{ .s = "color", .p = "^colou?r$", .want = true },
+        .{ .s = "colour", .p = "^colou?r$", .want = true },
+        .{ .s = "colouur", .p = "^colou?r$", .want = false },
+        .{ .s = "b", .p = "^[a]?b$", .want = true },
+        .{ .s = "ab", .p = "^[a]?b$", .want = true },
+        .{ .s = "ab", .p = "^ab[c]?$", .want = true },
+        .{ .s = "a1b22", .p = "^[a-z][0-9]+[a-z][0-9]+$", .want = true },
+        .{ .s = "ab22", .p = "^[a-z][0-9]+[a-z][0-9]+$", .want = false },
+        .{ .s = "ab22", .p = "^[a-z][0-9]*[a-z][0-9]*$", .want = true },
+        .{ .s = "7" ** 80, .p = "^" ++ "[0-9]+" ** 40 ++ "$", .want = true },
+        .{ .s = "7" ** 39, .p = "^" ++ "[0-9]+" ** 40 ++ "$", .want = false },
+        .{ .s = "xyz", .p = "^[^a-c]+$", .want = true },
+        .{ .s = "xbz", .p = "^[^a-c]+$", .want = false },
+        .{ .s = "a.b", .p = "^a\\.b$", .want = true },
+        .{ .s = "axb", .p = "^a\\.b$", .want = false },
+        .{ .s = "ab", .p = "[a", .want = false },
+        .{ .s = "ab", .p = "?", .want = false },
+        .{ .s = "ab", .p = "b\\", .want = false },
+        .{ .s = "a*", .p = "^a*$", .want = true },
+        .{ .s = "\xff\x00", .p = "^[\xfe-\xff]\x00$", .want = true },
+    }) |m| {
+        const got = try matches(m.s, m.p);
+        if (got == m.want) continue;
+        std.debug.print("'{s}' =~ '{s}': {}\n", .{ m.s, m.p, got });
+        wrong += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "appsec: =~ takes a pattern of 4096 bytes and refuses a longer one" {
+    try testing.expect(!try matches("a", "a" ** 4096));
+    try testing.expectError(error.InvalidArgs, matches("a", "a" ** 4097));
+}
+
+const all_cases = label_cases ++ regex_cases;
 
 /// A server and a login with the readonly role. A statement that ends or
 /// hangs the server is counted and the server started again, so one run

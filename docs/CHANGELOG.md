@@ -7,6 +7,14 @@
 - **`domain_labels` answers the labels of the domain.** It answered 32 bytes of
   server memory for each label, never written, which could hold what an earlier
   request left there. `zig build test-appsec-hostile-values`.
+- **A pattern of `=~` cannot hold up the server.** A pattern with many `.*` or
+  `a?` items took time that doubled with each, without looking at the time limit
+  or a cancelled query, and a long one overflowed the stack and ended the server.
+  The time is now the length of the text times that of the pattern. A pattern is
+  at most 4096 bytes (22023). Results that were wrong change: `[abc]?`, `.?` and
+  an escaped character with `?` are optional wherever they stand, and `[..]+`
+  works in patterns of more than 255 bytes.
+  `zig build test-appsec-hostile-values`.
 - **Users forwarded on one connection no longer share its session.** A ReadOnly
   user read a graph they may not bind because the peer was on it, read another
   user's uncommitted changes and rolled their transaction back; session
