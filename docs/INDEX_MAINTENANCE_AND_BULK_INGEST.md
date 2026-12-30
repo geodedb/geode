@@ -170,12 +170,96 @@ being lost against the pre-write snapshot.
   lock and keeps it for the operation.
 * The old wrapper stays alive until the last pinned reader releases it.
   A restart starts a new build from the catalog and stored rows.
-* There is no progress reporting. `SHOW INDEXES` lists the index as soon as the
-  catalog row exists, which is **before** the backfill completes — presence in
-  `SHOW INDEXES` is not a statement about the index being populated.
+* A listing in `SHOW INDEXES` confirms that a catalog entry exists.
+  Check build progress and coverage before using a new index.
 
 Operational advice: run `CREATE INDEX` on large labels during a maintenance
 window, or on a graph that is not taking concurrent writes.
+
+### Checking progress
+
+Use a schema administrator on the graph where the build runs. For a large
+index, use a separate session. Poll every few seconds while the build runs.
+
+```gql
+CALL geode.index.build_status()
+  YIELD index, kind, state, entities_done, entities_expected, elapsed_ms, peak_bytes
+```
+
+| State | What to do |
+| --- | --- |
+| `snapshotting` | Geode is reading the source. More rows may still be discovered. |
+| `building` | Entries are being added. A vector build alternates between reading and building by chunk. |
+| `swapping` | Wait for publication and any writes queued during construction. |
+| `idle` | The most recent observed build finished. Check current retrieval coverage before using it. |
+| `failed` | Check the build error and memory limits. Repair the cause before retrying. |
+| `unobserved` | This process has no progress record. Counts and timings are unknown. |
+
+Counts describe a build pass, so an in-progress total can grow. A successful
+build of zero eligible rows has zero counts. Elapsed time uses a monotonic
+clock. Peak memory includes the replacement vector index and construction
+scratch for vectors, or the temporary ID list and tokenization buffers for
+full text. Resident graph storage and the full-text engine's own allocations
+are separate. A foreground operation that holds the graph write lock can also
+delay a status request. Use the build metrics for background monitoring.
+
+The server keeps at most 4,096 progress records per registry, evicting finished
+builds first. A restart clears the observations. If diagnostics cannot be
+allocated, the build still runs and the operator must check coverage. These
+observations never authorize promotion. Index names appear only in the
+authorized local view.
+
+### Vector index versions
+
+A schema administrator can inspect and refresh a vector index by name in
+the selected graph. Use a standalone request on a single server for
+changes. A transaction cannot undo these operations and a replicated
+cluster refuses them.
+
+```gql
+CALL geode.vector.generations('docs')
+  YIELD generation, state, entity_count, expected_count, digest, built_at
+CALL geode.vector.rebuild('docs')
+CALL geode.vector.rollback('docs')
+```
+
+Run one statement at a time. The first row describes the live index. Its
+counts include nodes and edges with an eligible vector. The previous
+generation, if retained, follows as `retired`. A rejected administrative
+build can add a `rejected` row with actual and expected counts. Its
+placeholder digest has no data meaning. Build times are Unix milliseconds.
+The hexadecimal digest helps compare sets of identifiers and vectors
+across insertion orders. It is diagnostic and may change on a new write.
+
+A refresh builds privately under the foreground statement's graph lock.
+A dimension mismatch, incomplete coverage, cancellation or a memory limit
+leaves the working version available. Recovery after a data mutation has
+different requirements. If the old version may already be stale, the
+runtime discards it and the next lookup can recover from the catalog.
+
+Before changing versions, read the desired generation from the listing.
+For example, if the previous row is 123, run
+`CALL geode.vector.promote('docs', 123)`. Repeating that exact request is
+safe. Rollback exchanges the two versions, so repeating rollback would
+switch back. After a lost reply, list the versions first. Both commands
+verify identifiers and the actual bytes of each vector. They refuse a
+different data set, even if counts are unchanged. Neither restores graph
+data. A new build keeps only the previous version. Drop and restart
+discard version history. On first use after restart, the index is rebuilt
+from the catalog and durable graph under a new generation ID.
+
+If the server reports 55P03, wait for the outstanding build and its
+queued writes to finish. For 55000, check the vectors and refresh the
+index before choosing a new version. For 42002, check the graph, index
+name and available versions.
+
+Plan space for the current and retained indexes plus a private build and
+readers of an older version. Each replacement waits for any remaining
+readers before freeing a version that leaves retention. A promotion that
+requires joining vectors in different orders uses bounded scratch space.
+
+Run `zig build test-vector-generation-promotion test-sonny6595-vector-write-paths`
+for validation, rollback, interruption and both transports.
 
 ### Vector build limits
 
@@ -187,14 +271,14 @@ and the time writers can wait for each snapshot.
 
 The meter counts live allocations for identifier arrays, vector copies,
 the replacement HNSW index, its worker pool allocations and construction
-scratch. It does not reserve process memory or include the original index,
+scratch. It does not reserve process memory or include the original or retained index,
 thread stacks, resident graph or concurrent builds. Leave space for all
 of them. A limit below the size of the replacement index cannot be fixed
 by reducing chunk size alone.
 
 A refused build (`VectorBuildBudgetExceeded`, SQLSTATE 53200) or a canceled
-build (`VectorBuildCancelled`, 57014) discards private work and removes the
-potentially stale runtime index. If the creation statement has already
+build (`VectorBuildCancelled`, 57014) discards private work. During repair
+it also removes a potentially stale runtime index. If the creation statement has already
 committed, its result includes an `IndexBackfillFailed` warning. Check
 the server log for the specific reason. The catalog entry still exists.
 A later search can retry from the durable rows. Under continued memory

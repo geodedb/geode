@@ -4538,11 +4538,17 @@ pub const GraphStore = struct {
         ctx: anytype,
         comptime decide: fn (@TypeOf(ctx), *const Node) bool,
     ) ?bool {
-        const mut: *GraphStore = @constCast(self);
-        var node: Node = mut.snapshotResidentNodeForScan(node_id) orelse
-            ((hydrateNodeCb(@ptrCast(mut), mut.allocator, node_id) catch return null) orelse return null);
-        defer freeNodeValue(mut.allocator, &node);
+        var node = (self.transientNodeChecked(node_id) catch return null) orelse return null;
+        defer freeNodeValue(self.allocator, &node);
         return decide(ctx, &node);
+    }
+
+    /// Owned snapshot for a read that needs to distinguish a missing row
+    /// from a storage failure. Release with freeNodeValue(self.allocator, &node).
+    pub fn transientNodeChecked(self: *const GraphStore, node_id: u64) !?Node {
+        const mut: *GraphStore = @constCast(self);
+        if (mut.snapshotResidentNodeForScan(node_id)) |node| return node;
+        return try hydrateNodeCb(@ptrCast(mut), mut.allocator, node_id);
     }
 
     /// SONNY-1979: deep-copy the RESIDENT node body for `node_id` into a caller-

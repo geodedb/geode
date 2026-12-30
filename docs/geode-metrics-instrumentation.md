@@ -110,3 +110,21 @@ The banner is hardcoded to disappear automatically once the upstream emits any n
 - geode-ui hook: `src/lib/useMetricsPolling.ts`
 - Dashboard 2026-05-21 audit context: `docs/audits/2026-05-21/perf-context.md` (Bug 3 detail under "Suspected hot paths" + "Observability gaps")
 - Original audit triage for this bug-fix bundle: `docs/bug-fixes/2026-05-21-dashboard-auth-bundle/triage.md` (§ "Bug 3 — Dashboard metrics don't advance")
+
+## Index builds
+
+Records cover both successful and interrupted attempts. Only the bounded
+index type (`full_text` or `vector_hnsw`) and the phase on duration samples
+are used as attributes. To see index names on the selected graph, use
+[the build status command](INDEX_MAINTENANCE_AND_BULK_INGEST.md#checking-progress).
+
+| Instrument | Type | Interpretation |
+| --- | --- | --- |
+| `geode.index.build.active` | Up/down counter | Builds in progress |
+| `geode.index.build.duration` | Histogram, seconds | Time per snapshot, build or swap interval |
+| `geode.index.build.entities` | Counter | Entries processed across attempts |
+| `geode.index.build.bytes_peak` | Histogram, bytes | Peak metered allocation during one attempt |
+| `geode.index.build.blocked_ms` | Histogram, milliseconds | Snapshot lock holds or time within the caller's graph lock for foreground work |
+
+Lock time estimates the interval during which a writer could wait. It does
+not measure a particular writer's queue time.

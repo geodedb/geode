@@ -72,6 +72,11 @@ test "no forbidden attribute keys appear in default metric stream" {
 
     // Index + vector
     otel_metrics.recordIndexLookup(.btree, 0.0001, .success);
+    otel_metrics.recordIndexBuild(.vector_hnsw, .start);
+    otel_metrics.recordIndexBuild(.vector_hnsw, .{ .phase = .{ .phase = .build, .seconds = 0.001 } });
+    otel_metrics.recordIndexBuild(.vector_hnsw, .{ .processed = 1 });
+    otel_metrics.recordIndexBuild(.vector_hnsw, .{ .blocked_ms = 0.5 });
+    otel_metrics.recordIndexBuild(.vector_hnsw, .{ .finish = 1024 });
     otel_metrics.recordIndexUpdate(.btree, .create, 0.0002);
     otel_metrics.recordHnswSearch(.cosine, 0.001);
 

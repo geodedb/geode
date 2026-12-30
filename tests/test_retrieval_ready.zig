@@ -1,0 +1,309 @@
+// CANARY: REQ=REQ-SONNY-RETRIEVAL-READY-001; FEATURE="RetrievalReady"; ASPECT=Procedure; STATUS=TESTED; TEST=tests/test_retrieval_ready.zig; OWNER=execution; UPDATED=2026-12-30
+const std = @import("std");
+const geode = @import("geode");
+const t = std.testing;
+const a = t.allocator;
+const h = @import("sonny738_write_harness.zig");
+const manager = geode.index_manager;
+const Result = h.execution.ExecutionResult;
+const full =
+    \\{"graph":"default","labels":["Doc"],"fts_index":"texts","vector_index":"vectors",
+    \\"min_node_count":2,"min_edge_count":1,"min_fts_coverage":1.0,"min_vector_coverage":1.0,
+    \\"plan_probes":["CALL geode.fts.search('texts','kestrel',5)"]}
+;
+const pair = "CREATE (:Doc {i: 1, body: 'kestrel nest', emb: vectorf32([0.0,2.0])})-[:CITES]->(:Doc {i: 2, body:'kestrel flight', emb: vectorf32([1.0,2.0])})";
+const add = "CREATE (:Doc {i: 3,body:'kestrel sky'})";
+const fts = "CREATE INDEX texts FOR (n:Doc) ON (n.body) USING fulltext";
+const vec = "CREATE INDEX vectors ON Doc (emb) USING vector WITH (metric = 'l2')";
+const coverage = "CALL geode.retrieval.coverage('Doc','emb')";
+
+fn ready(s: *h.Session, spec: []const u8) !Result {
+    const aa = s.arena.allocator();
+    const escaped = try std.mem.replaceOwned(u8, aa, spec, "'", "''");
+    return s.runWith(a, try std.fmt.allocPrint(aa, "CALL geode.retrieval.ready('{s}')", .{escaped}));
+}
+fn fails(r: Result, reason: []const u8) !void {
+    try t.expectEqual(@as(usize, 1), r.rows.len);
+    try t.expect(!r.rows[0][0].Bool);
+    try t.expect(std.mem.indexOf(u8, r.rows[0][1].Str, reason) != null);
+}
+
+test "SONNY-779 two indexes, counts, coverage, probes and stable identities are required together" {
+    h.execution.initEvaluator();
+    var s = try h.Session.init(.persisted);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    try s.execAs(null, null, pair);
+    var missing = try ready(&s, full);
+    defer missing.deinit(a);
+    try fails(missing, "fts");
+    try fails(missing, "vector");
+    try s.execAs(null, null, fts);
+    try s.execAs(null, null, vec);
+    var first = try ready(&s, full);
+    defer first.deinit(a);
+    const row = first.rows[0];
+    try t.expectEqual(@as(usize, 10), first.columns.len);
+    if (!row[0].Bool) std.debug.print("Unexpected negative verdict: {s}\n", .{row[1].Str});
+    try t.expect(row[0].Bool);
+    try t.expectEqual(@as(i64, 2), row[2].Int);
+    try t.expectEqual(@as(i64, 1), row[3].Int);
+    try t.expect(row[4].Str.len > 0 and row[5].Str.len > 0);
+    try t.expectEqual(@as(f64, 1), row[6].Double);
+    try t.expectEqual(@as(f64, 1), row[7].Double);
+    try t.expect(row[8].Bool and row[9].Int > 0);
+    var repeated = try ready(&s, full);
+    defer repeated.deinit(a);
+    try t.expectEqualStrings(row[4].Str, repeated.rows[0][4].Str);
+    try t.expectEqualStrings(row[5].Str, repeated.rows[0][5].Str);
+    try s.execAs(null, null, add);
+    var incomplete = try ready(&s, full);
+    defer incomplete.deinit(a);
+    try fails(incomplete, "vector_coverage");
+    try t.expect(!std.mem.eql(u8, row[4].Str, incomplete.rows[0][4].Str));
+    try t.expectEqualStrings(row[5].Str, incomplete.rows[0][5].Str);
+    var detail = try s.runWith(a, coverage);
+    defer detail.deinit(a);
+    try t.expectEqual(@as(usize, 7), detail.columns.len);
+    try t.expectEqual(@as(i64, 2), detail.rows[0][0].Int);
+    try t.expectEqual(@as(i64, 3), detail.rows[0][1].Int);
+    try t.expectApproxEqAbs(@as(f64, 2.0 / 3.0), detail.rows[0][2].Double, 1e-9);
+    try t.expectEqualStrings("vectors", detail.rows[0][3].Str);
+    try t.expect(detail.rows[0][5].Int > 0);
+    try t.expectEqualStrings("live", detail.rows[0][6].Str);
+}
+
+test "SONNY-779 strict tenants see only authorized rows, edges, probe results and coverage" {
+    h.execution.initEvaluator();
+    var s = try h.Session.init(.tenant_scoped);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    try s.execAs(h.tenant_a, null, pair);
+    try s.execAs(h.tenant_b, null, add);
+    try s.execAs(null, null, fts);
+    try s.execAs(null, null, vec);
+    const before = geode.tenancy.isStrictTenancy();
+    geode.tenancy.setStrictTenancy(true);
+    defer geode.tenancy.setStrictTenancy(before);
+    try t.expectError(error.TenantScopeRequired, ready(&s, full));
+    try t.expectError(error.TenantScopeRequired, s.run(coverage));
+    s.ctx.tenant_id = h.tenant_a;
+    var one = try ready(&s, full);
+    defer one.deinit(a);
+    try t.expect(one.rows[0][0].Bool);
+    try t.expectEqual(@as(i64, 2), one.rows[0][2].Int);
+    try t.expectEqual(@as(i64, 1), one.rows[0][3].Int);
+    s.ctx.tenant_id = h.tenant_b;
+    var two = try ready(&s, full);
+    defer two.deinit(a);
+    try fails(two, "min_node_count");
+    try fails(two, "min_edge_count");
+    try fails(two, "vector_coverage");
+    try t.expectEqual(@as(i64, 1), two.rows[0][2].Int);
+    try t.expectEqual(@as(i64, 0), two.rows[0][3].Int);
+    var detail = try s.runWith(a, coverage);
+    defer detail.deinit(a);
+    try t.expectEqual(@as(i64, 0), detail.rows[0][0].Int);
+    try t.expectEqual(@as(i64, 1), detail.rows[0][1].Int);
+}
+
+const knn = "MATCH (n:Doc) WHERE id(n) IN knn('emb', vectorf32([-0.5, 1.0]), 1, 'l2') RETURN n";
+const fquery = "CALL geode.fts.search('texts','kestrel',5)";
+
+fn with(a2: std.mem.Allocator, original: []const u8, old: []const u8, new: []const u8) ![]const u8 {
+    try t.expect(std.mem.indexOf(u8, original, old) != null);
+    return try std.mem.replaceOwned(u8, a2, original, old, new);
+}
+fn requireReady(s: *h.Session, spec: []const u8) !void {
+    var reply = try ready(s, spec);
+    defer reply.deinit(a);
+    if (!reply.rows[0][0].Bool) std.debug.print("Unexpected readiness failure: {s}\n", .{reply.rows[0][1].Str});
+    try t.expect(reply.rows[0][0].Bool);
+    try t.expectEqualStrings("", reply.rows[0][1].Str);
+    try t.expect(reply.rows[0][8].Bool);
+}
+fn setup(s: *h.Session) !void {
+    for ([_][]const u8{ pair, fts, vec }) |q| try s.execAs(null, null, q);
+}
+
+test "SONNY-779 only supported indexed plans with a live visible hit pass, with no scan or statement fallback" {
+    h.execution.initEvaluator();
+    var s = try h.Session.init(.persisted);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    try setup(&s);
+    const aa = s.arena.allocator();
+    try requireReady(&s, try with(aa, full, fquery, fquery ++ "\",\"" ++ knn));
+    try requireReady(&s, try with(aa, full, fquery, knn));
+    for ([_][]const u8{
+        "CALL geode.fts.search('texts','badger',1)",
+        "CALL geode.fts.search('other','kestrel',1)",
+        "CALL geode.fts.search('texts','kestrel',101)",
+        "CALL geode.fts.search('texts','kestrel',1) YIELD node_id",
+        "CALL geode.fts.search('texts','kestrel',1); RETURN 1",
+        "RETURN 1",
+        "MATCH (n:Doc) RETURN n",
+        "this is not a plan",
+        try with(aa, knn, "Doc", "Book"),
+        try with(aa, knn, "emb", "other"),
+        try with(aa, knn, "1.0", "1.0,1.0"),
+        try with(aa, knn, "l2", "cosine"),
+        try with(aa, knn, "1, 'l2'", "0, 'l2'"),
+        try with(aa, knn, "-0.5", "id(n)"),
+        try with(aa, knn, "RETURN n", "RETURN n LIMIT 0"),
+        try with(aa, knn, "RETURN n", "WITH n RETURN n"),
+    }) |q| {
+        var negative = try ready(&s, try with(aa, full, fquery, q));
+        defer negative.deinit(a);
+        if (negative.rows[0][0].Bool) std.debug.print("Unexpected plan accepted: {s}\n", .{q});
+        try fails(negative, "plan_probe");
+        try t.expect(!negative.rows[0][8].Bool);
+    }
+    var absent = try ready(&s, try with(aa, full, "\"" ++ fquery ++ "\"", ""));
+    defer absent.deinit(a);
+    try fails(absent, "plan_probe");
+    try requireReady(&s, full);
+}
+
+test "SONNY-779 invalid specs fail before scanning and expected digests and generation fail closed" {
+    h.execution.initEvaluator();
+    var s = try h.Session.init(.persisted);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    try setup(&s);
+    const aa = s.arena.allocator();
+    for ([_][]const u8{
+        "",                                              "{}",                                                                             "{\"graph\":",                                                                  try with(aa, full, "default", "other"),
+        try with(aa, full, "[\"Doc\"]", "[]"),           try with(aa, full, "[\"Doc\"]", "[\"Doc\",\"Doc\"]"),                             try with(aa, full, "1.0", "1.01"),                                              try with(aa, full, "1.0", "-0.1"),
+        try with(aa, full, "min_node_count", "unknown"), try with(aa, full, "\"min_edge_count\":1", "\"expected_edge_digest\":\"short\""), try with(aa, full, "\"min_edge_count\":1", "\"expected_vector_generation\":0"),
+    }) |spec| try t.expectError(error.InvalidArgs, ready(&s, spec));
+
+    var result = try ready(&s, full);
+    defer result.deinit(a);
+    var detail = try s.runWith(a, coverage);
+    defer detail.deinit(a);
+    const id = detail.rows[0][5].Int;
+    const keys = "\"expected_node_digest\":\"{s}\",\"expected_edge_digest\":\"{s}\",\"expected_vector_generation\":{d},\"plan_probes\"";
+    const pinned = try with(aa, full, "\"plan_probes\"", try std.fmt.allocPrint(aa, keys, .{ result.rows[0][4].Str, result.rows[0][5].Str, id }));
+    try requireReady(&s, pinned);
+    const wrong = try with(aa, full, "\"plan_probes\"", try std.fmt.allocPrint(aa, keys, .{ "0" ** 64, "0" ** 64, id + 1 }));
+    var no = try ready(&s, wrong);
+    defer no.deinit(a);
+    try fails(no, "node_digest");
+    try fails(no, "edge_digest");
+    try fails(no, "vector generation changed");
+    try requireReady(&s, pinned);
+}
+
+test "SONNY-779 cancellation and the read budget stop qualification without a retained index handle" {
+    h.execution.initEvaluator();
+    var s = try h.Session.init(.persisted);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    try setup(&s);
+    var stop = std.atomic.Value(bool).init(true);
+    {
+        geode.read_budget.setStreamCancelSource(&stop);
+        defer geode.read_budget.setStreamCancelSource(null);
+        try t.expectError(error.ReadQueryCancelled, ready(&s, full));
+        try t.expectError(error.ReadQueryCancelled, s.run(coverage));
+    }
+    {
+        geode.read_budget.setBudgetBytesForTest(1);
+        defer geode.read_budget.setBudgetBytesForTest(0);
+        try t.expectError(error.ReadQueryBudgetExceeded, ready(&s, full));
+        try t.expectError(error.ReadQueryBudgetExceeded, s.run(coverage));
+    }
+    try requireReady(&s, full);
+}
+
+test "SONNY-779 RLS applies to node and edge counts, both indexes and the actual probe hits" {
+    h.execution.initEvaluator();
+    var s = try h.Session.init(.rls_policy);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    try s.seed();
+    try s.execAs(null, null, "CREATE (:Doc:Hidden {i: 44,body:'peregrine dive',emb:vectorf32([-0.5,1.0])})-[:CITES]->(:Doc:Hidden {i: 45,body:'peregrine rest',emb:vectorf32([0.0,1.0])})");
+    try setup(&s);
+    const aa = s.arena.allocator();
+    var bob = try ready(&s, full);
+    defer bob.deinit(a);
+    try t.expect(bob.rows[0][0].Bool);
+    try t.expectEqual(@as(i64, 2), bob.rows[0][2].Int);
+    try t.expectEqual(@as(i64, 1), bob.rows[0][3].Int);
+    const live = try s.run(knn);
+    try t.expectEqual(@as(usize, 1), live.rows.len);
+    try requireReady(&s, try with(aa, full, fquery, knn));
+    const limited = try with(aa, full, "kestrel", "peregrine");
+    var denied = try ready(&s, limited);
+    defer denied.deinit(a);
+    try fails(denied, "plan_probe");
+    var detail = try s.runWith(a, "CALL geode.retrieval.coverage('Doc','body') YIELD indexed, total, coverage");
+    defer detail.deinit(a);
+    try t.expectEqual(@as(i64, 2), detail.rows[0][0].Int);
+    try t.expectEqual(@as(i64, 2), detail.rows[0][1].Int);
+    try t.expectEqual(@as(f64, 1), detail.rows[0][2].Double);
+    s.ctx.user = "ava";
+    var ava = try ready(&s, limited);
+    defer ava.deinit(a);
+    try t.expect(ava.rows[0][0].Bool);
+    try t.expectEqual(@as(i64, 4), ava.rows[0][2].Int);
+    try t.expectEqual(@as(i64, 2), ava.rows[0][3].Int);
+    try t.expect(!std.mem.eql(u8, bob.rows[0][4].Str, ava.rows[0][4].Str));
+    try t.expect(!std.mem.eql(u8, bob.rows[0][5].Str, ava.rows[0][5].Str));
+}
+
+test "SONNY-779 a named vector rebuild needs a new generation pin and rollback restores the old verdict" {
+    h.execution.initEvaluator();
+    var s = try h.Session.init(.persisted);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    try setup(&s);
+    const aa = s.arena.allocator();
+    var detail = try s.runWith(a, coverage);
+    defer detail.deinit(a);
+    const id = detail.rows[0][5].Int;
+    const pin = try with(aa, full, "\"plan_probes\"", try std.fmt.allocPrint(aa, "\"expected_vector_generation\":{d},\"plan_probes\"", .{id}));
+    try requireReady(&s, pin);
+    try s.execAs(null, null, "CALL geode.vector.rebuild('vectors')");
+    var stale = try ready(&s, pin);
+    defer stale.deinit(a);
+    try fails(stale, "vector generation changed");
+    try requireReady(&s, full);
+    try s.execAs(null, null, "CALL geode.vector.rollback('vectors')");
+    try requireReady(&s, pin);
+}
+
+test "SONNY-779 coverage distinguishes missing and empty indexes and scopes tenant-only KNN queries" {
+    h.execution.initEvaluator();
+    var s = try h.Session.init(.tenant_scoped);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    const before = geode.tenancy.isStrictTenancy();
+    defer geode.tenancy.setStrictTenancy(before);
+    try s.execAs(h.tenant_a, null, pair);
+    try s.execAs(h.tenant_b, null, add);
+    s.ctx.tenant_id = h.tenant_a;
+    var missing = try s.runWith(a, coverage);
+    defer missing.deinit(a);
+    try t.expectEqualStrings("missing", missing.rows[0][6].Str);
+    try t.expectEqual(@as(i64, 2), missing.rows[0][1].Int);
+    try t.expectEqual(@as(f64, 0), missing.rows[0][2].Double);
+    try s.execAs(null, null, fts);
+    try s.execAs(null, null, vec);
+    geode.tenancy.setStrictTenancy(true);
+    const aa = s.arena.allocator();
+    const q = try with(aa, full, fquery, knn);
+    try requireReady(&s, q);
+    s.ctx.tenant_id = h.tenant_b;
+    var other = try ready(&s, q);
+    defer other.deinit(a);
+    try fails(other, "plan_probe");
+    s.ctx.tenant_id = "empty";
+    var empty = try ready(&s, q);
+    defer empty.deinit(a);
+    try fails(empty, "min_node_count");
+    try fails(empty, "plan_probe");
+    try t.expectEqual(@as(f64, 0), empty.rows[0][6].Double);
+    try t.expectEqual(@as(f64, 0), empty.rows[0][7].Double);
+}

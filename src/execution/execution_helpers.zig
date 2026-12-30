@@ -144,7 +144,7 @@ pub fn extractNodeId(args: []const *ast.Expr, arg_idx: usize, context: Execution
 
 /// SONNY-2755: the result column a YIELD item names: its alias, or else the
 /// identifier or property it projects.
-fn yieldColumnName(item: ast.ReturnItem) []const u8 {
+pub fn yieldColumnName(item: ast.ReturnItem) []const u8 {
     return item.alias orelse switch (item.expr) {
         .Ident => |ident| ident.orig,
         .Member => |member| member.field,

@@ -64,8 +64,8 @@ const expected_rows = [_]ExpectedRow{
     .{ .name = "graph_procedure_tenancy", .value = "true" },
     // SONNY-7103: was "false"; embedding_space_pinning: dimension recorded in the catalog.
     .{ .name = "embedding_space_pinning", .value = "true" },
-    .{ .name = "vector_index_generations", .value = "false" },
-    .{ .name = "vector_generation_rollback", .value = "false" },
+    .{ .name = "vector_index_generations", .value = "true" },
+    .{ .name = "vector_generation_rollback", .value = "true" },
     .{ .name = "vector_build_bounded", .value = "true" },
     // ENG-4649: was "false"; HNSW indexes come back after a restart with their
     // metric and contents (test-advanced-index-restart, test-sonny6595-vector-write-paths).
@@ -73,8 +73,8 @@ const expected_rows = [_]ExpectedRow{
     .{ .name = "bulk_vector_index_maintenance", .value = "true" },
     .{ .name = "bulk_create_fts_maintenance", .value = "true" },
     .{ .name = "bulk_delete_batch", .value = "true" },
-    .{ .name = "index_build_telemetry", .value = "false" },
-    .{ .name = "retrieval_ready", .value = "false" },
+    .{ .name = "index_build_telemetry", .value = "true" },
+    .{ .name = "retrieval_ready", .value = "true" },
     .{ .name = "traversal_multi_edge_type", .value = "true" },
     .{ .name = "traversal_bounded_nodes_cost_time", .value = "true" },
     .{ .name = "traversal_cycle_hub_control", .value = "true" },

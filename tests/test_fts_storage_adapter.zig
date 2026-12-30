@@ -655,3 +655,32 @@ test "dropIndex removes the index" {
     // (regression: previously returned a stray error.WrongOnPurpose).
     try std.testing.expectError(error.IndexNotFound, h.a.dropIndex("nope"));
 }
+
+test "SONNY-779 coverage stamp changes on document writes, tombstones and same-name replacement" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a);
+    defer h.deinit(a);
+    try h.a.createIndexV2("docs");
+    const old = blk: {
+        const lease = try h.a.acquireReadLease("docs");
+        defer lease.deinit();
+        const empty = lease.coverageStamp();
+        try std.testing.expect(!try lease.containsDocument(11));
+        try h.a.indexNode("docs", 11, &.{tp("kelp", &.{0})});
+        try std.testing.expect(try lease.containsDocument(11));
+        const added = lease.coverageStamp();
+        try std.testing.expect(!std.meta.eql(empty, added));
+        try h.a.flush("docs");
+        try std.testing.expect(try lease.containsDocument(11));
+        try std.testing.expect(std.meta.eql(added, lease.coverageStamp()));
+        try h.a.deleteNode("docs", 11);
+        try std.testing.expect(!try lease.containsDocument(11));
+        try std.testing.expect(!std.meta.eql(added, lease.coverageStamp()));
+        break :blk empty;
+    };
+    try h.a.dropIndex("docs");
+    try h.a.createIndexV2("docs");
+    const lease = try h.a.acquireReadLease("docs");
+    defer lease.deinit();
+    try std.testing.expect(!std.meta.eql(old, lease.coverageStamp()));
+}

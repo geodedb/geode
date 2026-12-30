@@ -1286,6 +1286,12 @@ pub const types = [_]TypeInfo{
 
 /// Procedure category
 pub const ProcedureCategory = enum {
+    /// Graph vector index administration
+    vector_index,
+    /// Index maintenance
+    index_build,
+    /// Readiness of selected content
+    retrieval,
     /// Centrality algorithms: degree, betweenness, closeness, etc.
     centrality,
     /// Community detection: louvain, label propagation, leiden
@@ -1330,8 +1336,58 @@ pub const ProcedureInfo = struct {
     example: ?[]const u8 = null,
 };
 
+pub const retrieval_ready_columns = [_]ProcedureColumn{
+    .{ .name = "ready", .type_name = "BOOLEAN", .doc = "Every requested condition passed" },
+    .{ .name = "reason", .type_name = "STRING", .doc = "Unmet checks, without query contents" },
+    .{ .name = "node_count", .type_name = "INTEGER", .doc = "Visible selected nodes" },
+    .{ .name = "edge_count", .type_name = "INTEGER", .doc = "Visible relationships within the selected set" },
+    .{ .name = "node_digest", .type_name = "STRING", .doc = "Stable identity of the visible node set" },
+    .{ .name = "edge_digest", .type_name = "STRING", .doc = "Stable identity of the visible edge set" },
+    .{ .name = "fts_coverage", .type_name = "FLOAT", .doc = "Fraction in the full-text index" },
+    .{ .name = "vector_coverage", .type_name = "FLOAT", .doc = "Fraction in the vector index" },
+    .{ .name = "plan_probe_ok", .type_name = "BOOLEAN", .doc = "All indexed read probes returned visible rows" },
+    .{ .name = "checked_at_ms", .type_name = "INTEGER", .doc = "Unix time in milliseconds" },
+};
+
+pub const retrieval_coverage_columns = [_]ProcedureColumn{
+    .{ .name = "indexed", .type_name = "INTEGER", .doc = "Indexed visible nodes" },
+    .{ .name = "total", .type_name = "INTEGER", .doc = "Visible nodes carrying this label" },
+    .{ .name = "coverage", .type_name = "FLOAT", .doc = "Fraction covered" },
+    .{ .name = "index_name", .type_name = "STRING", .doc = "Matching index name" },
+    .{ .name = "index_kind", .type_name = "STRING", .doc = "vector or fulltext" },
+    .{ .name = "generation", .type_name = "INTEGER", .doc = "Vector generation if present" },
+    .{ .name = "state", .type_name = "STRING", .doc = "Index availability" },
+};
+
+pub const index_build_columns = [_]ProcedureColumn{
+    .{ .name = "index", .type_name = "STRING", .doc = "Catalog index name" },
+    .{ .name = "kind", .type_name = "STRING", .doc = "vector or fulltext" },
+    .{ .name = "state", .type_name = "STRING", .doc = "Build phase, idle, failed or unobserved" },
+    .{ .name = "entities_done", .type_name = "INTEGER", .doc = "Entities processed during this build" },
+    .{ .name = "entities_expected", .type_name = "INTEGER", .doc = "Eligible entities seen by the build" },
+    .{ .name = "elapsed_ms", .type_name = "INTEGER", .doc = "Monotonic elapsed milliseconds" },
+    .{ .name = "peak_bytes", .type_name = "INTEGER", .doc = "Peak metered memory in bytes" },
+};
+
+pub const vector_generation_columns = [_]ProcedureColumn{
+    .{ .name = "generation", .type_name = "INTEGER", .doc = "Process-local generation ID" },
+    .{ .name = "state", .type_name = "STRING", .doc = "live, retired or rejected" },
+    .{ .name = "entity_count", .type_name = "INTEGER", .doc = "Number of indexed entities" },
+    .{ .name = "expected_count", .type_name = "INTEGER", .doc = "Number of eligible entities" },
+    .{ .name = "digest", .type_name = "STRING", .doc = "Diagnostic fingerprint of identifiers and vector bytes" },
+    .{ .name = "built_at", .type_name = "INTEGER", .doc = "Build completion time in Unix milliseconds" },
+};
+
 /// All procedures with metadata
 pub const procedures = [_]ProcedureInfo{
+    .{ .name = "geode.retrieval.ready", .category = .retrieval, .columns = &retrieval_ready_columns, .doc = "Check scoped retrieval counts, digests, index coverage and probes" },
+    .{ .name = "geode.retrieval.coverage", .category = .retrieval, .columns = &retrieval_coverage_columns, .doc = "Show visible coverage for a label and property", .example = "CALL geode.retrieval.coverage('Doc','emb')" },
+    .{ .name = "geode.index.build_status", .category = .index_build, .columns = &index_build_columns, .doc = "Show index build progress on the active graph", .example = "CALL geode.index.build_status()" },
+    .{ .name = "geode.vector.generations", .category = .vector_index, .columns = &vector_generation_columns, .doc = "List the graph index's live, retained and rejected generations", .example = "CALL geode.vector.generations('vectors')" },
+    .{ .name = "geode.vector.rebuild", .category = .vector_index, .columns = &vector_generation_columns, .doc = "Build and validate a replacement for the live generation", .example = "CALL geode.vector.rebuild('vectors')" },
+    .{ .name = "geode.vector.promote", .category = .vector_index, .columns = &vector_generation_columns, .doc = "Select an equivalent retained or live generation by ID", .example = "CALL geode.vector.promote('vectors', 123)" },
+    .{ .name = "geode.vector.rollback", .category = .vector_index, .columns = &vector_generation_columns, .doc = "Swap the live generation with its equivalent predecessor", .example = "CALL geode.vector.rollback('vectors')" },
+
     // Centrality algorithms
     .{
         .name = "algo.degree.stream",

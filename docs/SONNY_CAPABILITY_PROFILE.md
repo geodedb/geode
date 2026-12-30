@@ -86,15 +86,15 @@ the 36 profile additions are appended.
 | 33 | `knn_filtered_ann_pushdown` | `false` | vector/security |
 | 34 | `graph_procedure_tenancy` | `true` | graph/security |
 | 35 | `embedding_space_pinning` | `true` | vector/index |
-| 36 | `vector_index_generations` | `false` | vector/index |
-| 37 | `vector_generation_rollback` | `false` | vector/index |
+| 36 | `vector_index_generations` | `true` | vector/index |
+| 37 | `vector_generation_rollback` | `true` | vector/index |
 | 38 | `vector_build_bounded` | `true` | vector/index |
 | 39 | `vector_index_restart_rebuild` | `true` | vector/index |
 | 40 | `bulk_vector_index_maintenance` | `true` | vector/index |
 | 41 | `bulk_create_fts_maintenance` | `true` | retrieval/FTS |
 | 42 | `bulk_delete_batch` | `true` | execution/storage |
-| 43 | `index_build_telemetry` | `false` | monitoring/index |
-| 44 | `retrieval_ready` | `false` | retrieval |
+| 43 | `index_build_telemetry` | `true` | monitoring/index |
+| 44 | `retrieval_ready` | `true` | retrieval |
 | 45 | `traversal_multi_edge_type` | `true` | graph/traversal |
 | 46 | `traversal_bounded_nodes_cost_time` | `true` | graph/traversal |
 | 47 | `traversal_cycle_hub_control` | `true` | graph/traversal |
@@ -328,6 +328,20 @@ retrieval remains disabled while any of these gates is false.
 They are node-local surfaces; distributed execution does not imply distributed
 EXPLAIN/PROFILE support (`docs/DISTRIBUTED_QUERY_COORDINATION.md:10`).
 
+### Index build progress
+
+`index_build_telemetry` reports graph-local progress to schema administrators.
+It also records the duration, peak metered memory, processed entries, active
+builds and time spent under the graph lock. The [operator guide](INDEX_MAINTENANCE_AND_BULK_INGEST.md#checking-progress)
+explains the states. See `test-index-build-telemetry` and `test-otel-facade-smoke`.
+
+### Retrieval readiness
+
+`retrieval_ready` covers scoped counts, identity digests, full-text and
+vector membership, generation pins and literal indexed probes. See
+[checking a collection](RETRIEVAL_READY.md), `test-retrieval-ready` and
+`test-sonny6595-vector-write-paths`.
+
 ### Metric and dimension pinning
 
 `knn_metric_validation` and `embedding_space_pinning` are true. Since
@@ -339,7 +353,11 @@ QUIC fast paths and `/*+BATCH*/` bulk MERGE) and knn()'s query vector refuse
 another dimension (22000), even with every vector deleted. A row from a catalog
 written before SONNY-7103 records no dimension; it is pinned from the index's
 existing vectors on first use (a write or a knn()) and the pin is recorded.
-Index generations are a separate, still-false row (`vector_index_generations`).
+`vector_index_generations` and `vector_generation_rollback` cover validated
+publication and an equivalent, retained predecessor on one server. The graph
+is durable. The in-memory versions are discarded on restart. See
+[vector index versions](INDEX_MAINTENANCE_AND_BULK_INGEST.md#vector-index-versions)
+and `test-vector-generation-promotion`.
 Evidence: `zig build test-sonny7103-embedding-space-pinning`,
 `test-sonny7103-embedding-pin-wire`.
 

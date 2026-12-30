@@ -88,6 +88,10 @@ pub const read_only_procedure_names = [_][]const u8{
     "geode.rls.policy_count",
     // CANARY: REQ=REQ-GQL-FTS-PROC-001; FEATURE="CALL geode.fts.search YIELD node,score"; ASPECT=ReadOnlyClassification; STATUS=TESTED; TEST=tests/test_fts_e2e.zig; OWNER=index; UPDATED=2026-05-31
     "geode.fts.search",
+    "geode.retrieval.ready",
+    "geode.retrieval.coverage",
+    "geode.index.build_status",
+    "geode.vector.generations",
     // CANARY: REQ=REQ-GQL-FTS-ADV-001; FEATURE="Advanced FTS"; ASPECT=ReadOnlyClassification; STATUS=TESTED; TEST=tests/test_gap0869_fts_advanced.zig; OWNER=index; UPDATED=2026-06-10
     "geode.fts.phrase",
     "geode.fts.proximity",

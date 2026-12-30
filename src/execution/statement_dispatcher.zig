@@ -188,6 +188,16 @@ pub fn ensureAdvancedVectorIndexForProperty(allocator: std.mem.Allocator, proper
 /// built under its own runtime key, so two graphs' same-named properties are
 /// two independent indexes. A null `graph` takes any row.
 pub fn ensureAdvancedVectorIndexForPropertyInGraph(allocator: std.mem.Allocator, graph: ?[]const u8, property: []const u8) !void {
+    return ensureVectorIndexMatch(allocator, graph, property, null);
+}
+
+/// Like the first KNN lookup after restart but require this exact graph
+/// and index name. Borrowed catalog fields never escape their read lock.
+pub fn ensureNamedVectorIndex(allocator: std.mem.Allocator, graph: []const u8, name: []const u8) !void {
+    return ensureVectorIndexMatch(allocator, graph, null, name);
+}
+
+fn ensureVectorIndexMatch(allocator: std.mem.Allocator, graph: ?[]const u8, property_filter: ?[]const u8, name_filter: ?[]const u8) !void {
     // Already registered in this process — the overwhelmingly common case, and
     // what keeps a per-query call cheap.
     if (index_manager.getGlobalIndexManager()) |existing| {
@@ -195,7 +205,13 @@ pub fn ensureAdvancedVectorIndexForPropertyInGraph(allocator: std.mem.Allocator,
         // it under the registry mutex and lets nothing escape, unlike
         // `findAdvancedVectorIndexForProperty`, whose borrowed `meta.name` a
         // concurrent DROP INDEX frees.
-        if (existing.hasAdvancedVectorIndexForPropertyInGraph(graph, property)) return;
+        if (property_filter) |p| {
+            if (existing.hasAdvancedVectorIndexForPropertyInGraph(graph, p)) return;
+        } else {
+            const k = try index_manager.runtimeKey(allocator, graph.?, name_filter.?);
+            defer allocator.free(k);
+            if (existing.vectorGenerations(k)) |_| return else |_| {}
+        }
     }
 
     const execution = @import("../execution.zig");
@@ -203,7 +219,7 @@ pub fn ensureAdvancedVectorIndexForPropertyInGraph(allocator: std.mem.Allocator,
 
     // Find the catalog row BEFORE touching the index manager, so a property
     // with no recorded vector index never causes one to be created.
-    const Row = struct { name: []u8, label: []u8, metric: ?[]u8, graph: []u8, dimension: u16 };
+    const Row = struct { name: []u8, property: []u8, label: []u8, metric: ?[]u8, graph: []u8, dimension: u16 };
     const info: Row = blk: {
         const io = std.Io.Threaded.global_single_threaded.io();
         catalog.rwlock.lockSharedUncancelable(io);
@@ -212,7 +228,9 @@ pub fn ensureAdvancedVectorIndexForPropertyInGraph(allocator: std.mem.Allocator,
         const candidate = while (iter.next()) |entry| {
             const c = entry.value_ptr.*;
             if (c.columns.len != 1) continue;
-            if (!std.mem.eql(u8, c.columns[0], property)) continue;
+            if (property_filter) |p| {
+                if (!std.mem.eql(u8, c.columns[0], p)) continue;
+            } else if (!std.mem.eql(u8, c.name, name_filter.?) or !std.mem.eql(u8, c.graph, graph.?)) continue;
             if (!std.mem.eql(u8, c.index_type, "vector") and
                 !std.mem.eql(u8, c.index_type, "vector_f32")) continue;
             if (graph) |g| {
@@ -227,7 +245,8 @@ pub fn ensureAdvancedVectorIndexForPropertyInGraph(allocator: std.mem.Allocator,
         const metric: ?[]u8 = if (candidate.metric) |m| try allocator.dupe(u8, m) else null;
         errdefer if (metric) |m| allocator.free(m);
         const row_graph = try allocator.dupe(u8, candidate.graph);
-        break :blk .{ .name = name, .label = label, .metric = metric, .graph = row_graph, .dimension = candidate.dimension };
+        errdefer allocator.free(row_graph);
+        break :blk .{ .name = name, .property = try allocator.dupe(u8, candidate.columns[0]), .label = label, .metric = metric, .graph = row_graph, .dimension = candidate.dimension };
     };
     defer {
         allocator.free(info.name);
@@ -235,6 +254,8 @@ pub fn ensureAdvancedVectorIndexForPropertyInGraph(allocator: std.mem.Allocator,
         if (info.metric) |m| allocator.free(m);
         allocator.free(info.graph);
     }
+    const property = info.property;
+    defer allocator.free(property);
     const key = try index_manager.runtimeKey(allocator, info.graph, info.name);
     defer allocator.free(key);
 
