@@ -73,7 +73,7 @@ const expected_rows = [_]ExpectedRow{
     .{ .name = "bulk_vector_index_maintenance", .value = "true" },
     .{ .name = "bulk_create_fts_maintenance", .value = "true" },
     .{ .name = "bulk_delete_batch", .value = "false" },
-    .{ .name = "index_build_telemetry", .value = "false" },
+    .{ .name = "index_build_telemetry", .value = "true" },
     .{ .name = "retrieval_ready", .value = "false" },
     .{ .name = "traversal_multi_edge_type", .value = "true" },
     .{ .name = "traversal_bounded_nodes_cost_time", .value = "true" },

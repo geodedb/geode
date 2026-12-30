@@ -44,6 +44,7 @@ const rtree = @import("rtree_lib");
 const advanced_types = @import("advanced_types_index.zig");
 const vector_build = @import("vector_build.zig");
 const vg = @import("vector_generation.zig");
+const builds = @import("build_tracker.zig");
 
 pub const VectorBuildStats = struct {
     chunks: usize = 0,
@@ -83,6 +84,7 @@ pub const IndexManager = struct {
     spatial_indexes: std.StringHashMap(*rtree.RTree),
     vector_indexes: std.StringHashMap(*anyopaque), // hnsw.Hnsw instances
     // Advanced type indexes
+    build_progress: builds.Table = .{},
     last_vector_id: i64 = 0,
     // rebuild_mutex protects these names. A build owns its entry until
     // after the captured queue drains, including any required repair.
@@ -437,6 +439,7 @@ pub const IndexManager = struct {
         }
         self.rebuild_windows.deinit(self.allocator);
         self.pending_vector_generations.deinit(self.allocator);
+        self.build_progress.deinit(self.allocator);
         var rebuild_again_it = self.rebuild_again.keyIterator();
         while (rebuild_again_it.next()) |k| self.allocator.free(k.*);
         self.rebuild_again.deinit(self.allocator);
@@ -2724,6 +2727,10 @@ pub const IndexManager = struct {
         if (meta.index_type == .vector_f32) {
             const slot = self.advanced_vector_indexes.getPtr(index_name) orelse return error.IndexNotFound;
             const old = slot.*;
+            var build = builds.Job.begin(&self.build_progress, self.allocator, index_name_copy, .vector_hnsw);
+            var published = false;
+            defer build.finish(published, stats.peak_bytes);
+            defer build.blocked(build.started);
             const shadow = self.makeVectorShadow(self.allocator, .{
                 .locked_store = store,
                 .graph_name = meta.graph,
@@ -2732,13 +2739,15 @@ pub const IndexManager = struct {
                 .property = meta.property,
                 .dimension = old.dimension,
                 .metric = old.metric,
-            }, limits, stats) catch |err| {
+            }, limits, stats, &build) catch |err| {
                 // Recover from the catalog on demand. A repair may follow
                 // a mutation, so serving the old wrapper can lose rows.
                 _ = self.dropAdvancedIndexLocked(index_name_copy, .vector_f32) catch false;
                 return err;
             };
+            build.enter(.swap);
             self.publishVectorLocked(slot, shadow);
+            published = true;
             return stats.entities;
         }
         const label_copy = try self.allocator.dupe(u8, meta.label);
@@ -2920,6 +2929,10 @@ pub const IndexManager = struct {
         // that needs it rebuilds it from the catalog row.
         errdefer _ = self.dropAdvancedIndex(active_name, .vector_f32) catch false;
 
+        var build = builds.Job.begin(&self.build_progress, self.allocator, active_name, .vector_hnsw);
+        var published = false;
+        defer build.finish(published, stats.peak_bytes);
+
         const shadow = try self.makeVectorShadow(allocator, .{
             .graph_name = graph_name,
             .index_graph = index_graph,
@@ -2927,7 +2940,7 @@ pub const IndexManager = struct {
             .property = property,
             .dimension = dimension,
             .metric = metric,
-        }, limits, stats);
+        }, limits, stats, &build);
         var shadow_owned = true;
         defer if (shadow_owned) {
             shadow.deinit();
@@ -2938,6 +2951,7 @@ pub const IndexManager = struct {
             if (test_vector_rebuild_before_swap) |hook| hook(active_name);
         }
 
+        build.enter(.swap);
         // --- 4. Swap under `rebuild_mutex`.
         {
             self.rebuild_mutex.lockUncancelable(io);
@@ -2991,9 +3005,12 @@ pub const IndexManager = struct {
         if (again) {
             const lock = graph_store.acquireGraphReadLockTagged(graph_name, .misc);
             defer graph_store.releaseGraphLock(lock);
-            return self.rebuildAdvancedIndexWithLimits(graph_store.getGlobalStore(allocator), active_name, limits, stats);
+            const total = try self.rebuildAdvancedIndexWithLimits(graph_store.getGlobalStore(allocator), active_name, limits, stats);
+            published = true;
+            return total;
         }
 
+        published = true;
         return indexed;
     }
 
@@ -3034,7 +3051,11 @@ pub const IndexManager = struct {
         defer allocator.free(source.label);
         defer allocator.free(source.property);
         var stats: VectorBuildStats = .{};
-        const shadow = self.makeVectorShadow(allocator, source, limits, &stats) catch |err| {
+        var build = builds.Job.begin(&self.build_progress, self.allocator, key, .vector_hnsw);
+        var published = false;
+        defer build.finish(published, stats.peak_bytes);
+        defer build.blocked(build.started);
+        const shadow = self.makeVectorShadow(allocator, source, limits, &stats, &build) catch |err| {
             if (err == error.IncompleteIndexGeneration) {
                 self.rebuild_mutex.lockUncancelable(io);
                 defer self.rebuild_mutex.unlock(io);
@@ -3048,6 +3069,7 @@ pub const IndexManager = struct {
             }
             return err;
         };
+        build.enter(.swap);
         errdefer {
             shadow.deinit();
             self.allocator.destroy(shadow);
@@ -3057,6 +3079,7 @@ pub const IndexManager = struct {
         const slot = try self.generationSlotLocked(key);
         if (!std.meta.eql(slot.*.generation, start) or self.isRebuilding(key)) return error.RebuildInProgress;
         self.publishVectorLocked(slot, shadow);
+        published = true;
     }
 
     const VectorSource = struct {
@@ -3076,12 +3099,16 @@ pub const IndexManager = struct {
         source: VectorSource,
         limits: vector_build.Limits,
         stats: *VectorBuildStats,
+        build: *builds.Job,
     ) !*advanced_types.VectorIndexWrapper {
         var budget = vector_build.Budget{ .limit = limits.bytes };
-        defer stats.peak_bytes = budget.peak;
+        defer {
+            stats.peak_bytes = budget.peak;
+            build.progress(stats.entities, stats.expected, budget.peak);
+        }
         try budget.check();
         var scratch = vector_build.Port{ .child = allocator, .budget = &budget };
-        return self.fillVectorShadow(scratch.allocator(), source, limits, stats, &budget) catch |err| {
+        return self.fillVectorShadow(scratch.allocator(), source, limits, stats, build, &budget) catch |err| {
             if (budget.refused) return error.VectorBuildBudgetExceeded;
             return err;
         };
@@ -3093,6 +3120,7 @@ pub const IndexManager = struct {
         source: VectorSource,
         limits: vector_build.Limits,
         stats: *VectorBuildStats,
+        build: *builds.Job,
         budget: *vector_build.Budget,
     ) !*advanced_types.VectorIndexWrapper {
         const shadow = try self.allocator.create(advanced_types.VectorIndexWrapper);
@@ -3118,8 +3146,13 @@ pub const IndexManager = struct {
         for ([_]bool{ false, true }) |edges| {
             try budget.check();
             const keys = blk: {
+                build.enter(.snapshot);
                 const lock = if (source.locked_store == null) graph_store.acquireGraphReadLockTagged(source.graph_name, .misc) else null;
-                defer if (lock) |held| graph_store.releaseGraphLock(held);
+                const hold = otel_metrics.DurationTimer.start();
+                defer if (lock) |held| {
+                    graph_store.releaseGraphLock(held);
+                    build.blocked(hold);
+                };
                 const store = source.locked_store orelse graph_store.getGlobalStore(self.allocator);
                 break :blk if (edges) try store.allEdgeIds(scratch) else try store.getAllNodes(scratch);
             };
@@ -3132,8 +3165,13 @@ pub const IndexManager = struct {
                 ids.clearRetainingCapacity();
                 flat.clearRetainingCapacity();
                 {
+                    build.enter(.snapshot);
                     const lock = if (source.locked_store == null) graph_store.acquireGraphReadLockTagged(source.graph_name, .misc) else null;
-                    defer if (lock) |held| graph_store.releaseGraphLock(held);
+                    const hold = otel_metrics.DurationTimer.start();
+                    defer if (lock) |held| {
+                        graph_store.releaseGraphLock(held);
+                        build.blocked(hold);
+                    };
                     const store = source.locked_store orelse graph_store.getGlobalStore(self.allocator);
                     for (keys[start..end]) |id| {
                         try budget.check();
@@ -3157,6 +3195,8 @@ pub const IndexManager = struct {
                 if (dimension == 0) continue;
                 // A large snapshot chunk must not postpone a disconnection
                 // until every HNSW insert in it has finished.
+                build.progress(stats.entities, stats.expected, budget.peak);
+                build.enter(.build);
                 var rows: [32][]const f32 = undefined;
                 var first: usize = 0;
                 while (first < ids.items.len) {
@@ -3165,6 +3205,8 @@ pub const IndexManager = struct {
                     for (rows[0..len], first..) |*r, i| r.* = flat.items[i * dimension ..][0..dimension];
                     try shadow.batchInsert(ids.items[first..][0..len], rows[0..len]);
                     stats.entities += len;
+                    if (stats.entities % 1024 == 0 or first + len == ids.items.len)
+                        build.progress(stats.entities, stats.expected, budget.peak);
                     if (comptime @import("builtin").is_test) {
                         if (test_vector_build_after_group) |hook| hook();
                     }

@@ -64,28 +64,7 @@ test "SONNY-779 generations: validated rebuild, rollback and re-promotion keep o
     try testing.expectEqual(c.live, (try versions(&s, 9)).live);
 }
 
-const principal_mod = geode.security.principal;
-
-fn principal(username: []const u8, roles: []const []const u8) principal_mod.Principal {
-    return .{
-        .user_id = 1,
-        .username = username,
-        .session_id = null,
-        .tenant_id = null,
-        .active_graph = null,
-        .roles = roles,
-        .custom_roles = &.{},
-        .auth_method = .password,
-        .auth_version = 0,
-        .mfa_state = .none,
-        .elevation_until = null,
-        .api_key_id = null,
-        .certificate_subject = null,
-        .risk_context = principal_mod.RiskContext.unknown,
-        .attributes = principal_mod.AttributeMap.emptySentinel(),
-        .source = .test_harness,
-    };
-}
+const principal = @import("sonny779_index_harness.zig").principal;
 
 const list = "CALL geode.vector.generations('vectors')";
 const refresh = "CALL geode.vector.rebuild('vectors')";

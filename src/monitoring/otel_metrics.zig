@@ -323,6 +323,7 @@ pub fn shutdown() void {
     g_edge_count_provider = null;
     // Index + vector metrics state reset.
     g_index = null;
+    g_build = null;
     g_index_count_provider = null;
     // Security / RLS / audit / TDE metrics state reset.
     g_security = null;
@@ -2271,6 +2272,60 @@ fn vectorMetricName(m: VectorMetric) []const u8 {
         .jaccard => "jaccard",
         .manhattan => "manhattan",
     };
+}
+
+// CANARY: REQ=REQ-SONNY-INDEX-BUILD-TELEMETRY-001; FEATURE="IndexBuild"; ASPECT=PhaseMetrics; STATUS=TESTED; TEST=tests/test_index_build_telemetry.zig; OWNER=monitoring; UPDATED=2026-12-30
+// Attribute values are closed enums. Graph, tenant and index names stay
+// in the local operator view and never appear in metric labels.
+pub const IndexBuildPhase = enum { snapshot, build, swap };
+const IndexBuildMetrics = struct {
+    active: otel.api.metrics.UpDownCounter,
+    duration: otel.api.metrics.Histogram,
+    entities: otel.api.metrics.Counter,
+    peak: otel.api.metrics.Histogram,
+    blocked: otel.api.metrics.Histogram,
+};
+var g_build: ?IndexBuildMetrics = null;
+var g_build_mu: std.Io.Mutex = .init;
+
+fn ensureBuildLocked() !*IndexBuildMetrics {
+    if (g_build) |*b| return b;
+    const m = meter();
+    g_build = .{
+        .active = try m.upDownCounter(.{ .name = "geode.index.build.active", .unit = "{build}", .kind = .up_down_counter, .description = "Active index builds" }),
+        .duration = try m.histogram(.{ .name = "geode.index.build.duration", .unit = "s", .kind = .histogram, .description = "Time in each index build phase", .explicit_buckets = .{ .boundaries = buckets_db_client_duration } }),
+        .entities = try m.counter(.{ .name = "geode.index.build.entities", .unit = "{entity}", .kind = .counter, .description = "Entities processed during index construction" }),
+        .peak = try m.histogram(.{ .name = "geode.index.build.bytes_peak", .unit = "By", .kind = .histogram, .description = "Peak metered memory during construction", .explicit_buckets = .{ .boundaries = &.{ 4096, 65536, 1048576, 16777216, 268435456, 536870912, 1073741824, 2147483648, 4294967296 } } }),
+        .blocked = try m.histogram(.{ .name = "geode.index.build.blocked_ms", .unit = "ms", .kind = .histogram, .description = "Graph lock held by an index build", .explicit_buckets = .{ .boundaries = &.{ 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 30000 } } }),
+    };
+    return &g_build.?;
+}
+
+pub const IndexBuildEvent = union(enum) {
+    start,
+    phase: struct { phase: IndexBuildPhase, seconds: f64 },
+    processed: usize,
+    blocked_ms: f64,
+    finish: usize,
+};
+
+pub fn recordIndexBuild(kind: IndexType, event: IndexBuildEvent) void {
+    if (g_provider == null) return;
+    const io = initIo();
+    g_build_mu.lockUncancelable(io);
+    defer g_build_mu.unlock(io);
+    const metrics = ensureBuildLocked() catch return;
+    const attr = attrs.Entry{ .key = "geode.index.type", .value = .{ .string = indexTypeName(kind) } };
+    switch (event) {
+        .start => metrics.active.add(1, &.{attr}),
+        .phase => |p| metrics.duration.record(p.seconds, &.{ attr, .{ .key = "geode.index.build.phase", .value = .{ .string = @tagName(p.phase) } } }),
+        .processed => |n| metrics.entities.add(@intCast(n), &.{attr}),
+        .blocked_ms => |ms| metrics.blocked.record(ms, &.{attr}),
+        .finish => |peak| {
+            metrics.peak.record(@floatFromInt(peak), &.{attr});
+            metrics.active.add(-1, &.{attr});
+        },
+    }
 }
 
 const IndexMetrics = struct {

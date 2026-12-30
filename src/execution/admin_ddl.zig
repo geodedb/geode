@@ -410,7 +410,9 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         .{ .name = "bulk_vector_index_maintenance", .value = .{ .boolean = true } },
         .{ .name = "bulk_create_fts_maintenance", .value = .{ .boolean = true } },
         .{ .name = "bulk_delete_batch", .value = .{ .boolean = false } },
-        .{ .name = "index_build_telemetry", .value = .{ .boolean = false } },
+        // SONNY-779: test-index-build-telemetry and test-otel-facade-smoke
+        // cover graph-scoped build state and bounded metric attributes.
+        .{ .name = "index_build_telemetry", .value = .{ .boolean = true } },
         .{ .name = "retrieval_ready", .value = .{ .boolean = false } },
         // SONNY-635 / ENG-4655. See test-gap0883 for limits, cancellation,
         // ties and weighted provenance and test-sonny635-traversal-wire for

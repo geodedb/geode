@@ -103,6 +103,7 @@ pub const Error = error{
 };
 
 pub const FtsStorageAdapter = struct {
+    build_progress: @import("index_build_progress.zig").Table = .{},
     allocator: std.mem.Allocator,
     io: std.Io,
     /// `{graph_dir}/fts`. Owned by the caller — do NOT close in `deinit`.
@@ -269,6 +270,7 @@ pub const FtsStorageAdapter = struct {
     /// quiescence is the CALLER's contract (no in-flight adapter operations may
     /// exist when this runs) — `refs` is not consulted here.
     pub fn deinit(self: *FtsStorageAdapter) void {
+        self.build_progress.deinit(self.allocator);
         var it = self.indexes.iterator();
         while (it.next()) |entry| {
             const ie = entry.value_ptr.*;

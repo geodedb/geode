@@ -19,6 +19,7 @@
 //! this file only handles DDL + one-shot backfill of pre-existing nodes.
 
 const std = @import("std");
+const builds = @import("../index/build_tracker.zig");
 const graph_store = @import("../graph_store.zig");
 const tokenizer = @import("../index/fts_tokenizer.zig");
 const adapter_mod = @import("../storage/fts_storage_adapter.zig");
@@ -112,7 +113,12 @@ pub fn createFulltextIndex(
 
     // Register the live writer only after the complete initial backfill
     // is durable. Any failure drops the partial engine so CREATE can retry.
-    _ = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa);
+    var build = builds.Job.begin(&fa.build_progress, fa.allocator, index_name, .full_text);
+    var published = false;
+    defer build.finish(published, build.sample.peak);
+    defer build.blocked(build.started);
+    _ = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa, &build);
+    build.enter(.swap);
     try fa.flush(index_name);
 
     // A4b: record (label → this index) so the node write-maintenance hook can
@@ -123,6 +129,7 @@ pub fn createFulltextIndex(
     // clear). Uses the adapter allocator so the registry's owned strings share
     // the ManagedGraph lifetime, mirroring `dropFulltextFacade`.
     try mg.addFtsLabelIndex(adapter.allocator, label, index_name, properties);
+    published = true;
 }
 
 /// Copies of an index's label and properties into `label_out` / `props_out`,
@@ -237,6 +244,10 @@ pub fn rebuildFulltextIndex(
     // refused rather than letting two drop→create sequences race the same
     // on-disk tree.
     try fa.beginRebuild(index_name);
+    var build = builds.Job.begin(&fa.build_progress, fa.allocator, index_name, .full_text);
+    var published = false;
+    defer build.finish(published, build.sample.peak);
+    defer build.blocked(build.started);
     var drained = false;
     // Error-path cleanup: if anything below fails before we reach the
     // successful `endRebuild` call, clear the flag so writers resume normal
@@ -280,7 +291,8 @@ pub fn rebuildFulltextIndex(
         try fa.createIndexV2(index_name);
         created = true;
 
-        const count = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa);
+        const count = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa, &build);
+        build.enter(.swap);
         if (rebuild_backfilled_hook) |hook| hook(index_name);
 
         // Clearing the rebuild flag (on the last pass) allows live writes to
@@ -310,7 +322,10 @@ pub fn rebuildFulltextIndex(
     try fa.flush(index_name);
     try mg.addFtsLabelIndex(adapter.allocator, label, index_name, properties); // idempotent re-arm
 
-    return @intCast(backfill_count + drain_count);
+    const total = backfill_count + drain_count;
+    build.progress(total, total, build.sample.peak);
+    published = true;
+    return @intCast(total);
 }
 
 // CANARY: REQ=REQ-SONNY-6368-REBUILD-AGAIN; FEATURE="FullText"; ASPECT=RebuildOrRequestAgain; STATUS=TESTED; TEST=tests/test_sonny6368_index_maintenance.zig; OWNER=fts; UPDATED=2026-11-12
@@ -500,13 +515,23 @@ pub fn validateTextProperty(
 /// stopword-only properties contribute no terms. A read, tokenization or
 /// index failure aborts the operation so no partial count signals success.
 fn backfillExistingNodes(
-    allocator: std.mem.Allocator,
+    parent: std.mem.Allocator,
     graph_name: []const u8,
     index_name: []const u8,
     label: []const u8,
     properties: []const []const u8,
     fa: *adapter_mod.FtsStorageAdapter,
+    build: *builds.Job,
 ) !usize {
+    // The adapter owns its persistent engine. Measure only this pass's
+    // temporary node IDs, terms, positions and tokenization buffers.
+    const metering = @import("../index/vector_build.zig");
+    var meter = metering.Budget{ .limit = std.math.maxInt(usize) };
+    var port = metering.Port{ .child = parent, .budget = &meter };
+    const allocator = port.allocator();
+    defer build.progress(build.sample.done, build.sample.expected, meter.peak);
+    build.enter(.snapshot);
+    build.progress(0, 0, 0);
     const store = graph_store.getGlobalStore(graph_store.global_allocator());
 
     // Borrowed posting list of node ids for this (graph, label); null = no nodes.
@@ -527,6 +552,7 @@ fn backfillExistingNodes(
     defer lease.deinit();
 
     var indexed_count: usize = 0;
+    build.enter(.build);
     for (node_ids) |node_id| {
         // Build ONE document per node from the field-tagged postings of every
         // indexed property. Accumulate into a single buffer so we issue a single
@@ -578,8 +604,10 @@ fn backfillExistingNodes(
         if (doc_terms.items.len == 0) continue; // nothing indexable on this node
 
         if (try lease.indexNodeIfAbsent(node_id, doc_terms.items)) indexed_count += 1;
+        if (indexed_count % 128 == 0) build.progress(indexed_count, indexed_count, meter.peak);
     }
 
+    build.progress(indexed_count, indexed_count, meter.peak);
     return indexed_count;
 }
 
@@ -610,6 +638,7 @@ pub fn dropFulltextIndex(
 
     // Free the cached facade first (it borrows the engine we are about to drop).
     mg.dropFulltextFacade(adapter.allocator, index_name);
+    fa.build_progress.forget(fa.allocator, index_name);
 
     // A4b: drop the label→index registry entries for this index so the write
     // hook stops maintaining it. Scans all label lists by name (drop is keyed by

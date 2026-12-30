@@ -93,7 +93,7 @@ the 36 profile additions are appended.
 | 40 | `bulk_vector_index_maintenance` | `true` | vector/index |
 | 41 | `bulk_create_fts_maintenance` | `true` | retrieval/FTS |
 | 42 | `bulk_delete_batch` | `false` | execution/storage |
-| 43 | `index_build_telemetry` | `false` | monitoring/index |
+| 43 | `index_build_telemetry` | `true` | monitoring/index |
 | 44 | `retrieval_ready` | `false` | retrieval |
 | 45 | `traversal_multi_edge_type` | `true` | graph/traversal |
 | 46 | `traversal_bounded_nodes_cost_time` | `true` | graph/traversal |
@@ -318,6 +318,13 @@ retrieval remains disabled while any of these gates is false.
 `explain`, `profile`, and `explain_policy` are required and currently true.
 They are node-local surfaces; distributed execution does not imply distributed
 EXPLAIN/PROFILE support (`docs/DISTRIBUTED_QUERY_COORDINATION.md:10`).
+
+### Index build progress
+
+`index_build_telemetry` reports graph-local progress to schema administrators.
+It also records the duration, peak metered memory, processed entries, active
+builds and time spent under the graph lock. The [operator guide](INDEX_MAINTENANCE_AND_BULK_INGEST.md#checking-progress)
+explains the states. See `test-index-build-telemetry` and `test-otel-facade-smoke`.
 
 ### Metric and dimension pinning
 

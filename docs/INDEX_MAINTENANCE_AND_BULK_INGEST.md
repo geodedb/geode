@@ -170,12 +170,44 @@ being lost against the pre-write snapshot.
   lock and keeps it for the operation.
 * The old wrapper stays alive until the last pinned reader releases it.
   A restart starts a new build from the catalog and stored rows.
-* There is no progress reporting. `SHOW INDEXES` lists the index as soon as the
-  catalog row exists, which is **before** the backfill completes — presence in
-  `SHOW INDEXES` is not a statement about the index being populated.
+* A listing in `SHOW INDEXES` confirms that a catalog entry exists.
+  Check build progress and coverage before using a new index.
 
 Operational advice: run `CREATE INDEX` on large labels during a maintenance
 window, or on a graph that is not taking concurrent writes.
+
+### Checking progress
+
+Use a schema administrator on the graph where the build runs. For a large
+index, use a separate session. Poll every few seconds while the build runs.
+
+```gql
+CALL geode.index.build_status()
+  YIELD index, kind, state, entities_done, entities_expected, elapsed_ms, peak_bytes
+```
+
+| State | What to do |
+| --- | --- |
+| `snapshotting` | Geode is reading the source. More rows may still be discovered. |
+| `building` | Entries are being added. A vector build alternates between reading and building by chunk. |
+| `swapping` | Wait for publication and any writes queued during construction. |
+| `idle` | The most recent observed build finished. Check current retrieval coverage before using it. |
+| `failed` | Check the build error and memory limits. Repair the cause before retrying. |
+| `unobserved` | This process has no progress record. Counts and timings are unknown. |
+
+Counts describe a build pass, so an in-progress total can grow. A successful
+build of zero eligible rows has zero counts. Elapsed time uses a monotonic
+clock. Peak memory includes the replacement vector index and construction
+scratch for vectors, or the temporary ID list and tokenization buffers for
+full text. Resident graph storage and the full-text engine's own allocations
+are separate. A foreground operation that holds the graph write lock can also
+delay a status request. Use the build metrics for background monitoring.
+
+The server keeps at most 4,096 progress records per registry, evicting finished
+builds first. A restart clears the observations. If diagnostics cannot be
+allocated, the build still runs and the operator must check coverage. These
+observations never authorize promotion. Index names appear only in the
+authorized local view.
 
 ### Vector index versions
 

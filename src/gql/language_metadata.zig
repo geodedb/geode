@@ -1288,6 +1288,8 @@ pub const types = [_]TypeInfo{
 pub const ProcedureCategory = enum {
     /// Graph vector index administration
     vector_index,
+    /// Index maintenance
+    index_build,
     /// Centrality algorithms: degree, betweenness, closeness, etc.
     centrality,
     /// Community detection: louvain, label propagation, leiden
@@ -1332,6 +1334,16 @@ pub const ProcedureInfo = struct {
     example: ?[]const u8 = null,
 };
 
+pub const index_build_columns = [_]ProcedureColumn{
+    .{ .name = "index", .type_name = "STRING", .doc = "Catalog index name" },
+    .{ .name = "kind", .type_name = "STRING", .doc = "vector or fulltext" },
+    .{ .name = "state", .type_name = "STRING", .doc = "Build phase, idle, failed or unobserved" },
+    .{ .name = "entities_done", .type_name = "INTEGER", .doc = "Entities processed during this build" },
+    .{ .name = "entities_expected", .type_name = "INTEGER", .doc = "Eligible entities seen by the build" },
+    .{ .name = "elapsed_ms", .type_name = "INTEGER", .doc = "Monotonic elapsed milliseconds" },
+    .{ .name = "peak_bytes", .type_name = "INTEGER", .doc = "Peak metered memory in bytes" },
+};
+
 pub const vector_generation_columns = [_]ProcedureColumn{
     .{ .name = "generation", .type_name = "INTEGER", .doc = "Process-local generation ID" },
     .{ .name = "state", .type_name = "STRING", .doc = "live, retired or rejected" },
@@ -1343,6 +1355,7 @@ pub const vector_generation_columns = [_]ProcedureColumn{
 
 /// All procedures with metadata
 pub const procedures = [_]ProcedureInfo{
+    .{ .name = "geode.index.build_status", .category = .index_build, .columns = &index_build_columns, .doc = "Show index build progress on the active graph", .example = "CALL geode.index.build_status()" },
     .{ .name = "geode.vector.generations", .category = .vector_index, .columns = &vector_generation_columns, .doc = "List the graph index's live, retained and rejected generations", .example = "CALL geode.vector.generations('vectors')" },
     .{ .name = "geode.vector.rebuild", .category = .vector_index, .columns = &vector_generation_columns, .doc = "Build and validate a replacement for the live generation", .example = "CALL geode.vector.rebuild('vectors')" },
     .{ .name = "geode.vector.promote", .category = .vector_index, .columns = &vector_generation_columns, .doc = "Select an equivalent retained or live generation by ID", .example = "CALL geode.vector.promote('vectors', 123)" },
