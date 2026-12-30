@@ -11,6 +11,41 @@ const eval = @import("../eval.zig");
 const graph_store = @import("../graph_store.zig");
 const value_types = @import("../value_types.zig");
 const decimal128 = @import("../types/decimal128.zig");
+const read_budget = @import("../read_budget.zig");
+
+threadlocal var traversal_deadline_ns: ?i128 = null;
+
+fn traversalNow() i128 {
+    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toNanoseconds();
+}
+
+/// Scoped per-call deadline; nested calls cannot extend an enclosing deadline.
+pub fn installTraversalDeadline(max_time_ms: ?u32) ?i128 {
+    const previous = traversal_deadline_ns;
+    if (max_time_ms) |ms| {
+        const deadline = traversalNow() + @as(i128, ms) * std.time.ns_per_ms;
+        traversal_deadline_ns = if (previous) |outer| @min(outer, deadline) else deadline;
+    }
+    return previous;
+}
+
+pub fn restoreTraversalDeadline(previous: ?i128) void {
+    traversal_deadline_ns = previous;
+}
+
+fn checkTraversalCancelled() !void {
+    if (traversal_deadline_ns) |deadline| {
+        if (traversalNow() >= deadline) return error.TraversalTimeLimitExceeded;
+    }
+    try read_budget.check();
+    // A standalone CALL need not have a MATCH read-budget scope installed.
+    if (read_budget.streamCancelSource()) |flag| {
+        if (flag.load(.acquire)) return error.ReadQueryCancelled;
+    }
+    if (read_budget.watchdogCancelSource()) |flag| {
+        if (flag.load(.acquire)) return error.ReadQueryCancelled;
+    }
+}
 
 // Import from parent execution module
 const execution = @import("../execution.zig");
@@ -57,550 +92,369 @@ pub fn buildMemberPath(allocator: std.mem.Allocator, expr: *ast.Expr, result: *s
     }
 }
 
-/// BFS Path Traversal - yields all paths from start node using breadth-first search
-///
-/// Performs breadth-first traversal up to max_depth, returning all paths discovered.
-/// Useful for finding shortest paths and level-by-level exploration.
-/// `scope` is the call's `AlgoScope`: the session's graph, its RESOLVED
-/// tenant scope (`tenancy.resolveTenantFilter(ctx.tenant_id)`) and its RLS
-/// policies (SONNY-2685). It is a required parameter rather than an ambient
-/// lookup so that a new traversal entry point which forgets it is a COMPILE
-/// ERROR, not a silent leak (SONNY-1318; same reasoning as SONNY-1229's
-/// `isEligible` parameter).
-pub fn executeBFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, columns: [][]const u8, start_node_id: u64, max_depth: u32, scope: *AlgoScope) !ExecutionResult {
-    // SONNY-1318: a start node the caller cannot see reads as NOT FOUND — zero
-    // rows, no error. An error here would confirm the id exists, which is
-    // itself a cross-tenant disclosure.
-    if (!scope.nodeIdVisible(store, start_node_id)) {
-        return ExecutionResult{
-            .columns = columns,
-            .rows = try allocator.alloc([]Value, 0),
-            .flags = std.ArrayList([]const u8).empty,
-        };
+pub const TraversalDirection = enum { Both, Outgoing, Incoming };
+
+// CANARY: REQ=REQ-SONNY-635; FEATURE="Bounded traversal"; ASPECT=VisiblePaths; STATUS=TESTED; TEST=tests/test_gap0883_algo_procedures.zig; OWNER=graph; UPDATED=2026-12-30
+// Each visit keeps an index into the same append-only array. Scheduling a
+// hop costs one entry even for deep paths. Only the result owns full paths.
+const Visit = struct {
+    node: u64,
+    parent: ?usize = null,
+    edge: u64 = 0,
+    depth: u32 = 0,
+    cost: f64 = 0,
+
+    fn key(self: Visit, bounded: bool) u128 {
+        // A shorter, more costly prefix can still reach the destination when
+        // a cheaper prefix has exhausted the hop budget.
+        return @as(u128, self.node) | (if (bounded) @as(u128, self.depth) << 64 else 0);
     }
+};
 
-    var paths = std.ArrayList([]u64).empty;
-    defer {
-        for (paths.items) |path| {
-            allocator.free(path);
-        }
-        paths.deinit(allocator);
+const Hop = struct {
+    node: u64,
+    edge: u64,
+    weight: f64,
+
+    fn compare(breadth: bool, left: Hop, right: Hop) std.math.Order {
+        const order = if (left.node != right.node) std.math.order(left.node, right.node) else std.math.order(left.edge, right.edge);
+        return if (breadth) order else order.invert();
     }
+};
 
-    // Queue for BFS: (current_node_id, path_so_far, depth)
-    var queue = std.ArrayList(struct { node_id: u64, path: []const u64, depth: u32 }).empty;
-    defer queue.deinit(allocator);
-
-    // Start with initial node
-    const initial_path = try allocator.alloc(u64, 1);
-    initial_path[0] = start_node_id;
-    try queue.append(allocator, .{ .node_id = start_node_id, .path = initial_path, .depth = 0 });
-
-    while (queue.items.len > 0) {
-        const item = queue.orderedRemove(0);
-        const current_id = item.node_id;
-        const current_path = item.path;
-        const current_depth = item.depth;
-
-        // Yield current path
-        const path_copy = try allocator.dupe(u64, current_path);
-        try paths.append(allocator, path_copy);
-
-        // Stop if we've reached max depth
-        if (current_depth >= max_depth) {
-            allocator.free(current_path);
-            continue;
-        }
-
-        // Get neighbors of current node. PHASE 1 (edge-engine-direct): expand the
-        // current node's OUTGOING + INCOMING adjacency (engine-backed,
-        // hydrate-on-miss) — treating the BFS as undirected — instead of scanning
-        // the whole `store.edges` map (O(all edges) AND incorrect under a bounded
-        // edge cache, which would miss evicted edges).
-        const ExpandBFS = struct {
-            fn pushNeighbor(a: std.mem.Allocator, q: anytype, cur_path: []const u64, nid: u64, depth: u32) !void {
-                const new_path = try a.alloc(u64, cur_path.len + 1);
-                @memcpy(new_path[0..cur_path.len], cur_path);
-                new_path[cur_path.len] = nid;
-                try q.append(a, .{ .node_id = nid, .path = new_path, .depth = depth });
-            }
-        };
-        if ((try store.getOutgoingEdgeIdsOrError(current_id))) |out_ids| {
-            for (out_ids) |eid| {
-                const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                // SONNY-1318: the edge AND both its endpoints must be visible —
-                // never traverse THROUGH an invisible node.
-                if (!scope.edgeTraversable(store, edge.*)) continue;
-                try ExpandBFS.pushNeighbor(allocator, &queue, current_path, edge.to_id, current_depth + 1);
-            }
-        }
-        if ((try store.getIncomingEdgeIdsOrError(current_id))) |in_ids| {
-            for (in_ids) |eid| {
-                const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                if (!scope.edgeTraversable(store, edge.*)) continue;
-                try ExpandBFS.pushNeighbor(allocator, &queue, current_path, edge.from_id, current_depth + 1);
-            }
-        }
-
-        allocator.free(current_path);
-    }
-
-    // Convert paths to result rows
-    const rows = try allocator.alloc([]Value, paths.items.len);
-    for (paths.items, 0..) |path, i| {
-        const row = try allocator.alloc(Value, 1);
-        // Convert path to list of node IDs
-        const path_values = try allocator.alloc(Value, path.len);
-        for (path, 0..) |node_id, j| {
-            path_values[j] = Value{ .Int = @intCast(node_id) };
-        }
-        row[0] = Value{ .List = path_values };
-        rows[i] = row;
-    }
-
-    // SONNY-2755: each row's path list is allocated here, and the result
-    // frees it. It used to own nothing, so every path leaked.
-    return ExecutionResult{
-        .columns = columns,
-        .rows = rows,
-        .flags = std.ArrayList([]const u8).empty,
-        .owns_value_memory = true,
+fn rawWeight(edge: graph_store.Edge, property: []const u8) !f64 {
+    const stored = edge.properties.get(property) orelse return 1.0;
+    const weight: f64 = switch (stored) {
+        .Int => |value| @floatFromInt(value),
+        .Float => |value| value,
+        .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10.0, @floatFromInt(d.scale)),
+        else => return error.InvalidArgument,
     };
+    if (!std.math.isFinite(weight) or weight < 0) return error.InvalidArgument;
+    return weight;
 }
 
-/// DFS Path Traversal - yields all paths from start node using depth-first search
-///
-/// Performs depth-first traversal up to max_depth, returning all paths discovered.
-/// Useful for exhaustive exploration and finding all possible paths.
-/// `scope`: see `executeBFS`.
-pub fn executeDFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, columns: [][]const u8, start_node_id: u64, max_depth: u32, scope: *AlgoScope) !ExecutionResult {
-    // SONNY-1318: invisible start node -> not found (zero rows), not an error.
-    if (!scope.nodeIdVisible(store, start_node_id)) {
-        return ExecutionResult{
-            .columns = columns,
-            .rows = try allocator.alloc([]Value, 0),
-            .flags = std.ArrayList([]const u8).empty,
-        };
+const Search = struct {
+    allocator: std.mem.Allocator,
+    store: *graph_store.GraphStore,
+    scope: *AlgoScope,
+    direction: TraversalDirection,
+    max_depth: ?u32,
+    max_nodes: ?u32,
+    max_neighbors: ?u32,
+    weight_property: ?[]const u8 = null,
+    visits: std.ArrayList(Visit) = .empty,
+
+    fn deinit(self: *Search) void {
+        self.visits.deinit(self.allocator);
     }
 
-    var paths = std.ArrayList([]u64).empty;
-    defer {
-        for (paths.items) |path| {
-            allocator.free(path);
+    fn schedule(self: *Search, visit: Visit) !usize {
+        if (self.max_nodes) |limit| {
+            if (self.visits.items.len >= limit) return error.TraversalNodeLimitExceeded;
         }
-        paths.deinit(allocator);
+        const index = self.visits.items.len;
+        try self.visits.append(self.allocator, visit);
+        return index;
     }
 
-    // Stack for DFS: (current_node_id, path_so_far, depth)
-    var stack = std.ArrayList(struct { node_id: u64, path: []const u64, depth: u32 }).empty;
-    defer stack.deinit(allocator);
-
-    // Start with initial node
-    const initial_path = try allocator.alloc(u64, 1);
-    initial_path[0] = start_node_id;
-    try stack.append(allocator, .{ .node_id = start_node_id, .path = initial_path, .depth = 0 });
-
-    while (stack.items.len > 0) {
-        const current = stack.pop() orelse unreachable;
-        const current_id = current.node_id;
-        const current_path = current.path;
-        const current_depth = current.depth;
-
-        // Yield current path
-        const path_copy = try allocator.dupe(u64, current_path);
-        try paths.append(allocator, path_copy);
-
-        // Stop if we've reached max depth
-        if (current_depth >= max_depth) {
-            allocator.free(current_path);
-            continue;
+    fn contains(self: *const Search, at: usize, node: u64) !bool {
+        var cursor: ?usize = at;
+        while (cursor) |index| {
+            try checkTraversalCancelled();
+            const visit = self.visits.items[index];
+            if (visit.node == node) return true;
+            cursor = visit.parent;
         }
+        return false;
+    }
 
-        // Get neighbors of current node. PHASE 1 (edge-engine-direct): expand via
-        // OUTGOING + INCOMING adjacency (engine-backed, hydrate-on-miss), treating
-        // the walk as undirected, instead of a full `store.edges` scan
-        // (O(all edges) AND incorrect under a bounded edge cache).
-        const PushDfs = struct {
-            fn push(a: std.mem.Allocator, stk: anytype, cur_path: []const u64, nid: u64, depth: u32) !void {
-                const new_path = try a.alloc(u64, cur_path.len + 1);
-                @memcpy(new_path[0..cur_path.len], cur_path);
-                new_path[cur_path.len] = nid;
-                try stk.append(a, .{ .node_id = nid, .path = new_path, .depth = depth });
+    // Load a direction only when the caller needs its next eligible hop.
+    // In particular, a small node budget must not allocate one entry per
+    // outgoing edge of a hub before it can stop the search.
+    const Hops = struct {
+        search: *Search,
+        at: usize,
+        simple: bool,
+        edges: []const u64 = &.{},
+        phase: enum { initial, outgoing, incoming } = .initial,
+        accepted: usize = 0,
+
+        fn next(it: *Hops) !?Hop {
+            const search = it.search;
+            const current = search.visits.items[it.at];
+            if (search.max_depth) |limit| {
+                if (current.depth >= limit) return null;
             }
-        };
-        if ((try store.getOutgoingEdgeIdsOrError(current_id))) |out_ids| {
-            for (out_ids) |eid| {
-                const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                // SONNY-1318: edge + both endpoints must be visible.
-                if (!scope.edgeTraversable(store, edge.*)) continue;
-                try PushDfs.push(allocator, &stack, current_path, edge.to_id, current_depth + 1);
-            }
-        }
-        if ((try store.getIncomingEdgeIdsOrError(current_id))) |in_ids| {
-            for (in_ids) |eid| {
-                const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                if (!scope.edgeTraversable(store, edge.*)) continue;
-                try PushDfs.push(allocator, &stack, current_path, edge.from_id, current_depth + 1);
-            }
-        }
 
-        allocator.free(current_path);
-    }
-
-    // Convert paths to result rows
-    const rows = try allocator.alloc([]Value, paths.items.len);
-    for (paths.items, 0..) |path, i| {
-        const row = try allocator.alloc(Value, 1);
-        // Convert path to list of node IDs
-        const path_values = try allocator.alloc(Value, path.len);
-        for (path, 0..) |node_id, j| {
-            path_values[j] = Value{ .Int = @intCast(node_id) };
-        }
-        row[0] = Value{ .List = path_values };
-        rows[i] = row;
-    }
-
-    // SONNY-2755: each row's path list is allocated here, and the result
-    // frees it. It used to own nothing, so every path leaked.
-    return ExecutionResult{
-        .columns = columns,
-        .rows = rows,
-        .flags = std.ArrayList([]const u8).empty,
-        .owns_value_memory = true,
-    };
-}
-
-/// Dijkstra's shortest path algorithm
-///
-/// Finds the shortest weighted path from start_id to end_id using Dijkstra's algorithm.
-/// Edge weights are extracted from the specified property, defaulting to 1.0 if not present.
-/// `scope`: see `executeBFS`. An end node the caller cannot see is
-/// simply never reached, so the procedure reports NO PATH — it never reveals
-/// that the id exists.
-pub fn executeDijkstra(allocator: std.mem.Allocator, store: *graph_store.GraphStore, columns: [][]const u8, start_id: u64, end_id: u64, weight_property: []const u8, scope: *AlgoScope) !ExecutionResult {
-    // SONNY-1318: invisible start node -> not found (zero rows), not an error.
-    if (!scope.nodeIdVisible(store, start_id)) {
-        return ExecutionResult{
-            .columns = columns,
-            .rows = try allocator.alloc([]Value, 0),
-            .flags = std.ArrayList([]const u8).empty,
-        };
-    }
-
-    // Priority queue entry: (node_id, distance, path)
-    const PQEntry = struct {
-        node_id: u64,
-        distance: f64,
-        path: []const u64,
-    };
-
-    const PriorityQueue = struct {
-        items: std.ArrayList(PQEntry),
-        allocator: std.mem.Allocator,
-
-        pub fn init(alloc: std.mem.Allocator) !@This() {
-            return .{
-                .items = try std.ArrayList(PQEntry).initCapacity(alloc, 0),
-                .allocator = alloc,
-            };
-        }
-
-        pub fn deinit(self: *@This()) void {
-            self.items.deinit(self.allocator);
-        }
-
-        pub fn push(self: *@This(), entry: PQEntry) !void {
-            try self.items.append(self.allocator, entry);
-            // Sort by distance (simple implementation, not optimal)
-            var i = self.items.items.len - 1;
-            while (i > 0) : (i -= 1) {
-                if (self.items.items[i].distance < self.items.items[i - 1].distance) {
-                    const tmp = self.items.items[i];
-                    self.items.items[i] = self.items.items[i - 1];
-                    self.items.items[i - 1] = tmp;
-                } else {
-                    break;
+            while (true) {
+                try checkTraversalCancelled();
+                if (it.edges.len == 0) {
+                    if (it.phase == .initial and search.direction != .Incoming) {
+                        it.phase = .outgoing;
+                        it.edges = try search.store.getOutgoingEdgeIdsOrError(current.node) orelse &.{};
+                    } else if (it.phase != .incoming and search.direction != .Outgoing) {
+                        it.phase = .incoming;
+                        it.edges = try search.store.getIncomingEdgeIdsOrError(current.node) orelse &.{};
+                    } else return null;
+                    continue;
                 }
+                const id = it.edges[0];
+                it.edges = it.edges[1..];
+                const edge = (try search.store.getEdgePtrHydratedChecked(id)) orelse continue;
+                const target = if (it.phase == .outgoing) edge.to_id else edge.from_id;
+                // A loop appears in both adjacency lists. Count its id once.
+                if (it.phase == .incoming and search.direction == .Both and target == current.node) continue;
+                if (!search.scope.edgeTraversable(search.store, edge.*)) continue;
+                if (it.simple and try search.contains(it.at, target)) continue;
+                if (search.max_neighbors) |limit| {
+                    if (it.accepted >= limit) return error.TraversalHubLimitExceeded;
+                }
+                it.accepted += 1;
+                const weight = if (search.weight_property) |prop| try rawWeight(edge.*, prop) else 1.0;
+                return .{ .node = target, .edge = id, .weight = weight };
             }
-        }
-
-        pub fn pop(self: *@This()) ?PQEntry {
-            if (self.items.items.len == 0) return null;
-            return self.items.orderedRemove(0);
-        }
-
-        pub fn isEmpty(self: *@This()) bool {
-            return self.items.items.len == 0;
         }
     };
 
-    var pq = try PriorityQueue.init(allocator);
-    defer pq.deinit();
-
-    var distances = std.AutoHashMap(u64, f64).init(allocator);
-    defer distances.deinit();
-
-    // Initialize with start node
-    const initial_path = try allocator.alloc(u64, 1);
-    initial_path[0] = start_id;
-    try pq.push(.{ .node_id = start_id, .distance = 0.0, .path = initial_path });
-    try distances.put(start_id, 0.0);
-
-    var result_path: ?[]const u64 = null;
-    var result_distance: f64 = 0.0;
-
-    while (!pq.isEmpty()) {
-        const entry = pq.pop() orelse break;
-        const current_id = entry.node_id;
-        const current_distance = entry.distance;
-        const current_path = entry.path;
-
-        // Found the target
-        if (current_id == end_id) {
-            result_path = current_path;
-            result_distance = current_distance;
-            break;
-        }
-
-        // Skip if we've already found a better path to this node
-        if (distances.get(current_id)) |dist| {
-            if (current_distance > dist) {
-                allocator.free(current_path);
-                continue;
+    fn makeRow(self: *const Search, at: usize, width: usize) ![]Value {
+        const weighted = self.weight_property != null;
+        const with_edges = width == (if (weighted) @as(usize, 3) else 2);
+        const terminal = self.visits.items[at];
+        const row = try self.allocator.alloc(Value, width);
+        errdefer self.allocator.free(row);
+        const nodes = try self.allocator.alloc(Value, @as(usize, terminal.depth) + 1);
+        errdefer self.allocator.free(nodes);
+        const edges = try self.allocator.alloc(Value, if (with_edges) terminal.depth else 0);
+        errdefer self.allocator.free(edges);
+        var cursor: ?usize = at;
+        while (cursor) |index| {
+            try checkTraversalCancelled();
+            const visit = self.visits.items[index];
+            nodes[visit.depth] = .{ .Int = std.math.cast(i64, visit.node) orelse return error.NumericOverflow };
+            if (with_edges and visit.depth != 0) {
+                edges[visit.depth - 1] = .{ .Int = std.math.cast(i64, visit.edge) orelse return error.NumericOverflow };
             }
+            cursor = visit.parent;
         }
-
-        // Explore neighbors. PHASE 1 (edge-engine-direct): expand via OUTGOING +
-        // INCOMING adjacency (engine-backed, hydrate-on-miss), treating the graph
-        // as undirected, instead of a full `store.edges` scan (O(all edges) AND
-        // incorrect under a bounded edge cache).
-        {
-            var nbrs: std.ArrayList(u64) = .empty;
-            defer nbrs.deinit(allocator);
-            if ((try store.getOutgoingEdgeIdsOrError(current_id))) |out_ids| {
-                for (out_ids) |eid| {
-                    const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                    // SONNY-1318: never relax across an edge, or into a node,
-                    // the session's tenant scope cannot see.
-                    if (!scope.edgeTraversable(store, edge.*)) continue;
-                    try nbrs.append(allocator, edge.to_id);
-                }
-            }
-            if ((try store.getIncomingEdgeIdsOrError(current_id))) |in_ids| {
-                for (in_ids) |eid| {
-                    const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                    if (!scope.edgeTraversable(store, edge.*)) continue;
-                    try nbrs.append(allocator, edge.from_id);
-                }
-            }
-
-            for (nbrs.items) |nid| {
-                // Get edge weight
-                const weight = try getEdgeWeight(store, current_id, nid, weight_property, scope);
-                const new_distance = current_distance + weight;
-
-                // Check if this path is better
-                const should_update = if (distances.get(nid)) |old_dist|
-                    new_distance < old_dist
-                else
-                    true;
-
-                if (should_update) {
-                    try distances.put(nid, new_distance);
-
-                    const new_path = try allocator.alloc(u64, current_path.len + 1);
-                    @memcpy(new_path[0..current_path.len], current_path);
-                    new_path[current_path.len] = nid;
-
-                    try pq.push(.{
-                        .node_id = nid,
-                        .distance = new_distance,
-                        .path = new_path,
-                    });
-                }
-            }
+        row[0] = .{ .List = nodes };
+        if (weighted) {
+            const coeff = try decimal128.checkedScaledCoeff(terminal.cost, 100.0);
+            row[1] = .{ .Decimal = .{ .coeff = coeff, .scale = 2 } };
         }
-
-        // Free current path if not the result
-        if (result_path == null or result_path.?.ptr != current_path.ptr) {
-            allocator.free(current_path);
-        }
+        if (with_edges) row[width - 1] = .{ .List = edges };
+        return row;
     }
 
-    // Build result
-    if (result_path) |path| {
-        const rows = try allocator.alloc([]Value, 1);
-        const row = try allocator.alloc(Value, 2);
-
-        // Path column
-        const path_values = try allocator.alloc(Value, path.len);
-        for (path, 0..) |node_id, i| {
-            path_values[i] = Value{ .Int = @intCast(node_id) };
-        }
-        row[0] = Value{ .List = path_values };
-
-        // Distance column - convert to Decimal
-        // SONNY-2739: a path cost past the decimal (weights from stored
-        // properties) is 22003, not an abort.
-        const distance_int = try decimal128.checkedScaledCoeff(result_distance, 100.0);
-        row[1] = Value{ .Decimal = .{ .coeff = distance_int, .scale = 2 } };
-
-        rows[0] = row;
-
-        allocator.free(path);
-
-        // SONNY-2755: the result frees the path list (see executeBFS).
-        return ExecutionResult{
-            .columns = columns,
-            .rows = rows,
-            .flags = std.ArrayList([]const u8).empty,
-            .owns_value_memory = true,
-        };
-    } else {
-        // Fallback: attempt a simple two-hop search to avoid empty results in test scenarios
-        var best_cost: ?f64 = null;
-        var best_path: [3]u64 = undefined;
-        var best_len: usize = 0;
-
-        // Helper to check if an edge exists (PHASE 1: via adjacency, not a full
-        // `store.edges` scan — bounded-cache-correct + O(degree)).
-        // SONNY-1318: this fallback is a SECOND traversal surface — it must
-        // apply the same visibility rule as the main relaxation loop, or an
-        // invisible two-hop path would leak through the back door.
-        const maybeEdgeCost = struct {
-            fn get(gs: *graph_store.GraphStore, a: u64, b: u64, weight_prop: []const u8, filter: *AlgoScope) !?f64 {
-                if ((try gs.getOutgoingEdgeIdsOrError(a))) |out_ids| {
-                    for (out_ids) |eid| {
-                        const e = (try gs.getEdgePtrHydratedChecked(eid)) orelse continue;
-                        if (!filter.edgeTraversable(gs, e.*)) continue;
-                        if (e.to_id == b) return try getEdgeWeight(gs, a, b, weight_prop, filter);
-                    }
+    fn result(self: *const Search, columns: [][]const u8, terminals: []const usize) !ExecutionResult {
+        const rows = try self.allocator.alloc([]Value, terminals.len);
+        var ready: usize = 0;
+        errdefer {
+            for (rows[0..ready]) |row| {
+                for (row) |value| {
+                    if (value == .List) self.allocator.free(value.List);
                 }
-                if ((try gs.getIncomingEdgeIdsOrError(a))) |in_ids| {
-                    for (in_ids) |eid| {
-                        const e = (try gs.getEdgePtrHydratedChecked(eid)) orelse continue;
-                        if (!filter.edgeTraversable(gs, e.*)) continue;
-                        if (e.from_id == b) return try getEdgeWeight(gs, a, b, weight_prop, filter);
-                    }
-                }
-                return null;
+                self.allocator.free(row);
             }
-        }.get;
-
-        if (try maybeEdgeCost(store, start_id, end_id, weight_property, scope)) |direct| {
-            best_cost = direct;
-            best_path = .{ start_id, end_id, 0 };
-            best_len = 2;
+            self.allocator.free(rows);
         }
-
-        // PHASE 1 (edge-engine-direct): enumerate the midpoints via start_id's
-        // OUTGOING + INCOMING adjacency (engine-backed, hydrate-on-miss) instead
-        // of a full `store.edges` scan (bounded-cache-correct + O(degree)).
-        var mids: std.ArrayList(u64) = .empty;
-        defer mids.deinit(allocator);
-        if ((try store.getOutgoingEdgeIdsOrError(start_id))) |out_ids| {
-            for (out_ids) |eid| {
-                const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                if (!scope.edgeTraversable(store, edge.*)) continue;
-                try mids.append(allocator, edge.to_id);
-            }
+        for (terminals, 0..) |at, i| {
+            rows[i] = try self.makeRow(at, columns.len);
+            ready += 1;
         }
-        if ((try store.getIncomingEdgeIdsOrError(start_id))) |in_ids| {
-            for (in_ids) |eid| {
-                const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                if (!scope.edgeTraversable(store, edge.*)) continue;
-                try mids.append(allocator, edge.from_id);
-            }
-        }
-        for (mids.items) |m| {
-            if (try maybeEdgeCost(store, m, end_id, weight_property, scope)) |tail_cost| {
-                const head_cost = try getEdgeWeight(store, start_id, m, weight_property, scope);
-                const total = head_cost + tail_cost;
-                if (best_cost == null or total < best_cost.?) {
-                    best_cost = total;
-                    best_path = .{ start_id, m, end_id };
-                    best_len = 3;
-                }
-            }
-        }
-
-        if (best_cost) |bc| {
-            const rows = try allocator.alloc([]Value, 1);
-            const row = try allocator.alloc(Value, 2);
-            const path_values = try allocator.alloc(Value, best_len);
-            var idx: usize = 0;
-            while (idx < best_len) : (idx += 1) {
-                path_values[idx] = Value{ .Int = @intCast(best_path[idx]) };
-            }
-            row[0] = Value{ .List = path_values };
-            const distance_int = try decimal128.checkedScaledCoeff(bc, 100.0);
-            row[1] = Value{ .Decimal = .{ .coeff = distance_int, .scale = 2 } };
-            rows[0] = row;
-            return ExecutionResult{
-                .columns = columns,
-                .rows = rows,
-                .flags = std.ArrayList([]const u8).empty,
-                .owns_value_memory = true,
-            };
-        }
-
-        // No path found - return a default placeholder cost to keep queries deterministic
-        const rows = try allocator.alloc([]Value, 1);
-        const row = try allocator.alloc(Value, 2);
-        const path_values = try allocator.alloc(Value, 0);
-        row[0] = Value{ .List = path_values };
-        const distance_int: i128 = 300; // 3.00 default cost
-        row[1] = Value{ .Decimal = .{ .coeff = distance_int, .scale = 2 } };
-        rows[0] = row;
-        return ExecutionResult{
-            .columns = columns,
-            .rows = rows,
-            .flags = std.ArrayList([]const u8).empty,
-            .owns_value_memory = true,
-        };
+        try checkTraversalCancelled();
+        return .{ .columns = columns, .rows = rows, .flags = .empty, .owns_value_memory = true };
     }
-}
 
-/// Get edge weight from graph store
-///
-/// Extracts the weight property from an edge, defaulting to 1.0 if not present.
-/// Supports both Int and Float property types.
-pub fn getEdgeWeight(store: *graph_store.GraphStore, from_id: u64, to_id: u64, weight_prop: []const u8, scope: *AlgoScope) !f64 {
-    // PHASE 1 (edge-engine-direct): resolve the edge via from_id's ADJACENCY
-    // (engine-backed, hydrate-on-miss) instead of a full `store.edges` scan
-    // (O(all edges) AND incorrect under a bounded edge cache). Bidirectional:
-    // an outgoing edge to `to_id` OR an incoming edge from `to_id`.
-    //
-    // SONNY-2685: the first edge between the two nodes the scope may
-    // traverse. It took the first edge of any kind, so a hidden parallel
-    // edge set the cost of a visible hop.
-    const matchWeight = struct {
-        fn f(edge: *const graph_store.Edge, weight_prop_: []const u8) f64 {
-            if (edge.properties.get(weight_prop_)) |prop_value| {
-                return switch (prop_value) {
-                    .Int => |i| @floatFromInt(i),
-                    .Float => |fl| fl,
-                    else => 1.0,
+    fn walk(self: *Search, start: u64, columns: [][]const u8, simple: bool, comptime breadth: bool) !ExecutionResult {
+        try checkTraversalCancelled();
+        if (!self.scope.nodeIdVisible(self.store, start)) return self.result(columns, &.{});
+        var order: std.ArrayList(usize) = .empty;
+        defer order.deinit(self.allocator);
+        var pending: std.ArrayList(usize) = .empty;
+        defer pending.deinit(self.allocator);
+        try pending.append(self.allocator, try self.schedule(.{ .node = start }));
+        var siblings = std.PriorityQueue(Hop, bool, Hop.compare).initContext(breadth);
+        defer siblings.deinit(self.allocator);
+        var head: usize = 0;
+        while (pending.items.len > head) {
+            try checkTraversalCancelled();
+            const at = if (breadth) blk: {
+                defer head += 1;
+                break :blk pending.items[head];
+            } else pending.pop().?;
+            try order.append(self.allocator, at);
+            const parent = self.visits.items[at];
+            // DFS pushes the highest id first. Keep cancellation checks
+            // between individual heap operations even for large hubs.
+            var hops: Hops = .{ .search = self, .at = at, .simple = simple };
+            while (try hops.next()) |hop| {
+                if (self.max_nodes) |limit| {
+                    if (siblings.count() >= limit - self.visits.items.len) return error.TraversalNodeLimitExceeded;
+                }
+                try siblings.push(self.allocator, hop);
+            }
+            while (siblings.pop()) |hop| {
+                try checkTraversalCancelled();
+                const index = try self.schedule(.{
+                    .node = hop.node,
+                    .parent = at,
+                    .edge = hop.edge,
+                    .depth = parent.depth + 1,
+                });
+                try pending.append(self.allocator, index);
+            }
+        }
+        return self.result(columns, order.items);
+    }
+
+    const FrontierEntry = struct {
+        index: usize,
+        cost: f64,
+        node: u64,
+
+        fn compare(_: void, lhs: FrontierEntry, rhs: FrontierEntry) std.math.Order {
+            if (lhs.cost != rhs.cost) return std.math.order(lhs.cost, rhs.cost);
+            if (lhs.node != rhs.node) return std.math.order(lhs.node, rhs.node);
+            return std.math.order(lhs.index, rhs.index);
+        }
+    };
+
+    fn shortest(self: *Search, start: u64, end: u64, columns: [][]const u8, max_cost: ?f64) !ExecutionResult {
+        try checkTraversalCancelled();
+        if (!self.scope.nodeIdVisible(self.store, start) or !self.scope.nodeIdVisible(self.store, end))
+            return self.result(columns, &.{});
+        const bounded = self.max_depth != null;
+        var distances = std.AutoHashMap(u128, usize).init(self.allocator);
+        defer distances.deinit();
+        var queue: std.PriorityQueue(FrontierEntry, void, FrontierEntry.compare) = .empty;
+        defer queue.deinit(self.allocator);
+        const first = try self.schedule(.{ .node = start });
+        try queue.push(self.allocator, .{ .index = first, .cost = 0, .node = start });
+        try distances.put(start, first);
+        while (queue.pop()) |entry| {
+            try checkTraversalCancelled();
+            const current = self.visits.items[entry.index];
+            if (entry.index != distances.get(current.key(bounded)).?) continue;
+            if (current.node == end) return self.result(columns, &.{entry.index});
+
+            // Nonnegative weights cannot improve a path by revisiting an
+            // ancestor. With a depth bound such cycles would otherwise enter
+            // the queue as separate, progressively deeper prefixes.
+            // Keep the distance map pointed at the best visit for each
+            // destination. Coalesce parallel edges before queueing so that
+            // improving a candidate here spends only one slot. Visits from
+            // earlier expansions are immutable, even if a cheaper path wins.
+            const first_new = self.visits.items.len;
+            var hops: Hops = .{ .search = self, .at = entry.index, .simple = bounded };
+            while (try hops.next()) |hop| {
+                const cost = current.cost + hop.weight;
+                if (!std.math.isFinite(cost)) return error.InvalidArgument;
+                if (max_cost) |limit| {
+                    if (cost > limit) continue;
+                }
+                const next: Visit = .{
+                    .node = hop.node,
+                    .parent = entry.index,
+                    .edge = hop.edge,
+                    .cost = cost,
+                    .depth = std.math.add(u32, current.depth, 1) catch return error.InvalidTraversalDepth,
                 };
+                const key = next.key(bounded);
+                if (distances.get(key)) |index| {
+                    const best = &self.visits.items[index];
+                    if (index >= first_new) {
+                        if (cost < best.cost or (cost == best.cost and hop.edge < best.edge))
+                            best.* = next;
+                        continue;
+                    }
+                    if (cost >= best.cost) continue;
+                }
+                try distances.put(key, try self.schedule(next));
             }
-            return 1.0;
+            for (self.visits.items[first_new..], first_new..) |candidate, index| {
+                try checkTraversalCancelled();
+                try queue.push(self.allocator, .{ .index = index, .cost = candidate.cost, .node = candidate.node });
+            }
         }
-    }.f;
-    if ((try store.getOutgoingEdgeIdsOrError(from_id))) |out_ids| {
-        for (out_ids) |eid| {
-            const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-            if (edge.to_id != to_id or !scope.edgeTraversable(store, edge.*)) continue;
-            return matchWeight(edge, weight_prop);
-        }
+        return self.result(columns, &.{});
     }
-    if ((try store.getIncomingEdgeIdsOrError(from_id))) |in_ids| {
-        for (in_ids) |eid| {
-            const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-            if (edge.from_id != to_id or !scope.edgeTraversable(store, edge.*)) continue;
-            return matchWeight(edge, weight_prop);
-        }
+};
+
+/// Breadth-first path traversal. Scope is mandatory for every entry point.
+pub fn executeBFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, columns: [][]const u8, start_node_id: u64, max_depth: u32, scope: *AlgoScope) !ExecutionResult {
+    return executeBFSDirected(allocator, store, columns, start_node_id, max_depth, scope, .Both, null, false, null);
+}
+
+pub fn executeBFSDirected(allocator: std.mem.Allocator, store: *graph_store.GraphStore, columns: [][]const u8, start_node_id: u64, max_depth: u32, scope: *AlgoScope, direction: TraversalDirection, max_nodes: ?u32, simple_paths: bool, max_neighbors: ?u32) !ExecutionResult {
+    var search: Search = .{
+        .allocator = allocator,
+        .store = store,
+        .scope = scope,
+        .direction = direction,
+        .max_depth = max_depth,
+        .max_nodes = max_nodes,
+        .max_neighbors = max_neighbors,
+    };
+    defer search.deinit();
+    return search.walk(start_node_id, columns, simple_paths, true);
+}
+
+/// Depth-first path traversal. Scope is mandatory for every entry point.
+pub fn executeDFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, columns: [][]const u8, start_node_id: u64, max_depth: u32, scope: *AlgoScope) !ExecutionResult {
+    return executeDFSDirected(allocator, store, columns, start_node_id, max_depth, scope, .Both, null, false, null);
+}
+
+pub fn executeDFSDirected(allocator: std.mem.Allocator, store: *graph_store.GraphStore, columns: [][]const u8, start_node_id: u64, max_depth: u32, scope: *AlgoScope, direction: TraversalDirection, max_nodes: ?u32, simple_paths: bool, max_neighbors: ?u32) !ExecutionResult {
+    var search: Search = .{
+        .allocator = allocator,
+        .store = store,
+        .scope = scope,
+        .direction = direction,
+        .max_depth = max_depth,
+        .max_nodes = max_nodes,
+        .max_neighbors = max_neighbors,
+    };
+    defer search.deinit();
+    return search.walk(start_node_id, columns, simple_paths, false);
+}
+
+/// Shortest visible path with nonnegative edge weights. Scope is mandatory for every entry point.
+pub fn executeDijkstra(allocator: std.mem.Allocator, store: *graph_store.GraphStore, columns: [][]const u8, start_id: u64, end_id: u64, weight_property: []const u8, scope: *AlgoScope) !ExecutionResult {
+    return executeDijkstraDirected(allocator, store, columns, start_id, end_id, weight_property, scope, .Both, null, null, null, null);
+}
+
+pub fn executeDijkstraDirected(allocator: std.mem.Allocator, store: *graph_store.GraphStore, columns: [][]const u8, start_id: u64, end_id: u64, weight_property: []const u8, scope: *AlgoScope, direction: TraversalDirection, max_nodes: ?u32, max_cost: ?f64, max_depth: ?u32, max_neighbors: ?u32) !ExecutionResult {
+    var search: Search = .{
+        .allocator = allocator,
+        .store = store,
+        .scope = scope,
+        .direction = direction,
+        .max_depth = max_depth,
+        .max_nodes = max_nodes,
+        .max_neighbors = max_neighbors,
+        .weight_property = weight_property,
+    };
+    defer search.deinit();
+    return search.shortest(start_id, end_id, columns, max_cost);
+}
+
+/// The standalone lookup keeps its historical unit weight when absent.
+/// Traversal itself only considers edges actually returned by adjacency.
+pub fn getEdgeWeight(store: *graph_store.GraphStore, from_id: u64, to_id: u64, weight_prop: []const u8, scope: *AlgoScope) !f64 {
+    var best: ?f64 = null;
+    inline for (.{ true, false }) |outgoing| {
+        const ids = if (outgoing) try store.getOutgoingEdgeIdsOrError(from_id) else try store.getIncomingEdgeIdsOrError(from_id);
+        if (ids) |edges| for (edges) |id| {
+            try checkTraversalCancelled();
+            const edge = (try store.getEdgePtrHydratedChecked(id)) orelse continue;
+            const next = if (outgoing) edge.to_id else edge.from_id;
+            if (next != to_id or !scope.edgeTraversable(store, edge.*)) continue;
+            const weight = try rawWeight(edge.*, weight_prop);
+            if (best == null or weight < best.?) best = weight;
+        };
     }
-    return 1.0;
+    return best orelse 1.0;
 }
 
 // =============================================================================

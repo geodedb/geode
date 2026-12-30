@@ -778,3 +778,46 @@ test "SONNY-1318: unscoped algo.degree.stream over the parallel threshold is unc
     try testing.expectEqual(@as(i64, 1), ids.get(f.b0).?);
     try testing.expectEqual(@as(i64, 1), ids.get(f.b1).?);
 }
+
+test "SONNY635 path columns and budgets follow each tenant on consecutive calls" {
+    const allocator = testing.allocator;
+    var h = try Harness.init(allocator, true);
+    defer h.deinit();
+    const f = try seedFixture(&h, allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const endpoints = [_]struct { tenant: []const u8, start: u64, end: u64, other: u64 }{
+        .{ .tenant = tenant_a, .start = f.a1, .end = f.a2, .other = f.b2 },
+        .{ .tenant = tenant_b, .start = f.b1, .end = f.b2, .other = f.a2 },
+    };
+    const options = "relationshipTypes: ['L', 'M'], maxDepth: 3, maxNodes: 2, maxNeighbors: 1, provenance: 'edges', direction: 'both'";
+    for (endpoints) |pair| {
+        const q = try std.fmt.allocPrint(aa, "CALL algo.dijkstra.stream({d}, {d}, {{" ++ options ++ ", maxCost: 1}})", .{ pair.start, pair.end });
+        var path = try h.runAs(aa, pair.tenant, q);
+        defer path.deinit(aa);
+        try testing.expectEqual(@as(usize, 1), path.rows.len);
+        try testing.expectEqual(@as(usize, 1), path.rows[0][2].List.len);
+        const id: u64 = @intCast(path.rows[0][2].List[0].Int);
+        const edge = (try h.store.getEdgePtrHydratedChecked(id)).?;
+        try testing.expectEqual(pair.start, edge.from_id);
+        try testing.expectEqual(pair.end, edge.to_id);
+        try testing.expectEqualStrings(pair.tenant, edge.tenant_id);
+
+        const other = try std.fmt.allocPrint(aa, "CALL algo.dijkstra.stream({d}, {d}, {{" ++ options ++ "}})", .{ pair.start, pair.other });
+        var absent = try h.runAs(aa, pair.tenant, other);
+        defer absent.deinit(aa);
+        try testing.expectEqual(@as(usize, 0), absent.rows.len);
+
+        inline for (.{ "bfs", "dfs" }) |procedure| {
+            const walk = try std.fmt.allocPrint(aa, "CALL algo." ++ procedure ++ ".stream({d}, {{" ++ options ++ ", cyclePolicy: 'simple'}})", .{pair.start});
+            var result = try h.runAs(aa, pair.tenant, walk);
+            defer result.deinit(aa);
+            try testing.expectEqual(@as(usize, 2), result.rows.len);
+            try testing.expectEqual(@as(usize, 0), result.rows[0][1].List.len);
+            try testing.expectEqual(@as(usize, 1), result.rows[1][1].List.len);
+            try testing.expectEqual(@as(i64, @intCast(id)), result.rows[1][1].List[0].Int);
+            try testing.expectEqual(@as(i64, @intCast(pair.end)), result.rows[1][0].List[1].Int);
+        }
+    }
+}

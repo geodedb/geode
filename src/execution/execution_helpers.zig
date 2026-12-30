@@ -30,6 +30,52 @@ pub fn extractU32FromMap(map_props: []ast.Property, key: []const u8, default: u3
     return default;
 }
 
+/// Look up a borrowed parameter for one CALL. The traversal and its scope
+/// finish before the caller releases the query parameters.
+pub fn traversalParameter(context: ExecutionContext, key: []const u8) !Value {
+    for (context.query_param_names, 0..) |name, i| {
+        if (std.mem.eql(u8, name, key) and i < context.query_param_values.len)
+            return context.query_param_values[i];
+    }
+    return error.MissingParameter;
+}
+
+pub fn extractTraversalInteger(expr: *const ast.Expr, context: ExecutionContext) !i64 {
+    if (expr.* == .Int) return expr.Int;
+    if (expr.* != .Param) return error.InvalidArgument;
+    return switch (try traversalParameter(context, expr.Param)) {
+        .Int => |value| value,
+        else => error.InvalidArgument,
+    };
+}
+
+pub fn extractTraversalNodeBudget(expr: *const ast.Expr, context: ExecutionContext) !u32 {
+    const value = try extractTraversalInteger(expr, context);
+    if (value <= 0) return error.InvalidArgument;
+    return std.math.cast(u32, value) orelse error.InvalidArgument;
+}
+
+/// A cost ceiling of zero admits zero-cost paths only.
+pub fn extractTraversalCost(expr: *const ast.Expr, context: ExecutionContext) !f64 {
+    const cost: f64 = switch (expr.*) {
+        .Int => |v| @floatFromInt(v),
+        .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10.0, @floatFromInt(d.scale)),
+        .Param => |key| eval.numericValueAsF64(try traversalParameter(context, key)) orelse return error.InvalidArgument,
+        else => return error.InvalidArgument,
+    };
+    if (!std.math.isFinite(cost) or cost < 0) return error.InvalidArgument;
+    return cost;
+}
+
+pub fn extractTraversalString(expr: *const ast.Expr, context: ExecutionContext) ![]const u8 {
+    if (expr.* == .String) return expr.String;
+    if (expr.* != .Param) return error.InvalidArgument;
+    return switch (try traversalParameter(context, expr.Param)) {
+        .Str => |value| value,
+        else => error.InvalidArgument,
+    };
+}
+
 /// Extract f64 value from map properties by key
 /// Returns default value if key not found or value is not numeric
 pub fn extractF64FromMap(map_props: []ast.Property, key: []const u8, default: f64) f64 {
@@ -64,6 +110,20 @@ pub fn extractNodeId(args: []const *ast.Expr, arg_idx: usize, context: Execution
     if (arg.* == .Int) {
         // SONNY-2769: a negative id is no node (the cast aborted the server).
         return std.math.cast(u64, arg.Int);
+    }
+
+    // SONNY-635: node-id parameters use the same checked integer conversion
+    // as literals. Visibility is still enforced by the traversal's AlgoScope.
+    if (arg.* == .Param) {
+        for (context.query_param_names, 0..) |name, i| {
+            if (!std.mem.eql(u8, name, arg.Param)) continue;
+            if (i >= context.query_param_values.len) return null;
+            return switch (context.query_param_values[i]) {
+                .Int => |id| std.math.cast(u64, id),
+                else => null,
+            };
+        }
+        return null;
     }
 
     // Handle identifiers - look up in context bindings

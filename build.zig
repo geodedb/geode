@@ -14181,6 +14181,20 @@ pub fn build(b: *std.Build) void {
     const sonny7103_embedding_pin_wire_step = b.step("test-sonny7103-embedding-pin-wire", "Run SONNY-7103 embedding_space_pinning wire matrix against a real server with QUIC and plaintext gRPC listeners: an index pinned by its first vector (since deleted) and one declared WITH (dimension = N) that never held a vector refuse a wrong-dimension vector (22000, nothing stored) and accept the pinned one on every write path (executor and fast-path CREATE, fast-path MERGE ON CREATE SET and SET, executor MERGE, /*+BATCH*/ bulk MERGE, MATCH ... SET, UNWIND ... CREATE), and knn() refuses a wrong-dimension query vector, before a restart, after a SIGKILL and after a checkpointed restart");
     sonny7103_embedding_pin_wire_step.dependOn(&run_sonny7103_embedding_pin_wire_tests.step);
 
+    // SONNY-635: exercise typed traversal through the production parser and QUIC handler.
+    const sonny635_traversal_wire_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny635_traversal_wire.zig"), .target = target, .optimize = optimize });
+    sonny635_traversal_wire_test_mod.link_libc = true;
+    sonny635_traversal_wire_test_mod.addImport("geode", root_mod);
+    sonny635_traversal_wire_test_mod.addImport("protobuf", protobuf_mod);
+    sonny635_traversal_wire_test_mod.addImport("schema", schema_mod);
+    sonny635_traversal_wire_test_mod.addImport("transport/quic", transport_quic_mod);
+    const sonny635_traversal_wire_tests = b.addTest(.{ .root_module = sonny635_traversal_wire_test_mod });
+    const run_sonny635_traversal_wire_tests = b.addRunArtifact(sonny635_traversal_wire_tests);
+    spawnsBuiltGeode(sonny635_traversal_wire_tests);
+    shardDep(test_step, &run_sonny635_traversal_wire_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny635_traversal_wire_step = b.step("test-sonny635-traversal-wire", "Check typed graph traversal, limits and re-use of a QUIC connection after refusal");
+    sonny635_traversal_wire_step.dependOn(&run_sonny635_traversal_wire_tests.step);
+
     // SONNY-7109: a SIGKILL right after DETACH DELETE of every node of a
     // label (a real server, QUIC and gRPC).
     const sonny7109_wire_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny7109_full_label_delete_crash_wire.zig"), .target = target, .optimize = optimize });

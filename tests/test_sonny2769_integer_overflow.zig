@@ -513,8 +513,8 @@ fn checkProcedures(s: *Session, f: *Failures) !void {
     // arguments; tde.simulate_oltp_workload still casts its integers.
     try expectFail(s, f, "CALL tde.simulate_oltp_workload(5000000000)", &.{}, error.InvalidArgs);
     try expectFail(s, f, "CALL tde.simulate_oltp_workload(10, 5000000000)", &.{}, error.InvalidArgs);
-    // A BFS depth past u32 is clamped (it aborted the server).
-    try expectOk(s, f, "CALL algo.bfs.stream(1, {maxDepth: 5000000000})");
+    // A BFS depth past u32 is refused instead of overflowing the cast.
+    try expectFail(s, f, "CALL algo.bfs.stream(1, {maxDepth: 5000000000})", &.{}, error.InvalidTraversalDepth);
     // knn() through a vector index with a k past u32 (the index takes a u32).
     try s.exec("CREATE (:VDoc {embedding: vectorf32([1.0, 0.0])})", &.{});
     try s.exec("CREATE INDEX vdoc_vec ON VDoc (embedding) USING vector", &.{});
