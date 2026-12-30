@@ -96,3 +96,26 @@ test "SONNY-779 parameterized batch CREATE keeps both graphs searchable across r
     try batch(ga, a, "orchard shipment");
     try checkIndex(ga, a, b, 8);
 }
+
+// CANARY: REQ=REQ-SONNY-6500-FTS-PERSIST; FEATURE="FullText"; ASPECT=UnicodeRestart; STATUS=TESTED; TEST=tests/test_sonny779_fts_ingest.zig; OWNER=fts; UPDATED=2026-12-30
+test "SONNY-6500 canonical terms survive a real batch, restart, rebuild and new writes" {
+    var f: fx.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const ga = f.ga();
+    const search = "CALL geode.fts.search('documents', '\u{ac00}')";
+    const decomposed = "CALL geode.fts.search('documents', '\u{1100}\u{1161}')";
+    {
+        const s = try workspace(&f, "before", "g1");
+        try t7.runs(ga, s, "CREATE INDEX documents FOR (n:Doc) ON (n.body) USING fulltext");
+        try batch(ga, s, "garden \u{1100}\u{1161}");
+        try t7.expectRows(ga, s, "before restart", search, 4);
+    }
+    try t7.restart(&f);
+    const s = try workspace(&f, "after", "g1");
+    try t7.expectRows(ga, s, "after restart", search, 4);
+    try expectRebuilt(ga, s, 4);
+    try batch(ga, s, "garden \u{ac00}");
+    try t7.expectRows(ga, s, "mixed input", search, 8);
+    try t7.expectRows(ga, s, "mixed input", decomposed, 8);
+}

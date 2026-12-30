@@ -158,6 +158,33 @@ test "SONNY-779 first text during rebuild is searchable and counted once" {
     try testing.expectEqual(@as(usize, 1), result.rows.len);
 }
 
+// CANARY: REQ=REQ-SONNY-6500-FTS-PERSIST; FEATURE="FullText"; ASPECT=CanonicalRebuild; STATUS=TESTED; TEST=tests/test_fts_rebuild.zig; OWNER=fts; UPDATED=2026-12-30
+test "SONNY-6500 executor creates and rebuilds canonical fulltext indexes" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const aa = h.arena.allocator();
+    var inserted = try h.runQuery("INSERT (:CanonicalDoc {body: '\u{1100}\u{1161} zebra'})");
+    inserted.deinit(aa);
+    var created = try h.runQuery("CREATE INDEX canonical_doc_idx FOR (n:CanonicalDoc) ON (n.body) USING fulltext");
+    created.deinit(aa);
+    var found = try h.runQuery("CALL geode.fts.search('canonical_doc_idx', '\u{ac00}')");
+    defer found.deinit(aa);
+    try testing.expectEqual(@as(usize, 1), found.rows.len);
+    var rebuilt = try h.runQuery("CALL geode.fts.rebuild('canonical_doc_idx')");
+    rebuilt.deinit(aa);
+    var after = try h.runQuery("CALL geode.fts.search('canonical_doc_idx', '\u{ac00}')");
+    defer after.deinit(aa);
+    try testing.expectEqual(@as(usize, 1), after.rows.len);
+    var updated = try h.runQuery("MATCH (n:CanonicalDoc) SET n.body = '\u{1102}\u{1161} zebra'");
+    updated.deinit(aa);
+    var maintained = try h.runQuery("CALL geode.fts.search('canonical_doc_idx', '\u{b098}')");
+    defer maintained.deinit(aa);
+    try testing.expectEqual(@as(usize, 1), maintained.rows.len);
+    var old = try h.runQuery("CALL geode.fts.search('canonical_doc_idx', '\u{ac00}')");
+    defer old.deinit(aa);
+    try testing.expectEqual(@as(usize, 0), old.rows.len);
+}
+
 test "geode.fts.rebuild reindexes nodes missed by out-of-band writes" {
     var h = try Harness.init(testing.allocator);
     defer h.deinit();

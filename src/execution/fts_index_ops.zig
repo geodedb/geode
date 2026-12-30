@@ -98,7 +98,7 @@ pub fn createFulltextIndex(
     try validateTextProperty(graph_name, label, properties);
 
     // Create the engine. Treat "already exists" per IF NOT EXISTS.
-    fa.createIndex(index_name) catch |err| switch (err) {
+    fa.createIndexV2(index_name) catch |err| switch (err) {
         adapter_mod.Error.IndexExists => {
             // Idempotent create requested → done (do NOT re-backfill: re-indexing
             // would duplicate postings in the append-only engine).
@@ -263,12 +263,21 @@ pub fn rebuildFulltextIndex(
     // with the window still armed; the last pass ends the rebuild
     // (`finishRebuildPass`). The repair used to be refused and dropped.
     const backfill_count: usize, const pending: []u64 = while (true) {
+        // When the process has restarted there can be a persisted
+        // engine but no in-memory entry. Open it before replacing it.
+        // An unreadable or newer format must remain intact.
+        if (fa.getIndex(index_name) == null) {
+            fa.openIndex(index_name) catch |err| switch (err) {
+                adapter_mod.Error.IndexNotFound, adapter_mod.Error.IndexExists => {},
+                else => return err,
+            };
+        }
         fa.dropIndex(index_name) catch |err| switch (err) {
             adapter_mod.Error.IndexNotFound => {}, // engine absent (e.g. post-restart) — fine
             else => return err,
         };
         created = false;
-        try fa.createIndex(index_name);
+        try fa.createIndexV2(index_name);
         created = true;
 
         const count = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa);
@@ -513,6 +522,10 @@ fn backfillExistingNodes(
     defer allocator.free(node_ids);
     std.mem.sort(u64, node_ids, {}, std.sort.asc(u64));
 
+    // Select the analyzer and write through the same engine generation.
+    const lease = try fa.acquireReadLease(index_name);
+    defer lease.deinit();
+
     var indexed_count: usize = 0;
     for (node_ids) |node_id| {
         // Build ONE document per node from the field-tagged postings of every
@@ -545,7 +558,10 @@ fn backfillExistingNodes(
 
             // Tokenize with the property name as the field tag so multi-property
             // indexes can be searched per-field later.
-            const postings = try tokenizer.tokenize(allocator, text, prop);
+            const postings = if (lease.analyzerVersion() == 2)
+                try tokenizer.tokenizeV2(allocator, text, prop)
+            else
+                try tokenizer.tokenize(allocator, text, prop);
             // Empty result (all stopwords / no tokens): tokenize returns the
             // static empty slice — nothing to move, and freeing a zero-length
             // slice is a no-op, but skip to keep the move/free path uniform.
@@ -561,7 +577,7 @@ fn backfillExistingNodes(
 
         if (doc_terms.items.len == 0) continue; // nothing indexable on this node
 
-        if (try fa.indexNodeIfAbsent(index_name, node_id, doc_terms.items)) indexed_count += 1;
+        if (try lease.indexNodeIfAbsent(node_id, doc_terms.items)) indexed_count += 1;
     }
 
     return indexed_count;
@@ -933,8 +949,14 @@ fn indexNodeDocument(
     // Tokenizing, appending to doc_terms, and calling into the fts engine
     // all happen here, OUTSIDE the shard lock and on our own owned copies —
     // exactly the "release before fa.indexNode" contract.
+    if (raw_props.items.len == 0) return false;
+    const lease = try fa.acquireReadLease(index_name);
+    defer lease.deinit();
     for (raw_props.items) |rp| {
-        const postings = try tokenizer.tokenize(allocator, rp.text, rp.key);
+        const postings = if (lease.analyzerVersion() == 2)
+            try tokenizer.tokenizeV2(allocator, rp.text, rp.key)
+        else
+            try tokenizer.tokenize(allocator, rp.text, rp.key);
         if (postings.len == 0) continue;
         doc_terms.appendSlice(allocator, postings) catch |err| {
             tokenizer.freeTermPostings(allocator, postings);
@@ -945,8 +967,8 @@ fn indexNodeDocument(
 
     if (doc_terms.items.len == 0) return false; // nothing indexable on this node
 
-    if (if_absent) return fa.indexNodeIfAbsent(index_name, node_id, doc_terms.items);
-    try fa.indexNode(index_name, node_id, doc_terms.items);
+    if (if_absent) return lease.indexNodeIfAbsent(node_id, doc_terms.items);
+    try lease.indexNode(node_id, doc_terms.items);
     return true;
 }
 

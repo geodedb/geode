@@ -13,6 +13,145 @@ const fts = @import("fts_storage_lib");
 const FtsStorageAdapter = adapter.FtsStorageAdapter;
 const Hit = adapter.Hit;
 
+test "test_concurrent_cold_open_has_one_owner" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a);
+    defer h.deinit(a);
+    try h.a.createIndex("concurrent");
+    h.closeAdapterKeepDir();
+    h.a = try FtsStorageAdapter.init(a, h.io, h.base_dir, "fts");
+    const Context = struct {
+        store: *FtsStorageAdapter,
+        ready: std.atomic.Value(u32) = .init(0),
+        successes: std.atomic.Value(u32) = .init(0),
+        duplicates: std.atomic.Value(u32) = .init(0),
+        failures: std.atomic.Value(u32) = .init(0),
+        fn run(self: *@This()) void {
+            _ = self.ready.fetchAdd(1, .acq_rel);
+            while (self.ready.load(.acquire) != 2) std.atomic.spinLoopHint();
+            self.store.openIndex("concurrent") catch |err| {
+                if (err == error.IndexExists) {
+                    _ = self.duplicates.fetchAdd(1, .monotonic);
+                } else {
+                    _ = self.failures.fetchAdd(1, .monotonic);
+                }
+                return;
+            };
+            _ = self.successes.fetchAdd(1, .monotonic);
+        }
+    };
+    var context = Context{ .store = h.a };
+    const first = try std.Thread.spawn(.{}, Context.run, .{&context});
+    const second = std.Thread.spawn(.{}, Context.run, .{&context}) catch |err| {
+        _ = context.ready.fetchAdd(1, .release);
+        first.join();
+        return err;
+    };
+    first.join();
+    second.join();
+    try std.testing.expectEqual(@as(u32, 1), context.successes.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), context.duplicates.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), context.failures.load(.acquire));
+    try h.a.flush("concurrent");
+}
+
+// CANARY: REQ=REQ-SONNY-6500-FTS-PERSIST; FEATURE="FullText"; ASPECT=LegacyWithoutMarker; STATUS=TESTED; TEST=tests/test_fts_storage_adapter.zig; OWNER=fts; UPDATED=2026-12-30
+test "SONNY-6500 legacy engines without a marker stay readable and use version one" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit(alloc);
+    try h.a.createIndex("legacy");
+    try h.a.indexNode("legacy", 71, &.{tp("orchard", &.{0})});
+    try h.a.flush("legacy");
+    h.closeAdapterKeepDir();
+    h.a = try FtsStorageAdapter.init(alloc, h.io, h.base_dir, "fts");
+    // Emulate the on-disk layout that predates analyzer metadata.
+    try h.base_dir.deleteFile(h.io, "legacy/analyzer.version");
+    try h.a.openIndex("legacy");
+    try std.testing.expectEqual(@as(u8, 1), try h.a.analyzerVersion("legacy"));
+    const hits = try h.a.search("legacy", alloc, "orchard", 10);
+    defer alloc.free(hits);
+    try std.testing.expectEqual(@as(usize, 1), hits.len);
+}
+
+test "SONNY-6500 allocation failure while creating an engine leaves its name reusable" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = failing.allocator();
+    var h = try Harness.init(alloc);
+    defer h.deinit(alloc);
+    failing.fail_index = failing.alloc_index;
+    const attempt = h.a.createIndexV2("retry");
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectError(error.OutOfMemory, attempt);
+    try std.testing.expectError(adapter.Error.IndexNotFound, h.a.analyzerVersion("retry"));
+    try h.a.createIndexV2("retry");
+    try std.testing.expectEqual(@as(u8, 2), try h.a.analyzerVersion("retry"));
+}
+
+test "test_analyzer_v2_creation_and_reopen" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a);
+    defer h.deinit(a);
+    try h.a.createIndexV2("unicode");
+    try std.testing.expectEqual(@as(u8, 2), try h.a.analyzerVersion("unicode"));
+    h.closeAdapterKeepDir();
+    h.a = try FtsStorageAdapter.init(a, h.io, h.base_dir, "fts");
+    try h.a.openIndex("unicode");
+    try std.testing.expectEqual(@as(u8, 2), try h.a.analyzerVersion("unicode"));
+}
+
+test "test_analyzer_version_survives_restart_and_unknown_is_refused" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a);
+    defer h.deinit(a);
+    try h.a.createIndex("versioned");
+    {
+        const descriptor = try h.base_dir.openFile(h.io, "versioned/analyzer.version", .{});
+        defer descriptor.close(h.io);
+        var bytes: [8]u8 = undefined;
+        const n = try descriptor.readPositionalAll(h.io, &bytes, 0);
+        try std.testing.expectEqualStrings("GFTA1\n", bytes[0..n]);
+    }
+    try std.testing.expectEqual(@as(u8, 1), try h.a.analyzerVersion("versioned"));
+    h.closeAdapterKeepDir();
+    h.a = try FtsStorageAdapter.init(a, h.io, h.base_dir, "fts");
+    try h.a.openIndex("versioned");
+    try std.testing.expectEqual(@as(u8, 1), try h.a.analyzerVersion("versioned"));
+    h.closeAdapterKeepDir();
+    h.a = try FtsStorageAdapter.init(a, h.io, h.base_dir, "fts");
+    const f = try h.base_dir.createFile(h.io, "versioned/analyzer.version", .{});
+    defer f.close(h.io);
+    try f.writeStreamingAll(h.io, "GFTA99\n");
+    try f.sync(h.io);
+    try std.testing.expectError(error.UnsupportedAnalyzerVersion, h.a.openIndex("versioned"));
+    // Failure must not publish a usable registry entry.
+    try std.testing.expectError(adapter.Error.IndexNotFound, h.a.analyzerVersion("versioned"));
+    try f.setLength(h.io, 0);
+    try f.writePositionalAll(h.io, "GFTA1\n", 0);
+    try f.sync(h.io);
+    try h.a.openIndex("versioned");
+    try std.testing.expectEqual(@as(u8, 1), try h.a.analyzerVersion("versioned"));
+}
+
+test "test_analyzer_metadata_refuses_truncation_trailing_bytes_and_future_versions" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a);
+    defer h.deinit(a);
+    try h.a.createIndex("corrupt");
+    h.closeAdapterKeepDir();
+    h.a = try FtsStorageAdapter.init(a, h.io, h.base_dir, "fts");
+    const f = try h.base_dir.createFile(h.io, "corrupt/analyzer.version", .{});
+    defer f.close(h.io);
+    for ([_][]const u8{ "", "GFTA", "GFTA1", "GFTA1\nextra", "GFTA3\n", "GFTA0\n" }) |bytes| {
+        try f.setLength(h.io, 0);
+        try f.writePositionalAll(h.io, bytes, 0);
+        try f.sync(h.io);
+        try std.testing.expectError(error.UnsupportedAnalyzerVersion, h.a.openIndex("corrupt"));
+        try std.testing.expectError(adapter.Error.IndexNotFound, h.a.analyzerVersion("corrupt"));
+    }
+}
+
 /// Open a base_dir ({graph_dir}/fts) inside a fresh tmpdir and build an adapter
 /// over it. Caller deinits the adapter and then closes base_dir + cleans tmp.
 ///
@@ -78,6 +217,60 @@ test "create index, index a node, search finds it" {
 
     try std.testing.expectEqual(@as(usize, 1), hits.len);
     try std.testing.expectEqual(@as(u64, 1), hits[0].node_id);
+}
+
+test "test_read_lease_retains_generation_during_drop" {
+    const a = std.testing.allocator;
+    var h = try Harness.init(a);
+    defer h.deinit(a);
+    try h.a.createIndexV2("leased");
+    try h.a.indexNode("leased", 42, &.{ tp("alpha", &.{0}), tp("beta", &.{1}) });
+    const lease = try h.a.acquireReadLease("leased");
+    var released = false;
+    defer if (!released) lease.deinit();
+    const Drop = struct {
+        store: *FtsStorageAdapter,
+        failed: bool = false,
+        fn run(self: *@This()) void {
+            self.store.dropIndex("leased") catch {
+                self.failed = true;
+            };
+        }
+    };
+    var drop = Drop{ .store = h.a };
+    const thread = try std.Thread.spawn(.{}, Drop.run, .{&drop});
+    var joined = false;
+    defer if (!joined) thread.join();
+    // Ensure error exits release the lease before joining the drop worker.
+    defer if (!released) {
+        lease.deinit();
+        released = true;
+    };
+    while (true) {
+        _ = h.a.analyzerVersion("leased") catch |err| {
+            try std.testing.expectEqual(error.IndexNotFound, err);
+            break;
+        };
+        std.atomic.spinLoopHint();
+    }
+    // A draining generation must reserve its name until its files are gone.
+    try std.testing.expectError(error.IndexExists, h.a.openIndex("leased"));
+    try std.testing.expectError(error.IndexExists, h.a.createIndexV2("leased"));
+    try std.testing.expectError(error.IndexNotFound, h.a.dropIndex("leased"));
+    try std.testing.expectEqual(@as(u8, 2), lease.analyzerVersion());
+    const hits = try lease.search(a, "alpha", 0);
+    defer a.free(hits);
+    try std.testing.expectEqual(@as(usize, 1), hits.len);
+    try std.testing.expectEqual(@as(u64, 42), hits[0].node_id);
+    const positions = try lease.searchPositions(a, "beta");
+    defer adapter.freePositionalHits(a, positions);
+    try std.testing.expectEqual(@as(usize, 1), positions.len);
+    try std.testing.expectEqual(@as(u32, 1), positions[0].positions[0]);
+    lease.deinit();
+    released = true;
+    thread.join();
+    joined = true;
+    try std.testing.expect(!drop.failed);
 }
 
 test "ranking: higher term frequency scores higher" {

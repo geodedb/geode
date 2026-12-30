@@ -23,7 +23,10 @@
 - **Zoned casts (SONNY-6520).** Date, time and timestamp casts extract
   the stored UTC timestamp. Converting an offset time to a local time
   applies its signed displacement and wraps across midnight.
-
+- **Unicode full-text search (SONNY-6500).** New and explicitly rebuilt
+  indexes use the same Unicode normalization and case folding for queries
+  and writes. Existing indexes keep their original terms until a rebuild.
+  See [upgrading a full-text index](INDEX_MAINTENANCE_AND_BULK_INGEST.md#upgrading-a-full-text-index).
 - **Document imports with combining marks (SONNY-3055).** Hash canonical
   strings directly after normalization. Repeating normalization on an
   already normalized combining sequence could exhaust the stack.

@@ -14144,6 +14144,24 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_sonny7103_fts_multi_graph_tests.step, 1, test_shard_loads, test_shard_index);
     const sonny7103_fts_multi_graph_step = b.step("test-sonny7103-fts-multi-graph", "Run SONNY-7103 fts_multi_graph regression (a fulltext index is its graph's own: same-named indexes in two graphs are independent for CREATE, search, phrase, proximity, rebuild and DROP; geode.fts.* run on and lock the session's graph; no search answers another graph's node, even one in its engine; all of it after a restart, for writes after it too; gRPC in process)");
     sonny7103_fts_multi_graph_step.dependOn(&run_sonny7103_fts_multi_graph_tests.step);
+    const sonny6500_tokenizer_mod = b.createModule(.{ .root_source_file = b.path("tests/test_fts_tokenizer.zig"), .target = target, .optimize = optimize });
+    sonny6500_tokenizer_mod.link_libc = true;
+    sonny6500_tokenizer_mod.addImport("geode", root_mod);
+    const sonny6500_tokenizer_tests = b.addTest(.{ .root_module = sonny6500_tokenizer_mod });
+    const run_sonny6500_tokenizer = b.addRunArtifact(sonny6500_tokenizer_tests);
+    shardDep(test_step, &run_sonny6500_tokenizer.step, 1, test_shard_loads, test_shard_index);
+    const sonny6500_tokenizer_step = b.step("test-sonny6500-tokenizer", "Test legacy and Unicode full-text terms");
+    sonny6500_tokenizer_step.dependOn(&run_sonny6500_tokenizer.step);
+
+    const sonny6500_bm25_mod = b.createModule(.{ .root_source_file = b.path("tests/test_fulltext_bm25.zig"), .target = target, .optimize = optimize });
+    sonny6500_bm25_mod.link_libc = true;
+    sonny6500_bm25_mod.addImport("geode", root_mod);
+    const sonny6500_bm25_tests = b.addTest(.{ .root_module = sonny6500_bm25_mod });
+    const run_sonny6500_bm25 = b.addRunArtifact(sonny6500_bm25_tests);
+    shardDep(test_step, &run_sonny6500_bm25.step, 1, test_shard_loads, test_shard_index);
+    const sonny6500_bm25_step = b.step("test-sonny6500-bm25", "Test versioned terms in BM25 and phrase searches");
+    sonny6500_bm25_step.dependOn(&run_sonny6500_bm25.step);
+
     const sonny779_fts_ingest_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny779_fts_ingest.zig"), .target = target, .optimize = optimize });
     sonny779_fts_ingest_test_mod.link_libc = true;
     sonny779_fts_ingest_test_mod.addImport("geode", root_mod);

@@ -48,6 +48,10 @@ const Harness = struct {
 };
 
 fn makeHarness(allocator: std.mem.Allocator) !*Harness {
+    return makeVersionedHarness(allocator, false);
+}
+
+fn makeVersionedHarness(allocator: std.mem.Allocator, v2: bool) !*Harness {
     const h = try allocator.create(Harness);
     errdefer allocator.destroy(h);
 
@@ -60,7 +64,7 @@ fn makeHarness(allocator: std.mem.Allocator) !*Harness {
     const adapter = try FtsStorageAdapter.init(allocator, io, base_dir, "fts");
     errdefer adapter.deinit();
 
-    try adapter.createIndex("default");
+    if (v2) try adapter.createIndexV2("default") else try adapter.createIndex("default");
 
     h.allocator = allocator;
     h.io = io;
@@ -69,6 +73,24 @@ fn makeHarness(allocator: std.mem.Allocator) !*Harness {
     h.tmp = tmp;
     h.base_dir = base_dir;
     return h;
+}
+
+test "test_sonny6500_v2_canonical_search" {
+    const a = testing.allocator;
+    const h = try makeVersionedHarness(a, true);
+    defer {
+        h.deinit();
+        a.destroy(h);
+    }
+    try h.index.indexDocument(42, "\u{1100}\u{1161} zebra");
+    try h.index.flush();
+    const hits = try h.index.search("\u{ac00}", 10);
+    defer a.free(hits);
+    try testing.expectEqual(@as(usize, 1), hits.len);
+    try testing.expectEqual(@as(u64, 42), hits[0].doc_id);
+    const phrase = try h.index.phraseSearch("\u{ac00} zebra", 10);
+    defer a.free(phrase);
+    try testing.expectEqual(@as(usize, 1), phrase.len);
 }
 
 test "TestCANARY_FTS_Suite basic indexing + search" {
