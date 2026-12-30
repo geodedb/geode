@@ -79,7 +79,7 @@ fn covers(targets: []const Target, everything: bool, graph: ?[]const u8, label: 
     return false;
 }
 
-/// The advanced indexes (one label, one property each, graph-wide) that
+/// The advanced indexes (one label, one property each) that
 /// cover a target. Their names are copied under the registry's mutex, which
 /// is released before any rebuild (`rebuildAdvancedIndex` takes it itself).
 fn repairAdvancedIndexes(a: std.mem.Allocator, store: *graph_store.GraphStore, targets: []const Target, everything: bool) !void {
@@ -92,7 +92,7 @@ fn repairAdvancedIndexes(a: std.mem.Allocator, store: *graph_store.GraphStore, t
         var it = manager.advanced_property_indexes.iterator();
         while (it.next()) |entry| {
             const meta = entry.value_ptr.*;
-            if (!covers(targets, everything, null, meta.label, &.{meta.property})) continue;
+            if (!covers(targets, everything, if (meta.graph.len == 0) null else meta.graph, meta.label, &.{meta.property})) continue;
             try names.append(a, try a.dupe(u8, meta.name));
         }
     }

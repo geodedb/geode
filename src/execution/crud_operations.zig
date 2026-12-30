@@ -1421,7 +1421,7 @@ fn executeBatchCreateHomogeneous(
     // SONNY-6368: every label's indexes, not only the first label's.
     for (labels) |label| {
         for (template_props) |prop| {
-            property_mutation.rebuildAdvancedIndexesForPropertyPublic(store, label, prop.key);
+            property_mutation.rebuildAdvancedIndexes(store, target_graph, label, prop.key);
         }
     }
 

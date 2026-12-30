@@ -2400,9 +2400,12 @@ pub const IndexManager = struct {
         return try allocator.dupe(u8, meta.label);
     }
 
-    /// O(1) check whether any advanced index is registered for a label+property pair.
+    /// Check whether any advanced index is registered for a label+property pair.
     /// Used by property_mutation to skip expensive rebuilds when no index exists.
     pub fn hasAdvancedIndexForProperty(self: *IndexManager, label: []const u8, property: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
         var iter = self.advanced_property_indexes.iterator();
         while (iter.next()) |entry| {
             const meta = entry.value_ptr.*;
@@ -2413,8 +2416,11 @@ pub const IndexManager = struct {
         return false;
     }
 
-    /// O(1) check whether any advanced index is registered for a label.
+    /// Check whether any advanced index is registered for a label.
     pub fn hasAdvancedIndexForLabel(self: *IndexManager, label: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
         var iter = self.advanced_property_indexes.iterator();
         while (iter.next()) |entry| {
             if (std.mem.eql(u8, entry.value_ptr.*.label, label)) return true;
@@ -2565,6 +2571,19 @@ pub const IndexManager = struct {
         label: []const u8,
         property: []const u8,
     ) ![][]u8 {
+        return self.advancedIndexNamesInGraphAlloc(allocator, graph, label, property);
+    }
+
+    /// Snapshot the runtime keys under the registry lock. A label change
+    /// can affect any indexed property, so its caller passes null for the
+    /// property. Caller frees each key and then the slice.
+    pub fn advancedIndexNamesInGraphAlloc(
+        self: *IndexManager,
+        allocator: std.mem.Allocator,
+        graph: ?[]const u8,
+        label: []const u8,
+        property: ?[]const u8,
+    ) ![][]u8 {
         self.rebuild_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.rebuild_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         var names: std.ArrayListUnmanaged([]u8) = .empty;
@@ -2575,7 +2594,8 @@ pub const IndexManager = struct {
         var iter = self.advanced_property_indexes.iterator();
         while (iter.next()) |entry| {
             const meta = entry.value_ptr.*;
-            if (!std.mem.eql(u8, meta.label, label) or !std.mem.eql(u8, meta.property, property)) continue;
+            if (!std.mem.eql(u8, meta.label, label)) continue;
+            if (property) |key| if (!std.mem.eql(u8, meta.property, key)) continue;
             if (!metaServesGraph(meta, graph)) continue;
             try names.ensureUnusedCapacity(allocator, 1);
             names.appendAssumeCapacity(try allocator.dupe(u8, meta.name));
@@ -3718,7 +3738,7 @@ pub fn runtimeKey(allocator: Allocator, graph: []const u8, name: []const u8) ![]
 
 /// SONNY-6703: whether the advanced index `meta` serves `graph`: it is of
 /// that graph, or engine-wide. A null `graph` matches every index.
-fn metaServesGraph(meta: IndexManager.AdvancedPropertyIndex, graph: ?[]const u8) bool {
+pub fn metaServesGraph(meta: IndexManager.AdvancedPropertyIndex, graph: ?[]const u8) bool {
     if (meta.graph.len == 0) return true;
     const g = graph orelse return true;
     return std.mem.eql(u8, meta.graph, g);
