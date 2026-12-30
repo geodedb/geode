@@ -413,7 +413,7 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         // SONNY-779: test-index-build-telemetry and test-otel-facade-smoke
         // cover graph-scoped build state and bounded metric attributes.
         .{ .name = "index_build_telemetry", .value = .{ .boolean = true } },
-        .{ .name = "retrieval_ready", .value = .{ .boolean = false } },
+        .{ .name = "retrieval_ready", .value = .{ .boolean = true } },
         // SONNY-635 / ENG-4655. See test-gap0883 for limits, cancellation,
         // ties and weighted provenance and test-sonny635-traversal-wire for
         // a parameterized QUIC call, refusal and retry. The same predicates

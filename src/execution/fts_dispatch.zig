@@ -105,7 +105,7 @@ pub fn execute(
 /// SONNY-6335: a fulltext index over an FLE-encrypted field (one made before
 /// CREATE INDEX refused them) holds ciphertext tokens: a search over it is
 /// refused (0A000) instead of silently matching nothing.
-fn refuseEncryptedFulltext(allocator: std.mem.Allocator, context: ExecutionContext, graph: []const u8, index_name: []const u8) !void {
+pub fn refuseEncryptedFulltext(allocator: std.mem.Allocator, context: ExecutionContext, graph: []const u8, index_name: []const u8) !void {
     const fle_integration = @import("../fle_integration.zig");
     if (!fle_integration.hasEncryptedFields()) return;
     const rows = try context.catalog.listIndexesForGraph(allocator, graph);

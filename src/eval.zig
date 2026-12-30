@@ -3392,6 +3392,24 @@ fn vectorCosineSimilarity(allocator: std.mem.Allocator, lhs_value: Value, rhs_va
     return decimalFromF64(similarity);
 }
 
+// CANARY: REQ=REQ-SONNY-RETRIEVAL-READY-001; FEATURE="RetrievalReady"; ASPECT=KnnIndexOnly; STATUS=TESTED; TEST=tests/test_retrieval_ready.zig; OWNER=execution; UPDATED=2026-12-30
+/// Qualify one named index with the normal live-hit and row visibility
+/// checks. Unlike general KNN evaluation, an empty or missing index must
+/// never be replaced with an exhaustive scan. The caller owns the arena.
+pub fn probeKnnIndex(
+    arena: std.mem.Allocator,
+    index_name: []const u8,
+    property: []const u8,
+    query: vector_types.VectorF32,
+    k: usize,
+    metric_text: []const u8,
+) EvalError!bool {
+    const manager = index_manager.getGlobalIndexManager() orelse return false;
+    const metric = try parseVectorMetric(.{ .Str = metric_text });
+    const value = (try knnFromVectorIndex(arena, manager, index_name, property, query, k, metric)) orelse return false;
+    return value == .List and value.List.len != 0;
+}
+
 fn evalVectorKnn(allocator: std.mem.Allocator, args: []*ast.Expr, env: Env) EvalError!Value {
     if (args.len != 4) return error.WrongArgumentCount;
 
@@ -3576,6 +3594,7 @@ fn knnFromVectorIndex(
     const max_fetch = std.math.maxInt(u32);
     var fetch: u32 = std.math.cast(u32, k) orelse max_fetch;
     while (true) {
+        try read_budget.check();
         const no_results: []advanced_types_index.VectorSearchResult = &.{};
         const results = manager.queryAdvancedVectorIndexWithMetric(index_name, query_vec, fetch, metric) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

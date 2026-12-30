@@ -1384,6 +1384,18 @@ pub const IndexManager = struct {
         return slot;
     }
 
+    /// Membership for an already-authorized node only. A replacement
+    /// during coverage calculation invalidates this observation.
+    pub fn vectorGenerationContains(self: *IndexManager, key: []const u8, generation: i64, id: u64) !bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        if (self.isRebuilding(key)) return error.RebuildInProgress;
+        const live = (try self.generationSlotLocked(key)).*;
+        if (live.generation.id != generation) return error.StaleIndexGeneration;
+        return live.contains(id);
+    }
+
     pub fn vectorGenerations(self: *IndexManager, key: []const u8) !vg.Snapshot {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.rebuild_mutex.lockUncancelable(io);

@@ -94,7 +94,7 @@ the 36 profile additions are appended.
 | 41 | `bulk_create_fts_maintenance` | `true` | retrieval/FTS |
 | 42 | `bulk_delete_batch` | `false` | execution/storage |
 | 43 | `index_build_telemetry` | `true` | monitoring/index |
-| 44 | `retrieval_ready` | `false` | retrieval |
+| 44 | `retrieval_ready` | `true` | retrieval |
 | 45 | `traversal_multi_edge_type` | `true` | graph/traversal |
 | 46 | `traversal_bounded_nodes_cost_time` | `true` | graph/traversal |
 | 47 | `traversal_cycle_hub_control` | `true` | graph/traversal |
@@ -325,6 +325,13 @@ EXPLAIN/PROFILE support (`docs/DISTRIBUTED_QUERY_COORDINATION.md:10`).
 It also records the duration, peak metered memory, processed entries, active
 builds and time spent under the graph lock. The [operator guide](INDEX_MAINTENANCE_AND_BULK_INGEST.md#checking-progress)
 explains the states. See `test-index-build-telemetry` and `test-otel-facade-smoke`.
+
+### Retrieval readiness
+
+`retrieval_ready` covers scoped counts, identity digests, full-text and
+vector membership, generation pins and literal indexed probes. See
+[checking a collection](RETRIEVAL_READY.md), `test-retrieval-ready` and
+`test-sonny6595-vector-write-paths`.
 
 ### Metric and dimension pinning
 
