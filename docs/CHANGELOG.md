@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- **Correlated reads (SONNY-6537).** A nested `MATCH` can reuse an outer
+  node in `IN` and `NOT IN`. Pattern filters, iterations and result
+  windows apply to each incoming record. Defining an existing field
+  again in `LET`, `FOR` or `UNWIND` still raises an error.
+
 - **Document imports with combining marks (SONNY-3055).** Hash canonical
   strings directly after normalization. Repeating normalization on an
   already normalized combining sequence could exhaust the stack.

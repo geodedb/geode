@@ -76,10 +76,11 @@ pub const ExecutionCallbacks = struct {
     /// 8: the name is the incoming record's field). Each variable of the row
     /// it mentions is bound for it as an identifier the executors resolve
     /// (`Env.get` reads a subquery's own bindings first, so they are seen
-    /// first). An outer variable its own MATCH (or UNWIND, FOR, LET) binds
-    /// again would have to join with the row (14.4 SR 5 c), GR 1), which no
-    /// executor does: refused with 0A000 rather than matched afresh. So is a
-    /// variable whose name a parameter of another value has. A subquery
+    /// first). SONNY-6537: a correlated MATCH uses the binding-aware chain
+    /// executor to join the incoming row before projection (14.4 SR 5 c),
+    /// GR 1). Redefining an incoming field through UNWIND, FOR or LET is
+    /// refused, as is a collision between a variable and a parameter
+    /// with a different value. A subquery
     /// that mentions no variable of the row, nor a parameter a nested scope
     /// bound, runs once per statement that changes nothing (`subquery_cache`).
     pub fn runSubquery(self: ExecutionCallbacks, allocator: std.mem.Allocator, q: *const ast.Query, env: Env) !SubqueryRows {
@@ -113,13 +114,17 @@ pub const ExecutionCallbacks = struct {
         defer param_values.deinit(allocator);
         // The row's variables it mentions, first.
         var outer: usize = 0;
+        var needs_binding_join = false;
         for (env.names, env.values) |name, value| {
             if (!names.has(name)) continue;
             const seen = for (param_names.items) |n| {
                 if (std.mem.eql(u8, n, name)) break true;
             } else false;
             if (seen) continue;
-            if (names.binds(name)) return error.UnsupportedQueryShape;
+            if (names.binds(name)) {
+                if (names.definitions.contains(name)) return error.UnsupportedQueryShape;
+                needs_binding_join = true;
+            }
             try param_names.append(allocator, name);
             try param_values.append(allocator, value);
             outer += 1;
@@ -150,7 +155,10 @@ pub const ExecutionCallbacks = struct {
             correlated = true;
             // A name a nested scope bound (a FOR's, an initial WITH's) that
             // its own MATCH binds again.
-            if (names.binds(name)) return error.UnsupportedQueryShape;
+            if (names.binds(name)) {
+                if (names.definitions.contains(name)) return error.UnsupportedQueryShape;
+                needs_binding_join = true;
+            }
         }
 
         if (!correlated) if (cache_entry) |e| {
@@ -161,10 +169,33 @@ pub const ExecutionCallbacks = struct {
         sub_ctx.query_param_values = param_values.items;
         subquery_cache.noteRun();
         if (!correlated) if (cache_entry) |e| {
-            e.result = try self.executeQueryWithContext(cache.?.allocator, q.*, sub_ctx);
+            e.result = try self.executeNestedRead(cache.?.allocator, q.*, sub_ctx, false);
             return .{ .result = e.result.?, .cached = true };
         };
-        return .{ .result = try self.executeQueryWithContext(allocator, q.*, sub_ctx), .cached = false };
+        return .{ .result = try self.executeNestedRead(allocator, q.*, sub_ctx, needs_binding_join), .cached = false };
+    }
+
+    // Nested expressions bypass statement dispatch. Let the chain or
+    // whole-table stage own its window. For a single plain part, and for
+    // an incoming row joined here, apply the window once after projection.
+    fn executeNestedRead(self: ExecutionCallbacks, allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext, join: bool) !ExecutionResult {
+        var part = q;
+        const plain = q.for_statement == null and q.with_clause == null and q.call_clause == null and q.unwind_clause == null;
+        const owns_window = q.next_query == null and (join or plain);
+        const window = try parent_execution.queryWindow(q, context);
+        if (owns_window) {
+            part.limit = null;
+            part.offset = null;
+            part.limit_param = null;
+            part.offset_param = null;
+        }
+        var result = if (join)
+            try @import("query_execution.zig").executeBoundSubquery(allocator, part, context)
+        else
+            try self.executeQueryWithContext(allocator, part, context);
+        errdefer result.deinit(allocator);
+        if (owns_window) try parent_execution.applyQueryWindow(allocator, &result, window);
+        return result;
     }
 
     /// Convenience wrapper: Find shortest path
