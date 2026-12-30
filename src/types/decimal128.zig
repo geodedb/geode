@@ -18,8 +18,8 @@ pub const Decimal128 = struct {
     pub const MAX_COEFF: i128 = 100000000000000000000000000000000000000; // 10^38
 
     fn checkPrecision(coeff: i128) Error!void {
-        const magnitude = if (coeff < 0) -coeff else coeff;
-        if (magnitude >= MAX_COEFF) return Error.Overflow;
+        // @abs: the smallest i128 has no negation, and an addition reaches it.
+        if (@abs(coeff) >= MAX_COEFF) return Error.Overflow;
     }
 
     pub fn fromStr(str: []const u8) Error!Decimal128 {

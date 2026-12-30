@@ -115,8 +115,13 @@ const geometry_cases = [_]Case{
     .{ .q = "RETURN st_asgeojson($p) AS n", .type_name = "GEOMETRY", .bytes = no_points, .want = "!" },
     .{ .q = "RETURN st_area($p) AS n", .type_name = "GEOMETRY", .bytes = no_points, .want = "!" },
 };
+const negation_cases = [_]Case{
+    .{ .q = "FOR x IN [3, 1] RETURN x ORDER BY -x", .want = "3;1;" },
+    .{ .q = "FOR x IN [" ++ min_int ++ ", 1] RETURN x ORDER BY -x", .want = "!22003" },
+    .{ .q = "RETURN decimal_sub(Decimal('-170141183460469231731687303715884105727'), Decimal('1')) AS n", .want = "!22003" },
+};
 
-const all_cases = label_cases ++ regex_cases ++ temporal_cases ++ geometry_cases;
+const all_cases = label_cases ++ regex_cases ++ temporal_cases ++ geometry_cases ++ negation_cases;
 
 /// A server and a login with the readonly role. A statement that ends or
 /// hangs the server is counted and the server started again, so one run
