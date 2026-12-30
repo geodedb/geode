@@ -104,8 +104,19 @@ test "appsec: =~ takes a pattern of 4096 bytes and refuses a longer one" {
     try testing.expect(!try matches("a", "a" ** 4096));
     try testing.expectError(error.InvalidArgs, matches("a", "a" ** 4097));
 }
+const far_date = "\x28\xff\xff\xff\x7f";
+const temporal_cases = [_]Case{
+    .{ .q = "RETURN toString(CAST(DATE '1970-01-02' AS TIMESTAMP)) AS n", .want = "1970-01-02T00:00:00;" },
+    .{ .q = "RETURN CAST($p AS TIMESTAMP) AS n", .type_name = "DATE", .bytes = far_date, .want = "!22008" },
+};
+const no_points = "\x01\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x10" ++ "\x00" ** 32;
+const geometry_cases = [_]Case{
+    .{ .q = "RETURN st_astext($p) AS n", .type_name = "GEOMETRY", .bytes = no_points, .want = "!" },
+    .{ .q = "RETURN st_asgeojson($p) AS n", .type_name = "GEOMETRY", .bytes = no_points, .want = "!" },
+    .{ .q = "RETURN st_area($p) AS n", .type_name = "GEOMETRY", .bytes = no_points, .want = "!" },
+};
 
-const all_cases = label_cases ++ regex_cases;
+const all_cases = label_cases ++ regex_cases ++ temporal_cases ++ geometry_cases;
 
 /// A server and a login with the readonly role. A statement that ends or
 /// hangs the server is counted and the server started again, so one run
