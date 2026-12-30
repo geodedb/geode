@@ -2433,7 +2433,14 @@ pub fn build(b: *std.Build) void {
     string_func_tests.root_module.addImport("uuid", uuid_ext_mod);
     // Task 2 (FIPS seam): same reason as math_func_tests above.
     string_func_tests.root_module.addImport("crypto_backend", crypto_backend_mod);
+    // These standalone tests follow tests/types into the evaluator. Unicode
+    // case conversion shares the same normalization dependency as the engine.
+    string_func_tests.root_module.addImport("strings", strings_mod);
     const run_string_func_tests = b.addRunArtifact(string_func_tests);
+    const string_func_step = b.step("test-string-functions", "Run standalone string evaluator tests");
+    string_func_step.dependOn(&run_string_func_tests.step);
+    const math_func_step = b.step("test-math-functions", "Run standalone numeric evaluator tests");
+    math_func_step.dependOn(&run_math_func_tests.step);
 
     // Distributed cluster CLI flag tests (Task A1 of 2026-05-25-geode-distributed-cluster-testing).
     // Tests the new --cluster-port and --peers flags via parseArgsFromSlice. Imports cli_args
