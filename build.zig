@@ -11133,6 +11133,18 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_sonny2822_tests.step, 1, test_shard_loads, test_shard_index);
     const sonny2822_step = b.step("test-sonny2822-update-counts", "Run SONNY-2822 regression against a real server with QUIC and plaintext gRPC listeners: every write path (executor and fast-path CREATE, MATCH ... SET over N rows and over none, the point-write fast path, SET and REMOVE of labels and properties, DETACH DELETE, executor, bulk and /*+BATCH*/ MERGE created and matched, the key-resolved edge CREATE and MERGE) reports its update counts on the final DataPage, a pure read and a failed or rolled-back statement report nothing, and MATCH ... CREATE keeps its summary row");
     sonny2822_step.dependOn(&run_sonny2822_tests.step);
+    const sonny779_batch_delete_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny779_batch_delete.zig"), .target = target, .optimize = optimize });
+    sonny779_batch_delete_test_mod.link_libc = true;
+    sonny779_batch_delete_test_mod.addImport("geode", root_mod);
+    sonny779_batch_delete_test_mod.addImport("protobuf", protobuf_mod);
+    sonny779_batch_delete_test_mod.addImport("schema", schema_mod);
+    sonny779_batch_delete_test_mod.addImport("transport/quic", transport_quic_mod);
+    const sonny779_batch_delete_tests = b.addTest(.{ .root_module = sonny779_batch_delete_test_mod });
+    const run_sonny779_batch_delete_tests = b.addRunArtifact(sonny779_batch_delete_tests);
+    spawnsBuiltGeode(sonny779_batch_delete_tests);
+    shardDep(test_step, &run_sonny779_batch_delete_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny779_batch_delete_step = b.step("test-sonny779-batch-delete", "Test parameterized delete, retries and failure on QUIC and gRPC");
+    sonny779_batch_delete_step.dependOn(&run_sonny779_batch_delete_tests.step);
 
     // SONNY-6595 item 3: a DELETE with no MATCH is refused, and so is one in a
     // CALL subquery (the context.bindings branch of executeDelete was unreachable).
@@ -15791,6 +15803,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test-sonny6728-delete-node-and-edges", .path = "tests/test_sonny6728_delete_node_and_edges.zig", .desc = "Run SONNY-6728 regression (a node is deleted without DETACH when every edge it has is deleted by the same statement, ISO/IEC 39075 13.5 GR 5)" },
         .{ .name = "test-sonny6738-edges-still-exist-status", .path = "tests/test_sonny6738_edges_still_exist_status.zig", .desc = "Run SONNY-6738 regression (a DELETE of a node that still has edges answers GQLSTATUS G1001, ISO/IEC 39075 13.5 GR 5, not 58000)" },
         .{ .name = "test-sonny6734-6735-write-shape-subquery-names", .path = "tests/test_sonny6734_6735_write_shape_subquery_names.zig", .desc = "Run SONNY-6734 / SONNY-6735 regression (a COUNT { } or EXISTS { } that only reads is accepted in a SET value, a CREATE property value and a WITH item of a statement that writes, correlated, with its own WHERE and a parameter; in a WHERE, a MERGE key, with a write inside it or an unbound name it stays refused with nothing written; a CREATE naming 100 or 1000 variables writes them all, and one past 4096 distinct variables is refused with 54000 naming the limit; in-memory, plain persisted, tenant-scoped and RLS-policy sessions)" },
+        .{ .name = "test-sonny779-delete-controls", .path = "tests/test_sonny779_delete_controls.zig", .desc = "Verify grouped deletion scope, cancellation and write budget with real stores" },
         .{ .name = "test-sonny-write-allowlist", .path = "tests/test_sonny_write_allowlist.zig", .desc = "Run the Task W round 3 write-shape allowlist regression (SONNY-3139, 3146, 3166, 3182, 3183, 3184, 3190): every allowlisted write shape writes and returns what it names in the in-memory, plain persisted, tenant-scoped and RLS-policy sessions; every other shape, and every refused case of the round-2 review, is refused with nothing written; a statement boundary needs a ';'; a write inside an expression is refused and classified as a write; a 50,000-clause statement is refused quickly" },
     };
     for (sonny738_steps) |spec| {

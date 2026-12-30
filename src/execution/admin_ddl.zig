@@ -402,7 +402,9 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         // test-sonny779-fts-ingest and test-fts-bulk-merge-maintenance.
         .{ .name = "bulk_vector_index_maintenance", .value = .{ .boolean = true } },
         .{ .name = "bulk_create_fts_maintenance", .value = .{ .boolean = true } },
-        .{ .name = "bulk_delete_batch", .value = .{ .boolean = false } },
+        // SONNY-779: homogeneous standalone DELETE groups, including
+        // replay, refused targets, FTS and KNN. See test-sonny779-batch-delete.
+        .{ .name = "bulk_delete_batch", .value = .{ .boolean = true } },
         .{ .name = "index_build_telemetry", .value = .{ .boolean = false } },
         .{ .name = "retrieval_ready", .value = .{ .boolean = false } },
         // SONNY-635 / ENG-4655. See test-gap0883 for limits, cancellation,

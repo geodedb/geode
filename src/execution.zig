@@ -787,6 +787,8 @@ pub const TransactionState = enum {
 };
 
 pub const ExecutionContext = struct {
+    /// Explicit wire opt-in to grouping compatible writes at the outer boundary.
+    batch_requested: bool = false,
     // M2: Catalog instance passed via dependency injection (eliminates global state)
     // REQUIRED - all execution contexts must provide a catalog instance
     catalog: *catalog_mod.Catalog,
@@ -1924,6 +1926,15 @@ fn executeProgramInScratch(allocator: std.mem.Allocator, program: *const ast.Pro
     // 2` committed the first SET, then refused).
     try write_shape.validateProgram(program, context.transaction_state == .Active);
 
+    // SONNY-779: only the top-level standalone autocommit form can be
+    // grouped. Resolve all original matches in one statement undo scope.
+    // Keep the group off ExecutionContext so nested reads cannot inherit it.
+    const grouped = context.batch_requested and t_entry_depth == 1 and
+        context.transaction_state == .None and cluster_mod.getGlobalClusterCoordinator() == null and
+        @import("execution/batch_delete.zig").eligible(program.statements);
+    const delete_batch: []const ast.Statement = if (grouped) program.statements else &.{};
+    const statements = if (grouped) program.statements[0..1] else program.statements;
+
     // Execute all statements and return the result of the last data-bearing statement
     // Transaction control statements (START TRANSACTION, COMMIT, ROLLBACK) produce status messages
     // but should not override data results (like RETURN) in multi-statement programs
@@ -1934,7 +1945,7 @@ fn executeProgramInScratch(allocator: std.mem.Allocator, program: *const ast.Pro
     var current_context = context;
 
     // Only track data results separately if we have multiple statements
-    const track_data_results = program.statements.len > 1;
+    const track_data_results = statements.len > 1;
 
     // CANARY: REQ=REQ-GAP-0917-TXN-POST-ERROR-REJECT; FEATURE="TransactionManagement"; ASPECT=FailedTransactionSemantics; STATUS=TESTED; TEST=tests/test_gap0917_txn_post_error.zig; OWNER=engine; UPDATED=2026-07-10
     // GAP-0917: remember the error that failed the transaction so COMMIT (or
@@ -1946,7 +1957,7 @@ fn executeProgramInScratch(allocator: std.mem.Allocator, program: *const ast.Pro
     // ROLLBACK takes back what its body counted.
     var txn_counts_mark: UpdateCounts = .{};
 
-    for (program.statements, 0..) |stmt, stmt_idx| {
+    for (statements, 0..) |stmt, stmt_idx| {
         // Determine if this statement is transaction control
         const is_transaction_control = switch (stmt) {
             .StartTransaction, .Commit, .Rollback => true,
@@ -1981,7 +1992,7 @@ fn executeProgramInScratch(allocator: std.mem.Allocator, program: *const ast.Pro
         // SONNY-6525: a statement that changes nothing runs each uncorrelated
         // expression subquery once (`execution/subquery_cache.zig`).
         var sub_cache = subquery_cache.Cache.init(allocator, current_context.query_param_names, current_context.query_param_values);
-        const reads_only = !write_walk.statementWrites(&program.statements[stmt_idx], .{ .calls = .any });
+        const reads_only = !write_walk.statementWrites(&statements[stmt_idx], .{ .calls = .any });
         const prev_cache = if (reads_only) subquery_cache.install(&sub_cache) else subquery_cache.install(null);
         defer {
             subquery_cache.restore(prev_cache);
@@ -1993,7 +2004,7 @@ fn executeProgramInScratch(allocator: std.mem.Allocator, program: *const ast.Pro
         const stmt_result = retry: {
             var attempt: u32 = 0;
             while (true) : (attempt += 1) {
-                const r = executeStatementWithContext(allocator, stmt, current_context);
+                const r = executeStatementGroup(allocator, stmt, current_context, delete_batch);
                 if (r) |_| {} else |err| {
                     if (retryAfterWriteConflict(err, current_context.transaction_state, attempt)) continue;
                 }
@@ -2024,8 +2035,8 @@ fn executeProgramInScratch(allocator: std.mem.Allocator, program: *const ast.Pro
         // update last_data_result to point at last_result and avoid copying.
         if (track_data_results and !is_transaction_control) {
             // Check if the NEXT statement is transaction control (or this is the last statement)
-            const next_is_tx_control = if (stmt_idx + 1 < program.statements.len)
-                switch (program.statements[stmt_idx + 1]) {
+            const next_is_tx_control = if (stmt_idx + 1 < statements.len)
+                switch (statements[stmt_idx + 1]) {
                     .StartTransaction, .Commit, .Rollback => true,
                     else => false,
                 }
@@ -2133,17 +2144,21 @@ fn executeStatement(allocator: std.mem.Allocator, stmt: ast.Statement) !Executio
 // statements (subqueries) open their own inner scope that cannot clear the
 // enclosing statement's flag.
 pub fn executeStatementWithContext(allocator: std.mem.Allocator, stmt: ast.Statement, context: ExecutionContext) !ExecutionResult {
+    return executeStatementGroup(allocator, stmt, context, &.{});
+}
+
+fn executeStatementGroup(allocator: std.mem.Allocator, stmt: ast.Statement, context: ExecutionContext, delete_batch: []const ast.Statement) !ExecutionResult {
     try @import("execution/tenancy.zig").refuseDroppingTenant(context.tenant_id); // SONNY-6607 (4)
     // SONNY-6449: see `detachFromStatementScratch`.
     var scratch: query_arena.StatementScratch = .{};
     scratch.open(allocator);
     defer scratch.close();
-    var result = try executeStatementInScratch(allocator, stmt, context);
+    var result = try executeStatementInScratch(allocator, stmt, context, delete_batch);
     try detachFromStatementScratch(allocator, &scratch, &result);
     return result;
 }
 
-fn executeStatementInScratch(allocator: std.mem.Allocator, stmt: ast.Statement, context: ExecutionContext) !ExecutionResult {
+fn executeStatementInScratch(allocator: std.mem.Allocator, stmt: ast.Statement, context: ExecutionContext, delete_batch: []const ast.Statement) !ExecutionResult {
     installDecryptDecider(); // SONNY-6334
     // SONNY-3247: see `executeProgramWithContext`.
     if (t_entry_depth == 0) try param_check.checkStatement(&stmt, context.query_param_names, context.query_param_values);
@@ -2188,7 +2203,7 @@ fn executeStatementInScratch(allocator: std.mem.Allocator, stmt: ast.Statement, 
     // SONNY-3348 (round 19): on a cluster leader, its replicated writes
     // are held and proposed as one entry once it succeeded, or dropped.
     beginStatementScope(owns_in_predicate_scope);
-    var result = executeStatementWithContextInner(allocator, stmt, context) catch |err| {
+    var result = executeStatementWithContextInner(allocator, stmt, context, delete_batch) catch |err| {
         _ = eval.exitInPredicateScope(owns_in_predicate_scope);
         _ = eval.takeDeferredLimitError(owns_in_predicate_scope);
         return endStatementFailed(owns_in_predicate_scope, err);
@@ -2348,7 +2363,7 @@ fn endFailedAutoCommitStatement(durable_id: u64, undone: bool) void {
     };
 }
 
-fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Statement, context: ExecutionContext) !ExecutionResult {
+fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Statement, context: ExecutionContext, delete_batch: []const ast.Statement) !ExecutionResult {
     const om = @import("otel_metrics");
     const qt: om.QueryType = .read; // simplified — Task 10 follow-up: classify from stmt
     om.incQueryActive(qt);
@@ -2484,6 +2499,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
         },
         .Delete => |d| {
             const delete_graph = if (context.session_state) |session| session.graph else null;
+            if (delete_batch.len != 0) return crud_operations.executeDeleteBatch(allocator, delete_batch, delete_graph, context);
             return executeDelete(allocator, d, delete_graph, context);
         },
         .Merge => |m| {

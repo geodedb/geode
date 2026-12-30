@@ -3290,6 +3290,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             const request_principal = execution.session_graph.requestPrincipal(&principal_for_request);
 
             var exec_context = execution.ExecutionContext{
+                .batch_requested = std.mem.startsWith(u8, query_text, "/*+BATCH*/"),
                 .catalog = catalog,
                 .user = state.authenticated_user,
                 .role = role,

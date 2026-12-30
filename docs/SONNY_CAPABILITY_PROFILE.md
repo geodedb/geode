@@ -92,7 +92,7 @@ the 36 profile additions are appended.
 | 39 | `vector_index_restart_rebuild` | `true` | vector/index |
 | 40 | `bulk_vector_index_maintenance` | `true` | vector/index |
 | 41 | `bulk_create_fts_maintenance` | `true` | retrieval/FTS |
-| 42 | `bulk_delete_batch` | `false` | execution/storage |
+| 42 | `bulk_delete_batch` | `true` | execution/storage |
 | 43 | `index_build_telemetry` | `false` | monitoring/index |
 | 44 | `retrieval_ready` | `false` | retrieval |
 | 45 | `traversal_multi_edge_type` | `true` | graph/traversal |
@@ -162,6 +162,15 @@ against the node as the store holds it now (it exists, is visible, carries the
 index's label and a vector, ranked by its live value), so a deleted,
 unlabelled or devectored node is never answered, on the index and scan paths,
 before and after a restart (`zig build test-sonny7103-knn-delete-liveness`).
+
+### Grouped deletion
+
+`bulk_delete_batch` covers the standalone autocommit shape in
+[the bulk ingest guide](INDEX_MAINTENANCE_AND_BULK_INGEST.md#deleting-a-batch).
+`zig build test-sonny779-batch-delete` covers both transports, duplicate
+targets, a missing parameter, refusal of a connected node, explicit
+transaction rollback, search results and replay after restart. A cluster
+continues to route writes through its proposal and replication path.
 
 ### Graph procedures and traversal
 
