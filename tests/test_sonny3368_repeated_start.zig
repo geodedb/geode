@@ -18,8 +18,10 @@ test "SONNY-3368 repeated independent starts reuse one label scan, with fresh pr
         defer s.deinit();
         try s.seed();
         geode.graph_store.resetTestOutgoingReads();
+        const before = geode.graph_store.testScanBoxes();
         try check(&s, "MATCH (a:G)-[:R]->(b), (c:G), (d:G), (e:G {i: -1}) RETURN a.i", 0, 1);
         try testing.expectEqual(@as(u64, 0), geode.graph_store.testOutgoingReads());
+        try testing.expectEqual(before, geode.graph_store.testScanBoxes());
         try check(&s, "MATCH (a:G)-[:R]->(b), (c:G), (d:G {i: 4}) RETURN a.i, c.i", 100, 1);
         try testing.expect(geode.graph_store.testOutgoingReads() > 0);
         geode.graph_store.resetTestOutgoingReads();

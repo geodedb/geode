@@ -6529,30 +6529,34 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
             // path bindings. An empty mandatory start can avoid all edge
             // reads. A possible hit still goes through the ordinary join.
             const probe = if (first_label) |lbl| MultiChainJoin.requiredLiteral(q, lbl) else null;
-            var anchors = label_node_ids.items.len;
+            var anchors = label_node_ids.items;
             if (probe) |props| {
-                var possible = false;
+                // A failed probe retains no node snapshots in the graph
+                // cache. A possible hit defers all bindings to the normal
+                // executor, so borrowed values never outlive this arena.
                 var scratch = std.heap.ArenaAllocator.init(allocator);
                 defer scratch.deinit();
-                for (label_node_ids.items, 0..) |id, i| {
-                    if (i % MultiChainJoin.poll_every == 0) {
-                        try MultiChainJoin.poll();
+                var possible = false;
+                for (anchors, 0..) |id, i| {
+                    if (i % MultiChainJoin.poll_every == 0) try MultiChainJoin.poll();
+                    defer {
+                        rls_row_local.clearRetainingCapacity();
                         _ = scratch.reset(.retain_capacity);
                     }
-                    const node = try MultiChainJoin.labelAnchor(store, id, filter_tenant, &rls_row_local) orelse continue;
-                    try first_nodes.append(allocator, node);
-                    if (!possible) possible = try nodeMatchesProps(scratch.allocator(), node, props, prop_env);
+                    var node = (try store.snapshotForProbe(&scratch, id)) orelse continue;
+                    if (!passesTenantFilter(node, filter_tenant) or !passesRLSFilter(&rls_row_local, node)) continue;
+                    if (try nodeMatchesProps(scratch.allocator(), &node, props, prop_env)) {
+                        possible = true;
+                        break;
+                    }
                 }
-                anchors = if (possible) first_nodes.items.len else 0;
+                if (!possible) anchors = anchors[0..0];
             }
-            for (0..anchors) |i| {
+            for (anchors, 0..) |id, i| {
                 if (i % MultiChainJoin.poll_every == 0) try MultiChainJoin.poll();
-                const left_node = if (probe != null) first_nodes.items[i] else blk: {
-                    const node = try MultiChainJoin.labelAnchor(store, label_node_ids.items[i], filter_tenant, &rls_row_local) orelse continue;
-                    if (!try nodeMatchesProps(allocator, node, left_props, prop_env)) continue;
-                    if (first_label != null) try first_nodes.append(allocator, node);
-                    break :blk node;
-                };
+                const left_node = (try MultiChainJoin.labelAnchor(store, id, filter_tenant, &rls_row_local)) orelse continue;
+                if (!try nodeMatchesProps(allocator, left_node, left_props, prop_env)) continue;
+                if (first_label != null) try first_nodes.append(allocator, left_node);
 
                 // Zero-copy edge iteration: use getOutgoingEdgeIds/getIncomingEdgeIds
                 // to avoid allocating a temporary Edge slice per node.
