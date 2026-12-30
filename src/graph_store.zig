@@ -10897,6 +10897,7 @@ pub const GraphStore = struct {
     /// unchecked getter returns null for both, so a traversal took a node
     /// whose evicted list could not be rebuilt for a dead end.
     pub fn getOutgoingEdgeIdsOrError(self: *const GraphStore, node_id: u64) !?[]const u64 {
+        if (@import("builtin").is_test) _ = test_outgoing_reads.fetchAdd(1, .monotonic);
         const cache: *AdjCache = @constCast(&self.outgoing_edges);
         const p = (try cache.getOrHydratePtr(node_id)) orelse return null;
         return adjItemsSnapshot(&p.list);
@@ -18326,6 +18327,13 @@ pub fn getCloneNodesTotal() u64 {
     return g_clone_nodes_total.load(.acquire);
 }
 
+var test_outgoing_reads: std.atomic.Value(u64) = .init(0);
+pub fn resetTestOutgoingReads() void {
+    test_outgoing_reads.store(0, .monotonic);
+}
+pub fn testOutgoingReads() u64 {
+    return test_outgoing_reads.load(.monotonic);
+}
 pub fn resetGetNodesByLabelsCount() void {
     g_get_nodes_by_labels_count.store(0, .release);
 }
