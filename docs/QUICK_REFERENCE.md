@@ -225,7 +225,9 @@ export GEODE_ORDER_KEYS_EXPR=0       # Identifier-only ORDER BY keys (expression
 
 # Performance
 export GEODE_TELEMETRY_PAGING=1      # Enable telemetry
-export GEODE_CDC_ENABLE=1            # Start the CDC engine (it captures no changes: SONNY-6570)
+export GEODE_CDC_ENABLE=1            # Capture committed statement changes (see CDC.md)
+export GEODE_CDC_MAX_PENDING=100000  # Shared event window
+export GEODE_CDC_DLQ_CAPACITY=10000  # Dead letters to retain
 
 # QUIC settings
 export GEODE_QUIC_FORCE_CLOSE=1      # Force connection close

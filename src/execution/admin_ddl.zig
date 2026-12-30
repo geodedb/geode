@@ -429,7 +429,7 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         .{ .name = "traversal_path_provenance", .value = .{ .boolean = true } },
         .{ .name = "weighted_path_raw_property", .value = .{ .boolean = true } },
         .{ .name = "temporal_traversal_predicates", .value = .{ .boolean = true } },
-        .{ .name = "cdc_ordered_resumable", .value = .{ .boolean = false } },
+        .{ .name = "cdc_ordered_resumable", .value = .{ .boolean = true } },
         // SONNY-7111: flipped to `true` once CDC became tenant-bound:
         // committed changes are captured from the statement / transaction
         // undo record with the tenant tag of the node or edge they changed
@@ -441,7 +441,7 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         // tenant and the process-wide CDC control / diagnostics.
         // Evidence: `zig build test-sonny7111-cdc-tenant-binding`.
         .{ .name = "cdc_tenant_bound", .value = .{ .boolean = true } },
-        .{ .name = "cdc_backpressure_dlq_observable", .value = .{ .boolean = false } },
+        .{ .name = "cdc_backpressure_dlq_observable", .value = .{ .boolean = true } },
         .{ .name = "federation_authorization_preserved", .value = .{ .boolean = false } },
         .{ .name = "federation_deterministic_topk", .value = .{ .boolean = false } },
         .{ .name = "federation_partial_shard_errors", .value = .{ .boolean = false } },

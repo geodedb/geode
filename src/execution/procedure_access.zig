@@ -111,6 +111,8 @@ pub const read_only_procedure_names = [_][]const u8{
     "cdc.get_events",
     // SONNY-7111: a tenant-bound consumer's resume token; reads the stream.
     "cdc.subscribe",
+    "cdc.get_checkpoint",
+    "cdc.get_dlq",
     "cdc.get_guardrail_status",
     "cdc.get_watermark",
     "cdc.get_pending_events",

@@ -3072,7 +3072,7 @@ pub fn build(b: *std.Build) void {
     capability_gate_startup_tests.root_module.addImport("build_options", build_options_mod);
     const run_capability_gate_startup_tests = b.addRunArtifact(capability_gate_startup_tests);
     spawnsBuiltGeode(capability_gate_startup_tests);
-    b.step("test-capability-gate-startup", "Run native observed capability startup refusal and ordinary controls").dependOn(&run_capability_gate_startup_tests.step);
+    b.step("test-capability-gate-startup", "Check native startup with ordinary, supported and invalid profiles").dependOn(&run_capability_gate_startup_tests.step);
 
     // drainReady-and-bridge dispatch test (Task A5b of the 2026-05-25
     // distributed cluster testing plan).  Confirms that
@@ -10063,6 +10063,19 @@ pub fn build(b: *std.Build) void {
         const run_sonny7111_cdc = b.addRunArtifact(sonny7111_cdc_tests);
         shardDep(test_step, &run_sonny7111_cdc.step, 1, test_shard_loads, test_shard_index);
         b.step("test-sonny7111-cdc-tenant-binding", "Run SONNY-7111 regression (CDC is tenant-bound: against a real geode serve --strict-tenancy with GEODE_CDC_ENABLE=1, CALL cdc.subscribe() / cdc.get_events() are bound to the session's verified tenant, each tenant's consumer reads only its own tenant's committed change events and every event names its tenant; naming another tenant's stream or having no bound tenant is refused 42501; the process-wide CDC control and diagnostics stay refused under strict tenancy)").dependOn(&run_sonny7111_cdc.step);
+
+        const cdc_recovery_mod = b.createModule(.{ .root_source_file = b.path("tests/test_cdc_ordered_resumable.zig"), .target = target, .optimize = optimize });
+        cdc_recovery_mod.link_libc = true;
+        cdc_recovery_mod.addImport("geode", root_mod);
+        cdc_recovery_mod.addImport("graph_storage", graph_storage_mod);
+        cdc_recovery_mod.addImport("schema", schema_mod);
+        cdc_recovery_mod.addImport("protobuf", protobuf_mod);
+        cdc_recovery_mod.addImport("transport/quic", transport_quic_mod);
+        const cdc_recovery_tests = b.addTest(.{ .root_module = cdc_recovery_mod });
+        spawnsBuiltGeode(cdc_recovery_tests);
+        const run_cdc_recovery = b.addRunArtifact(cdc_recovery_tests);
+        shardDep(test_step, &run_cdc_recovery.step, 2, test_shard_loads, test_shard_index);
+        b.step("test-cdc-ordered-resumable", "Run committed CDC retention, scoped cursor and recovery checks (SONNY-807)").dependOn(&run_cdc_recovery.step);
     }
 
     // SONNY-1330: parallel UNION arm thread safety. `tryParallelUnion` runs a

@@ -14100,6 +14100,15 @@ pub const StorageAdapter = struct {
         return id.cipher(key);
     }
 
+    /// Open the process-local change stream in the data directory, using
+    /// its own side-file sealing policy. The stream owns its cipher copy.
+    pub fn openCdcStream(self: *const StorageAdapter, a: Allocator, opts: @import("../streaming/cdc_tenant_stream.zig").Options) !@import("../streaming/cdc_tenant_stream.zig").Stream {
+        const stream = @import("../streaming/cdc_tenant_stream.zig");
+        var cipher = try self.dataDirWriteCipher();
+        defer if (cipher) |*c| c.deinit();
+        return stream.Stream.open(a, opts, self.data_dir, cipher);
+    }
+
     /// SONNY-6635: at the end of `init` under a key: give the data directory
     /// an identity if it has none, reseal the registry and the dropped-graph
     /// list under it if they were read from a file that was not (plaintext,

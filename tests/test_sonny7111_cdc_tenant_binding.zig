@@ -165,6 +165,30 @@ test "SONNY-7111 a strict server's CDC consumer reads only its own tenant's chan
     try testing.expectEqual(@as(usize, 2), try nodeInsertsSeen(a, &ca, alpha));
     try testing.expectEqual(@as(usize, 1), try nodeInsertsSeen(a, &cb, beta));
 
+    // Checkpoints name only the consumer. Each administrator sees the
+    // position saved by its own tenant, even with the same consumer name.
+    {
+        const get = "CALL cdc.get_checkpoint('projector') YIELD seq RETURN seq";
+        try run(a, &ca, "CALL cdc.checkpoint('projector', 1)");
+        var absent = try cb.executeAndCollect(a, get, util.emptyParams(), 100);
+        defer absent.deinit(a);
+        try testing.expect(absent.error_code == null);
+        try testing.expectEqual(@as(usize, 0), absent.rows.len);
+        try run(a, &cb, "CALL cdc.checkpoint('projector', 2)");
+        for ([_]*util.QuicProtoClient{ &ca, &cb }, [_]i64{ 1, 2 }) |c, seq| {
+            var got = try c.executeAndCollect(a, get, util.emptyParams(), 100);
+            defer got.deinit(a);
+            try testing.expect(got.error_code == null);
+            try testing.expectEqual(@as(usize, 1), got.rows.len);
+            try testing.expectEqual(util.TestValue{ .int = seq }, got.rows[0][0]);
+            var pending = try c.executeAndCollect(a, "CALL cdc.get_watermark() YIELD pending_events RETURN pending_events", util.emptyParams(), 100);
+            defer pending.deinit(a);
+            try testing.expect(pending.error_code == null);
+            try testing.expectEqual(@as(usize, 1), pending.rows.len);
+            try testing.expectEqual(util.TestValue{ .int = 1 }, pending.rows[0][0]);
+        }
+    }
+
     // Naming another tenant's stream is refused; naming its own is not.
     try expectCode(a, &ca, "CALL cdc.subscribe('" ++ beta ++ "')", "42501");
     try expectCode(a, &ca, "CALL cdc.get_events(0, '" ++ beta ++ "')", "42501");
@@ -211,6 +235,10 @@ test "SONNY-7111 a strict server's CDC consumer reads only its own tenant's chan
         var c = try quic(a, &srv, alice, password, null);
         defer c.deinit();
         try expectCode(a, &c, "CALL cdc.get_events()", "42501");
+        try expectCode(a, &c, "CALL cdc.get_watermark()", "42501");
+        try expectCode(a, &c, "CALL cdc.get_dlq(1)", "42501");
+        try expectCode(a, &c, "CALL cdc.get_checkpoint('projector')", "42501");
+        try expectCode(a, &c, "CALL cdc.checkpoint('projector', 3)", "42501");
     }
 
     // A transaction's changes are delivered at COMMIT, never after a
