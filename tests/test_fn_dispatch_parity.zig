@@ -321,9 +321,28 @@ test "FN-DISPATCH-PARITY: SHOW FUNCTIONS does not advertise reduce (no grammar, 
 // (B) THE SWEEP: every advertised algo.* procedure must dispatch.
 // ---------------------------------------------------------------------------
 
+// Exercise the actual procedure with valid arguments, including any
+// alias. The generation ID comes from this fixture, never an assumed
+// initial version or a version left behind by another test.
+fn procedureArgs(gpa: std.mem.Allocator, h: *Harness, name: []const u8) ![]const u8 {
+    const eq = std.mem.eql;
+    if (eq(u8, name, "geode.retrieval.coverage")) return "'PSweep','emb'";
+    if (eq(u8, name, "geode.retrieval.ready")) return
+    \\'{"graph":"eng3912_procs","labels":["PSweep"],"fts_index":"sweep_text","vector_index":"sweep_vec","min_node_count":4,"min_edge_count":4,"plan_probes":["CALL geode.fts.search(''sweep_text'',''orchard'',5)"]}'
+    ;
+    if (eq(u8, name, "geode.vector.promote")) {
+        const current = try h.scalarInt("CALL geode.vector.generations('sweep_vec')");
+        return std.fmt.allocPrint(gpa, "'sweep_vec', {d}", .{current});
+    }
+    if (eq(u8, name, "geode.vector.generations") or eq(u8, name, "geode.vector.rebuild") or
+        eq(u8, name, "geode.vector.rollback")) return "'sweep_vec'";
+    return "";
+}
+
 test "FN-DISPATCH-PARITY: every procedure name and alias in language_metadata CALLs successfully" {
     var h = try Harness.init(testing.allocator);
     defer h.deinit();
+    defer geode.index_manager.cleanupGlobalIndexManager();
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -340,14 +359,20 @@ test "FN-DISPATCH-PARITY: every procedure name and alias in language_metadata CA
     _ = try h.exec("MATCH (c:PSweep {n: 'c'}), (a:PSweep {n: 'a'}) CREATE (c)-[:LINK]->(a)");
     _ = try h.exec("MATCH (c:PSweep {n: 'c'}) CREATE (c)-[:LINK]->(d:PSweep {n: 'd'})");
 
+    // Keep the algorithm topology intact. Index the same four nodes
+    // and retain a prior generation so rollback works in any table order.
+    _ = try h.exec("MATCH (n:PSweep) SET n.body='orchard guide', n.emb=vectorf32([1.0,2.0])");
+    _ = try h.exec("CREATE INDEX sweep_text FOR (n:PSweep) ON (n.body) USING fulltext");
+    _ = try h.exec("CREATE INDEX sweep_vec ON PSweep (emb) USING vector WITH (metric = 'l2')");
+    _ = try h.exec("CALL geode.vector.rebuild('sweep_vec')");
+
     // Accumulate every failure so one RED run enumerates the whole mismatch
     // instead of stopping at the first missing name.
     var failures: std.ArrayListUnmanaged([]const u8) = .empty;
 
     for (language_metadata.procedures) |proc| {
-        // Every procedure in the table today is parameterless; a future entry
-        // that needs arguments must extend this sweep rather than be skipped.
-        const by_name = try std.fmt.allocPrint(gpa, "CALL {s}()", .{proc.name});
+        const args = try procedureArgs(gpa, &h, proc.name);
+        const by_name = try std.fmt.allocPrint(gpa, "CALL {s}({s})", .{ proc.name, args });
         if (h.exec(by_name)) |_| {} else |err| {
             try failures.append(gpa, try std.fmt.allocPrint(
                 gpa,
@@ -357,7 +382,7 @@ test "FN-DISPATCH-PARITY: every procedure name and alias in language_metadata CA
         }
 
         if (proc.alias) |alias| {
-            const by_alias = try std.fmt.allocPrint(gpa, "CALL {s}()", .{alias});
+            const by_alias = try std.fmt.allocPrint(gpa, "CALL {s}({s})", .{ alias, args });
             if (h.exec(by_alias)) |_| {} else |err| {
                 try failures.append(gpa, try std.fmt.allocPrint(
                     gpa,
@@ -370,7 +395,7 @@ test "FN-DISPATCH-PARITY: every procedure name and alias in language_metadata CA
 
     if (failures.items.len != 0) {
         std.debug.print(
-            "\n[FN-DISPATCH-PARITY] {d} advertised algo.* name(s) with no dispatch entry:\n",
+            "\n[FN-DISPATCH-PARITY] {d} advertised procedure name(s) failed to dispatch:\n",
             .{failures.items.len},
         );
         for (failures.items) |f| std.debug.print("  - {s}\n", .{f});
