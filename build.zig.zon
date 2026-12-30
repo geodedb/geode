@@ -566,8 +566,11 @@
             // three libraries' "wal" import at this module: one wal is compiled.
             // 2026-11-18: v0.1.27 (e8d1c51, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.devnw.com/zig/wal.git?ref=v0.1.29#a32a1b0499487b100626757362a0d5bbadfea0fb",
-            .hash = "wal-0.1.29-EqPqpqU_CADg34oM95LZCZoofx-a4BG9gKmF-C2P0Wo9",
+            // SONNY-738: verify complete log ranges with bounded reads during
+            // compaction. The engine, graph store, Raft and time-series store
+            // share this module through the imports in build.zig.
+            .url = "git+https://gitlab.devnw.com/zig/wal.git?ref=v0.1.31#4c91a0a111552a82918d5fb7c9e803a126a17a76",
+            .hash = "wal-0.1.31-EqPqplhoCAC_XdHdg-pjxBJhBigY0mHRLBy3AGbC9VTG",
         },
 
         // Page-based graph storage engine
@@ -823,8 +826,8 @@
             // (DynamicBitSet.resize freed the word array under readers, so
             // getNode reported a live node missing). Same dependencies as
             // v0.4.30.
-            .url = "git+https://gitlab.devnw.com/zig/graph-storage.git?ref=v0.4.33#f9dc71921bae836b2f66abf32d202f3a64c25081",
-            .hash = "graph_storage-0.4.33-9UyJS-EvOABOTVGcbJkdHg70WeRPuq0qkledWtGfsCmn",
+            .url = "git+https://gitlab.devnw.com/zig/graph-storage.git?ref=v0.4.34#3181588155d5d5ee9fe649c2f1f859c85e96e2c7",
+            .hash = "graph_storage-0.4.34-9UyJS7UuOAAXMcXbmlRa5NzdURBG7y3wtz3wJ220KOEI",
         },
 
         // Raft - Full Raft consensus with pre-vote, joint consensus, snapshotting
@@ -885,8 +888,8 @@
         .raft = .{
             // 2026-11-18: v0.2.7 (59fe60a, SONNY-6630) — re-released on otel v0.1.30
             // / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.devnw.com/zig/raft.git?ref=v0.2.9#5ac40b377b77b31a84918673cd1404aff7bf3c18",
-            .hash = "raft-0.2.9-PqJyvhvaCwDSyha8ZvIcpmmiBFTzR3ppBMgMmYxWDCa4",
+            .url = "git+https://gitlab.devnw.com/zig/raft.git?ref=v0.2.10#1f522a71d0301571f6639dc70e14b367911fa846",
+            .hash = "raft-0.2.10-PqJyvhzaCwAFtAsNGcuRaTI1kEtna5wsMsz26ouXFBzg",
         },
 
         // =======================================================================
@@ -969,8 +972,8 @@
             // (WalManager.syncCount() added).
             // 2026-11-18: v0.2.25 (84f9ac8, SONNY-6630) — re-released on otel
             // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.devnw.com/zig/timeseries-storage.git?ref=v0.2.27#f7ab4a66bac320909ca312c69eac58dd4fdea3b8",
-            .hash = "timeseries_storage-0.2.27-5wzBJOnzFAAQHbwkYh4_fLprOlHCZ9wRb7TBNEewuNKT",
+            .url = "git+https://gitlab.devnw.com/zig/timeseries-storage.git?ref=v0.2.28#94dfb5dac645282d70bb1cde06ca19a4cddd0a65",
+            .hash = "timeseries_storage-0.2.28-5wzBJArtFACdD6S4E0MsHePiPww1uMhKGHrTrvQzID_b",
         },
         // Full-text-search storage engine (inverted index + BM25, LSM, zero deps)
         .fts_storage = .{
