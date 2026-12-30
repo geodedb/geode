@@ -4610,6 +4610,11 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_capability_gate_tests.step, 1, test_shard_loads, test_shard_index);
     shardDep(test_step, &run_capability_gate_scanner_tests.step, 1, test_shard_loads, test_shard_index);
     shardDep(test_step, &run_lib_unit_tests.step, 10, test_shard_loads, test_shard_index);
+    const casing_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/unicode/case_mapping.zig"), .target = target, .optimize = optimize }) });
+    casing_tests.root_module.addImport("strings", strings_mod);
+    const run_casing_tests = b.addRunArtifact(casing_tests);
+    shardDep(test_step, &run_casing_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-sonny6539-unicode-casing", "Run full Unicode casing and NFC regression tests").dependOn(&run_casing_tests.step);
     // REQ-CLI-PORTABLE-ARGV-001: portable process-argv holder (declared near
     // cli_args_mod above). Cross-platform replacement for /proc/self/cmdline.
     shardDep(test_step, &run_process_args_tests.step, 1, test_shard_loads, test_shard_index);

@@ -136,7 +136,15 @@ fn checkRoundTrips(s: *Session, f: *Failures) !void {
 /// A DOUBLE stored on a node is read back as an extended value; CAST
 /// converts it as the DOUBLE it is.
 fn checkStored(s: *Session, f: *Failures) !void {
-    try s.exec("CREATE (:Cast {d: $d, t: 'x'})", &d(1.5));
+    try s.exec("INSERT (:Cast {d: $d, t: 'x'})", &d(1.5));
+    try s.exec("INSERT (:ZonedCast {t: time('23:30:00+02:00'), dt: datetime('2024-01-01T00:30:00+02:00')})", &.{});
+    try expectValue(s, f, "MATCH (n:ZonedCast) RETURN CAST(n.t AS TIME) = time('01:30:00') AS x", &.{}, "true");
+    try expectValue(s, f, "MATCH (n:ZonedCast) RETURN CAST(n.dt AS TIMESTAMP) = CAST('2023-12-31T22:30:00' AS TIMESTAMP) AS x", &.{}, "true");
+    try expectValue(s, f, "MATCH (n:ZonedCast) RETURN CAST(n.dt AS DATE) = date('2023-12-31') AS x", &.{}, "true");
+    try expectValue(s, f, "MATCH (n:ZonedCast) RETURN CAST(n.dt AS TIME) = time('22:30:00') AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN CAST(datetime('2024-02-29T23:59:59.999999-01:00') AS TIMESTAMP) = CAST('2024-03-01T00:59:59.999999' AS TIMESTAMP) AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN CAST(datetime('1969-12-31T23:59:59.999999Z') AS DATE) = date('1969-12-31') AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN CAST(time('00:00:00.000001-00:30') AS TIME) = time('23:30:00.000001') AS x", &.{}, "true");
     try expectValue(s, f, "MATCH (n:Cast) RETURN CAST(n.d AS STRING) AS x", &.{}, "'1.5E0'");
     try expectValue(s, f, "MATCH (n:Cast) RETURN CAST(n.d AS DOUBLE) AS x", &.{}, "1.5d");
     try expectValue(s, f, "MATCH (n:Cast) RETURN CAST(n.d AS INTEGER) AS x", &.{}, "1");
@@ -144,6 +152,14 @@ fn checkStored(s: *Session, f: *Failures) !void {
 }
 
 fn checkAll(s: *Session, f: *Failures) !void {
+    // SONNY-6520: ISO 20.8 GR l iii adds the signed displacement.
+    try expectValue(s, f, "RETURN CAST(time('23:30:00+02:00') AS TIME) = time('01:30:00') AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN CAST(time('00:15:00-01:30') AS TIME) = time('22:45:00') AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN CAST(time('12:34:56.789Z') AS TIME) = time('12:34:56.789') AS x", &.{}, "true");
+    // Zoned datetimes render canonically in UTC (Z); GR n vi adds zero.
+    try expectValue(s, f, "RETURN CAST(datetime('2024-01-01T00:30:00+02:00') AS TIMESTAMP) = localdatetime('2023-12-31T22:30:00') AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN CAST(datetime('1969-12-31T23:30:00Z') AS TIME) = time('23:30:00') AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN CAST(datetime('2024-01-01T00:30:00+02:00') AS DATE) = date('2023-12-31') AS x", &.{}, "true");
     try checkToString(s, f);
     try checkToApproximate(s, f);
     try checkToExact(s, f);

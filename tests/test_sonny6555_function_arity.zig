@@ -56,7 +56,7 @@ fn checkArity(s: *vs.Session, f: *vs.Failures) !void {
     try vs.expectFail(s, f, "RETURN sqrt(-1) AS x", &.{}, error.InvalidPowerArgument);
     try vs.expectFail(s, f, "RETURN ipaddr('not an address') AS x", &.{}, error.InvalidIpAddress);
     // And the arities the functions take still evaluate.
-    try vs.expectValue(s, f, "RETURN sqrt(4) AS x", &.{}, "2.000000m");
+    try vs.expectValue(s, f, "RETURN sqrt(4) AS x", &.{}, "2d");
     try vs.expectValue(s, f, "RETURN upper('a') AS x", &.{}, "'A'");
     try vs.expectValue(s, f, "RETURN substring('abc', 2) AS x", &.{}, "'bc'");
     try vs.expectValue(s, f, "RETURN substring('abc', 2, 1) AS x", &.{}, "'b'");

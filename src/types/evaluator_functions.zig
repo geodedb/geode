@@ -616,7 +616,7 @@ pub fn trim(allocator: std.mem.Allocator, val: Value) EvaluatorError!Value {
         else => return EvaluatorError.TypeMismatch,
     };
 
-    const trimmed = std.mem.trim(u8, text, " \t\n\r");
+    const trimmed = std.mem.trim(u8, text, " ");
     const result = try allocator.dupe(u8, trimmed);
     return Value{ .Text = result };
 }
@@ -630,7 +630,10 @@ pub fn lower(allocator: std.mem.Allocator, val: Value) EvaluatorError!Value {
         else => return EvaluatorError.TypeMismatch,
     };
 
-    const result = try std.ascii.allocLowerString(allocator, text);
+    const result = @import("../unicode/case_mapping.zig").convert(allocator, text, .lower) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return EvaluatorError.InvalidFormat,
+    };
     return Value{ .Text = result };
 }
 
@@ -643,7 +646,10 @@ pub fn upper(allocator: std.mem.Allocator, val: Value) EvaluatorError!Value {
         else => return EvaluatorError.TypeMismatch,
     };
 
-    const result = try std.ascii.allocUpperString(allocator, text);
+    const result = @import("../unicode/case_mapping.zig").convert(allocator, text, .upper) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return EvaluatorError.InvalidFormat,
+    };
     return Value{ .Text = result };
 }
 
