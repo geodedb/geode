@@ -696,6 +696,11 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // SONNY-6570: a cdc.* procedure that cannot answer truthfully while
         // change capture is not implemented (the message names it and why),
         // and start / stop / reset_guardrails with no CDC engine.
+        error.CdcCheckpointInTransaction => .{ .code = "25000", .message = "Save a change stream checkpoint after committing the transaction." },
+        error.CdcCursorExpired => .{ .code = "72000", .message = "CdcCursorExpired: these changes are no longer retained. Rebuild from a current snapshot before resuming." },
+        error.CdcCheckpointRegression => .{ .code = "22023", .message = "The saved position is newer than this update. Refresh the checkpoint before continuing." },
+        error.CdcConsumerLimit => .{ .code = "54000", .message = "The change stream has reached its limit for saved consumers." },
+        error.CdcCaptureUnavailable => .{ .code = "55000", .message = "Change capture is incomplete. Restore the stream and rebuild from a current snapshot before resuming." },
         error.CdcNotImplemented => .{ .code = "0A000", .message = storage_dispatch.cdcNotImplementedMessage() },
         error.CdcNotEnabled => .{ .code = "55000", .message = "CDC is not enabled: there is no CDC engine to start, stop or reset; CALL cdc.enable() starts it" },
         // GAP-0856: distributed EXPLAIN/PROFILE is intentionally node-local only.

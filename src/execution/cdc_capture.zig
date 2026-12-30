@@ -60,10 +60,27 @@ pub fn isCapturing() bool {
     return g_capturing.load(.acquire);
 }
 
-fn retainCapacity() usize {
-    const raw = std.c.getenv("GEODE_CDC_STREAM_RETAIN") orelse return tenant_stream.default_capacity;
-    const n = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch return tenant_stream.default_capacity;
-    return if (n == 0) tenant_stream.default_capacity else n;
+fn capacity(key: [*:0]const u8, fallback: usize, max: usize) !usize {
+    const raw = std.c.getenv(key) orelse return fallback;
+    const n = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch return error.InvalidCdcConfiguration;
+    if (n == 0 or n > max) return error.InvalidCdcConfiguration;
+    return n;
+}
+fn options() !tenant_stream.Options {
+    const pending = if (std.c.getenv("GEODE_CDC_MAX_PENDING") != null) "GEODE_CDC_MAX_PENDING" else "GEODE_CDC_STREAM_RETAIN";
+    return .{
+        .capacity = try capacity(pending, tenant_stream.default_capacity, 1_000_000),
+        .dead_capacity = try capacity("GEODE_CDC_DLQ_CAPACITY", 10_000, 100_000),
+    };
+}
+
+pub fn queueDepth() i64 {
+    const s = streamIfPresent() orelse return 0;
+    return s.metricsSnapshot(nowMs()).depth;
+}
+pub fn lagSeconds() f64 {
+    const s = streamIfPresent() orelse return 0;
+    return s.metricsSnapshot(nowMs()).lag;
 }
 
 /// The process's tenant-bound stream (made on first use; it lives as long
@@ -75,7 +92,8 @@ pub fn stream() !*Stream {
     if (g_stream) |s| return s;
     const s = try allocator().create(Stream);
     errdefer allocator().destroy(s);
-    s.* = try Stream.init(allocator(), retainCapacity());
+    const opts = try options();
+    s.* = if (graph_store.getGlobalAdapter()) |adapter| try adapter.openCdcStream(allocator(), opts) else try Stream.create(allocator(), opts);
     g_stream = s;
     return s;
 }
@@ -213,7 +231,7 @@ fn onStatementCommitted(store: ?*graph_store.GraphStore, entries: []const UndoEn
 
 fn onTxnCommitted(txn_id: u64) void {
     const s = streamIfPresent() orelse return;
-    s.commitStaged(txn_id, nowMs());
+    s.commitStagedChecked(txn_id, nowMs()) catch |err| captureFailed(err);
 }
 
 fn onTxnTruncated(txn_id: u64, keep_pos: usize) void {
@@ -221,10 +239,12 @@ fn onTxnTruncated(txn_id: u64, keep_pos: usize) void {
     s.truncateStaged(txn_id, keep_pos);
 }
 
-/// Changes committed whose events could not be captured (out of memory).
+/// A missing batch invalidates incremental reads until recovery.
 pub var capture_failures_total: std.atomic.Value(u64) = .init(0);
 
 fn captureFailed(err: anyerror) void {
+    if (streamIfPresent()) |s| s.markFailed();
+    @import("otel_metrics").recordCdcEventDropped(.io_error);
     _ = capture_failures_total.fetchAdd(1, .monotonic);
     log.err("CDC: a committed change could not be captured; its change events are missing from the stream", &.{Attr.string("error", @errorName(err))});
 }

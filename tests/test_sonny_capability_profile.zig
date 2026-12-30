@@ -83,9 +83,9 @@ const expected_rows = [_]ExpectedRow{
     .{ .name = "traversal_path_provenance", .value = "true" },
     .{ .name = "weighted_path_raw_property", .value = "true" },
     .{ .name = "temporal_traversal_predicates", .value = "true" },
-    .{ .name = "cdc_ordered_resumable", .value = "false" },
+    .{ .name = "cdc_ordered_resumable", .value = "true" },
     .{ .name = "cdc_tenant_bound", .value = "true" }, // SONNY-7111: was "false"
-    .{ .name = "cdc_backpressure_dlq_observable", .value = "false" },
+    .{ .name = "cdc_backpressure_dlq_observable", .value = "true" },
     .{ .name = "federation_authorization_preserved", .value = "false" },
     .{ .name = "federation_deterministic_topk", .value = "false" },
     .{ .name = "federation_partial_shard_errors", .value = "false" },

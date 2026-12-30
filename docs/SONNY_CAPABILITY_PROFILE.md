@@ -103,9 +103,9 @@ the 36 profile additions are appended.
 | 50 | `traversal_path_provenance` | `true` | graph/traversal |
 | 51 | `weighted_path_raw_property` | `true` | graph/traversal |
 | 52 | `temporal_traversal_predicates` | `true` | graph/traversal |
-| 53 | `cdc_ordered_resumable` | `false` | streaming/CDC |
+| 53 | `cdc_ordered_resumable` | `true` | streaming/CDC |
 | 54 | `cdc_tenant_bound` | `true` | streaming/CDC |
-| 55 | `cdc_backpressure_dlq_observable` | `false` | streaming/CDC |
+| 55 | `cdc_backpressure_dlq_observable` | `true` | streaming/CDC |
 | 56 | `federation_authorization_preserved` | `false` | distributed/federation |
 | 57 | `federation_deterministic_topk` | `false` | distributed/federation |
 | 58 | `federation_partial_shard_errors` | `false` | distributed/federation |
@@ -276,44 +276,30 @@ changes.
 
 ### CDC
 
-`cdc_ordered_resumable`, `cdc_tenant_bound`, and
-`cdc_backpressure_dlq_observable` require an ordered tenant/graph-bound stream,
-resumable checkpoints, and observable bounded backpressure/dead-letter
-behavior.
+All three CDC rows are true for the scoped statement stream. See
+[Reading graph changes](CDC.md) for enabling capture, acknowledging
+a page, sizing the retention window and recovering from an expired
+cursor. These capabilities cover one server's statement changes and
+its persistent data directory. They do not imply replicated apply,
+external sinks or atomic recovery of graph data and an external projection.
 
-`cdc_tenant_bound` is true since SONNY-7111:
+- `cdc_tenant_bound` (SONNY-7111) binds committed changes to their
+  original tenant and graph. The session's verified tenant and current
+  graph select reads, checkpoints and dead letters. Cross-tenant reads
+  and unbound strict sessions are refused (42501). An unscoped permissive
+  session can read all tenants in its graph. All CDC procedures require
+  administration. Strict tenancy still refuses global controls.
+- `cdc_ordered_resumable` (SONNY-807) assigns ordered sequence positions
+  and saves consumer acknowledgements with retained changes. A positive
+  starting position below retention fails with 72000. Zero deliberately
+  starts at the oldest retained change.
+- `cdc_backpressure_dlq_observable` (SONNY-807) exposes scoped pressure,
+  pending work and bounded dead letters. The process publishes queue
+  depth, lag and drop counts without customer labels.
 
-- Capture: while the CDC engine runs (`GEODE_CDC_ENABLE=1`, which now starts
-  it under strict tenancy too, or `CALL cdc.enable()` in permissive mode), a
-  statement's committed changes are taken from its undo record (every
-  graph-store write records itself there, on every executor) and turned into
-  change events: one `insert` per node or edge created, one `update` per
-  node or edge otherwise changed, one `delete` per node or edge deleted. Each
-  event carries its tenant (the tenant tag of the node or edge, never the
-  session's claim) and its graph. Inside an explicit transaction the events
-  wait for COMMIT; ROLLBACK drops them and ROLLBACK TO SAVEPOINT drops those
-  it undid. The newest `GEODE_CDC_STREAM_RETAIN` events (100000) are kept.
-- Consumers are bound to the session's verified tenant (the tenant
-  `tenant_binding_server_verified` bound at HELLO):
-  `CALL cdc.subscribe()` yields the session's `tenant` and a `resume_token`;
-  `CALL cdc.get_events([since [, tenant]])` yields `sequence`, `tenant`,
-  `graph`, `change_type`, `entity_type`, `entity_id`, `timestamp` for the
-  session's tenant only; `CALL cdc.status()` counts the session's tenant's
-  events. Naming another tenant's stream is refused 42501
-  (`CdcCrossTenant`). Under strict tenancy a session with no tenant is
-  refused 42501 (fail closed), and so are the process-wide CDC control and
-  diagnostics (`cdc.enable` / `disable` / `start` / `stop` /
-  `reset_guardrails`, `cdc.export_diagnostics`, `cdc.get_guardrail_status`,
-  the CDC_DIAGNOSTICS / CDC_CONTROL frames) and the `cdc.*` procedures that
-  are not implemented. CDC stays Admin only (SONNY-6570). In permissive mode
-  an unscoped session reads every tenant's events, as an unscoped MATCH
-  reads every tenant's rows.
-- Not covered: the engine's sinks do not receive the tenant events (none
-  can be configured from a session), and changes not made by a statement
-  (a backup restore, a replica applying the leader's log) are not captured.
-- Evidence: `zig build test-sonny7111-cdc-tenant-binding`.
-
-`cdc_ordered_resumable` and `cdc_backpressure_dlq_observable` remain false.
+Run `zig build test-cdc-ordered-resumable test-sonny7111-cdc-tenant-binding
+test-sonny6561-cdc-transport-parity test-sonny6570-cdc-honesty`. These checks
+include server restart, QUIC, gRPC, audit and transactional rollback.
 
 ### Federation
 

@@ -102,6 +102,20 @@ The geode-ui side ships a small advisory banner alongside this report so the ope
 
 The banner is hardcoded to disappear automatically once the upstream emits any non-zero counter, so no follow-up SPA work is required after the Zig-side fix lands.
 
+## Change capture
+
+For [change capture](CDC.md) the process registers the following instruments.
+A slow reader can require a rebuild even if another consumer is current.
+Use the selected application's scoped procedures to investigate a specific
+queue. The metrics contain no tenant names, graph names or consumer names.
+
+| Instrument | Meaning |
+| --- | --- |
+| `geode.cdc.event.count` | Published node and edge events |
+| `geode.cdc.event.dropped` | Needed events evicted on overflow (`queue_full`) and capture failures (`io_error`) |
+| `geode.cdc.queue.depth` | Retained events awaiting the slowest applicable consumer |
+| `geode.cdc.lag` | Age in seconds of the oldest such event, zero if none |
+
 ## Cross-references
 
 - geode-ui sample of the empty-counters exposition: `internal/server/testdata/prom-geode-sample.txt`

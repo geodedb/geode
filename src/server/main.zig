@@ -2421,6 +2421,12 @@ pub fn main() !void {
             Attr.string("error", @errorName(err)),
         });
     };
+    otel_metrics_facade.registerCdcQueueDepthGauge(&geode.cdc_capture.queueDepth) catch |err| {
+        log.warn("CDC queue gauge unavailable", &.{Attr.string("error", @errorName(err))});
+    };
+    otel_metrics_facade.registerCdcLagGauge(&geode.cdc_capture.lagSeconds) catch |err| {
+        log.warn("CDC lag gauge unavailable", &.{Attr.string("error", @errorName(err))});
+    };
     otel_metrics_facade.recordServerHealth("server", true);
 
     // CANARY: REQ=REQ-PROMETHEUS-WIRE-004; FEATURE="Prometheus Metrics Endpoint"; ASPECT=ServerInit; STATUS=TESTED; TEST=geodetestlab/specs/gap_0166_prometheus_metrics.yml; OWNER=monitoring; UPDATED=2026-01-14
