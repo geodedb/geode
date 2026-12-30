@@ -86,8 +86,8 @@ the 36 profile additions are appended.
 | 33 | `knn_filtered_ann_pushdown` | `false` | vector/security |
 | 34 | `graph_procedure_tenancy` | `true` | graph/security |
 | 35 | `embedding_space_pinning` | `true` | vector/index |
-| 36 | `vector_index_generations` | `false` | vector/index |
-| 37 | `vector_generation_rollback` | `false` | vector/index |
+| 36 | `vector_index_generations` | `true` | vector/index |
+| 37 | `vector_generation_rollback` | `true` | vector/index |
 | 38 | `vector_build_bounded` | `true` | vector/index |
 | 39 | `vector_index_restart_rebuild` | `true` | vector/index |
 | 40 | `bulk_vector_index_maintenance` | `true` | vector/index |
@@ -330,7 +330,11 @@ QUIC fast paths and `/*+BATCH*/` bulk MERGE) and knn()'s query vector refuse
 another dimension (22000), even with every vector deleted. A row from a catalog
 written before SONNY-7103 records no dimension; it is pinned from the index's
 existing vectors on first use (a write or a knn()) and the pin is recorded.
-Index generations are a separate, still-false row (`vector_index_generations`).
+`vector_index_generations` and `vector_generation_rollback` cover validated
+publication and an equivalent, retained predecessor on one server. The graph
+is durable. The in-memory versions are discarded on restart. See
+[vector index versions](INDEX_MAINTENANCE_AND_BULK_INGEST.md#vector-index-versions)
+and `test-vector-generation-promotion`.
 Evidence: `zig build test-sonny7103-embedding-space-pinning`,
 `test-sonny7103-embedding-pin-wire`.
 

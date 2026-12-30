@@ -177,6 +177,58 @@ being lost against the pre-write snapshot.
 Operational advice: run `CREATE INDEX` on large labels during a maintenance
 window, or on a graph that is not taking concurrent writes.
 
+### Vector index versions
+
+A schema administrator can inspect and refresh a vector index by name in
+the selected graph. Use a standalone request on a single server for
+changes. A transaction cannot undo these operations and a replicated
+cluster refuses them.
+
+```gql
+CALL geode.vector.generations('docs')
+  YIELD generation, state, entity_count, expected_count, digest, built_at
+CALL geode.vector.rebuild('docs')
+CALL geode.vector.rollback('docs')
+```
+
+Run one statement at a time. The first row describes the live index. Its
+counts include nodes and edges with an eligible vector. The previous
+generation, if retained, follows as `retired`. A rejected administrative
+build can add a `rejected` row with actual and expected counts. Its
+placeholder digest has no data meaning. Build times are Unix milliseconds.
+The hexadecimal digest helps compare sets of identifiers and vectors
+across insertion orders. It is diagnostic and may change on a new write.
+
+A refresh builds privately under the foreground statement's graph lock.
+A dimension mismatch, incomplete coverage, cancellation or a memory limit
+leaves the working version available. Recovery after a data mutation has
+different requirements. If the old version may already be stale, the
+runtime discards it and the next lookup can recover from the catalog.
+
+Before changing versions, read the desired generation from the listing.
+For example, if the previous row is 123, run
+`CALL geode.vector.promote('docs', 123)`. Repeating that exact request is
+safe. Rollback exchanges the two versions, so repeating rollback would
+switch back. After a lost reply, list the versions first. Both commands
+verify identifiers and the actual bytes of each vector. They refuse a
+different data set, even if counts are unchanged. Neither restores graph
+data. A new build keeps only the previous version. Drop and restart
+discard version history. On first use after restart, the index is rebuilt
+from the catalog and durable graph under a new generation ID.
+
+If the server reports 55P03, wait for the outstanding build and its
+queued writes to finish. For 55000, check the vectors and refresh the
+index before choosing a new version. For 42002, check the graph, index
+name and available versions.
+
+Plan space for the current and retained indexes plus a private build and
+readers of an older version. Each replacement waits for any remaining
+readers before freeing a version that leaves retention. A promotion that
+requires joining vectors in different orders uses bounded scratch space.
+
+Run `zig build test-vector-generation-promotion test-sonny6595-vector-write-paths`
+for validation, rollback, interruption and both transports.
+
 ### Vector build limits
 
 Each vector index build has a separate memory allowance.
@@ -187,14 +239,14 @@ and the time writers can wait for each snapshot.
 
 The meter counts live allocations for identifier arrays, vector copies,
 the replacement HNSW index, its worker pool allocations and construction
-scratch. It does not reserve process memory or include the original index,
+scratch. It does not reserve process memory or include the original or retained index,
 thread stacks, resident graph or concurrent builds. Leave space for all
 of them. A limit below the size of the replacement index cannot be fixed
 by reducing chunk size alone.
 
 A refused build (`VectorBuildBudgetExceeded`, SQLSTATE 53200) or a canceled
-build (`VectorBuildCancelled`, 57014) discards private work and removes the
-potentially stale runtime index. If the creation statement has already
+build (`VectorBuildCancelled`, 57014) discards private work. During repair
+it also removes a potentially stale runtime index. If the creation statement has already
 committed, its result includes an `IndexBackfillFailed` warning. Check
 the server log for the specific reason. The catalog entry still exists.
 A later search can retry from the durable rows. Under continued memory

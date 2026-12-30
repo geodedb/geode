@@ -384,8 +384,12 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         // Evidence: `zig build test-sonny7103-embedding-space-pinning` +
         // `test-sonny7103-embedding-pin-wire` + `test-eng3912`.
         .{ .name = "embedding_space_pinning", .value = .{ .boolean = true } },
-        .{ .name = "vector_index_generations", .value = .{ .boolean = false } },
-        .{ .name = "vector_generation_rollback", .value = .{ .boolean = false } },
+        // SONNY-779: validated publication with one process-local prior
+        // generation. Require identical vectors for rollback, including
+        // after a write. See test-vector-generation-promotion and the
+        // two real transports in test-sonny6595-vector-write-paths.
+        .{ .name = "vector_index_generations", .value = .{ .boolean = true } },
+        .{ .name = "vector_generation_rollback", .value = .{ .boolean = true } },
         // SONNY-779: the same chunk and byte limits cover private builds,
         // synchronous repairs and lazy reloads. Poll stream cancellation in
         // both the snapshot and insertion loops (test-sonny779-vector-budget).

@@ -1286,6 +1286,8 @@ pub const types = [_]TypeInfo{
 
 /// Procedure category
 pub const ProcedureCategory = enum {
+    /// Graph vector index administration
+    vector_index,
     /// Centrality algorithms: degree, betweenness, closeness, etc.
     centrality,
     /// Community detection: louvain, label propagation, leiden
@@ -1330,8 +1332,22 @@ pub const ProcedureInfo = struct {
     example: ?[]const u8 = null,
 };
 
+pub const vector_generation_columns = [_]ProcedureColumn{
+    .{ .name = "generation", .type_name = "INTEGER", .doc = "Process-local generation ID" },
+    .{ .name = "state", .type_name = "STRING", .doc = "live, retired or rejected" },
+    .{ .name = "entity_count", .type_name = "INTEGER", .doc = "Number of indexed entities" },
+    .{ .name = "expected_count", .type_name = "INTEGER", .doc = "Number of eligible entities" },
+    .{ .name = "digest", .type_name = "STRING", .doc = "Diagnostic fingerprint of identifiers and vector bytes" },
+    .{ .name = "built_at", .type_name = "INTEGER", .doc = "Build completion time in Unix milliseconds" },
+};
+
 /// All procedures with metadata
 pub const procedures = [_]ProcedureInfo{
+    .{ .name = "geode.vector.generations", .category = .vector_index, .columns = &vector_generation_columns, .doc = "List the graph index's live, retained and rejected generations", .example = "CALL geode.vector.generations('vectors')" },
+    .{ .name = "geode.vector.rebuild", .category = .vector_index, .columns = &vector_generation_columns, .doc = "Build and validate a replacement for the live generation", .example = "CALL geode.vector.rebuild('vectors')" },
+    .{ .name = "geode.vector.promote", .category = .vector_index, .columns = &vector_generation_columns, .doc = "Select an equivalent retained or live generation by ID", .example = "CALL geode.vector.promote('vectors', 123)" },
+    .{ .name = "geode.vector.rollback", .category = .vector_index, .columns = &vector_generation_columns, .doc = "Swap the live generation with its equivalent predecessor", .example = "CALL geode.vector.rollback('vectors')" },
+
     // Centrality algorithms
     .{
         .name = "algo.degree.stream",
