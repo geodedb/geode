@@ -807,7 +807,7 @@ test "lexer - handles invalid UTF-8 gracefully" {
     try std.testing.expectEqual(t.TokenKind.invalid, tok2.kind);
 
     const tok3 = lexer.next();
-    try std.testing.expectEqual(t.TokenKind.kw_return, tok3.kind);
+    try std.testing.expectEqual(t.TokenKind.RETURN, tok3.kind);
 }
 
 test "lexer - scientific notation float literals" {
@@ -839,12 +839,12 @@ test "lexer - scientific notation float literals" {
 test "lexer - != operator tokenized as ne" {
     var lx = Lexer{ .src = "1 != 2" };
     const tok1 = lx.next();
-    try std.testing.expectEqual(t.TokenKind.int_lit, tok1.kind);
+    try std.testing.expectEqual(t.TokenKind.integer_lit, tok1.kind);
     const tok2 = lx.next();
     try std.testing.expectEqual(t.TokenKind.ne, tok2.kind);
     try std.testing.expectEqualStrings("!=", tok2.lexeme);
     const tok3 = lx.next();
-    try std.testing.expectEqual(t.TokenKind.int_lit, tok3.kind);
+    try std.testing.expectEqual(t.TokenKind.integer_lit, tok3.kind);
 }
 
 test "lexer - != in WHERE clause context" {

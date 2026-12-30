@@ -1924,7 +1924,6 @@ test "executeShow tables reads persisted snapshot state" {
     const saved_override = graph_store.saveDataDirOverride();
     defer saved_override.restore();
     graph_store.deinitGlobalStore();
-    defer graph_store.deinitGlobalStore();
 
     var store_tmp = testing.tmpDir(.{});
     defer store_tmp.cleanup();
@@ -1933,14 +1932,17 @@ test "executeShow tables reads persisted snapshot state" {
     defer testing.allocator.free(store_dir);
 
     const store = try graph_store.initGlobalStore(testing.allocator, store_dir);
+    defer graph_store.deinitGlobalStore();
     var labels = [_][]const u8{"Person"};
     _ = try store.createNodeWithGraph(&labels, "default");
 
     const adapter = graph_store.getGlobalAdapter() orelse return error.AdapterNotInitialized;
     try adapter.checkpointAll();
 
-    // Simulate a stale compatibility cache; SHOW TABLES must re-read persisted storage.
-    try store.clearNodes();
+    // clearNodes resets the whole graph, including its UUID and label index.
+    // Reopen the checkpoint with a fresh cache and the original graph identity.
+    graph_store.deinitGlobalStore();
+    _ = try graph_store.initGlobalStore(testing.allocator, store_dir);
 
     var catalog_tmp = testing.tmpDir(.{});
     defer catalog_tmp.cleanup();

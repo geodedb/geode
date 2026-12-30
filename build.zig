@@ -3628,7 +3628,7 @@ pub fn build(b: *std.Build) void {
     // Recover graph_store unit tests that were previously included transitively via
     // test_graph_algorithms.zig (old relative @import("graph_store.zig") pulled in graph_store
     // and its transitive deps: fle_integration, uuid, tde_file_encryption, schema/*)
-    const graph_store_unit_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/graph_store.zig"), .target = target, .optimize = optimize }) });
+    const graph_store_unit_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/graph_store_tests.zig"), .target = target, .optimize = optimize }) });
     graph_store_unit_tests.root_module.addImport("logging", logging_mod);
     graph_store_unit_tests.root_module.addImport("json", json_mod);
     graph_store_unit_tests.root_module.addImport("graph_storage", graph_storage_mod);
@@ -6578,7 +6578,7 @@ pub fn build(b: *std.Build) void {
     root_mod.addImport("feature_flags", runtime_flags_mod);
     root_mod.addImport("mfa_policy", mfa_policy_mod);
     // GAP-0860: the `graph_store_unit_tests` artifact (declared earlier, rooted
-    // directly at src/graph_store.zig) pulls in execution.zig → raft_consensus.zig
+    // at src/graph_store_tests.zig) pulls in execution.zig → raft_consensus.zig
     // (`@import("raft")`) and user_management.zig (`@import("geode_auth")`). Those
     // named modules (`raft_ext_mod`, `auth_mod`) only become available here, so
     // wire them onto that test root now or `zig build test` fails to compile the
@@ -6657,6 +6657,13 @@ pub fn build(b: *std.Build) void {
     graph_store_mod.addImport("rls", rls_mod);
     merge_bench_gs_mod.addImport("rls", rls_mod);
     graph_store_unit_tests.root_module.addImport("rls", rls_mod);
+    // The embedded execution tests now exercise the complete query dispatch
+    // path. Resolve the same modules here as in the engine's root module.
+    graph_store_unit_tests.root_module.addImport("rls_types", rls_types_mod);
+    graph_store_unit_tests.root_module.addImport("user_attr_store", user_attr_store_mod);
+    graph_store_unit_tests.root_module.addImport("mfa", mfa_mod);
+    graph_store_unit_tests.root_module.addImport("auth_lib", auth_ext_mod);
+    graph_store_unit_tests.root_module.addImport("gql_lib", gql_ext_mod);
     eval_handler_mod.addImport("rls", rls_mod);
 
     // SONNY-6459 item 7: the inline tests of src/distributed/raft_consensus.zig,
@@ -6764,6 +6771,17 @@ pub fn build(b: *std.Build) void {
     rls_value_bridge_mod.addImport("geode", root_mod);
     rls_value_bridge_mod.addImport("logging", logging_mod);
     root_mod.addImport("rls_value_bridge", rls_value_bridge_mod);
+    // Compile the bridge against the same graph/value types as the inline
+    // tests. Reusing the library bridge imports these files a second time.
+    const graph_store_test_bridge = b.createModule(.{
+        .root_source_file = b.path("src/security/rls_value_bridge.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    graph_store_test_bridge.addImport("rls", rls_mod);
+    graph_store_test_bridge.addImport("geode", graph_store_unit_tests.root_module);
+    graph_store_test_bridge.addImport("logging", logging_mod);
+    graph_store_unit_tests.root_module.addImport("rls_value_bridge", graph_store_test_bridge);
 
     const rls_value_bridge_tests = b.addTest(.{ .root_module = rls_value_bridge_mod });
     const run_rls_value_bridge_tests = b.addRunArtifact(rls_value_bridge_tests);
