@@ -3714,13 +3714,13 @@ pub fn build(b: *std.Build) void {
     // src/eval/quantifier_call_handlers.zig are not discovered by any other
     // named step (Zig 0.16 only collects tests reachable from the test ROOT
     // file, and the handler files cannot themselves be module roots — their
-    // `../` imports escape src/eval/). Root src/eval.zig, whose trailing
+    // `../` imports escape src/eval/). Load src/eval.zig via eval_tests.zig. Its trailing
     // `test { _ = ts_call_handlers; ... }` block pulls both handler files
     // (plus eval.zig's own inline tests) into the reference graph, and hang
     // it off `test-gap0866` alongside the scalar timeseries.* eval
     // integration tests.
     const eval_handler_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/eval.zig"),
+        .root_source_file = b.path("src/eval_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -6594,7 +6594,7 @@ pub fn build(b: *std.Build) void {
     graph_store_unit_tests.root_module.addImport("protobuf", protobuf_mod);
     graph_store_unit_tests.root_module.addImport("parallel/thread_pool_parallel", parallel_wrapper_mod);
     // GAP-0888 review follow-up: the eval call-handler test root (rooted at
-    // src/eval.zig, declared near graph_store_unit_tests) reaches the same
+    // src/eval_tests.zig, declared near graph_store_unit_tests) reaches the same
     // execution.zig → raft_consensus.zig / user_management.zig closure, so it
     // needs the identical late-wired module set.
     eval_handler_mod.addImport("raft", raft_ext_mod);
@@ -6656,15 +6656,16 @@ pub fn build(b: *std.Build) void {
     // declared after them, so the imports are wired here.
     graph_store_mod.addImport("rls", rls_mod);
     merge_bench_gs_mod.addImport("rls", rls_mod);
-    graph_store_unit_tests.root_module.addImport("rls", rls_mod);
-    // The embedded execution tests now exercise the complete query dispatch
-    // path. Resolve the same modules here as in the engine's root module.
-    graph_store_unit_tests.root_module.addImport("rls_types", rls_types_mod);
-    graph_store_unit_tests.root_module.addImport("user_attr_store", user_attr_store_mod);
-    graph_store_unit_tests.root_module.addImport("mfa", mfa_mod);
-    graph_store_unit_tests.root_module.addImport("auth_lib", auth_ext_mod);
-    graph_store_unit_tests.root_module.addImport("gql_lib", gql_ext_mod);
-    eval_handler_mod.addImport("rls", rls_mod);
+    // The embedded store and evaluator suites both reach the complete
+    // query dispatch path. Keep their named execution imports in sync.
+    for ([_]*std.Build.Module{ graph_store_unit_tests.root_module, eval_handler_mod }) |unit| {
+        unit.addImport("rls", rls_mod);
+        unit.addImport("rls_types", rls_types_mod);
+        unit.addImport("user_attr_store", user_attr_store_mod);
+        unit.addImport("mfa", mfa_mod);
+        unit.addImport("auth_lib", auth_ext_mod);
+        unit.addImport("gql_lib", gql_ext_mod);
+    }
 
     // SONNY-6459 item 7: the inline tests of src/distributed/raft_consensus.zig,
     // cluster.zig and cluster_auth.zig, through a src/-rooted module wired
@@ -6773,15 +6774,17 @@ pub fn build(b: *std.Build) void {
     root_mod.addImport("rls_value_bridge", rls_value_bridge_mod);
     // Compile the bridge against the same graph/value types as the inline
     // tests. Reusing the library bridge imports these files a second time.
-    const graph_store_test_bridge = b.createModule(.{
-        .root_source_file = b.path("src/security/rls_value_bridge.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    graph_store_test_bridge.addImport("rls", rls_mod);
-    graph_store_test_bridge.addImport("geode", graph_store_unit_tests.root_module);
-    graph_store_test_bridge.addImport("logging", logging_mod);
-    graph_store_unit_tests.root_module.addImport("rls_value_bridge", graph_store_test_bridge);
+    for ([_]*std.Build.Module{ graph_store_unit_tests.root_module, eval_handler_mod }) |unit| {
+        const test_bridge = b.createModule(.{
+            .root_source_file = b.path("src/security/rls_value_bridge.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        test_bridge.addImport("rls", rls_mod);
+        test_bridge.addImport("geode", unit);
+        test_bridge.addImport("logging", logging_mod);
+        unit.addImport("rls_value_bridge", test_bridge);
+    }
 
     const rls_value_bridge_tests = b.addTest(.{ .root_module = rls_value_bridge_mod });
     const run_rls_value_bridge_tests = b.addRunArtifact(rls_value_bridge_tests);
