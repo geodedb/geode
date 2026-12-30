@@ -86,7 +86,16 @@ Creates a fulltext index over the named string properties of `:Label` nodes and
 CALL geode.fts.search('<index>', '<query>'[, <max>]);
 ```
 
-Returns one row per match with two columns:
+Clients can pass text and the maximum result count as named parameters.
+For example, bind `words` to the reader's search text and `hitCount` to a
+positive integer. The index name can also be a bound string. Search text
+including apostrophes stays separate from the query.
+
+```gql
+CALL geode.fts.search('doc_idx', $words, $hitCount)
+```
+
+Each match has two columns.
 
 - `node` — the matching node's id
 - `score` — the BM25 relevance score

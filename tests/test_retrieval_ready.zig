@@ -389,3 +389,44 @@ test "SONNY-779 run a 4096-dimensional live KNN check without uploading source e
     }) |invalid| try t.expectError(error.InvalidArgs, ready(&s, try with(aa, full, "\"plan_probes\"", invalid)));
     try requireReady(&s, spec);
 }
+
+test "SONNY-781 named full-text inputs preserve limits and result columns" {
+    h.execution.initEvaluator();
+    var s = try h.Session.init(.persisted);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    try s.execAs(null, null, pair);
+    try s.execAs(null, null, fts);
+    const call = "CALL geode.fts.search($indexName,$words,$hitCount)";
+    try t.expectError(error.MissingParameter, s.run(call));
+    s.ctx.query_param_names = &.{ "words", "hitCount", "indexName" };
+    s.ctx.query_param_values = &.{ .{ .Str = "kestrel" }, .{ .Int = 1 }, .{ .Str = "texts" } };
+    var one = try s.runWith(a, call);
+    defer one.deinit(a);
+    try t.expectEqual(@as(usize, 1), one.rows.len);
+    try t.expectEqualStrings("node", one.columns[0]);
+    try t.expectEqualStrings("score", one.columns[1]);
+    try t.expect(one.rows[0][1].Double > 0);
+    var both = try s.runWith(a, "CALL geode.fts.search('texts',$words)");
+    defer both.deinit(a);
+    try t.expectEqual(@as(usize, 2), both.rows.len);
+    s.ctx.query_param_values = &.{ .{ .Str = "kestrel's nest" }, .{ .Int = 2 }, .{ .Str = "texts" } };
+    var quoted = try s.runWith(a, call);
+    defer quoted.deinit(a);
+    var literal = try s.runWith(a, "CALL geode.fts.search('texts','kestrel''s nest',2)");
+    defer literal.deinit(a);
+    try t.expect(quoted.rows.len != 0);
+    try t.expectEqual(literal.rows.len, quoted.rows.len);
+    for (literal.rows, quoted.rows) |expected, actual| {
+        try t.expectEqual(expected[0].Int, actual[0].Int);
+        try t.expectEqual(expected[1].Double, actual[1].Double);
+    }
+    s.ctx.query_param_values = &.{ .{ .Int = 1 }, .{ .Int = 2 }, .{ .Str = "texts" } };
+    try t.expectError(error.TypeMismatch, s.run(call));
+    s.ctx.query_param_values = &.{ .{ .Str = "nest" }, .{ .Int = -1 }, .{ .Str = "texts" } };
+    try t.expectError(error.InvalidArgs, s.run(call));
+    s.ctx.query_param_values = &.{ .{ .Str = "nest" }, .{ .Str = "2" }, .{ .Str = "texts" } };
+    try t.expectError(error.TypeMismatch, s.run(call));
+    s.ctx.query_param_values = &.{ .{ .Str = "nest" }, .{ .Int = 2 }, .{ .Bool = false } };
+    try t.expectError(error.TypeMismatch, s.run(call));
+}

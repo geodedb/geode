@@ -219,11 +219,9 @@ cluster refuses them.
 ```gql
 CALL geode.vector.generations('docs')
   YIELD generation, state, entity_count, expected_count, digest, built_at
-CALL geode.vector.rebuild('docs')
-CALL geode.vector.rollback('docs')
 ```
 
-Run one statement at a time. The first row describes the live index. Its
+The first row describes the live index. Its
 counts include nodes and edges with an eligible vector. The previous
 generation, if retained, follows as `retired`. A rejected administrative
 build can add a `rejected` row with actual and expected counts. Its
@@ -231,11 +229,24 @@ placeholder digest has no data meaning. Build times are Unix milliseconds.
 The hexadecimal digest helps compare sets of identifiers and vectors
 across insertion orders. It is diagnostic and may change on a new write.
 
+To refresh the current index, run this command on its own.
+
+```gql
+CALL geode.vector.rebuild('docs')
+```
+
 A refresh builds privately under the foreground statement's graph lock.
 A dimension mismatch, incomplete coverage, cancellation or a memory limit
 leaves the working version available. Recovery after a data mutation has
 different requirements. If the old version may already be stale, the
 runtime discards it and the next lookup can recover from the catalog.
+
+To return to the previous version, check that it appears as `retired`
+and then send a separate request.
+
+```gql
+CALL geode.vector.rollback('docs')
+```
 
 Before changing versions, read the desired generation from the listing.
 For example, if the previous row is 123, run
