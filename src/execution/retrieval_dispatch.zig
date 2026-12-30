@@ -61,7 +61,17 @@ pub fn execute(a: Allocator, proc_name: []const u8, stmt: ast.CallProcedure, ctx
         else => return error.InvalidArgs,
     };
     if (args.len != @as(usize, if (ready) 1 else 2)) return error.InvalidArgs;
-    for (args) |arg| if (arg.* != .String) return error.TypeMismatch;
+    // The driver binds the JSON and coverage selectors as named values.
+    // Borrow only strings for this call. Parameters are never evaluated as GQL.
+    var strings: [2][]const u8 = undefined;
+    for (args, 0..) |arg, i| strings[i] = switch (arg.*) {
+        .String => |literal| literal,
+        .Param => |key| switch (try helpers.traversalParameter(ctx, key)) {
+            .Str => |bound| bound,
+            else => return error.TypeMismatch,
+        },
+        else => return error.TypeMismatch,
+    };
     _ = try @import("tenant_visibility.zig").resolveScope(ctx.tenant_id);
     if (!sessions.mayBind(ctx.principal, sessions.current(ctx))) return error.Unauthorized;
     var scope = reads.Scope.init();
@@ -73,7 +83,7 @@ pub fn execute(a: Allocator, proc_name: []const u8, stmt: ast.CallProcedure, ctx
     var arena = std.heap.ArenaAllocator.init(meter.allocator());
     defer arena.deinit();
     const scratch = arena.allocator();
-    var result = (if (ready) verdict(a, scratch, ctx, args[0].String) else details(a, scratch, ctx, args[0].String, args[1].String)) catch |err| {
+    var result = (if (ready) verdict(a, scratch, ctx, strings[0]) else details(a, scratch, ctx, strings[0], strings[1])) catch |err| {
         try reads.check();
         return err;
     };
