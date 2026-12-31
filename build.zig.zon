@@ -908,10 +908,9 @@
 
         // HNSW - Approximate nearest-neighbor index with configurable distance metrics
         .hnsw = .{
-            // 2026-11-18: v0.1.18 (73c081b, SONNY-6630) — re-released on otel
-            // v0.1.30 / thread-pool v0.2.11 (one dependency tree).
-            .url = "git+https://gitlab.devnw.com/zig/hnsw.git?ref=v0.1.20#af344fa56e24ca9cf1f1004bddc0da3eb21010af",
-            .hash = "hnsw-0.1.20-wYzBy4xyAgAolow1Mj_LHbTgikR-xGXlzsLJlZcRP7VH",
+            // Reuse distance scores during neighbor pruning (SONNY-668).
+            .url = "git+https://gitlab.devnw.com/zig/hnsw.git?ref=v0.1.21#4763eccc3dabcf4a4d829ebd3ff376fe97df2567",
+            .hash = "hnsw-0.1.21-wYzBy_CHAgDNNr2sNUcbazbPH6WMR7AmfQUC8_Czs4b8",
         },
 
         // R-tree - Spatial index with bounding-box search
