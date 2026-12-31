@@ -489,3 +489,49 @@ test "SONNY-1229: unscoped + non-strict keeps the engine-direct fast path" {
     try testing.expectEqualStrings("a", out.who[0]);
     try testing.expectEqualStrings("b", out.who[1]);
 }
+
+test "SONNY-668: a scoped analytical scan holds its graph through row collection" {
+    const allocator = testing.allocator;
+    var h = try Harness.init(allocator, true);
+    defer h.deinit();
+    try seedTwoTenants(&h, allocator);
+    const adapter = graph_store.getGlobalAdapter() orelse return error.ExpectedPersistedAdapter;
+    const graph = graph_store.DEFAULT_GRAPH_NAME;
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const q = try parseQuery(&scratch, "MATCH ()-[n:CONTAINS]->() RETURN count(n)");
+    try testing.expect(geode.planned_read_runtime.isStorageNativeReadShape(q));
+    const ctx = h.ctxForTenant(tenant_a);
+    try testing.expect(try geode.planned_read_runtime.buildPlanIfSupported(scratch.allocator(), q, ctx) == null);
+    try testing.expect(!adapter.threadHoldsGraphReadLock(graph));
+    {
+        const hold = geode.planned_read_runtime.lockLiveReadFallback(graph, ctx, false) orelse return error.MissingLiveReadLock;
+        defer graph_store.releaseGraphLock(hold);
+        try testing.expect(adapter.threadHoldsGraphReadLock(graph));
+        const store = graph_store.getGlobalStore(allocator);
+        var nodes = store.iterateNodesInGraph(graph);
+        const first = (try nodes.next()) orelse return error.MissingSeed;
+        const id = first.id;
+        while (try nodes.next()) |_| {}
+        try testing.expectEqual(id, first.id);
+        try testing.expect(adapter.threadHoldsGraphReadLock(graph));
+    }
+    try testing.expect(!adapter.threadHoldsGraphReadLock(graph));
+}
+
+test "SONNY-668: native scans use their own locks and a row policy guards a live fallback" {
+    const allocator = testing.allocator;
+    var h = try Harness.init(allocator, false);
+    defer h.deinit();
+    try h.createNodeAs(allocator, graph_store.DEFAULT_TENANT_ID, "record");
+    const ctx = h.ctxForTenant(null);
+    const graph = graph_store.DEFAULT_GRAPH_NAME;
+    if (geode.planned_read_runtime.lockLiveReadFallback(graph, ctx, false)) |hold| {
+        graph_store.releaseGraphLock(hold);
+        return error.UnexpectedNativeReadLock;
+    }
+    const hold = geode.planned_read_runtime.lockLiveReadFallback(graph, ctx, true) orelse return error.MissingLiveReadLock;
+    defer graph_store.releaseGraphLock(hold);
+    const adapter = graph_store.getGlobalAdapter() orelse return error.ExpectedPersistedAdapter;
+    try testing.expect(adapter.threadHoldsGraphReadLock(graph));
+}

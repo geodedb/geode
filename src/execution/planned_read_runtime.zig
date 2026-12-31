@@ -252,6 +252,16 @@ fn sessionIsRestricted(context: ExecutionContext) bool {
     return sessionTenantConcrete(context) or execution.wouldEvaluateRLS();
 }
 
+/// A shape eligible for storage execution can still fall back to the live
+/// graph when a tenant filter or row policy applies. Keep that graph's
+/// shared hold until the transport finishes materializing the rows. A
+/// checkpoint may reclaim detached scan records between any two reads of
+/// an unguarded traversal. An unrestricted storage scan takes its own locks.
+pub fn lockLiveReadFallback(graph_name: []const u8, context: ExecutionContext, has_row_policy: bool) ?graph_store.GraphLockHandle {
+    if (!has_row_policy and !sessionIsRestricted(context)) return null;
+    return graph_store.acquireGraphReadLockTagged(graph_name, .fallback);
+}
+
 pub fn buildPlanIfSupported(allocator: std.mem.Allocator, q: *const ast.Query, context: ExecutionContext) !?Plan {
     var binding_names = std.ArrayList([]const u8).empty;
     errdefer {

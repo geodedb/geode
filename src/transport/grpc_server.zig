@@ -3604,20 +3604,10 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         }
                     }
                 } else if (readServedEngineDirect(state, &analysis)) {
-                    // GAP-0900 / GAP-0902 (scan/analytical no-clone): the read is
-                    // served ENGINE-DIRECT in the `.rows` arm below — by
-                    // `node_scan_stream` (bounded scan / projection / WHERE /
-                    // count) OR, for single-chain ORDER BY / DISTINCT / aggregate
-                    // / WHERE-count, by the storage-native planned-read + fast
-                    // paths. All read only the needed properties straight from the
-                    // storage adapter (never the cache map) and never consume the
-                    // active read store. Skip the O(all-nodes) QueryReadSession
-                    // deep-clone — under the bounded node cache it materialized
-                    // every evicted node into an O(N)-resident snapshot (the RSS
-                    // balloon). See the same fix + rationale in
-                    // src/server/quic_connection_handler.zig. Snapshot isolation,
-                    // FLE decrypt-on-read, and tenant filtering are preserved; RLS
-                    // reads stay on the snapshot path (excluded by the predicate).
+                    // GAP-0900 / GAP-0902: avoid a graph-sized snapshot. The
+                    // live executor still needs a shared hold when the session
+                    // cannot use the storage-native plan (SONNY-668).
+                    graph_lock_handle = planned_read_runtime.lockLiveReadFallback(lock_graph, exec_context, false);
                 } else {
                     // Reads: snapshot under the shared reader lock, then
                     // release immediately. Executor reads from the thread-

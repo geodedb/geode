@@ -8637,39 +8637,10 @@ fn handleClientMessage(
                         }
                     }
                 } else if (readServedEngineDirect(state, &analysis, query_graph_name)) {
-                    // GAP-0900 / GAP-0902 (scan/analytical no-clone): the read is
-                    // served ENGINE-DIRECT in the `.rows` arm below — either by
-                    // the `node_scan_stream` fast path (bounded `MATCH (n:Label)
-                    // RETURN n [LIMIT k]`, projection, simple WHERE, count) OR,
-                    // for the analytical shapes (single-chain ORDER BY / DISTINCT
-                    // / multi-aggregate / WHERE-count), by the storage-native
-                    // planned-read + fast paths (top-K, property-aggregate). All
-                    // read slot ids + the needed properties straight from the
-                    // storage adapter (O(result)/O(scanned) cheap-property reads,
-                    // never the cache map) and never consume the active read
-                    // store, so the O(all-nodes) `QueryReadSession` deep-clone
-                    // here was pure wasted work AND — under the bounded node cache
-                    // — materialized EVERY evicted node into an O(N)-resident
-                    // snapshot (81 GB at 14.27M, the RSS balloon).
-                    //
-                    // Skip the snapshot entirely: leave the active read store
-                    // unpushed so the executor's `getGlobalStore` resolves to the
-                    // live store (whose IdMap + label index are the authoritative
-                    // source the clone copied anyway). The engine-direct paths
-                    // take their own brief per-graph/per-shard read locks while
-                    // reading, so isolation against concurrent ingest is the same
-                    // fuzzy-live semantics they already have for the scan shape.
-                    // FLE decrypt-on-read and tenant filtering are unaffected;
-                    // P3a: RLS-evaluating reads are NO LONGER excluded by
-                    // `readServedEngineDirect` — the secondary gate at QCH:7040
-                    // (!rls_active) keeps them off node_scan_stream, routing them
-                    // to executeProgramWithContext (legacy executor, live store)
-                    // which applies passesRLSFilter per candidate.  The snapshot
-                    // clone is therefore NOT needed for isolation.
-                    // `isStorageNativeReadShape` guarantees these analytical reads
-                    // run engine-direct (never the legacy resident-only executor),
-                    // so a skipped snapshot can never strand them on a partial
-                    // (resident-only) view.
+                    // GAP-0900 / GAP-0902: avoid a graph-sized snapshot. The
+                    // live executor still needs a shared hold when the session
+                    // cannot use the storage-native plan (SONNY-668).
+                    graph_lock_handle = planned_read_runtime.lockLiveReadFallback(lock_graph, exec_context, authenticatedReadNeedsRlsSnapshot(state));
                 } else {
                     // Reads: snapshot under the shared reader lock, then
                     // release immediately. Executor reads from the thread-
