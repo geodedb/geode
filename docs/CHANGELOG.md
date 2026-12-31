@@ -500,13 +500,6 @@
   such an answer carries 40003 where it carried 40001, which drivers repeat by
   themselves, and gRPC status 13 instead of 10. gRPC gives the note in the status
   message as well. `zig build test-audit-read-snapshot`.
-- **A stop that did not save the data files exits non-zero (audit 2026-12-22,
-  LIVE-G).** The server printed `data flush complete` and exited 0 after a
-  checkpoint that failed, and exited 0 after a flush that ran out of time. It now
-  prints `[shutdown] ERROR` and exits 74 (failed) or 75 (out of time); the next
-  start recovers from the write-ahead log. Exit codes and the grace period that
-  Docker and Kubernetes need: [SERVER_FEATURES.md](SERVER_FEATURES.md#15-stopping-the-server).
-  `zig build test-audit-live-stop-status`, `test-audit-shutdown`.
 - **The waits of a stopping server share one deadline (2026-12-22 audit).** They
   added up to 75 s and more with the default settings, and one of them took its time
   from the flush. Together they now take at most
