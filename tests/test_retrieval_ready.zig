@@ -430,3 +430,49 @@ test "SONNY-781 named full-text inputs preserve limits and result columns" {
     s.ctx.query_param_values = &.{ .{ .Str = "nest" }, .{ .Int = 2 }, .{ .Bool = false } };
     try t.expectError(error.TypeMismatch, s.run(call));
 }
+
+// CANARY: REQ=REQ-SONNY-779-BOUND-BM25; FEATURE="RetrievalReady"; ASPECT=BoundedKeywordRead; STATUS=TESTED; TEST=tests/test_retrieval_ready.zig; OWNER=execution; UPDATED=2026-12-31
+fn checkKeywordView(ctx: h.execution.ExecutionContext, query: []const u8, eligible: bool) !void {
+    const traits = geode.query_traits;
+    const graph = h.graph_store.DEFAULT_GRAPH_NAME;
+    var parsed = try geode.parseGql(query, a);
+    defer parsed.deinit();
+    const program = &parsed.program;
+    const analysis = traits.analyzeProgram(program);
+    for ([_]traits.HandlerTransport{ .quic, .grpc }) |transport| {
+        const plan = traits.statementPlan(program, &analysis, graph, graph, transport);
+        // A plan without the current request's bindings may be reused.
+        try t.expect(plan.needs_store_lock);
+        try t.expect(!plan.point_read);
+        try t.expectEqual(eligible, traits.pointReadWithBindings(plan, program, ctx));
+    }
+}
+
+test "SONNY-779 bound keyword read checks the current words before sharing the index view" {
+    var s = try h.Session.init(.in_memory);
+    defer s.deinit();
+    const lookup = "CALL geode.fts.search('bodies',$words,1)";
+    try checkKeywordView(s.ctx, lookup, false);
+    s.ctx.query_param_names = &.{ "other", "words" };
+    s.ctx.query_param_values = &.{ .{ .Str = "k" }, .{ .Str = "kestrel" } };
+    try checkKeywordView(s.ctx, lookup, true);
+    for ([_][]const u8{
+        "CALL geode.fts.search('bodies',$words)",
+        "CALL geode.fts.search('bodies',$words,0)",
+        "CALL geode.fts.search('bodies',$words,101)",
+        "CALL geode.fts.search('bodies',$words,$other)",
+        "CALL geode.fts.search($other,$words,1)",
+        lookup ++ " YIELD node, score",
+        "USE GRAPH other; " ++ lookup,
+        lookup ++ "; MATCH (n) RETURN n",
+        "CREATE (:Doc); " ++ lookup,
+    }) |query| try checkKeywordView(s.ctx, query, false);
+    s.ctx.query_param_values = &.{ .{ .Str = "k" }, .{ .Str = "z" ** 256 } };
+    try checkKeywordView(s.ctx, lookup, true);
+    s.ctx.query_param_values = &.{ .{ .Str = "k" }, .{ .Str = "z" ** 257 } };
+    try checkKeywordView(s.ctx, lookup, false);
+    s.ctx.query_param_values = &.{ .{ .Str = "k" }, .{ .Int = 1 } };
+    try checkKeywordView(s.ctx, lookup, false);
+    s.ctx.query_param_values = &.{.{ .Str = "k" }};
+    try checkKeywordView(s.ctx, lookup, false);
+}

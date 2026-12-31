@@ -8605,11 +8605,13 @@ fn handleClientMessage(
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
                     }
-                } else if (stmt_plan.point_read and !execution.wouldEvaluateRLS()) {
+                } else if (query_traits.pointReadWithBindings(stmt_plan, &parse_result.program, exec_context) and
+                    !execution.wouldEvaluateRLS())
+                {
                     // GAP-0805: hold the shared read lock across the brief
                     // point-read execute window, backed by a zero-copy view.
                     // SONNY-2743: only when the rest of the program does
-                    // nothing (`stmt_plan.point_read`).
+                    // nothing (`pointReadWithBindings`).
                     // `graph_lock_handle` keeps the lock alive until the
                     // defer block releases it.
                     // NOTE: RLS-evaluating reads bypass this path (wouldEvaluateRLS()

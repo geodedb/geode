@@ -156,16 +156,25 @@ pub fn resolveProcedureName(allocator: std.mem.Allocator, call_stmt: ast.CallPro
 /// Only a direct, short keyword lookup with an explicit cap. A zero cap
 /// means unlimited results. A projection, filter or companion clause may
 /// read other data and must retain the general snapshot path.
-pub fn isBoundedFulltextLookup(proc: ast.CallProcedure) bool {
+/// Resolve a parameter only when the current request's bindings are
+/// available. Use the same resolver as the search itself. Index and cap
+/// must remain literals and a missing or invalid value stays on the
+/// general path, where the executor reports the usual query error.
+pub fn isBoundedFulltextLookup(proc: ast.CallProcedure, context: ?@import("../execution.zig").ExecutionContext) bool {
     if (proc.yield_items != null or proc.filter != null or proc.return_clause != null or
         proc.group_by != null or proc.having != null or proc.order_by != null or
         proc.limit != null or proc.offset != null or proc.limit_param != null or
         proc.offset_param != null) return false;
     if (!callProcedureMatchesName(proc, "geode.fts.search")) return false;
     const args = proc.procedure.Call.args;
-    return args.len == 3 and args[0].* == .String and args[1].* == .String and
-        args[1].String.len <= 256 and args[2].* == .Int and
-        args[2].Int > 0 and args[2].Int <= 100;
+    if (args.len != 3 or args[0].* != .String or args[2].* != .Int or
+        args[2].Int <= 0 or args[2].Int > 100) return false;
+    const words = switch (args[1].*) {
+        .String => |literal| literal,
+        .Param => @import("execution_helpers.zig").extractTraversalString(args[1], context orelse return false) catch return false,
+        else => return false,
+    };
+    return words.len <= 256;
 }
 
 pub fn classifyCallProcedure(call_stmt: ast.CallProcedure) ProcedureAccess {

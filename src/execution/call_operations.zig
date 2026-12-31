@@ -95,7 +95,7 @@ pub fn executeCallStatement(allocator: std.mem.Allocator, call_stmt: ast.CallSta
     // store again copied every graph, even for a search with no matches.
     // Direct executor callers without a view still take their own snapshot.
     if (graph_store.getActiveQueryReadStore() != null and call_stmt == .Procedure and
-        @import("procedure_access.zig").isBoundedFulltextLookup(call_stmt.Procedure))
+        @import("procedure_access.zig").isBoundedFulltextLookup(call_stmt.Procedure, context))
     {
         return try executeCallUnsnapshotted(allocator, call_stmt, context);
     }

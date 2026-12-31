@@ -3578,7 +3578,9 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
                     }
-                } else if (stmt_plan.point_read and !execution.wouldEvaluateRLS()) {
+                } else if (query_traits.pointReadWithBindings(stmt_plan, &parse_result.program, exec_context) and
+                    !execution.wouldEvaluateRLS())
+                {
                     // GAP-0805: zero-copy point-read view scoped by the
                     // shared read lock (handle kept alive until defer).
                     // NOTE: RLS-evaluating reads bypass this path (wouldEvaluateRLS()
