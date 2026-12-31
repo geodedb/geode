@@ -170,3 +170,27 @@ test "SONNY-779 a cancellation after private inserts discards all progress" {
     }
     try canRead(&s, 20);
 }
+
+test "SONNY-668 a real vector build reports completed groups on the calling thread" {
+    var s = try h.Session.init(.in_memory);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    try seed(&s);
+    const m = manager.getGlobalIndexManager().?;
+    const name = try key(m);
+    defer a.free(name);
+    var stats = manager.VectorBuildStats{};
+    const Marker = struct {
+        fn report(reader: *anyopaque) void {
+            const count: *usize = @ptrCast(@alignCast(reader));
+            count.* += 1;
+        }
+    };
+    var count: usize = 0;
+    geode.read_budget.setProgressSink(.{ .reader = &count, .notify = Marker.report });
+    defer geode.read_budget.setProgressSink(null);
+    const n = try m.rebuildVectorWithLimits(a, g, name, .{ .bytes = 32 * 1024 * 1024, .chunk = 3 }, &stats);
+    try testing.expectEqual(@as(usize, 20), n);
+    try testing.expect(count >= 7);
+    try canRead(&s, 20);
+}

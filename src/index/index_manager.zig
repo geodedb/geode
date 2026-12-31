@@ -43,6 +43,7 @@ const hnsw = @import("hnsw_lib");
 const rtree = @import("rtree_lib");
 const advanced_types = @import("advanced_types_index.zig");
 const vector_build = @import("vector_build.zig");
+const read_budget = @import("../read_budget.zig");
 const vg = @import("vector_generation.zig");
 const builds = @import("build_tracker.zig");
 
@@ -3205,8 +3206,11 @@ pub const IndexManager = struct {
                         build.blocked(hold);
                     };
                     const store = source.locked_store orelse graph_store.getGlobalStore(self.allocator);
-                    for (keys[start..end]) |id| {
+                    for (keys[start..end], 0..) |id, processed| {
                         try budget.check();
+                        // A finite slice advances even across non-matching
+                        // properties. Waiting for the graph lock never does.
+                        if (processed != 0 and processed % 256 == 0) read_budget.completedBatch();
                         const prop = if (!edges) blk: {
                             const node = try store.getNodePtrHydratedChecked(id) orelse continue;
                             if (source.index_graph.len > 0 and !std.mem.eql(u8, node.graph_name, source.index_graph)) continue;
@@ -3223,6 +3227,7 @@ pub const IndexManager = struct {
                 }
                 start = end;
                 stats.chunks += 1;
+                read_budget.completedBatch();
                 stats.largest_chunk = @max(stats.largest_chunk, ids.items.len);
                 if (dimension == 0) continue;
                 // A large snapshot chunk must not postpone a disconnection
@@ -3237,6 +3242,7 @@ pub const IndexManager = struct {
                     for (rows[0..len], first..) |*r, i| r.* = flat.items[i * dimension ..][0..dimension];
                     try shadow.batchInsert(ids.items[first..][0..len], rows[0..len]);
                     stats.entities += len;
+                    read_budget.completedBatch();
                     if (stats.entities % 1024 == 0 or first + len == ids.items.len)
                         build.progress(stats.entities, stats.expected, budget.peak);
                     if (comptime @import("builtin").is_test) {

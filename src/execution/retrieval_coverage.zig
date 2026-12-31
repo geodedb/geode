@@ -186,8 +186,9 @@ pub fn scan(a: Allocator, ctx: Context, labels: []const []const u8, indexes: []I
     defer a.free(node_ids);
     try reads.check();
     var n: usize = 0;
-    for (node_ids) |id| {
+    for (node_ids, 0..) |id, processed| {
         try reads.check();
+        if (processed != 0 and processed % 256 == 0) reads.completedBatch();
         var node = try store.transientNodeChecked(id) orelse continue;
         defer graph_store.freeNodeValue(store.allocator, &node);
         if (!scope.nodeVisible(&node)) continue;
@@ -204,8 +205,9 @@ pub fn scan(a: Allocator, ctx: Context, labels: []const []const u8, indexes: []I
     defer a.free(edge_ids);
     try reads.check();
     var e: usize = 0;
-    for (edge_ids) |id| {
+    for (edge_ids, 0..) |id, processed| {
         try reads.check();
+        if (processed != 0 and processed % 256 == 0) reads.completedBatch();
         const edge = try store.getEdgeHydratedChecked(id) orelse continue;
         if (!contains(nodes, edge.from_id) or !contains(nodes, edge.to_id)) continue;
         if (!scope.edgeTraversable(store, edge)) continue;

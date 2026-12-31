@@ -2107,7 +2107,8 @@ pub const BufferedProtoReader = struct {
     /// `max_client_message_bytes` (for the 54000 answer).
     oversize_declared_len: u32 = 0,
     /// #864 §10 per-stream stall observability.  Monotonic-clock
-    /// timestamp of the most recent `nextMessage` iteration (either a
+    /// timestamp of a completed retrieval batch or the most recent
+    /// `nextMessage` iteration (either a
     /// successful message delivery, an EOF, a WouldBlock tick, or a
     /// raw read returning bytes).  Read by the process-wide watchdog
     /// via the registry to compute per-stream idle time — distinguishes
@@ -2205,9 +2206,18 @@ pub const BufferedProtoReader = struct {
         self.recordActivity();
         read_budget.setStreamCancelSource(self.stream.shutdown_requested);
         read_budget.setWatchdogCancelSource(&self.cancel_requested);
+        read_budget.setProgressSink(.{ .reader = self, .notify = recordBatch });
+    }
+
+    // Only completed batches count. Never clear an actual cancel, even
+    // if the batch finished just as the request was cancelled.
+    fn recordBatch(ptr: *anyopaque) void {
+        const self: *BufferedProtoReader = @ptrCast(@alignCast(ptr));
+        self.recordActivity();
     }
 
     pub fn endStatement() void {
+        read_budget.setProgressSink(null);
         read_budget.setStreamCancelSource(null);
         read_budget.setWatchdogCancelSource(null);
     }
