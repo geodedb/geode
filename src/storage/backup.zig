@@ -421,16 +421,47 @@ pub const BackupManager = struct {
         return metadata;
     }
 
+    pub const Transfer = struct {
+        file: std.Io.File,
+        metadata: BackupMetadata,
+    };
+
+    /// Capture under the store lock. The caller owns the file and can
+    /// transfer its immutable contents after releasing that lock.
+    pub fn openFullBackup(self: *BackupManager, download_only: bool) !Transfer {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const cwd = std.Io.Dir.cwd();
+        if (!download_only) {
+            const meta = try self.createFullBackup();
+            const path = try std.fmt.allocPrint(self.allocator, "{s}/full_{x}.backup", .{ self.backup_dir, meta.backup_id });
+            defer self.allocator.free(path);
+            return .{ .file = try cwd.openFile(io, path, .{}), .metadata = meta };
+        }
+
+        // Unlink our exclusive, empty scratch file before taking the
+        // snapshot. The open descriptor keeps it alive through transfer.
+        // A failed capture, a disconnect and a process exit all release it.
+        // A download never becomes a server point-in-time recovery target.
+        var random: [16]u8 = undefined;
+        try cb.Csprng.bytes(&random);
+        const tmp = try std.fmt.allocPrint(self.allocator, "{s}/.download-{x}.tmp", .{ self.backup_dir, random });
+        defer self.allocator.free(tmp);
+        const file = try cwd.createFile(io, tmp, .{ .read = true, .exclusive = true, .permissions = backup_file_perms });
+        errdefer file.close(io);
+        try cwd.deleteFile(io, tmp);
+        const meta = try self.writeFullBackup(tmp, generateBackupId(), .{ .open_file = file, .sync = true });
+        return .{ .file = file, .metadata = meta };
+    }
+
     const WriteBackupOptions = struct {
-        /// Never open an existing file.
+        /// Borrow an empty, already unlinked file from the caller.
+        open_file: ?std.Io.File = null,
         exclusive: bool = false,
-        /// Sync the file before returning.
         sync: bool = false,
     };
 
-    /// Archive the data directory and write it (header + payload) to a new
-    /// file at `path`, created only once the archive is built; a failure
-    /// leaves no file there.
+    /// Capture the file list before writing the header and payload.
+    /// Clean up partial files owned by this call.
     fn writeFullBackup(self: *BackupManager, path: []const u8, backup_id: u64, opts: WriteBackupOptions) !BackupMetadata {
         const timestamp = compat_milliTimestamp();
 
@@ -442,43 +473,35 @@ pub const BackupManager = struct {
         const data_dir = try backupSourceDataDir(self.allocator);
         defer self.allocator.free(data_dir);
 
-        const payload = try readPerGraphStoragePayload(self.allocator, data_dir);
-        defer self.allocator.free(payload);
-
-        const compress_result = try compressData(payload, self.config.compression, self.allocator);
-        const compressed = compress_result.data;
-        defer self.allocator.free(compressed);
-        // GAP-0862: persist the compression actually applied, not the requested
-        // type — otherwise restore tries to decompress raw bytes and fails.
-        const effective_compression = compress_result.effective;
-
-        const final_payload = if (self.config.encryption)
-            try encryptData(compressed, self.enc_key, self.allocator)
-        else
-            try self.allocator.dupe(u8, compressed);
-        defer self.allocator.free(final_payload);
-
-        const checksum = computeChecksum(final_payload);
+        var plan = try planBackup(self.allocator, data_dir);
+        defer plan.deinit(self.allocator);
+        const use_records = self.config.encryption and plan.size > single_record_limit;
+        // Prepare a single v4 record in memory. For larger encrypted
+        // archives, write v5 records directly to the output.
+        const single = if (use_records) null else try self.singlePayload(&plan);
+        defer if (single) |bytes| self.allocator.free(bytes);
 
         const io_bf = std.Io.Threaded.global_single_threaded.io();
-        const file = try std.Io.Dir.cwd().createFile(io_bf, path, .{ .exclusive = opts.exclusive, .permissions = backup_file_perms });
+        const file = opts.open_file orelse try std.Io.Dir.cwd().createFile(io_bf, path, .{ .exclusive = opts.exclusive, .permissions = backup_file_perms });
         var written = false;
         // error-policy: A — best-effort removal of our own partial file.
-        defer if (!written) std.Io.Dir.cwd().deleteFile(io_bf, path) catch {};
-        defer file.close(io_bf);
-        const header = BackupHeader{
-            .magic = BACKUP_MAGIC,
-            .version = BACKUP_VERSION,
-            .backup_type = .full,
-            .timestamp = timestamp,
-            .compression = effective_compression,
-            .encrypted = self.config.encryption,
-            .payload_len = final_payload.len,
-            .checksum = checksum,
-        };
+        defer if (opts.open_file == null and !written) std.Io.Dir.cwd().deleteFile(io_bf, path) catch {};
+        defer if (opts.open_file == null) file.close(io_bf);
+        const header = if (single) |bytes| single_header: {
+            try file.writePositionalAll(io_bf, bytes, @sizeOf(BackupHeader));
+            break :single_header BackupHeader{
+                .magic = BACKUP_MAGIC,
+                .version = BACKUP_VERSION,
+                .backup_type = .full,
+                .timestamp = timestamp,
+                .compression = self.config.compression,
+                .encrypted = self.config.encryption,
+                .payload_len = bytes.len,
+                .checksum = computeChecksum(bytes),
+            };
+        } else try writeFramed(self, file, &plan, timestamp);
         const header_bytes = @as([*]const u8, @ptrCast(&header))[0..@sizeOf(BackupHeader)];
         try file.writePositionalAll(io_bf, header_bytes, 0);
-        try file.writePositionalAll(io_bf, final_payload, header_bytes.len);
         if (opts.sync) try file.sync(io_bf);
         written = true;
 
@@ -486,11 +509,23 @@ pub const BackupManager = struct {
             .backup_id = backup_id,
             .timestamp = timestamp,
             .backup_type = .full,
-            .size_bytes = @as(u64, @intCast(@sizeOf(BackupHeader) + final_payload.len)),
-            .compression = effective_compression,
-            .encrypted = self.config.encryption,
-            .checksum = checksum,
+            .size_bytes = @sizeOf(BackupHeader) + header.payload_len,
+            .compression = header.compression,
+            .encrypted = header.encrypted,
+            .checksum = header.checksum,
         };
+    }
+
+    fn singlePayload(self: *const BackupManager, plan: *const BackupPlan) ![]u8 {
+        const payload = try plan.smallArchive(self.allocator);
+        defer self.allocator.free(payload);
+        const compressed = try compressData(payload, self.config.compression, self.allocator);
+        errdefer self.allocator.free(compressed.data);
+        if (compressed.effective != self.config.compression) return error.UnsupportedCompression;
+        if (!self.config.encryption) return compressed.data;
+        const encrypted = try encryptData(compressed.data, self.enc_key, "", self.allocator);
+        self.allocator.free(compressed.data);
+        return encrypted;
     }
 
     /// Ingest an uploaded backup artifact (the complete bytes of a
@@ -616,13 +651,12 @@ fn generateBackupId() u64 {
     return rng.random().int(u64);
 }
 
-/// Read all per-graph storage files (`graph_registry.dat` plus the full
-/// recursive `graphs/<uuid>/...` tree) into a simple archive payload:
+/// Capture file names and sizes for the registry and its per-graph directories:
 ///   magic "GEODBAK1" (8 bytes) | version u32 | file_count u32 |
 ///   (name_len u32 | name [name_len]u8 | data_len u64 | data [data_len]u8)*
 // CANARY: REQ=REQ-BACKUP-PER-GRAPH-001; FEATURE="PerGraphBackup"; ASPECT=Storage; STATUS=TESTED; OWNER=storage; UPDATED=2026-03-16
-fn readPerGraphStoragePayload(allocator: std.mem.Allocator, data_dir: []const u8) ![]u8 {
-    var archive = try graph_archive.Builder.init(allocator);
+fn planBackup(allocator: std.mem.Allocator, data_dir: []const u8) !BackupPlan {
+    var archive = BackupPlan{};
     errdefer archive.deinit(allocator);
 
     // Archive every top-level entry under data_dir: `graph_registry.dat` plus
@@ -634,7 +668,7 @@ fn readPerGraphStoragePayload(allocator: std.mem.Allocator, data_dir: []const u8
     // data — making every restore produce an empty store (GAP-0862).
     const io_rp = std.Io.Threaded.global_single_threaded.io();
     var root = std.Io.Dir.cwd().openDir(io_rp, data_dir, .{ .iterate = true }) catch |err| {
-        if (err == error.FileNotFound) return archive.finish(allocator);
+        if (err == error.FileNotFound) return archive;
         return err;
     };
     defer root.close(io_rp);
@@ -650,11 +684,258 @@ fn readPerGraphStoragePayload(allocator: std.mem.Allocator, data_dir: []const u8
 
         switch (entry.kind) {
             .file => try archive.appendFile(allocator, full_path, entry.name),
-            .directory => _ = try archive.appendTree(allocator, full_path, entry.name),
+            .directory => _ = try graph_archive.Builder.visitTree(&archive, allocator, full_path, entry.name),
             else => {},
         }
     }
-    return archive.finish(allocator);
+    return archive;
+}
+
+/// A manifest lets us serialize GEODBAK1 without copying the entire graph
+/// into memory. The captured lengths also let the reader validate the final
+/// record and detect an incomplete archive before doing any restore work.
+const BackupPlan = struct {
+    const Entry = struct { path: []const u8, name: []const u8, size: u64 };
+
+    entries: std.ArrayList(Entry) = .empty,
+    size: u64 = 16,
+
+    pub fn appendFile(self: *BackupPlan, a: std.mem.Allocator, path: []const u8, name: []const u8) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const stat = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+        if (stat.kind != .file) return error.FileChangedWhileArchived;
+        if (self.entries.items.len == std.math.maxInt(u32) or name.len > std.math.maxInt(u32)) return error.ArchiveTooLarge;
+        const bytes = try std.math.add(u64, 12 + @as(u64, name.len), stat.size);
+        const size = try std.math.add(u64, self.size, bytes);
+        const source = try a.dupe(u8, path);
+        errdefer a.free(source);
+        const dest = try a.dupe(u8, name);
+        errdefer a.free(dest);
+        try self.entries.append(a, .{ .path = source, .name = dest, .size = stat.size });
+        self.size = size;
+    }
+
+    fn deinit(self: *BackupPlan, a: std.mem.Allocator) void {
+        for (self.entries.items) |e| {
+            a.free(e.path);
+            a.free(e.name);
+        }
+        self.entries.deinit(a);
+    }
+
+    fn smallArchive(self: *const BackupPlan, a: std.mem.Allocator) ![]u8 {
+        var builder = try graph_archive.Builder.init(a);
+        errdefer builder.deinit(a);
+        for (self.entries.items) |e| try builder.appendFile(a, e.path, e.name);
+        if (builder.buffer.items.len != self.size) return error.FileChangedWhileArchived;
+        return builder.finish(a);
+    }
+
+    fn writeArchive(self: *const BackupPlan, output: *FramedWriter) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        try output.put(graph_archive.magic);
+        try output.put(&std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, 1))));
+        try output.put(&std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, @intCast(self.entries.items.len)))));
+        for (self.entries.items) |e| {
+            try output.put(&std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, @intCast(e.name.len)))));
+            try output.put(e.name);
+            try output.put(&std.mem.toBytes(std.mem.nativeToLittle(u64, e.size)));
+            const file = try std.Io.Dir.cwd().openFile(io, e.path, .{ .mode = .read_only, .follow_symlinks = false });
+            defer file.close(io);
+            var offset: u64 = 0;
+            while (offset < e.size) {
+                if (output.used == output.buffer.len) try output.flush();
+                const n: usize = @intCast(@min(e.size - offset, output.buffer.len - output.used));
+                const dst = output.buffer[output.used..][0..n];
+                if (try file.readPositionalAll(io, dst, offset) != n) return error.FileChangedWhileArchived;
+                output.used += n;
+                offset += n;
+            }
+            if ((try file.stat(io)).size != e.size) return error.FileChangedWhileArchived;
+        }
+        try output.flush();
+        if (output.bytes_read != self.size) return error.FileChangedWhileArchived;
+    }
+};
+
+// CANARY: REQ=REQ-SONNY-4900-LARGE-BACKUP; FEATURE="Backup Restore"; ASPECT=EncryptedRecords; STATUS=TESTED; TEST=tests/test_sonny6355_backup_encryption_fsync_output.zig; OWNER=storage; UPDATED=2026-12-31
+/// Version 4 remains the small-file format. A large store cannot fit in one
+/// backend call (signed int length). Version 5 bounds each compression and
+/// encryption operation, including on builds using the FIPS provider.
+pub const framed_version: u16 = 5;
+const single_record_limit = 64 << 20;
+const record_bytes = 8 << 20;
+const sealed_overhead = 12 + 16; // The existing nonce, tag and ciphertext layout.
+const max_encoded_bytes = record_bytes * 2;
+const Prefix = [24]u8; // Random archive ID and the complete GEODBAK1 byte count.
+const RecordInfo = [56]u8;
+
+/// Bind every record to this format, archive, position and expected length.
+/// The authenticated archive size fixes the number of records and the size
+/// of the last one. Do not serialize struct padding into associated data.
+fn recordInfo(prefix: Prefix, timestamp: i64, compression: CompressionType, index: u64, encoded_size: u32) RecordInfo {
+    var info: RecordInfo = undefined;
+    @memcpy(info[0..8], "GEOBREC5");
+    @memcpy(info[8..32], &prefix);
+    std.mem.writeInt(i64, info[32..40], timestamp, .little);
+    std.mem.writeInt(u32, info[40..44], @intFromEnum(compression), .little);
+    std.mem.writeInt(u64, info[44..52], index, .little);
+    std.mem.writeInt(u32, info[52..56], encoded_size, .little);
+    return info;
+}
+
+const FramedWriter = struct {
+    file: std.Io.File,
+    manager: *const BackupManager,
+    scratch: std.heap.ArenaAllocator,
+    timestamp: i64,
+    prefix: Prefix,
+    buffer: []u8,
+    used: usize = 0,
+    bytes_read: u64 = 0,
+    payload_len: u64 = 0,
+    crc: std.hash.crc.Crc32 = .init(),
+
+    fn emit(self: *FramedWriter, bytes: []const u8) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        try self.file.writePositionalAll(io, bytes, @sizeOf(BackupHeader) + self.payload_len);
+        self.crc.update(bytes);
+        self.payload_len += bytes.len;
+    }
+
+    fn put(self: *FramedWriter, in: []const u8) !void {
+        var remaining = in;
+        while (remaining.len != 0) {
+            if (self.used == self.buffer.len) try self.flush();
+            const n = @min(self.buffer.len - self.used, remaining.len);
+            @memcpy(self.buffer[self.used..][0..n], remaining[0..n]);
+            self.used += n;
+            remaining = remaining[n..];
+        }
+    }
+
+    fn flush(self: *FramedWriter) !void {
+        if (self.used == 0) return;
+        // A request allocator can retain every allocation until the RPC
+        // finishes. Reclaim the scratch space after each record instead.
+        defer _ = self.scratch.reset(.retain_capacity);
+        const scratch = self.scratch.allocator();
+        const compressed = try compressData(self.buffer[0..self.used], self.manager.config.compression, scratch);
+        defer scratch.free(compressed.data);
+        if (compressed.data.len > max_encoded_bytes or compressed.effective != self.manager.config.compression) return error.UnsupportedCompression;
+        const length: u32 = @intCast(compressed.data.len);
+        const info = recordInfo(self.prefix, self.timestamp, compressed.effective, self.bytes_read / record_bytes, length);
+        const sealed = try encryptData(compressed.data, self.manager.enc_key, &info, scratch);
+        defer scratch.free(sealed);
+        try self.emit(&std.mem.toBytes(std.mem.nativeToLittle(u32, length)));
+        try self.emit(sealed);
+        self.bytes_read += self.used;
+        self.used = 0;
+    }
+};
+
+fn writeFramed(manager: *const BackupManager, file: std.Io.File, plan: *const BackupPlan, timestamp: i64) !BackupHeader {
+    var prefix: Prefix = undefined;
+    try cb.Csprng.bytes(prefix[0..16]);
+    std.mem.writeInt(u64, prefix[16..24], plan.size, .little);
+    const block = try manager.allocator.alloc(u8, record_bytes);
+    defer manager.allocator.free(block);
+    var writer = FramedWriter{
+        .manager = manager,
+        .scratch = .init(manager.allocator),
+        .file = file,
+        .timestamp = timestamp,
+        .prefix = prefix,
+        .buffer = block,
+    };
+    defer writer.scratch.deinit();
+    try writer.emit(&prefix);
+    try plan.writeArchive(&writer);
+    return .{
+        .magic = BACKUP_MAGIC,
+        .version = framed_version,
+        .backup_type = .full,
+        .timestamp = timestamp,
+        .compression = manager.config.compression,
+        .encrypted = true,
+        .payload_len = writer.payload_len,
+        .checksum = writer.crc.final(),
+    };
+}
+
+const FramedReader = struct {
+    file: std.Io.File,
+    remaining: u64,
+    offset: u64 = @sizeOf(BackupHeader),
+    crc: std.hash.crc.Crc32 = .init(),
+
+    fn take(self: *FramedReader, dest: []u8) !void {
+        if (dest.len > self.remaining) return error.InvalidBackupFile;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (try self.file.readPositionalAll(io, dest, self.offset) != dest.len) return error.InvalidBackupFile;
+        self.crc.update(dest);
+        self.offset += dest.len;
+        self.remaining -= dest.len;
+    }
+};
+
+fn readFramed(a: std.mem.Allocator, file: std.Io.File, h: BackupHeader, key: [32]u8) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var reader = FramedReader{ .file = file, .remaining = h.payload_len };
+    var prefix: Prefix = undefined;
+    try reader.take(&prefix);
+    const size = std.math.cast(usize, std.mem.readInt(u64, prefix[16..24], .little)) orelse return error.ArchiveTooLarge;
+    if (size < 16 or (size - 1) / record_bytes + 1 > reader.remaining / (4 + sealed_overhead + 1)) return error.InvalidBackupFile;
+
+    var archive: ?[]u8 = null;
+    errdefer if (archive) |data| a.free(data);
+    var offset: usize = 0;
+    while (offset < size) {
+        defer _ = arena.reset(.retain_capacity);
+        var encoded: [4]u8 = undefined;
+        try reader.take(&encoded);
+        const length = std.mem.readInt(u32, &encoded, .little);
+        if (length == 0 or length > max_encoded_bytes) return error.InvalidBackupFile;
+        const sealed = try scratch.alloc(u8, sealed_overhead + length);
+        defer scratch.free(sealed);
+        try reader.take(sealed);
+        const info = recordInfo(prefix, h.timestamp, h.compression, offset / record_bytes, length);
+        const decoded = try decryptData(sealed, key, &info, scratch);
+        defer scratch.free(decoded);
+
+        // Authenticate the prefix before allocating the archive, then bound
+        // each decompression by its expected output in the final buffer.
+        if (archive == null) archive = try a.alloc(u8, size);
+        const expected = @min(record_bytes, size - offset);
+        const dest = archive.?[offset..][0..expected];
+        switch (h.compression) {
+            .none => {
+                if (decoded.len != expected) return error.InvalidBackupFile;
+                @memcpy(dest, decoded);
+            },
+            .gzip => {
+                var in = std.Io.Reader.fixed(decoded);
+                var out = std.Io.Writer.fixed(dest);
+                var flate = std.compress.flate.Decompress.init(&in, .gzip, &.{});
+                const n = flate.reader.streamRemaining(&out) catch return error.InvalidBackupFile;
+                if (n != expected) return error.InvalidBackupFile;
+            },
+            else => return error.UnsupportedCompression,
+        }
+        offset += expected;
+    }
+    if (reader.remaining != 0) return error.InvalidBackupFile;
+    if (reader.crc.final() != h.checksum) return error.BackupChecksumMismatch;
+    return archive orelse error.InvalidBackupFile;
+}
+
+fn backupKey(enc_key: ?[32]u8, allocator: std.mem.Allocator) ![32]u8 {
+    if (enc_key) |key| return key;
+    const raw = getEnvVarOwned(allocator, "GEODE_TDE_KEY") catch return error.MissingEncryptionKey;
+    defer allocator.free(raw);
+    return parseHexKey(raw);
 }
 
 /// A backup file read from disk and verified: its header, and the GEODBAK1
@@ -684,7 +965,9 @@ pub const ArchiveStats = graph_archive.ArchiveStats;
 pub fn decodeBackupHeader(header_buf: *const [@sizeOf(BackupHeader)]u8) !BackupHeader {
     const endian = builtin.cpu.arch.endian();
     if (std.mem.readInt(u32, header_buf[@offsetOf(BackupHeader, "magic")..][0..4], endian) != BACKUP_MAGIC) return error.InvalidBackupFile;
-    if (std.mem.readInt(u16, header_buf[@offsetOf(BackupHeader, "version")..][0..2], endian) != BACKUP_VERSION) return error.InvalidBackupFile;
+    const v = std.mem.readInt(u16, header_buf[@offsetOf(BackupHeader, "version")..][0..2], endian);
+    if (v != BACKUP_VERSION and v != framed_version) return error.InvalidBackupFile;
+    if (v == framed_version and header_buf[@offsetOf(BackupHeader, "encrypted")] != 1) return error.InvalidBackupFile;
     if (header_buf[@offsetOf(BackupHeader, "encrypted")] > 1) return error.InvalidBackupFile;
     const raw_compression = std.mem.readInt(u32, header_buf[@offsetOf(BackupHeader, "compression")..][0..4], endian);
     if (std.enums.fromInt(CompressionType, raw_compression) == null) return error.InvalidBackupFile;
@@ -747,7 +1030,14 @@ pub fn readBackupFile(allocator: std.mem.Allocator, path: []const u8, enc_key: ?
 
     const file_len = (try file.stat(io)).size;
     if (header.payload_len > file_len -| header_buf.len) return error.InvalidBackupFile;
-    const payload_len: usize = @intCast(header.payload_len);
+    if (header.version == framed_version) {
+        if (header.payload_len != file_len - header_buf.len) return error.InvalidBackupFile;
+        const archive = try readFramed(allocator, file, header, try backupKey(enc_key, allocator));
+        errdefer allocator.free(archive);
+        const stats = try validateArchive(allocator, archive);
+        return .{ .header = header, .archive = archive, .stats = stats };
+    }
+    const payload_len = std.math.cast(usize, header.payload_len) orelse return error.ArchiveTooLarge;
     const payload = try allocator.alloc(u8, payload_len);
     defer allocator.free(payload);
     const pl_n = try file.readPositionalAll(io, payload, header_buf.len);
@@ -758,12 +1048,8 @@ pub fn readBackupFile(allocator: std.mem.Allocator, path: []const u8, enc_key: ?
     var decrypted: []u8 = payload;
     var decrypted_owned = false;
     if (header.encrypted) {
-        const key = enc_key orelse blk: {
-            const raw = getEnvVarOwned(allocator, "GEODE_TDE_KEY") catch return error.MissingEncryptionKey;
-            defer allocator.free(raw);
-            break :blk try parseHexKey(raw);
-        };
-        decrypted = try decryptData(payload, key, allocator);
+        const key = try backupKey(enc_key, allocator);
+        decrypted = try decryptData(payload, key, "", allocator);
         decrypted_owned = true;
     }
     defer if (decrypted_owned) allocator.free(decrypted);
@@ -1300,7 +1586,7 @@ fn decompressData(data: []const u8, compression: CompressionType, allocator: std
     }
 }
 
-fn encryptData(data: []const u8, key: [32]u8, allocator: std.mem.Allocator) ![]u8 {
+fn encryptData(data: []const u8, key: [32]u8, info: []const u8, allocator: std.mem.Allocator) ![]u8 {
     const NonceSize = 12;
     const TagSize = 16;
 
@@ -1311,7 +1597,7 @@ fn encryptData(data: []const u8, key: [32]u8, allocator: std.mem.Allocator) ![]u
     const ciphertext = try allocator.alloc(u8, data.len);
     errdefer allocator.free(ciphertext);
 
-    try cb.Aead.seal(.aes_256_gcm, &key, &nonce, "", data, ciphertext, &tag);
+    try cb.Aead.seal(.aes_256_gcm, &key, &nonce, info, data, ciphertext, &tag);
 
     const result = try allocator.alloc(u8, NonceSize + TagSize + data.len);
     @memcpy(result[0..NonceSize], &nonce);
@@ -1322,7 +1608,7 @@ fn encryptData(data: []const u8, key: [32]u8, allocator: std.mem.Allocator) ![]u
     return result;
 }
 
-fn decryptData(data: []const u8, key: [32]u8, allocator: std.mem.Allocator) ![]u8 {
+fn decryptData(data: []const u8, key: [32]u8, info: []const u8, allocator: std.mem.Allocator) ![]u8 {
     const NonceSize = 12;
     const TagSize = 16;
     const Overhead = NonceSize + TagSize;
@@ -1342,7 +1628,7 @@ fn decryptData(data: []const u8, key: [32]u8, allocator: std.mem.Allocator) ![]u
 
     // The errdefer above frees `plaintext`; freeing it here too was a double
     // free that crashed every restore with the wrong key (SONNY-6280).
-    cb.Aead.open(.aes_256_gcm, &key, &nonce, "", ciphertext, &tag, plaintext) catch return error.DecryptionFailed;
+    cb.Aead.open(.aes_256_gcm, &key, &nonce, info, ciphertext, &tag, plaintext) catch return error.DecryptionFailed;
 
     return plaintext;
 }

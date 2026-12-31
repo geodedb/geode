@@ -322,3 +322,104 @@ test "SONNY-6355 (6) backup create refuses a missing --output directory, local a
     }
     try testing.expectEqual(@as(usize, 0), bad);
 }
+
+test "SONNY-4900 large encrypted archives restore across record boundaries" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const a = testing.allocator;
+    var root = try test_scratch.ScratchDir.create("sonny4900-framed");
+    defer root.remove();
+    const cwd = root.path();
+    const env = [_][2][]const u8{.{ "GEODE_TDE_KEY", tde_key_hex }};
+    const src = try makeStore(a, cwd, "source", &env);
+    defer a.free(src);
+    const sample = "pages.bin";
+    const boundary = 8 << 20;
+    const length = (64 << 20) + 317;
+    const offsets = [_]u64{ 0, boundary - 3, boundary + 71, 3 * boundary, length - 6 };
+    const path = try join(a, src, sample);
+    defer a.free(path);
+    {
+        const file = try std.Io.Dir.cwd().createFile(fsIo(), path, .{});
+        defer file.close(fsIo());
+        try file.setLength(fsIo(), length);
+        for (offsets, 0..) |offset, i| try file.writePositionalAll(fsIo(), &[_]u8{ 'm', 'a', 'r', 'k', ':', @intCast(i) }, offset);
+    }
+    const out = try join(a, cwd, "multi.backup");
+    defer a.free(out);
+    {
+        const run = try runGeode(&.{ geode_binary, "backup", "create", "--local", "--compress", "--data-dir", src, "--output", out }, cwd, &env);
+        defer run.deinit();
+        try testing.expectEqual(@as(?u8, 0), run.code);
+    }
+    const hdr = try backup.readBackupHeader(out);
+    try testing.expect(hdr.header.encrypted);
+    try testing.expectEqual(@as(u16, 5), hdr.header.version);
+    try testing.expectEqual(backup.CompressionType.gzip, hdr.header.compression);
+    try testing.expectEqual(hdr.file_size, hdr.header.payload_len + @sizeOf(backup.BackupHeader));
+    try testing.expect(hdr.file_size < length / 2);
+    try testing.expectError(error.DecryptionFailed, backup.readBackupFile(a, out, hexKey(other_key_hex)));
+
+    const dst = try join(a, cwd, "restored");
+    defer a.free(dst);
+    {
+        const run = try runGeode(&.{ geode_binary, "restore", out, "--data-dir", dst, "--yes" }, cwd, &env);
+        defer run.deinit();
+        try testing.expectEqual(@as(?u8, 0), run.code);
+    }
+    const restored = try join(a, dst, sample);
+    defer a.free(restored);
+    const file = try std.Io.Dir.cwd().openFile(fsIo(), restored, .{});
+    defer file.close(fsIo());
+    try testing.expectEqual(@as(u64, length), (try file.stat(fsIo())).size);
+    for (offsets, 0..) |offset, i| {
+        var got: [6]u8 = undefined;
+        try testing.expectEqual(got.len, try file.readPositionalAll(fsIo(), &got, offset));
+        try testing.expectEqualSlices(u8, "mark:", got[0..5]);
+        try testing.expectEqual(@as(u8, @intCast(i)), got[5]);
+    }
+}
+
+// Uncompressed records take a different path through the reader. The
+// logical archive length need not be a multiple of the record size.
+test "SONNY-4900 encrypted records without gzip round trip and an incomplete copy cannot be restored" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const a = testing.allocator;
+    var root = try test_scratch.ScratchDir.create("sonny4900-uncompressed");
+    defer root.remove();
+    const cwd = root.path();
+    const env = [_][2][]const u8{.{ "GEODE_TDE_KEY", tde_key_hex }};
+    const src = try makeStore(a, cwd, "source", &env);
+    defer a.free(src);
+    const path = try join(a, src, "pages.bin");
+    defer a.free(path);
+    const length = (64 << 20) + 1031;
+    {
+        const file = try std.Io.Dir.cwd().createFile(fsIo(), path, .{});
+        defer file.close(fsIo());
+        try file.setLength(fsIo(), length);
+        try file.writePositionalAll(fsIo(), "record boundary", (8 << 20) - 5);
+        try file.writePositionalAll(fsIo(), "last page", length - 9);
+    }
+    const out = try join(a, cwd, "multi.backup");
+    defer a.free(out);
+    const run = try runGeode(&.{ geode_binary, "backup", "create", "--local", "--data-dir", src, "--output", out }, cwd, &env);
+    defer run.deinit();
+    try testing.expectEqual(@as(?u8, 0), run.code);
+    {
+        var decoded = try backup.readBackupFile(a, out, hexKey(tde_key_hex));
+        defer decoded.deinit(a);
+        try testing.expect(decoded.header.encrypted);
+        try testing.expectEqual(@as(u16, 5), decoded.header.version);
+        try testing.expectEqual(backup.CompressionType.none, decoded.header.compression);
+        try testing.expect(decoded.stats.bytes >= length);
+        try testing.expect(std.mem.indexOf(u8, decoded.archive, "record boundary") != null);
+        try testing.expect(std.mem.indexOf(u8, decoded.archive, "last page") != null);
+    }
+    {
+        const file = try std.Io.Dir.cwd().openFile(fsIo(), out, .{ .mode = .read_write });
+        defer file.close(fsIo());
+        const size = (try file.stat(fsIo())).size;
+        try file.setLength(fsIo(), size - 1);
+    }
+    try testing.expectError(error.InvalidBackupFile, backup.readBackupFile(a, out, hexKey(tde_key_hex)));
+}
