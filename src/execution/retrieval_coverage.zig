@@ -185,12 +185,26 @@ pub fn scan(a: Allocator, ctx: Context, labels: []const []const u8, indexes: []I
     const node_ids = try store.getAllNodes(a);
     defer a.free(node_ids);
     try reads.check();
+    // A restored graph enumerates ids in hash order. Sort once, before
+    // fetching bodies, to visit nearby ids together. Compaction below
+    // preserves this order for the digest and the endpoint checks.
+    std.mem.sort(u64, node_ids, {}, std.sort.asc(u64));
+    // Use the query's metered scratch space for one independent row at
+    // a time. This includes large vectors, even for full-text probes:
+    // visibility policies can depend on any property of the node.
+    var row = std.heap.ArenaAllocator.init(a);
+    defer row.deinit();
     var n: usize = 0;
     for (node_ids, 0..) |id, processed| {
         try reads.check();
         if (processed != 0 and processed % 256 == 0) reads.completedBatch();
-        var node = try store.transientNodeChecked(id) orelse continue;
-        defer graph_store.freeNodeValue(store.allocator, &node);
+        defer {
+            // The visibility verdict cache stores ids, but its predicate
+            // row borrows property keys and values from this snapshot.
+            scope.rls_row.clearRetainingCapacity();
+            _ = row.reset(.retain_capacity);
+        }
+        const node = try store.snapshotForProbe(&row, id) orelse continue;
         if (!scope.nodeVisible(&node)) continue;
         for (labels) |label| {
             if (hasLabel(node.labels, label)) break;
@@ -200,7 +214,6 @@ pub fn scan(a: Allocator, ctx: Context, labels: []const []const u8, indexes: []I
         for (indexes) |*index| try index.include(&node);
     }
     const nodes = node_ids[0..n];
-    std.mem.sort(u64, nodes, {}, std.sort.asc(u64));
     const edge_ids = if (with_edges) try store.allEdgeIds(a) else try a.alloc(u64, 0);
     defer a.free(edge_ids);
     try reads.check();

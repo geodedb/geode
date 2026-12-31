@@ -476,3 +476,50 @@ test "SONNY-779 bound keyword read checks the current words before sharing the i
     s.ctx.query_param_values = &.{.{ .Str = "k" }};
     try checkKeywordView(s.ctx, lookup, false);
 }
+
+// CANARY: REQ=REQ-SONNY-RETRIEVAL-READY-001; FEATURE="RetrievalReady"; ASPECT=TenantCoverageBatches; STATUS=TESTED; TEST=tests/test_retrieval_ready.zig; OWNER=execution; UPDATED=2026-12-31
+test "SONNY-779 a tenant scan can stop between batches and start over with independent rows" {
+    h.execution.initEvaluator();
+    var s = try h.Session.init(.tenant_scoped);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    try s.execAs(h.tenant_a, null, "UNWIND range(0, 260) AS i CREATE (:Doc {i:i, body:'gull shore', emb:vectorf32([1.0,2.0])})");
+    try s.execAs(h.tenant_b, null, "UNWIND range(0, 258) AS i CREATE (:Doc {i:i, body:'loon lake'})");
+    try s.execAs(null, null, fts);
+    try s.execAs(null, null, vec);
+    const before = geode.tenancy.isStrictTenancy();
+    geode.tenancy.setStrictTenancy(true);
+    defer geode.tenancy.setStrictTenancy(before);
+    s.ctx.tenant_id = h.tenant_b;
+    const text = "CALL geode.retrieval.coverage('Doc','body')";
+    const Progress = struct {
+        batches: usize = 0,
+        stop: std.atomic.Value(bool) = .init(false),
+        fn report(reader: *anyopaque) void {
+            const p: *@This() = @ptrCast(@alignCast(reader));
+            p.batches += 1;
+            p.stop.store(true, .release);
+        }
+    };
+    {
+        var progress = Progress{};
+        geode.read_budget.setProgressSink(.{ .reader = &progress, .notify = Progress.report });
+        defer geode.read_budget.setProgressSink(null);
+        geode.read_budget.setStreamCancelSource(&progress.stop);
+        defer geode.read_budget.setStreamCancelSource(null);
+        try t.expectError(error.ReadQueryCancelled, s.run(text));
+        try t.expectEqual(@as(usize, 1), progress.batches);
+    }
+    for ([_]bool{ false, true, false }) |first| {
+        s.ctx.tenant_id = if (first) h.tenant_a else h.tenant_b;
+        const n: i64 = if (first) 260 else 258;
+        var body = try s.runWith(a, text);
+        defer body.deinit(a);
+        try t.expectEqual(n, body.rows[0][0].Int);
+        try t.expectEqual(n, body.rows[0][1].Int);
+        var emb = try s.runWith(a, coverage);
+        defer emb.deinit(a);
+        try t.expectEqual(if (first) n else @as(i64, 0), emb.rows[0][0].Int);
+        try t.expectEqual(n, emb.rows[0][1].Int);
+    }
+}

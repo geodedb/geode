@@ -5803,6 +5803,7 @@ REQ-SONNY-RETRIEVAL-READY-001,RetrievalReady,KnnPlan,TESTED,,,execution,2026-12-
 REQ-SONNY-RETRIEVAL-READY-001,RetrievalReady,MembershipChanges,TESTED,,,storage,2026-12-30,src/storage/fts_storage_adapter.zig,911
 REQ-SONNY-RETRIEVAL-READY-001,RetrievalReady,Procedure,TESTED,,,execution,2026-12-30,tests/test_retrieval_ready.zig,1
 REQ-SONNY-RETRIEVAL-READY-001,RetrievalReady,ProtocolRestart,TESTED,,,execution,2026-12-30,tests/test_sonny6595_vector_write_paths.zig,497
+REQ-SONNY-RETRIEVAL-READY-001,RetrievalReady,TenantCoverageBatches,TESTED,,,execution,2026-12-31,tests/test_retrieval_ready.zig,480
 REQ-SONNY-RETRIEVAL-READY-001,RetrievalReady,Verdict,TESTED,,,execution,2026-12-30,src/execution/retrieval_dispatch.zig,2
 REQ-SONNY-VECTOR-GENERATION-001,VectorIndex,GenerationProcedures,TESTED,,,index,2026-12-30,src/execution/vector_dispatch.zig,2
 REQ-SONNY-VECTOR-GENERATION-001,VectorIndex,GenerationPromotion,TESTED,,,index,2026-12-30,src/index/vector_generation.zig,3
