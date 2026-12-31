@@ -4238,13 +4238,34 @@ pub const GraphStore = struct {
     /// into the cache map.
     fn hydrateNodeCb(ctx: *anyopaque, allocator: std.mem.Allocator, node_id: u64) anyerror!?Node {
         const self: *GraphStore = @ptrCast(@alignCast(ctx));
+        return self.hydrateProbeFields(allocator, node_id, .all);
+    }
+
+    // CANARY: REQ=REQ-SONNY-RETRIEVAL-READY-001; FEATURE="RetrievalReady"; ASPECT=ProbeFields; STATUS=TESTED; TEST=tests/test_retrieval_ready.zig; OWNER=storage; UPDATED=2026-12-31
+    /// Graph, labels and the stored tenant tag are part of every snapshot.
+    /// Use .all whenever a row predicate can inspect arbitrary properties.
+    pub const ProbeFields = union(enum) {
+        all,
+        metadata,
+        property: []const u8,
+
+        fn includes(self: ProbeFields, key: []const u8) bool {
+            return switch (self) {
+                .all => true,
+                .metadata => false,
+                .property => |name| std.mem.eql(u8, name, key),
+            };
+        }
+    };
+
+    fn hydrateProbeFields(self: *GraphStore, allocator: std.mem.Allocator, node_id: u64, fields: ProbeFields) anyerror!?Node {
         const adapter = global_adapter orelse return null;
         const gs = self.resolveNodeGraphSlot(node_id) orelse return null;
         defer self.unpinIdMap(gs.map);
         // SONNY-6621: a graph dropped under the read leaves the node absent
         // (as `hydrateEdgeCb` treats it), not unreadable; any other error is
         // the read's.
-        var node = (materializeNodeFromEngine(adapter, allocator, gs.graph_name, gs.slot_id, node_id) catch |err| switch (err) {
+        var node = (materializeProbeFields(adapter, allocator, gs.graph_name, gs.slot_id, node_id, fields) catch |err| switch (err) {
             error.GraphNotFound => return null,
             else => return err,
         }) orelse return null;
@@ -4269,6 +4290,17 @@ pub const GraphStore = struct {
         graph_name: []const u8,
         slot_id: u64,
         public_id: u64,
+    ) anyerror!?Node {
+        return materializeProbeFields(adapter, allocator, graph_name, slot_id, public_id, .all);
+    }
+
+    fn materializeProbeFields(
+        adapter: *graph_storage_adapter.StorageAdapter,
+        allocator: std.mem.Allocator,
+        graph_name: []const u8,
+        slot_id: u64,
+        public_id: u64,
+        fields: ProbeFields,
     ) anyerror!?Node {
         // CANARY: REQ=REQ-SONNY-3314-IDMAP-PINS; FEATURE="IdMap"; ASPECT=StoragePinOnNodeHydration; STATUS=TESTED; TEST=tests/test_sonny3314_idmap_holders.zig; OWNER=storage; UPDATED=2026-12-21
         // SONNY-3314: the IdMap owns the name, but only a storage pin
@@ -4314,45 +4346,49 @@ pub const GraphStore = struct {
         parts_owned_here = false;
         errdefer freeNodeValue(allocator, &node);
 
-        // Properties (all user-visible properties; internal keys are filtered by
-        // the adapter's shouldExposePropertyKey).
-        var props = graph_storage_adapter.StorageAdapter.getAllNodePropertiesPinned(mg, slot_id, allocator) catch |err| switch (err) {
-            error.NodeNotFound => {
-                // SONNY-3314: the node built so far is freed (it leaked).
-                freeNodeValue(allocator, &node);
-                return null;
-            },
-            else => return err,
-        };
-        defer {
+        // Skip unrelated payloads before decoding. Keep the usual property
+        // conversion and tombstone handling. The tenant read below is
+        // independent of the user-visible property selection.
+        if (fields != .metadata) {
+            const key = if (fields == .property) fields.property else null;
+            var props = graph_storage_adapter.StorageAdapter.getNodeFieldsPinned(mg, slot_id, allocator, key) catch |err| switch (err) {
+                error.NodeNotFound => {
+                    // SONNY-3314: the node built so far is freed (it leaked).
+                    freeNodeValue(allocator, &node);
+                    return null;
+                },
+                else => return err,
+            };
+            defer {
+                var pit = props.iterator();
+                while (pit.next()) |e| {
+                    allocator.free(e.key_ptr.*);
+                    // Engine storage PropertyValue: only `.string` owns heap.
+                    switch (e.value_ptr.*) {
+                        .string => |s| allocator.free(s),
+                        else => {},
+                    }
+                }
+                props.deinit();
+            }
             var pit = props.iterator();
             while (pit.next()) |e| {
-                allocator.free(e.key_ptr.*);
-                // Engine storage PropertyValue: only `.string` owns heap.
-                switch (e.value_ptr.*) {
-                    .string => |s| allocator.free(s),
-                    else => {},
-                }
+                // C3 (review-0023): skip `.null` — the adapter's removeNodeProperty
+                // writes a `.null` TOMBSTONE (putPropertyTxn(key, .null)), it never
+                // physically deletes the key. Materializing the tombstone as a
+                // present PropertyValue.Null made a durably-REMOVEd property
+                // resurface after reopen (live remove = fetchRemove = truly absent).
+                if (e.value_ptr.* == .null) continue;
+                const value = try graph_storage_adapter.fromStorageProperty(allocator, e.value_ptr.*);
+                // SONNY-6268: failure-atomic put (the value leaked when the slot
+                // could not be made). A duplicate key (shouldn't happen) keeps
+                // the last value and frees the one it replaces (that leaked too).
+                const replaced = node.properties.putValue(allocator, e.key_ptr.*, value) catch |err| {
+                    freePropertyValueWithAllocator(allocator, value);
+                    return err;
+                };
+                if (replaced) |old| freePropertyValueWithAllocator(allocator, old);
             }
-            props.deinit();
-        }
-        var pit = props.iterator();
-        while (pit.next()) |e| {
-            // C3 (review-0023): skip `.null` — the adapter's removeNodeProperty
-            // writes a `.null` TOMBSTONE (putPropertyTxn(key, .null)), it never
-            // physically deletes the key. Materializing the tombstone as a
-            // present PropertyValue.Null made a durably-REMOVEd property
-            // resurface after reopen (live remove = fetchRemove = truly absent).
-            if (e.value_ptr.* == .null) continue;
-            const value = try graph_storage_adapter.fromStorageProperty(allocator, e.value_ptr.*);
-            // SONNY-6268: failure-atomic put (the value leaked when the slot
-            // could not be made). A duplicate key (shouldn't happen) keeps
-            // the last value and frees the one it replaces (that leaked too).
-            const replaced = node.properties.putValue(allocator, e.key_ptr.*, value) catch |err| {
-                freePropertyValueWithAllocator(allocator, value);
-                return err;
-            };
-            if (replaced) |old| freePropertyValueWithAllocator(allocator, old);
         }
 
         // Tenant id: persisted as an internal property; absent ⇒ default.
@@ -4583,16 +4619,26 @@ pub const GraphStore = struct {
     /// resets its scratch arena. No reference to a resident value escapes
     /// the shard lock. On a miss, hydrate only after releasing that lock.
     pub fn snapshotForProbe(self: *const GraphStore, scratch: *std.heap.ArenaAllocator, id: u64) !?Node {
+        return self.snapshotProbeFields(scratch, id, .all);
+    }
+
+    /// A partial snapshot belongs to this probe only. Never put it in the
+    /// resident cache or evaluate a general predicate on it.
+    pub fn snapshotProbeFields(self: *const GraphStore, scratch: *std.heap.ArenaAllocator, id: u64, fields: ProbeFields) !?Node {
         const mut: *GraphStore = @constCast(self);
         {
             mut.nodes.lockShardShared(id);
             defer mut.nodes.unlockShardShared(id);
-            if (mut.nodes.getPtrUnlocked(id)) |resident| return try cloneNodeInto(scratch.allocator(), resident);
+            if (mut.nodes.getPtrUnlocked(id)) |resident| return try cloneProbeFields(scratch.allocator(), resident, fields);
         }
-        return try hydrateNodeCb(@ptrCast(mut), scratch.allocator(), id);
+        return try mut.hydrateProbeFields(scratch.allocator(), id, fields);
     }
 
     fn cloneNodeInto(alloc: std.mem.Allocator, src: *const Node) !Node {
+        return cloneProbeFields(alloc, src, .all);
+    }
+
+    fn cloneProbeFields(alloc: std.mem.Allocator, src: *const Node, fields: ProbeFields) !Node {
         const labels_copy = try alloc.alloc([]const u8, src.labels.len);
         for (src.labels, 0..) |label, i| {
             labels_copy[i] = try alloc.dupe(u8, label);
@@ -4600,6 +4646,7 @@ pub const GraphStore = struct {
         var props = CompactPropertyMap.init(alloc);
         var prop_it = src.properties.iterator();
         while (prop_it.next()) |prop| {
+            if (!fields.includes(prop.key_ptr.*)) continue;
             const key = try alloc.dupe(u8, prop.key_ptr.*);
             try props.put(key, try copyPropertyValueWithAllocator(alloc, prop.value_ptr.*));
         }

@@ -523,3 +523,81 @@ test "SONNY-779 a tenant scan can stop between batches and start over with indep
         try t.expectEqual(n, emb.rows[0][1].Int);
     }
 }
+
+// CANARY: REQ=REQ-SONNY-RETRIEVAL-READY-001; FEATURE="RetrievalReady"; ASPECT=ScopedLabelCandidates; STATUS=TESTED; TEST=tests/test_retrieval_ready.zig; OWNER=execution; UPDATED=2026-12-31
+test "SONNY-779 label coverage reads its own candidates and still checks every tenant and property" {
+    h.execution.initEvaluator();
+    var s = try h.Session.init(.tenant_scoped);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    try s.execAs(h.tenant_a, null, "UNWIND range(0, 520) AS i CREATE (:File {i:i,body:'independent text'})");
+    try s.execAs(h.tenant_a, null, pair);
+    try s.execAs(h.tenant_b, null, add);
+    try s.execAs(null, null, fts);
+    try s.execAs(null, null, vec);
+    const before = geode.tenancy.isStrictTenancy();
+    geode.tenancy.setStrictTenancy(true);
+    defer geode.tenancy.setStrictTenancy(before);
+
+    const Count = struct {
+        batches: usize = 0,
+        fn report(reader: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(reader));
+            self.batches += 1;
+        }
+    };
+    var counter = Count{};
+    geode.read_budget.setProgressSink(.{ .reader = &counter, .notify = Count.report });
+    defer geode.read_budget.setProgressSink(null);
+    for ([_]bool{ true, false }) |first| {
+        s.ctx.tenant_id = if (first) h.tenant_a else h.tenant_b;
+        const n: i64 = if (first) 2 else 1;
+        var body = try s.runWith(a, "CALL geode.retrieval.coverage('Doc','body')");
+        defer body.deinit(a);
+        try t.expectEqual(n, body.rows[0][0].Int);
+        try t.expectEqual(n, body.rows[0][1].Int);
+        var emb = try s.runWith(a, coverage);
+        defer emb.deinit(a);
+        try t.expectEqual(if (first) n else @as(i64, 0), emb.rows[0][0].Int);
+        try t.expectEqual(n, emb.rows[0][1].Int);
+    }
+    // Only three Doc candidates. The unrelated File rows would add two
+    // completed batches to every probe if we hydrated the whole database.
+    try t.expectEqual(@as(usize, 0), counter.batches);
+}
+
+test "SONNY-779 projected snapshots keep graph and tenant on a cache miss without publishing a partial row" {
+    h.execution.initEvaluator();
+    var s = try h.Session.init(.tenant_scoped);
+    defer s.deinit();
+    defer manager.cleanupGlobalIndexManager();
+    try s.execAs(h.tenant_a, null, pair);
+    const graph = h.graph_store.DEFAULT_GRAPH_NAME;
+    const store = h.graph_store.getGlobalStore(a);
+    const ids = (try store.snapshotNodesByLabel(a, graph, "Doc")) orelse return error.MissingLabels;
+    defer a.free(ids);
+    try t.expectEqual(@as(usize, 2), ids.len);
+    const id = ids[0];
+    for ([_]bool{ false, true }) |evicted| {
+        if (evicted) store.nodes.remove(id);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const meta = (try store.snapshotProbeFields(&arena, id, .metadata)) orelse return error.MissingMetadata;
+        try t.expectEqualStrings(graph, meta.graph_name);
+        try t.expectEqualStrings(h.tenant_a, meta.tenant_id);
+        try t.expectEqualStrings("Doc", meta.labels[0]);
+        try t.expectEqual(@as(usize, 0), meta.properties.count());
+        const limited = (try store.snapshotProbeFields(&arena, id, .{ .property = "emb" })) orelse return error.MissingVector;
+        try t.expectEqualStrings(h.tenant_a, limited.tenant_id);
+        try t.expectEqual(@as(usize, 1), limited.properties.count());
+        try t.expect(limited.properties.get("emb") != null);
+        const hidden = (try store.snapshotProbeFields(&arena, id, .{ .property = h.graph_store.INTERNAL_TENANT_ID_PROPERTY_KEY })) orelse return error.MissingMetadata;
+        try t.expectEqualStrings(h.tenant_a, hidden.tenant_id);
+        try t.expectEqual(@as(usize, 0), hidden.properties.count());
+        const full_row = (try store.snapshotForProbe(&arena, id)) orelse return error.MissingRow;
+        try t.expect(full_row.properties.get("emb") != null);
+        try t.expect(full_row.properties.get("body") != null);
+        try t.expect(full_row.properties.get("i") != null);
+        try t.expectEqualStrings(h.tenant_a, full_row.tenant_id);
+    }
+}

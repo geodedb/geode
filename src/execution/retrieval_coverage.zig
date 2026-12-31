@@ -182,16 +182,31 @@ pub fn scan(a: Allocator, ctx: Context, labels: []const []const u8, indexes: []I
     const store = graph_store.getGlobalStore(a);
     try reads.check();
     for (indexes) |*index| try index.open(a, ctx);
-    const node_ids = try store.getAllNodes(a);
+    // A coverage query has one graph and one label. Copy the posting
+    // under its lock, then release it before taking any node or index lock.
+    // The posting supplies candidates only. Recheck graph, tenant, policy,
+    // label and actual runtime membership below. Multi-label readiness
+    // retains the complete graph scan and its endpoint digest.
+    const single = !with_edges and labels.len == 1;
+    const node_ids = if (single)
+        (try store.snapshotNodesByLabel(a, scope.graph(), labels[0])) orelse try a.alloc(u64, 0)
+    else
+        try store.getAllNodes(a);
     defer a.free(node_ids);
     try reads.check();
     // A restored graph enumerates ids in hash order. Sort once, before
     // fetching bodies, to visit nearby ids together. Compaction below
     // preserves this order for the digest and the endpoint checks.
     std.mem.sort(u64, node_ids, {}, std.sort.asc(u64));
-    // Use the query's metered scratch space for one independent row at
-    // a time. This includes large vectors, even for full-text probes:
-    // visibility policies can depend on any property of the node.
+    // The graph and tenant tag are always required. A policy can use
+    // any field. Without one, text membership uses only the node id,
+    // while vector membership also needs the indexed property.
+    const fields: graph_store.GraphStore.ProbeFields = if (!single or scope.hop.rls_may_deny or indexes.len > 1)
+        .all
+    else if (indexes.len == 1 and indexes[0].selection.kind == .vector)
+        .{ .property = indexes[0].selection.property }
+    else
+        .metadata;
     var row = std.heap.ArenaAllocator.init(a);
     defer row.deinit();
     var n: usize = 0;
@@ -204,7 +219,8 @@ pub fn scan(a: Allocator, ctx: Context, labels: []const []const u8, indexes: []I
             scope.rls_row.clearRetainingCapacity();
             _ = row.reset(.retain_capacity);
         }
-        const node = try store.snapshotForProbe(&row, id) orelse continue;
+        if (processed != 0 and node_ids[processed - 1] == id) continue;
+        const node = try store.snapshotProbeFields(&row, id, fields) orelse continue;
         if (!scope.nodeVisible(&node)) continue;
         for (labels) |label| {
             if (hasLabel(node.labels, label)) break;

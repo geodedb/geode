@@ -11510,6 +11510,13 @@ pub const StorageAdapter = struct {
 
     /// Caller retains the graph until the returned data has been copied.
     pub fn getAllNodePropertiesPinned(mg: *ManagedGraph, node_id: u64, allocator: Allocator) !std.StringHashMap(gs.PropertyValue) {
+        return getNodeFieldsPinned(mg, node_id, allocator, null);
+    }
+
+    /// Use the same pinned storage snapshot and exposure rules for full
+    /// and single-property reads. Filter out other keys before decoding
+    /// their values, including large vector payloads.
+    pub fn getNodeFieldsPinned(mg: *ManagedGraph, node_id: u64, allocator: Allocator, only: ?[]const u8) !std.StringHashMap(gs.PropertyValue) {
         if (mg.isDropped()) return error.GraphNotFound;
         const rec = try mg.engine.getNode(node_id) orelse return error.NodeNotFound;
 
@@ -11530,6 +11537,7 @@ pub const StorageAdapter = struct {
         defer iter.deinit();
 
         while (try iter.next()) |entry| {
+            if (only) |key| if (!std.mem.eql(u8, key, entry.key)) continue;
             if (!shouldExposePropertyKey(entry.key)) continue;
             try putDecodedProperty(allocator, &result, entry.key, entry.encoded_value);
         }
