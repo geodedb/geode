@@ -153,6 +153,44 @@ pub fn resolveProcedureName(allocator: std.mem.Allocator, call_stmt: ast.CallPro
     };
 }
 
+fn bareProcedure(proc: ast.CallProcedure) bool {
+    return proc.yield_items == null and proc.filter == null and proc.return_clause == null and
+        proc.group_by == null and proc.having == null and proc.order_by == null and
+        proc.limit == null and proc.offset == null and proc.limit_param == null and proc.offset_param == null;
+}
+
+/// Only a bounded source-to-target lookup can hold the graph read lock
+/// through traversal. These are eligibility ceilings, not query limits.
+/// The executor still parses every option, checks visibility and enforces
+/// all four budgets (including the deadline inside the adjacency loop).
+pub fn isBudgetedPath(proc: ast.CallProcedure) bool {
+    if (!bareProcedure(proc) or !callProcedureMatchesName(proc, "algo.dijkstra.stream")) return false;
+    const args = proc.procedure.Call.args;
+    if (args.len != 3) return false;
+    for (args[0..2]) |endpoint| {
+        if (endpoint.* != .Param and endpoint.* != .Int) return false;
+    }
+    const options = @import("execution_helpers.zig").extractMapParameter(args, 2) orelse return false;
+    if (options.len > 16) return false;
+    const limits = [_]struct { key: []const u8, ceiling: i64 }{
+        .{ .key = "maxDepth", .ceiling = 8 },
+        .{ .key = "maxNeighbors", .ceiling = 32 },
+        .{ .key = "maxNodes", .ceiling = 256 },
+        .{ .key = "maxTimeMs", .ceiling = 5000 },
+    };
+    for (limits) |limit| {
+        var found = false;
+        for (options) |option| {
+            if (!std.mem.eql(u8, option.key, limit.key)) continue;
+            if (found or option.value.* != .Int or
+                option.value.Int < 1 or option.value.Int > limit.ceiling) return false;
+            found = true;
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
 /// Only a direct, short keyword lookup with an explicit cap. A zero cap
 /// means unlimited results. A projection, filter or companion clause may
 /// read other data and must retain the general snapshot path.
@@ -161,10 +199,7 @@ pub fn resolveProcedureName(allocator: std.mem.Allocator, call_stmt: ast.CallPro
 /// must remain literals and a missing or invalid value stays on the
 /// general path, where the executor reports the usual query error.
 pub fn isBoundedFulltextLookup(proc: ast.CallProcedure, context: ?@import("../execution.zig").ExecutionContext) bool {
-    if (proc.yield_items != null or proc.filter != null or proc.return_clause != null or
-        proc.group_by != null or proc.having != null or proc.order_by != null or
-        proc.limit != null or proc.offset != null or proc.limit_param != null or
-        proc.offset_param != null) return false;
+    if (!bareProcedure(proc)) return false;
     if (!callProcedureMatchesName(proc, "geode.fts.search")) return false;
     const args = proc.procedure.Call.args;
     if (args.len != 3 or args[0].* != .String or args[2].* != .Int or

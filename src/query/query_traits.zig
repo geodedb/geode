@@ -630,6 +630,15 @@ fn singleFulltextLookup(program: *const ast.Program, context: ?@import("../execu
         procedure_access.isBoundedFulltextLookup(stmt.Call.Procedure, context);
 }
 
+/// A bounded single path reads only the session graph. A companion
+/// statement, multi-graph read or write keeps the ordinary plan.
+pub fn singleBudgetedPath(plan: StatementPlan, program: *const ast.Program) bool {
+    if (!plan.needs_store_lock or plan.is_mutation or plan.reads_several_graphs or program.statements.len != 1) return false;
+    const stmt = program.statements[0];
+    return stmt == .Call and stmt.Call == .Procedure and
+        procedure_access.isBudgetedPath(stmt.Call.Procedure);
+}
+
 /// Make this decision on every request. Bound word lengths cannot be
 /// inferred from the query text or shared between prepared executions.
 /// The caller still checks RLS before acquiring a point-read view.

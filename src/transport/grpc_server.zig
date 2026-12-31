@@ -3543,6 +3543,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             var read_session: ?graph_store.QueryReadSession = null;
             var point_read_view: ?graph_store.PointReadView = null;
             var prev_active_read_store: ?*graph_store.GraphStore = null;
+            var path_read_active = false;
             if (needs_store_lock) {
                 if (write_locked) {
                     // Mutations: exclusive writer lock held across execute to
@@ -3578,6 +3579,21 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
                     }
+                } else if (query_traits.singleBudgetedPath(stmt_plan, &parse_result.program) and
+                    !execution.wouldEvaluateRLS())
+                {
+                    // Hydrate before locking as in snapshotUnderReadLock.
+                    // Long or unbounded traversals retain the snapshot path.
+                    const live = graph_store.getWritableGlobalStore(allocator);
+                    live.requireGraphHydrated(lock_graph) catch |err| {
+                        const info = proto_util.mapError(err);
+                        var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+                        defer resp.deinit(allocator);
+                        return encodeMessage(allocator, resp);
+                    };
+                    graph_lock_handle = graph_store.acquireGraphReadLockTagged(lock_graph, .fallback);
+                    prev_active_read_store = graph_store.pushActiveQueryReadStore(live);
+                    path_read_active = true;
                 } else if (query_traits.pointReadWithBindings(stmt_plan, &parse_result.program, exec_context) and
                     !execution.wouldEvaluateRLS())
                 {
@@ -3672,6 +3688,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                 // GAP-0753: Always pop the active-store thread-local and
                 // deinit the session on every exit path, including early
                 // returns on error.
+                if (path_read_active) graph_store.popActiveQueryReadStore(prev_active_read_store);
                 if (read_session) |*session| {
                     graph_store.popActiveQueryReadStore(prev_active_read_store);
                     session.deinit();

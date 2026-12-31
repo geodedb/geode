@@ -297,3 +297,91 @@ test "SONNY-2743: over gRPC a read-only session's changes are refused and the st
     try testing.expect(exec.ok);
     try testing.expectEqual(@as(usize, 1), countLabel(st, "X"));
 }
+
+// CANARY: REQ=REQ-SONNY-668-BOUNDED-PATH; FEATURE="RetrievalReady"; ASPECT=BoundedPathRead; STATUS=TESTED; TEST=tests/test_sonny2743_whole_program_gate.zig; OWNER=execution; UPDATED=2026-12-31
+test "SONNY-668: gRPC only visits the bounded path, no copy of the full graph" {
+    harness.silenceEngineLogs();
+    var h = try harness.Harness.init(testing.allocator);
+    defer h.deinit();
+    try h.seed(&.{"CREATE (:Start)-[:CALLS {w: 1}]->(:Finish)"});
+    const st = graph_store.getGlobalStore(testing.allocator);
+
+    const auth_was_enabled = user_mgmt.isAuthEnabled();
+    user_mgmt.setAuthEnabled(true);
+    defer user_mgmt.setAuthEnabled(auth_was_enabled);
+
+    var grpc_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer grpc_arena.deinit();
+    const ga = grpc_arena.allocator();
+    var sessions = grpc.SessionStore.init(ga, .{});
+    defer sessions.deinit();
+    grpc.setSessionStore(&sessions);
+    defer grpc.setSessionStore(null);
+    const reader = try sessions.createSession("reader", "", .ReadOnly, null, null, false, 0);
+
+    const src = (st.getNodesByLabel(session_graph, "Start") orelse return error.SeedMissing)[0];
+    const dst = (st.getNodesByLabel(session_graph, "Finish") orelse return error.SeedMissing)[0];
+    var params: std.ArrayList(schema.Param) = .empty;
+    for ([_][]const u8{ "src", "dst" }, [_]u64{ src, dst }) |key, id| {
+        try params.append(ga, .{ .name = key, .value = .{ .kind = .{ .int_val = .{ .value = @intCast(id), .kind = .INT } } } });
+    }
+    const call = "CALL algo.dijkstra.stream($src,$dst,{direction:'outgoing',relationshipTypes:['CALLS'],relationshipWeightProperty:'w',maxDepth:3,maxNodes:80,maxNeighbors:4";
+    defer graph_store.resetQueryReadSessionInitCount();
+    for ([_][]const u8{ call ++ ",maxTimeMs:5000,maxCost:2})", call ++ "})" }, 0..) |query, i| {
+        graph_store.resetQueryReadSessionInitCount();
+        const request = try encodeProto(ga, schema.ExecuteRequest{ .session_id = reader, .query = query, .params = params });
+        const response = try decodeProto(schema.ExecutionResponse, ga, try grpc.handleExecute(request, ga, null));
+        switch (response.payload orelse return error.MissingPayload) {
+            .schema => {},
+            .@"error" => |e| {
+                std.debug.print("traversal refused: {s}\n", .{e.message});
+                return error.ReadRefused;
+            },
+            else => return error.UnexpectedPayload,
+        }
+        try testing.expect(graph_store.getActiveQueryReadStore() == null);
+        if (i == 0) {
+            try testing.expectEqual(@as(u64, 0), graph_store.getQueryReadSessionInitCount());
+        } else {
+            try testing.expect(graph_store.getQueryReadSessionInitCount() > 0);
+        }
+    }
+}
+
+fn checkPathRead(query: []const u8, eligible: bool) !void {
+    var parsed = try geode.parseGql(query, testing.allocator);
+    defer parsed.deinit();
+    const analysis = query_traits.analyzeProgram(&parsed.program);
+    for (both) |t| {
+        const plan = query_traits.statementPlan(&parsed.program, &analysis, session_graph, graph_store.DEFAULT_GRAPH_NAME, t);
+        try testing.expect(!plan.point_read);
+        try testing.expectEqual(eligible, query_traits.singleBudgetedPath(plan, &parsed.program));
+    }
+}
+
+test "SONNY-668: only one tightly budgeted path can use a locked traversal" {
+    const start = "CALL algo.dijkstra.stream($a,$b,{";
+    const limits = "maxDepth:8,maxNodes:256,maxNeighbors:32,maxTimeMs:5000";
+    const path = start ++ limits ++ "})";
+    try checkPathRead(path, true);
+    for ([_][]const u8{
+        "CALL algo.dijkstra.stream(1,2)",
+        "CALL algo.dijkstra.stream(1,2,'w')",
+        "CALL algo.bfs.stream(1,{" ++ limits ++ "})",
+        start ++ "maxDepth:8,maxNodes:256,maxNeighbors:32})",
+        start ++ "maxDepth:8,maxNodes:256,maxTimeMs:5000})",
+        start ++ "maxDepth:8,maxNeighbors:32,maxTimeMs:5000})",
+        start ++ "maxNodes:256,maxNeighbors:32,maxTimeMs:5000})",
+        start ++ "maxDepth:8,maxNodes:257,maxNeighbors:32,maxTimeMs:5000})",
+        start ++ "maxDepth:8,maxNodes:256,maxNeighbors:33,maxTimeMs:5000})",
+        start ++ "maxDepth:9,maxNodes:256,maxNeighbors:32,maxTimeMs:5000})",
+        start ++ "maxDepth:8,maxNodes:256,maxNeighbors:32,maxTimeMs:5001})",
+        start ++ "maxDepth:8,maxNodes:0,maxNeighbors:32,maxTimeMs:5000})",
+        start ++ "maxDepth:$d,maxNodes:256,maxNeighbors:32,maxTimeMs:5000})",
+        start ++ limits ++ ",maxTimeMs:20})",
+        path ++ " YIELD path, cost",
+        "USE GRAPH other; " ++ path,
+        "CREATE (:Doc); " ++ path,
+        path ++ "; MATCH (n) RETURN n",
+    }) |query| try checkPathRead(query, false);
+}

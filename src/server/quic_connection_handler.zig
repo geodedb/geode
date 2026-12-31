@@ -8540,6 +8540,7 @@ fn handleClientMessage(
             var read_session: ?graph_store.QueryReadSession = null;
             var point_read_view: ?graph_store.PointReadView = null;
             var prev_active_read_store: ?*graph_store.GraphStore = null;
+            var path_read_active = false;
             // Task 1 (throughput plan): start per-mutation timing sample.
             // Scope note: only mutations go through the write-lock branch and
             // then the executeProgramWithContext path in `.rows`; read queries
@@ -8605,6 +8606,20 @@ fn handleClientMessage(
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
                     }
+                } else if (query_traits.singleBudgetedPath(stmt_plan, &parse_result.program) and
+                    !execution.wouldEvaluateRLS())
+                {
+                    // Hydrate before locking as in snapshotUnderReadLock.
+                    // Long or unbounded traversals retain the snapshot path.
+                    const live = graph_store.getWritableGlobalStore(gpa);
+                    live.requireGraphHydrated(lock_graph) catch |err| {
+                        const info = proto_util.mapError(err);
+                        try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
+                        return;
+                    };
+                    graph_lock_handle = graph_store.acquireGraphReadLockTagged(lock_graph, .fallback);
+                    prev_active_read_store = graph_store.pushActiveQueryReadStore(live);
+                    path_read_active = true;
                 } else if (query_traits.pointReadWithBindings(stmt_plan, &parse_result.program, exec_context) and
                     !execution.wouldEvaluateRLS())
                 {
@@ -8713,6 +8728,7 @@ fn handleClientMessage(
                 // session on every exit path (including early returns on
                 // error).  `pushActiveQueryReadStore` returned the previous
                 // value so nested read scopes restore correctly.
+                if (path_read_active) graph_store.popActiveQueryReadStore(prev_active_read_store);
                 if (read_session) |*session| {
                     graph_store.popActiveQueryReadStore(prev_active_read_store);
                     session.deinit();

@@ -94,8 +94,12 @@ pub fn executeCallStatement(allocator: std.mem.Allocator, call_stmt: ast.CallSta
     // and scores, and checks every hit in that view. Cloning the writable
     // store again copied every graph, even for a search with no matches.
     // Direct executor callers without a view still take their own snapshot.
+    // The same applies to a small path result (ids, cost and optional
+    // edge ids). Keep the handler's view throughout expansion.
+    const access = @import("procedure_access.zig");
     if (graph_store.getActiveQueryReadStore() != null and call_stmt == .Procedure and
-        @import("procedure_access.zig").isBoundedFulltextLookup(call_stmt.Procedure, context))
+        (access.isBoundedFulltextLookup(call_stmt.Procedure, context) or
+            access.isBudgetedPath(call_stmt.Procedure)))
     {
         return try executeCallUnsnapshotted(allocator, call_stmt, context);
     }
