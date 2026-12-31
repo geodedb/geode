@@ -397,6 +397,8 @@ def qualify(binary, evidence, private_logs):
             checks.extend(["actual-data-dir-target", "grpc-progress-completed", "stable-completion-timestamp"])
             resumed = fixture.cli("restore", "--job", job, "--timeout", "10")
             assert "restart with --data-dir" in resumed and str(target) in resumed
+            assert "graph 'default': 1 nodes" in resumed, "resuming a restore lost verified graph counts"
+            assert b"graph 'default': 1 nodes" in again[2], "poll did not retain the verified counts"
             checks.append("cli-resume-completed")
             # Old clients omit async_restore and must receive completion, not
             # a pending response or a premature successful acceptance.

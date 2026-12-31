@@ -475,6 +475,26 @@ fn expectRestoreRefused(allocator: std.mem.Allocator, lay: *Layout, client: *uti
     try testing.expectEqual(@as(i64, 4), try countP(admin, allocator));
 }
 
+test "SONNY-6288 a missing backup reports that the live directory was not changed" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    var lay = try Layout.init(allocator, "sonny6288-empty");
+    defer lay.deinit(allocator);
+    var server = try startFor(allocator, &lay, .flag, false);
+    defer server.stop(allocator);
+    var admin = try server.connect(allocator, admin_user, admin_pw);
+    defer admin.deinit();
+    try exec(&admin, allocator, "INSERT (:P {id:1})");
+    var r = try quicRestore(&admin, allocator, true);
+    defer r.deinit(allocator);
+    try testing.expect(!r.success);
+    try testing.expect(std.mem.indexOf(u8, r.message, "BackupMetadataNotFound") != null);
+    try testing.expect(std.mem.indexOf(u8, r.message, "was not changed") != null);
+    try expectNames(allocator, lay.root.path(), &.{ "cwd", "X" });
+    try lay.expectCwdClean(allocator);
+    try testing.expectEqual(@as(i64, 1), try countP(&admin, allocator));
+}
+
 test "SONNY-6288 a failed server restore (corrupt backup, unsafe entry names, non-admin) writes nothing and the server keeps serving" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const allocator = testing.allocator;

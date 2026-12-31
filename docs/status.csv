@@ -4757,9 +4757,9 @@ REQ-SONNY-6297-ALLOCATION-FAILURE-SWEEP,ExecutionResultOwnership,ErrorPathOwners
 REQ-SONNY-6297-PER-ROW-ITEM-LEAKS,LegacyReturnProjection,Regression,TESTED,,,engine,2026-11-13,tests/test_sonny6297_per_row_item_leaks.zig,16
 REQ-SONNY-6300,Restore jobs,JobWire,TESTED,,,storage,2026-11-11,src/proto/schema.zig,1309
 REQ-SONNY-6300,Restore jobs,Regression,TESTED,,,storage,2026-11-11,tests/test_sonny6300_restore_jobs.zig,1
-REQ-SONNY-6300,Restore jobs,SharedTransport,TESTED,,,storage,2026-11-11,src/server/restore_service.zig,47
+REQ-SONNY-6300,Restore jobs,SharedTransport,TESTED,,,storage,2026-11-11,src/server/restore_service.zig,50
 REQ-SONNY-6300,Restore jobs,TransportRegression,TESTED,,,storage,2026-11-11,tests/test_sonny6300_restore_transport.zig,1
-REQ-SONNY-6300,Restore jobs,WorkerLifetime,TESTED,,,storage,2026-11-11,src/server/restore_jobs.zig,24
+REQ-SONNY-6300,Restore jobs,WorkerLifetime,TESTED,,,storage,2026-11-11,src/server/restore_jobs.zig,26
 REQ-SONNY-6300-STAGED-RESTORE-ONLY,Backup Restore,ManagerRestoreIsStaged,TESTED,,,storage,2026-11-12,src/storage/backup.zig,551
 REQ-SONNY-6300-STAGED-RESTORE-ONLY,Backup Restore,NoInPlaceRestoreOneSyncTimeouts,TESTED,,,storage,2026-11-24,tests/test_sonny6300_staged_restore_paths.zig,1
 REQ-SONNY-6300-STAGED-RESTORE-ONLY,Backup Restore,S3RestoreIsStaged,IMPL,,,storage,2026-11-12,src/storage/s3_backup.zig,164
@@ -4789,7 +4789,7 @@ REQ-SONNY-6322-AUDIT-KEY-EPOCH,AuditDurability,KeyEpochs,TESTED,,,security,2026-
 REQ-SONNY-6322-AUDIT-KEY-EPOCH,Backup Restore,ExcludeAuditSeed,TESTED,,,storage,2026-11-11,src/storage/backup.zig,187
 REQ-SONNY-6322-AUDIT-SEED-HMAC-STARTUP,Backup Restore,AuditSeedEpochsAndHmacStartup,TESTED,,,security,2026-11-11,tests/test_sonny6322_audit_seed_and_hmac_startup.zig,1
 REQ-SONNY-6322-HMAC-KEY-REQUIRED,AuthGraphManager Integration,NoKeyOverExistingRecords,TESTED,,,security,2026-11-11,src/server/server_init.zig,660
-REQ-SONNY-6322-SERVER-RESTORE-CHAIN,Backup Restore,ChildVerifier,TESTED,,,storage,2026-11-11,src/server/backup_manager.zig,251
+REQ-SONNY-6322-SERVER-RESTORE-CHAIN,Backup Restore,ChildVerifier,TESTED,,,storage,2026-11-11,src/server/backup_manager.zig,257
 REQ-SONNY-6322-SERVER-RESTORE-CHAIN,Backup Restore,VerifyStagedAuthChain,TESTED,,,storage,2026-11-12,src/storage/backup.zig,1163
 REQ-SONNY-6323-LOCAL-BACKUP-ONCE,Local Directory Backup,WrittenOnceAtOutput,TESTED,,,storage,2026-11-12,src/storage/backup.zig,401
 REQ-SONNY-6323-LOCAL-BACKUP-ONCE,Local Directory Backup,WrittenOnceAtOutput,TESTED,,,cli,2026-11-12,tests/test_sonny6323_local_backup_written_once.zig,1
