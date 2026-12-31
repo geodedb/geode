@@ -64,15 +64,30 @@ pub fn execute(
     call_stmt: ast.CallProcedure,
     context: ExecutionContext,
 ) !?ExecutionResult {
+    // An unrecognized name must fall through before the store is looked up:
+    // with no time-series store, scopeOf would report Unsupported for it.
+    const procedure = procedures.get(proc_name) orelse return null;
     const scope = try scopeOf(context);
-    if (std.mem.eql(u8, proc_name, "geode.ts.insert")) return try handleInsert(allocator, call_stmt, scope);
-    if (std.mem.eql(u8, proc_name, "geode.ts.insert_many")) return try handleInsertMany(allocator, call_stmt, scope);
-    if (std.mem.eql(u8, proc_name, "geode.ts.range")) return try handleRange(allocator, call_stmt, scope);
-    if (std.mem.eql(u8, proc_name, "geode.ts.last")) return try handleLast(allocator, call_stmt, scope);
-    if (std.mem.eql(u8, proc_name, "geode.ts.bucket_avg")) return try handleBucketAvg(allocator, call_stmt, scope);
-    if (std.mem.eql(u8, proc_name, "geode.ts.sample_by")) return try handleSampleBy(allocator, call_stmt, scope);
-    return null;
+    return switch (procedure) {
+        .insert => try handleInsert(allocator, call_stmt, scope),
+        .insert_many => try handleInsertMany(allocator, call_stmt, scope),
+        .range => try handleRange(allocator, call_stmt, scope),
+        .last => try handleLast(allocator, call_stmt, scope),
+        .bucket_avg => try handleBucketAvg(allocator, call_stmt, scope),
+        .sample_by => try handleSampleBy(allocator, call_stmt, scope),
+    };
 }
+
+const Procedure = enum { insert, insert_many, range, last, bucket_avg, sample_by };
+
+const procedures = std.StaticStringMap(Procedure).initComptime(.{
+    .{ "geode.ts.insert", .insert },
+    .{ "geode.ts.insert_many", .insert_many },
+    .{ "geode.ts.range", .range },
+    .{ "geode.ts.last", .last },
+    .{ "geode.ts.bucket_avg", .bucket_avg },
+    .{ "geode.ts.sample_by", .sample_by },
+});
 
 // ---------------------------------------------------------------------------
 // Argument extraction helpers (mirror fts_dispatch's literal-only contract).

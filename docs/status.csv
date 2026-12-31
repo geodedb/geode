@@ -191,7 +191,7 @@ REQ-APPSEC-SESSION-ISOLATION,AppSecFuzz,Regression,TESTED,,,security,2026-12-22,
 REQ-APPSEC-SSRF-HOST,NetworkPolicy,OutboundHostClassification,TESTED,,,security,2026-12-22,src/net_policy.zig,25
 REQ-APPSEC-SSRF-RESOLVED,Webhook Sink Implementation,ResolvedAddressCheck,TESTED,,,security,2026-12-23,src/streaming/sinks/webhook_sink.zig,289
 REQ-APPSEC-TS-BOUNDS,Timeseries,BucketBounds,TESTED,,,security,2026-12-22,src/timeseries/timeseries.zig,36
-REQ-APPSEC-TS-ISOLATION,Timeseries,ProcedureScope,TESTED,,,security,2026-12-22,src/execution/ts_dispatch.zig,129
+REQ-APPSEC-TS-ISOLATION,Timeseries,ProcedureScope,TESTED,,,security,2026-12-22,src/execution/ts_dispatch.zig,144
 REQ-APPSEC-TS-ISOLATION,Timeseries,SessionScope,TESTED,,,security,2026-12-22,src/timeseries/timeseries.zig,48
 REQ-APPSEC-TS-SERIES-COPY,Timeseries,ReadersOwnTheirPoints,TESTED,,,security,2026-12-22,src/timeseries/gql_functions.zig,75
 REQ-APPSEC-USER-MEMORY,ResourceLimits,PerUserMemory,TESTED,,,security,2026-12-23,src/user_memory.zig,10
@@ -712,7 +712,7 @@ REQ-DIST-CLUSTER-FAILCLOSED-UNREPLICATED,DistributedCluster,GateIndexDDL,TESTED,
 REQ-DIST-CLUSTER-FAILCLOSED-UNREPLICATED,DistributedCluster,GatePolicyDDL,TESTED,,,distributed,2026-06-10,src/execution.zig,3849
 REQ-DIST-CLUSTER-FAILCLOSED-UNREPLICATED,DistributedCluster,GateStorageProcs,TESTED,,,distributed,2026-06-10,src/execution/storage_dispatch.zig,78
 REQ-DIST-CLUSTER-FAILCLOSED-UNREPLICATED,DistributedCluster,GateTenantOps,TESTED,,,distributed,2026-06-10,src/execution/tenant_dispatch.zig,120
-REQ-DIST-CLUSTER-FAILCLOSED-UNREPLICATED,DistributedCluster,GateTsIngest,TESTED,,,distributed,2026-06-10,src/execution/ts_dispatch.zig,216
+REQ-DIST-CLUSTER-FAILCLOSED-UNREPLICATED,DistributedCluster,GateTsIngest,TESTED,,,distributed,2026-06-10,src/execution/ts_dispatch.zig,231
 REQ-DIST-CLUSTER-FORWARD-SHARD,DistributedCluster,ForwardToShard,TESTED,,,distributed,2026-05-26,src/distributed/cluster.zig,2724
 REQ-DIST-CLUSTER-FORWARD-SHARD,DistributedCluster,ForwardToShard,TESTED,,,distributed,2026-05-26,tests/test_cluster_forward_to_shard.zig,1
 REQ-DIST-CLUSTER-FORWARD-SHARD-TEST-SURFACE,DistributedCluster,TestExposure,EXEMPT,,,distributed,2026-05-26,src/distributed/cluster.zig,2953

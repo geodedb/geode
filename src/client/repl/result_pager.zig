@@ -100,7 +100,7 @@ pub const ResultPager = struct {
     ) !void {
         switch (format) {
             .table => try displayAsTable(writer, self.allocator, column_names, rows),
-            .csv => try displayAsCsv(writer, self.allocator, column_names, rows),
+            .csv => try displayAsCsv(writer, self.allocator, column_names, rows, platform.isStdoutTty()),
             .json => try displayAsJson(writer, self.allocator, columns, rows),
         }
     }
@@ -209,11 +209,13 @@ fn writeCsvQuoted(writer: anytype, text: []const u8) !void {
     try writer.writeAll("\"");
 }
 
-fn displayAsCsv(writer: anytype, allocator: std.mem.Allocator, columns: []const []const u8, rows: []std.json.Value) !void {
+/// A CSV is data for another program, so strings keep their bytes. Control
+/// characters are shown as escapes only when the output is a terminal.
+fn displayAsCsv(writer: anytype, allocator: std.mem.Allocator, columns: []const []const u8, rows: []std.json.Value, to_terminal: bool) !void {
     // Header
     for (columns, 0..) |col, i| {
         if (i > 0) try writer.writeAll(",");
-        try writeCsvQuoted(writer, col);
+        try writeCsvString(writer, allocator, col, to_terminal);
     }
     try writer.writeAll("\r\n");
 
@@ -222,16 +224,22 @@ fn displayAsCsv(writer: anytype, allocator: std.mem.Allocator, columns: []const 
         for (columns, 0..) |col_name, i| {
             if (i > 0) try writer.writeAll(",");
             const cell_value = getRowValue(row, col_name);
-            const rendered = try renderCell(allocator, cell_value);
-            defer allocator.free(rendered);
             if (cell_value == .string) {
-                try writeCsvQuoted(writer, rendered);
+                try writeCsvString(writer, allocator, cell_value.string, to_terminal);
             } else {
+                const rendered = try renderCell(allocator, cell_value);
+                defer allocator.free(rendered);
                 try writer.writeAll(rendered);
             }
         }
         try writer.writeAll("\r\n");
     }
+}
+
+fn writeCsvString(writer: anytype, allocator: std.mem.Allocator, text: []const u8, to_terminal: bool) !void {
+    const shown = if (to_terminal) try output_text.visible(allocator, text, .single) else text;
+    defer if (shown.ptr != text.ptr) allocator.free(shown);
+    try writeCsvQuoted(writer, shown);
 }
 
 fn displayAsJson(writer: anytype, allocator: std.mem.Allocator, columns: std.json.Array, rows: []std.json.Value) !void {
@@ -343,4 +351,20 @@ test "pagination calculates correct page bounds" {
     try std.testing.expectEqual(@as(usize, 25), page2_end);
 
     pager.deinit();
+}
+
+test "CSV keeps string bytes unless it goes to a terminal" {
+    const allocator = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, "[{\"a\":\"x\\ny\\u001b\\\"z\"}]", .{});
+    defer parsed.deinit();
+    const columns = [_][]const u8{"a"};
+    for ([_]struct { bool, []const u8 }{
+        .{ false, "\"a\"\r\n\"x\ny\x1b\"\"z\"\r\n" },
+        .{ true, "\"a\"\r\n\"x\\ny\\x1b\"\"z\"\r\n" },
+    }) |case| {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try displayAsCsv(&out.writer, allocator, &columns, parsed.value.array.items, case[0]);
+        try std.testing.expectEqualStrings(case[1], out.written());
+    }
 }

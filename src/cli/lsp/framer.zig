@@ -137,7 +137,6 @@ pub const Framer = struct {
         // header block that never ends held the connection for ever.
         var lines: usize = 0;
         while (true) : (lines += 1) {
-            if (lines == max_header_lines) return FramerError.InvalidContentLength;
             const maybe_line = try self.readLine(&hdr);
             if (maybe_line == null) {
                 if (first) return FramerError.EndOfStream;
@@ -146,6 +145,8 @@ pub const Framer = struct {
             first = false;
             const line = maybe_line.?;
             if (line.len == 0) break;
+            // Checked after the blank line, which is not one of the headers.
+            if (lines == max_header_lines) return FramerError.InvalidContentLength;
             // GAP-0825: LSP/HTTP header field NAMES are case-insensitive
             // (RFC 7230 §3.2) and the optional whitespace (OWS) around the
             // field value is also lenient. Match the `Content-Length` name
