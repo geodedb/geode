@@ -2213,6 +2213,7 @@ pub const BufferedProtoReader = struct {
     // if the batch finished just as the request was cancelled.
     fn recordBatch(ptr: *anyopaque) void {
         const self: *BufferedProtoReader = @ptrCast(@alignCast(ptr));
+        proto_reader_metrics.recordActivity();
         self.recordActivity();
     }
 

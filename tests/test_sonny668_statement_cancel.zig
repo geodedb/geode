@@ -6,6 +6,7 @@
 const std = @import("std");
 const testing = std.testing;
 const handler = @import("reader_root").quic_connection_handler;
+const metrics = @import("reader_root").reader_metrics;
 const budget = @import("geode").read_budget;
 const transport = @import("transport/quic");
 const Registry = @TypeOf(handler.getProtoReaderRegistry().*);
@@ -80,14 +81,20 @@ test "SONNY-668 completed batches refresh just this reader and never reset cance
         budget.beginScope(&scope);
         defer budget.endScope(&scope);
         const threshold = std.time.ns_per_s;
+        const saved = metrics.last_activity_ns.swap(1, .acq_rel);
+        defer metrics.last_activity_ns.store(saved, .release);
         // Backdate a registered reader. Merely polling a blocked operation
         // cannot count as new input or as processing a row.
         reader.last_activity_ns.store(1, .release);
         try budget.check();
+        try testing.expectEqual(@as(u64, 1), metrics.last_activity_ns.load(.acquire));
         try testing.expect(registry.connectionLevelStall(threshold + 1, threshold) != null);
         budget.completedBatch();
         const active = reader.last_activity_ns.load(.acquire);
         try testing.expect(active > 1);
+        // The process-wide watchdog also cancels this statement if this
+        // is the only active reader and its batch isn't visible globally.
+        try testing.expect(metrics.last_activity_ns.load(.acquire) > 1);
         try testing.expect(registry.connectionLevelStall(active, threshold) == null);
         try testing.expect(registry.connectionLevelStall(active + threshold, threshold) != null);
         try testing.expectEqual(@as(usize, 1), registry.cancelConnection(5));

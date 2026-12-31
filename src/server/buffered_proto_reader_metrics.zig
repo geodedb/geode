@@ -26,23 +26,21 @@ pub var would_block_loop_iterations_total = std.atomic.Value(u64).init(0);
 pub var bytes_read_total = std.atomic.Value(u64).init(0);
 pub var eof_total = std.atomic.Value(u64).init(0);
 
-/// Monotonic-clock timestamp (ns) of the most recent counter
-/// increment across any of the four proto_reader counters.  Updated by
-/// `recordActivity()` on every increment site in
-/// `BufferedProtoReader.nextMessage`.  Zero means "no activity has ever
+/// Monotonic-clock timestamp (ns) of the latest reader progress.
+/// Count both protocol activity and completed executor batches. Batches
+/// do not increment the message or byte counters. Zero means "no activity has ever
 /// happened" (process just started); the watchdog treats that as
 /// non-stalled.
 pub var last_activity_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
 /// Snapshot the monotonic clock and publish it as the most recent
 /// activity timestamp.  Wait-free: a single release store from any
-/// number of handler threads.  Called from
-/// `BufferedProtoReader.nextMessage` after every counter increment.
+/// number of handler threads. A waiting handler must not publish activity.
 pub fn recordActivity() void {
     last_activity_ns.store(monoNs(), .release);
 }
 
-/// Nanoseconds since the most recent counter increment.  Returns 0 if
+/// Nanoseconds since the most recent reader activity.  Returns 0 if
 /// no activity has ever been recorded (process just started); callers
 /// must treat 0 as "not stalled" rather than "stalled for the whole
 /// process lifetime".

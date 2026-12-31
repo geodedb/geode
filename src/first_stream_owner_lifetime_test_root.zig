@@ -21,6 +21,7 @@
 const std = @import("std");
 
 // Force the handler's inline tests into this test binary.
+pub const reader_metrics = @import("server/buffered_proto_reader_metrics.zig");
 pub const quic_connection_handler = @import("server/quic_connection_handler.zig");
 
 test {
