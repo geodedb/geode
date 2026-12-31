@@ -36,6 +36,27 @@ fn expectIds(s: *Stream, tenant: ?[]const u8, graph: []const u8, from: u64, limi
     }
 }
 
+test "SONNY-807 retained counts and last sequence follow scoped reads across wrap, clear and failure" {
+    var s = try Stream.init(a, 3);
+    defer s.deinit();
+    const Stats = cdc.RetainedStats;
+    try t.expectEqual(Stats{}, try s.retainedStats("a", "docs"));
+    _ = try s.publish(&.{ a1, b1, other, a2, b1 }, 101);
+    try expectIds(&s, "a", "docs", 0, 10, &.{14});
+    try t.expectEqual(Stats{ .event_count = 1, .last_seq_id = 4 }, try s.retainedStats("a", "docs"));
+    try t.expectEqual(Stats{ .event_count = 2, .last_seq_id = 4 }, try s.retainedStats("a", null));
+    try t.expectEqual(Stats{ .event_count = 2, .last_seq_id = 5 }, try s.retainedStats(null, "docs"));
+    try t.expectEqual(Stats{ .event_count = 3, .last_seq_id = 5 }, try s.retainedStats(null, null));
+    try t.expectEqual(Stats{}, try s.retainedStats("b", "other"));
+    try t.expectEqual(@as(u64, 1), s.countScoped("b", "docs"));
+    s.clear();
+    try t.expectEqual(Stats{}, try s.retainedStats(null, null));
+    _ = try s.publish(&.{a3}, 102);
+    try t.expectEqual(Stats{ .event_count = 1, .last_seq_id = 6 }, try s.retainedStats("a", "docs"));
+    s.markFailed();
+    try t.expectError(error.CdcCaptureUnavailable, s.retainedStats(null, null));
+}
+
 test "SONNY-807 ordered inclusive pages and scoped checkpoints survive restart and compaction" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

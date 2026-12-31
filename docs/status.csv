@@ -432,14 +432,14 @@ REQ-CAPABILITY-DISCOVERY-001,SHOW CAPABILITIES,DiscoveryRows,TESTED,,,execution,
 REQ-CAPABILITY-DISCOVERY-001,SHOW CAPABILITIES,DiscoveryRows,TESTED,,,execution,2026-08-28,tests/test_show_capabilities.zig,1
 REQ-CDC-PROC-001,CDCProcedures,Enable,TESTED,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,1063
 REQ-CDC-PROC-002,CDCProcedures,Disable,TESTED,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,1069
-REQ-CDC-PROC-003,CDCProcedures,Status,TESTED,,,cdc,2026-12-04,src/execution/storage_dispatch.zig,1085
-REQ-CDC-PROC-004,CDCProcedures,ExportDiagnostics,TESTED,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,1352
-REQ-CDC-PROC-005,CDCProcedures,GetEvents,TESTED,,,cdc,2026-12-04,src/execution/storage_dispatch.zig,1295
+REQ-CDC-PROC-003,CDCProcedures,Status,TESTED,,,cdc,2026-12-04,src/execution/storage_dispatch.zig,1092
+REQ-CDC-PROC-004,CDCProcedures,ExportDiagnostics,TESTED,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,1356
+REQ-CDC-PROC-005,CDCProcedures,GetEvents,TESTED,,,cdc,2026-12-04,src/execution/storage_dispatch.zig,1299
 REQ-CDC-PROC-006,CDCProcedures,Pause,STUB,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,943
 REQ-CDC-PROC-007,CDCProcedures,Resume,STUB,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,944
 REQ-CDC-PROC-008,CDCProcedures,SetGuardrail,STUB,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,945
-REQ-CDC-PROC-009,CDCProcedures,GetGuardrailStatus,TESTED,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,1370
-REQ-CDC-PROC-010,CDCProcedures,ResetGuardrails,TESTED,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,1391
+REQ-CDC-PROC-009,CDCProcedures,GetGuardrailStatus,TESTED,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,1375
+REQ-CDC-PROC-010,CDCProcedures,ResetGuardrails,TESTED,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,1396
 REQ-CDC-PROC-011,CDCProcedures,GetWatermark,TESTED,,,cdc,2026-12-30,src/execution/storage_dispatch.zig,946
 REQ-CDC-PROC-012,CDCProcedures,GetPendingEvents,STUB,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,947
 REQ-CDC-PROC-013,CDCProcedures,ConfigureAdaptiveFlush,STUB,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,948
@@ -454,8 +454,8 @@ REQ-CDC-PROC-021,CDCProcedures,SetRetentionPolicy,STUB,,,cdc,2026-11-15,src/exec
 REQ-CDC-PROC-022,CDCProcedures,CleanupExpiredEvents,STUB,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,957
 REQ-CDC-PROC-023,CDCProcedures,GetTelemetryMetrics,STUB,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,958
 REQ-CDC-PROC-024,CDCProcedures,GetPerformanceAlerts,STUB,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,959
-REQ-CDC-PROC-025,CDCProcedures,Stop,TESTED,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,1403
-REQ-CDC-PROC-026,CDCProcedures,Start,TESTED,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,1415
+REQ-CDC-PROC-025,CDCProcedures,Stop,TESTED,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,1408
+REQ-CDC-PROC-026,CDCProcedures,Start,TESTED,,,cdc,2026-11-15,src/execution/storage_dispatch.zig,1421
 REQ-CENTRALITY-001,Centrality,PageRank,IMPL,,,engine,2026-11-14,tests/test_gap_0193_final_batch.zig,496
 REQ-CENTRALITY-002,Centrality,Betweenness,IMPL,,,engine,2026-11-14,tests/test_gap_0193_final_batch.zig,503
 REQ-CI-CACHE-001,BoundedZigCache,CI,TESTED,,,ci,2026-10-24,.gitlab-ci.yml,184
@@ -1021,8 +1021,8 @@ REQ-FLE-MIGRATE-CLI-001,FLEMigrateCLI,CLI,TESTED,,,security,2026-11-16,src/cli/f
 REQ-FLE-ONLINE-GRANT-001,FLEOnlineGrant,GrantPlaintextDispatch,TESTED,,,security,2026-06-18,tests/test_fle_online_grant.zig,17
 REQ-FLE-PARSER-001,FieldLevelEncryption,PARSER,TESTED,,,security,2026-11-12,src/gql/parser.zig,7885
 REQ-FLE-PREDICATE-HELPERS-001,FLE Predicate Rewriting,Helpers,TESTED,,,security,2026-01-09,src/fle_integration.zig,1175
-REQ-FLE-PROC-003,FLEProcedures,GetFieldConfig,TESTED,,,security,2026-01-28,src/execution/storage_dispatch.zig,1861
-REQ-FLE-PROC-004,FLEProcedures,ListEncryptedFields,TESTED,,,security,2026-01-28,src/execution/storage_dispatch.zig,1908
+REQ-FLE-PROC-003,FLEProcedures,GetFieldConfig,TESTED,,,security,2026-01-28,src/execution/storage_dispatch.zig,1869
+REQ-FLE-PROC-004,FLEProcedures,ListEncryptedFields,TESTED,,,security,2026-01-28,src/execution/storage_dispatch.zig,1916
 REQ-FLE-PRODMODE-001,FLEProductionMode,BuildModeDetection,TESTED,,,security,2026-01-28,src/security/test_fle_enforcement.zig,711
 REQ-FLE-PRODMODE-002,FLEProductionMode,TestModeFlag,TESTED,,,security,2026-01-28,src/security/test_fle_enforcement.zig,737
 REQ-FLE-ROLE-ISOLATION-001,FLERoleIsolation,PerThreadRole,TESTED,,,security,2026-06-08,src/fle_integration.zig,105
@@ -3100,8 +3100,8 @@ REQ-NESTING-REFACTOR-014,NestingReduction,MaxRefactor,TESTED,,,refactor,2026-01-
 REQ-NESTING-REFACTOR-015,NestingReduction,CollectRefactor,TESTED,,,refactor,2026-01-30,src/execution/aggregation_evaluation.zig,389
 REQ-NESTING-REFACTOR-016,NestingReduction,StddevRefactor,TESTED,,,refactor,2026-01-30,src/execution/aggregation_evaluation.zig,409
 REQ-NESTING-REFACTOR-017,NestingReduction,PropertyConversion,TESTED,,,refactor,2026-01-30,src/execution/pattern_helpers.zig,21
-REQ-NESTING-REFACTOR-023,NestingReduction,FLEVisibility,TESTED,,,refactor,2026-01-30,src/execution/storage_dispatch.zig,1440
-REQ-NESTING-REFACTOR-024,NestingReduction,FLEConfigParsing,TESTED,,,refactor,2026-01-30,src/execution/storage_dispatch.zig,1454
+REQ-NESTING-REFACTOR-023,NestingReduction,FLEVisibility,TESTED,,,refactor,2026-01-30,src/execution/storage_dispatch.zig,1448
+REQ-NESTING-REFACTOR-024,NestingReduction,FLEConfigParsing,TESTED,,,refactor,2026-01-30,src/execution/storage_dispatch.zig,1462
 REQ-NESTING-REFACTOR-025,NestingReduction,OrderByParsing,TESTED,,,refactor,2026-01-30,src/gql/parser.zig,941
 REQ-NET-HOSTPORT-6487,Shared host:port parser,AddressGrammar,TESTED,,,transport,2026-11-13,src/client/host_port.zig,3
 REQ-NETWORK-SECURITY-001,NetworkSecurity,TLSConnection,IMPL,,,transport,2026-11-12,tests/test_gap_0193_batch2_security.zig,259
@@ -4275,7 +4275,7 @@ REQ-SONNY-2803-GRAPH-DDL-GATE,GraphRBACEnforcement,IndexDDL,TESTED,,,security,20
 REQ-SONNY-2803-GRAPH-DDL-GATE,GraphRBACEnforcement,MaySchema,TESTED,,,security,2026-09-26,src/execution/session_graph.zig,182
 REQ-SONNY-2803-GRAPH-DDL-GATE,GraphRBACEnforcement,Regression,TESTED,,,security,2026-09-26,tests/test_sonny2803_graph_ddl_gate.zig,18
 REQ-SONNY-2804-STORAGE-PROC-GATE,GraphRBACEnforcement,Regression,TESTED,,,security,2026-09-26,tests/test_sonny2804_storage_procs_gate.zig,18
-REQ-SONNY-2804-STORAGE-PROC-GATE,GraphRBACEnforcement,StorageProcedures,TESTED,,,security,2026-09-26,src/execution/storage_dispatch.zig,2076
+REQ-SONNY-2804-STORAGE-PROC-GATE,GraphRBACEnforcement,StorageProcedures,TESTED,,,security,2026-09-26,src/execution/storage_dispatch.zig,2084
 REQ-SONNY-2805-TXN-PROGRAM-ORDER,TransactionManagement,GrpcHandler,TESTED,,,engine,2026-09-26,src/transport/grpc_server.zig,1106
 REQ-SONNY-2805-TXN-PROGRAM-ORDER,TransactionManagement,QuicHandler,TESTED,,,engine,2026-09-26,src/server/quic_connection_handler.zig,6567
 REQ-SONNY-2805-TXN-PROGRAM-ORDER,TransactionManagement,TxnControl,TESTED,,,engine,2026-09-26,src/query/query_traits.zig,244
@@ -4812,7 +4812,7 @@ REQ-SONNY-6325-NO-FIXED-TMP,Secret File Hygiene,PrivateUserTmpDir,TESTED,,,secur
 REQ-SONNY-6327-FLE-CATALOG-READS-UNDER-LOCK,FieldLevelEncryption,NoBorrowedReads,TESTED,,,security,2026-11-11,src/schema/fle_catalog.zig,111
 REQ-SONNY-6327-FLE-FAST-PATH-DECLINE,FieldLevelEncryption,AdapterBulkRefusal,TESTED,,,security,2026-11-11,src/graph_store.zig,514
 REQ-SONNY-6327-FLE-FAST-PATH-DECLINE,FieldLevelEncryption,QuicFastPathDecline,TESTED,,,security,2026-11-11,src/server/quic_connection_handler.zig,8162
-REQ-SONNY-6327-FLE-ONLINE-REVOKE,FieldLevelEncryption,RevokePlaintextProcedure,TESTED,,,security,2026-11-11,src/execution/storage_dispatch.zig,1740
+REQ-SONNY-6327-FLE-ONLINE-REVOKE,FieldLevelEncryption,RevokePlaintextProcedure,TESTED,,,security,2026-11-11,src/execution/storage_dispatch.zig,1748
 REQ-SONNY-6327-FLE-READ-POLICY,FieldLevelEncryption,EvalReadSites,TESTED,,,security,2026-11-11,src/eval.zig,2280
 REQ-SONNY-6327-FLE-READ-POLICY,FieldLevelEncryption,GraphStoreCheckedRead,TESTED,,,security,2026-11-11,src/graph_store.zig,9644
 REQ-SONNY-6327-FLE-READ-POLICY,FieldLevelEncryption,OneReadPolicyForNodesAndEdges,TESTED,,,security,2026-11-11,src/fle_integration.zig,1049
@@ -4840,7 +4840,7 @@ REQ-SONNY-6334-FLE-REQUEST-CONTEXT,FieldLevelEncryption,OneRequestContextForQuic
 REQ-SONNY-6335-FLE-IDENTITY-INDEXES,FieldLevelEncryption,Regression,TESTED,,,security,2026-11-12,tests/test_sonny6335_fle_identity_and_indexes.zig,24
 REQ-SONNY-6335-FLE-ONE-IDENTITY,FieldLevelEncryption,OneEncryptionIdentity,TESTED,,,security,2026-11-12,src/fle_integration.zig,895
 REQ-SONNY-6335-INLINE-MAP-FLE,FieldLevelEncryption,InlineMapReadsAsWhere,TESTED,,,security,2026-11-15,src/execution/pattern_helpers.zig,330
-REQ-SONNY-6335-NO-INDEX-ON-ENCRYPTED-FIELD,FieldLevelEncryption,ConfigureFieldRefused,TESTED,,,security,2026-11-12,src/execution/storage_dispatch.zig,1620
+REQ-SONNY-6335-NO-INDEX-ON-ENCRYPTED-FIELD,FieldLevelEncryption,ConfigureFieldRefused,TESTED,,,security,2026-11-12,src/execution/storage_dispatch.zig,1628
 REQ-SONNY-6335-NO-INDEX-ON-ENCRYPTED-FIELD,FieldLevelEncryption,CreateIndexRefused,TESTED,,,security,2026-11-12,src/execution.zig,2827
 REQ-SONNY-6335-NO-INDEX-ON-ENCRYPTED-FIELD,FieldLevelEncryption,FulltextSearchRefused,TESTED,,,security,2026-11-12,src/execution/fts_dispatch.zig,92
 REQ-SONNY-6335-NO-INDEX-ON-ENCRYPTED-FIELD,FieldLevelEncryption,IndexedFieldLookup,TESTED,,,security,2026-11-12,src/schema/catalog.zig,1367
@@ -4857,7 +4857,7 @@ REQ-SONNY-6340-NO-FABRICATED-PROCEDURES,AuditProcedures,RefuseFabricated,TESTED,
 REQ-SONNY-6340-NO-FABRICATED-PROCEDURES,TDEProcedures,RefuseFabricated,TESTED,,,security,2026-11-12,src/execution/storage_dispatch.zig,339
 REQ-SONNY-6341-FLE-ROLE-BINDING,FieldLevelEncryption,FleRoleBoundToPrincipal,TESTED,,,security,2026-11-12,src/server/server_state.zig,599
 REQ-SONNY-6341-FLE-ROLE-BINDING,FieldLevelEncryption,Regression,TESTED,,,security,2026-11-12,tests/test_sonny6341_fle_role_binding.zig,19
-REQ-SONNY-6341-FLE-ROLE-GRANT-PROC,FieldLevelEncryption,GrantRevokeFleRole,TESTED,,,security,2026-11-12,src/execution/storage_dispatch.zig,1802
+REQ-SONNY-6341-FLE-ROLE-GRANT-PROC,FieldLevelEncryption,GrantRevokeFleRole,TESTED,,,security,2026-11-12,src/execution/storage_dispatch.zig,1810
 REQ-SONNY-6341-FLE-ROLE-GRANT-STORE,FieldLevelEncryption,DurableFleRoleGrants,TESTED,,,security,2026-11-12,src/storage/user_storage.zig,1093
 REQ-SONNY-6341-FLE-ROLE-GRANT-STORE,FieldLevelEncryption,SealedFleRoleGrants,TESTED,,,security,2026-11-12,src/security/auth_graph_manager.zig,2005
 REQ-SONNY-6342-TDE-NO-STUB-PROCEDURES,TDEProcedures,NoFabricatedKeyManagement,TESTED,,,security,2026-11-12,tests/test_sonny6342_tde_stub_procedures.zig,1
@@ -5663,14 +5663,14 @@ REQ-SONNY-668-BOUNDED-PATH,RetrievalReady,BoundedPathRead,TESTED,,,execution,202
 REQ-SONNY-668-PATH-READ-CACHE,RetrievalReady,TraversalSnapshot,TESTED,,,storage,2026-12-31,tests/test_bounded_node_cache.zig,335
 REQ-SONNY-6688-FLE-MIGRATE-ENCRYPT,FieldLevelEncryption,MigrateExistingPlaintext,TESTED,,,security,2026-11-16,src/execution/fle_migration.zig,1
 REQ-SONNY-6688-FLE-MIGRATE-ENCRYPT,FieldLevelEncryption,Regression,TESTED,,,security,2026-11-16,tests/test_sonny6688_fle_migrate_encrypt.zig,26
-REQ-SONNY-6688-FLE-MIGRATE-PROCEDURE,FieldLevelEncryption,MigrateEncryptProcedure,TESTED,,,security,2026-11-16,src/execution/storage_dispatch.zig,1521
+REQ-SONNY-6688-FLE-MIGRATE-PROCEDURE,FieldLevelEncryption,MigrateEncryptProcedure,TESTED,,,security,2026-11-16,src/execution/storage_dispatch.zig,1529
 REQ-SONNY-6689-DATA-DIR-SEAL-MARKER,TDEFileLevelEncryption,UpgradeMarkerRefusesTransplant,TESTED,,,security,2026-11-16,src/storage/graph_storage_adapter.zig,354
 REQ-SONNY-6689-DATA-DIR-TRANSPLANT,TDEFileLevelEncryption,Regression,TESTED,,,security,2026-11-16,tests/test_sonny6689_data_dir_transplant.zig,20
 REQ-SONNY-6689-UNDO-LOG-IDENTITY,TDEFileLevelEncryption,UndoLogBoundToDataDir,TESTED,,,security,2026-11-16,src/txn_durable_undo.zig,76
 REQ-SONNY-6692-FLE-MIGRATION-SCRUB,FieldLevelEncryption,Regression,TESTED,,,security,2026-11-17,tests/test_sonny6692_fle_migration_scrub.zig,24
 REQ-SONNY-6692-SCRUB-CHECKPOINT,FieldLevelEncryption,ScrubDeadSpaceThenCheckpoint,TESTED,,,security,2026-11-17,src/storage/graph_storage_adapter.zig,12726
 REQ-SONNY-6700-STORAGE-SCRUB,StorageAdministration,Regression,TESTED,,,storage,2026-11-17,tests/test_sonny6700_storage_scrub.zig,22
-REQ-SONNY-6700-STORAGE-SCRUB,StorageAdministration,ScrubEveryGraph,TESTED,,,storage,2026-11-17,src/execution/storage_dispatch.zig,1999
+REQ-SONNY-6700-STORAGE-SCRUB,StorageAdministration,ScrubEveryGraph,TESTED,,,storage,2026-11-17,src/execution/storage_dispatch.zig,2007
 REQ-SONNY-6702-LIMIT-ZERO,AggregateFastPathWindow,Regression,TESTED,,,engine,2026-11-17,tests/test_sonny6702_window_fast_paths.zig,13
 REQ-SONNY-6702-LIMIT-ZERO,EngineDirectRowWindow,Regression,TESTED,,,engine,2026-11-17,tests/test_sonny6702_limit_zero_node_scan.zig,16
 REQ-SONNY-6703-PER-GRAPH-VECTOR-INDEX,VectorIndex,PerGraphIndex,TESTED,,,index,2026-11-17,tests/test_sonny6703_per_graph_vector_index.zig,19
@@ -5766,7 +5766,7 @@ REQ-SONNY-7111-CDC-TENANT-BOUND,CDC Engine,QuicFastPathDecline,TESTED,,,transpor
 REQ-SONNY-7111-CDC-TENANT-BOUND,CDC Engine,TenantCapture,TESTED,,,streaming,2026-12-04,src/execution/cdc_capture.zig,1
 REQ-SONNY-7111-CDC-TENANT-BOUND,CDC Engine,TenantStream,TESTED,,,streaming,2026-12-04,src/streaming/cdc_tenant_stream.zig,1
 REQ-SONNY-7111-CDC-TENANT-BOUND,CDCProcedures,Regression,TESTED,,,security,2026-12-04,tests/test_sonny7111_cdc_tenant_binding.zig,1
-REQ-SONNY-7111-CDC-TENANT-BOUND,CDCProcedures,SessionTenantBinding,TESTED,,,security,2026-12-04,src/execution/storage_dispatch.zig,1110
+REQ-SONNY-7111-CDC-TENANT-BOUND,CDCProcedures,SessionTenantBinding,TESTED,,,security,2026-12-04,src/execution/storage_dispatch.zig,1114
 REQ-SONNY-738-CREATE-QUERY-ONE-COMMIT,StatementTxnBatching,CreateQueryStatementTxn,TESTED,,,storage,2026-11-13,src/execution/crud_operations.zig,1515
 REQ-SONNY-738-CREATE-QUERY-ONE-COMMIT,StatementTxnBatching,Regression,TESTED,,,storage,2026-11-13,tests/test_sonny738_create_query_one_commit.zig,20
 REQ-SONNY-738-EQUALITY-CONSISTENCY,ComparisonPredicate,EverySite,TESTED,,,eval,2026-11-13,tests/test_sonny738_equality_consistency.zig,38

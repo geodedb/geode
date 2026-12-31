@@ -88,6 +88,7 @@ const metrics = @import("otel_metrics");
 const reads = @import("../read_budget.zig");
 
 pub const Options = struct { capacity: usize = default_capacity, dead_capacity: usize = 10000 };
+pub const RetainedStats = struct { event_count: u64 = 0, last_seq_id: u64 = 0 };
 pub const Watermark = struct {
     current_watermark: u64 = 0,
     pending_events: usize = 0,
@@ -708,14 +709,36 @@ pub const Stream = struct {
         return self.countScoped(tenant, null);
     }
 
+    /// Counts and sequences describe the same page source as readScoped.
+    /// A global sequence can belong to a different graph or tenant. The last
+    /// retained sequence is zero when the scope is empty, including after clear.
+    pub fn retainedStats(self: *Stream, tenant: ?[]const u8, graph: ?[]const u8) !RetainedStats {
+        self.lock();
+        defer self.unlock();
+        if (self.failed) return error.CdcCaptureUnavailable;
+        var stats: RetainedStats = .{};
+        for (0..self.len) |i| {
+            if (i % 256 == 0) try reads.check();
+            self.observeLocked(&stats, i, tenant, graph);
+        }
+        return stats;
+    }
+
+    fn observeLocked(self: *const Stream, stats: *RetainedStats, i: usize, tenant: ?[]const u8, graph: ?[]const u8) void {
+        const event = self.ring[(self.head + i) % self.ring.len];
+        if (matchesScope(event, tenant, graph)) {
+            stats.event_count += 1;
+            stats.last_seq_id = event.sequence;
+        }
+    }
+
+    /// Unchecked local count for callers that do not need read availability.
+    /// Query procedures use retainedStats so a failed stream cannot look empty.
     pub fn countScoped(self: *Stream, tenant: ?[]const u8, graph: ?[]const u8) u64 {
         self.lock();
         defer self.unlock();
-        var n: u64 = 0;
-        var i: usize = 0;
-        while (i < self.len) : (i += 1) {
-            if (matchesScope(self.ring[(self.head + i) % self.ring.len], tenant, graph)) n += 1;
-        }
-        return n;
+        var stats: RetainedStats = .{};
+        for (0..self.len) |i| self.observeLocked(&stats, i, tenant, graph);
+        return stats.event_count;
     }
 };

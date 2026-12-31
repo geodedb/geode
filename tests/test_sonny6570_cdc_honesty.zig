@@ -599,11 +599,48 @@ fn checkTruthful(a: std.mem.Allocator, srv: *const Server, t: Transport) !void {
     }
 }
 
+test "SONNY-807: diagnostics and pause acknowledgements report the retained change stream on QUIC and gRPC" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const a = testing.allocator;
+    for (transports) |t| {
+        var storage = try test_scratch.ScratchDir.create("sonny6570-server");
+        defer storage.remove();
+        var srv = try Server.start(a, &.{ "--data-dir", storage.path() }, &.{});
+        defer srv.deinit();
+        const Step = struct { []const u8, ?[]const u8 };
+        const steps = [_]Step{
+            .{ "CALL cdc.enable()", "cols=status ['enabled']" },
+            .{ "CREATE (:CountCheck {n: 1})", null },
+            .{ "CREATE (:CountCheck {n: 2})", null },
+            .{ "CALL cdc.status()", "cols=enabled,streaming,event_count [true,true,2]" },
+            .{ "CALL cdc.export_diagnostics()", "cols=event_count,malformed_count,last_seq_id [2,0,2]" },
+            .{ "CALL cdc.stop()", "cols=status,final_event_count ['stopped',2]" },
+            .{ "CREATE (:CountCheck {n: 3})", null },
+            .{ "CALL cdc.export_diagnostics()", "cols=event_count,malformed_count,last_seq_id [2,0,2]" },
+            .{ "CALL cdc.start()", "cols=status,event_count ['started',2]" },
+            .{ "CREATE (:CountCheck {n: 4})", null },
+            .{ "CALL cdc.export_diagnostics()", "cols=event_count,malformed_count,last_seq_id [3,0,3]" },
+            .{ "CALL cdc.disable()", null },
+        };
+        for (steps) |step| {
+            var result = try run(a, &srv, t, .admin, step[0]);
+            defer result.deinit(a);
+            if (step[1]) |answer| {
+                try expectAnswer(a, t, step[0], &result, answer);
+            } else {
+                try testing.expect(result.error_code == null);
+            }
+        }
+    }
+}
+
 test "SONNY-6570: every CALL cdc.* answers from the CDC engine or is refused 0A000, over QUIC and gRPC" {
     // SONNY-6770: raw Linux syscalls (SIGSYS on macOS).
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const a = testing.allocator;
-    var srv = try Server.start(a, &.{}, &.{});
+    var storage = try test_scratch.ScratchDir.create("sonny6570-server");
+    defer storage.remove();
+    var srv = try Server.start(a, &.{ "--data-dir", storage.path() }, &.{});
     defer srv.deinit();
     for (transports) |t| try checkTruthful(a, &srv, t);
 }
@@ -616,7 +653,9 @@ test "SONNY-6570: every CDC procedure and frame is Admin only on QUIC and gRPC (
     // SONNY-6770: raw Linux syscalls (SIGSYS on macOS).
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const a = testing.allocator;
-    var srv = try Server.start(a, &.{}, &.{});
+    var storage = try test_scratch.ScratchDir.create("sonny6570-server");
+    defer storage.remove();
+    var srv = try Server.start(a, &.{ "--data-dir", storage.path() }, &.{});
     defer srv.deinit();
     try createUsers(a, &srv);
 
@@ -899,7 +938,9 @@ test "SONNY-6570: the server serves the CDC RPCs src/proto/geode.proto declares 
     // SONNY-6782: plaintext gRPC is served in Debug only.
     if (!util.grpc_plaintext_served) return error.SkipZigTest;
     const a = testing.allocator;
-    var srv = try Server.start(a, &.{}, &.{});
+    var storage = try test_scratch.ScratchDir.create("sonny6570-server");
+    defer storage.remove();
+    var srv = try Server.start(a, &.{ "--data-dir", storage.path() }, &.{});
     defer srv.deinit();
     {
         var r = try run(a, &srv, .quic, .admin, "CALL cdc.enable()");

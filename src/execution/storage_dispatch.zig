@@ -916,7 +916,7 @@ fn handleTdeTestKmsAttestation(allocator: std.mem.Allocator, _: ast.CallProcedur
 // ---------------------------------------------------------------------------
 // CDC dispatch table
 // ---------------------------------------------------------------------------
-const CdcHandler = *const fn (std.mem.Allocator, ast.CallProcedure) anyerror!ExecutionResult;
+const CdcHandler = *const fn (std.mem.Allocator, ast.CallProcedure, execution.ExecutionContext) anyerror!ExecutionResult;
 
 // CANARY: REQ=REQ-SONNY-6570-CDC-TRUTHFUL-PROCEDURES; FEATURE="CDCProcedures"; ASPECT=EngineStateOnly; STATUS=TESTED; TEST=tests/test_sonny6570_cdc_honesty.zig; OWNER=cdc; UPDATED=2026-11-15
 /// SONNY-6570: the procedures that answer from the running engine or change
@@ -1045,7 +1045,7 @@ pub fn executeCdc(
     if (cdc_table.get(proc_name)) |handler| {
         // Cluster fail-closed: see GateStorageProcs (mutating procs only).
         if (cdc_mutating_set.has(proc_name)) try cluster_mod.gateUnreplicatedWrite();
-        return try handler(allocator, call_stmt);
+        return try handler(allocator, call_stmt, context);
     }
     return null;
 }
@@ -1059,13 +1059,13 @@ fn oneRow(allocator: std.mem.Allocator, names: []const []const u8, values: []con
     return .{ .columns = columns, .rows = rows, .flags = std.ArrayList([]const u8).empty };
 }
 
-fn handleCdcEnable(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror!ExecutionResult {
+fn handleCdcEnable(allocator: std.mem.Allocator, _: ast.CallProcedure, _: execution.ExecutionContext) anyerror!ExecutionResult {
     // CANARY: REQ=REQ-CDC-PROC-001; FEATURE="CDCProcedures"; ASPECT=Enable; STATUS=TESTED; TEST=tests/test_sonny6570_cdc_honesty.zig; OWNER=cdc; UPDATED=2026-11-15
     try enableCdc();
     return oneRow(allocator, &.{"status"}, &.{Value{ .Str = "enabled" }});
 }
 
-fn handleCdcDisable(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror!ExecutionResult {
+fn handleCdcDisable(allocator: std.mem.Allocator, _: ast.CallProcedure, _: execution.ExecutionContext) anyerror!ExecutionResult {
     // CANARY: REQ=REQ-CDC-PROC-002; FEATURE="CDCProcedures"; ASPECT=Disable; STATUS=TESTED; TEST=tests/test_sonny6570_cdc_honesty.zig; OWNER=cdc; UPDATED=2026-11-15
     global_cdc_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer global_cdc_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -1079,6 +1079,13 @@ fn handleCdcDisable(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror
     cdc_capture.setCapturing(false);
     if (cdc_capture.streamIfPresent()) |st| st.clear();
     return oneRow(allocator, &.{ "status", "final_statistics" }, &.{ Value{ .Str = "disabled" }, Value{ .Str = "CDC disabled successfully" } });
+}
+
+/// Called with global_cdc_mutex held. Session-visible diagnostics and control
+/// receipts must reflect the committed stream, just like cdc.get_events().
+fn retainedCdcStats(scope: CdcScope, context: execution.ExecutionContext) !tenant_cdc.RetainedStats {
+    const stream = cdc_capture.streamIfPresent() orelse return .{};
+    return stream.retainedStats(scope.tenant, execution.session_graph.current(context));
 }
 
 fn handleCdcStatus(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: execution.ExecutionContext) anyerror!ExecutionResult {
@@ -1099,10 +1106,7 @@ fn handleCdcStatus(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, c
         const status = cdc_mod.getCDCStatus(engine);
         enabled = true;
         streaming = status.is_running;
-        if (cdc_capture.streamIfPresent()) |st| {
-            try st.ensureAvailable();
-            event_count = @intCast(st.countScoped(scope.tenant, execution.session_graph.current(context)));
-        }
+        event_count = @intCast((try retainedCdcStats(scope, context)).event_count);
     }
     return oneRow(allocator, &.{ "enabled", "streaming", "event_count" }, &.{ Value{ .Bool = enabled }, Value{ .Bool = streaming }, Value{ .Int = event_count } });
 }
@@ -1348,25 +1352,26 @@ fn handleCdcGetEvents(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure
     return .{ .columns = columns, .rows = rows, .flags = std.ArrayList([]const u8).empty, .owns_value_memory = true };
 }
 
-fn handleCdcExportDiagnostics(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror!ExecutionResult {
+fn handleCdcExportDiagnostics(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: execution.ExecutionContext) anyerror!ExecutionResult {
     // CANARY: REQ=REQ-CDC-PROC-004; FEATURE="CDCProcedures"; ASPECT=ExportDiagnostics; STATUS=TESTED; TEST=tests/test_sonny6570_cdc_honesty.zig; OWNER=cdc; UPDATED=2026-11-15
     global_cdc_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer global_cdc_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
 
-    var event_count: i64 = 0;
+    const scope = try cdcSessionScope(call_stmt, context, 0);
+    var stats: tenant_cdc.RetainedStats = .{};
     var malformed_count: i64 = 0;
-    var last_seq_id: i64 = 0;
     if (global_cdc_engine) |engine| {
-        event_count = @intCast(engine.total_events);
+        stats = try retainedCdcStats(scope, context);
         malformed_count = @intCast(engine.malformed_change_records);
-        // SONNY-6570: next_sequence is the next number to assign (it was
-        // reported as the last one assigned).
-        last_seq_id = @intCast(engine.next_sequence -| 1);
     }
-    return oneRow(allocator, &.{ "event_count", "malformed_count", "last_seq_id" }, &.{ Value{ .Int = event_count }, Value{ .Int = malformed_count }, Value{ .Int = last_seq_id } });
+    return oneRow(allocator, &.{ "event_count", "malformed_count", "last_seq_id" }, &.{
+        Value{ .Int = @intCast(stats.event_count) },
+        Value{ .Int = malformed_count },
+        Value{ .Int = @intCast(stats.last_seq_id) },
+    });
 }
 
-fn handleCdcGetGuardrailStatus(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror!ExecutionResult {
+fn handleCdcGetGuardrailStatus(allocator: std.mem.Allocator, _: ast.CallProcedure, _: execution.ExecutionContext) anyerror!ExecutionResult {
     // CANARY: REQ=REQ-CDC-PROC-009; FEATURE="CDCProcedures"; ASPECT=GetGuardrailStatus; STATUS=TESTED; TEST=tests/test_sonny6570_cdc_honesty.zig; OWNER=cdc; UPDATED=2026-11-15
     global_cdc_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer global_cdc_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -1387,7 +1392,7 @@ fn handleCdcGetGuardrailStatus(allocator: std.mem.Allocator, _: ast.CallProcedur
     return oneRow(allocator, &.{ "current_epoch", "warn_threshold", "abort_threshold", "pending_events" }, &.{ Value{ .Int = current_epoch }, warn_threshold, abort_threshold, Value{ .Int = pending_events } });
 }
 
-fn handleCdcResetGuardrails(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror!ExecutionResult {
+fn handleCdcResetGuardrails(allocator: std.mem.Allocator, _: ast.CallProcedure, _: execution.ExecutionContext) anyerror!ExecutionResult {
     // CANARY: REQ=REQ-CDC-PROC-010; FEATURE="CDCProcedures"; ASPECT=ResetGuardrails; STATUS=TESTED; TEST=tests/test_sonny6570_cdc_honesty.zig; OWNER=cdc; UPDATED=2026-11-15
     global_cdc_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer global_cdc_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -1399,19 +1404,20 @@ fn handleCdcResetGuardrails(allocator: std.mem.Allocator, _: ast.CallProcedure) 
     return oneRow(allocator, &.{ "status", "new_epoch" }, &.{ Value{ .Str = "reset_complete" }, Value{ .Int = @intCast(engine.guardrail_epoch) } });
 }
 
-fn handleCdcStop(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror!ExecutionResult {
+fn handleCdcStop(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: execution.ExecutionContext) anyerror!ExecutionResult {
     // CANARY: REQ=REQ-CDC-PROC-025; FEATURE="CDCProcedures"; ASPECT=Stop; STATUS=TESTED; TEST=tests/test_sonny6570_cdc_honesty.zig; OWNER=cdc; UPDATED=2026-11-15
     global_cdc_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer global_cdc_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
 
     const engine = global_cdc_engine orelse return error.CdcNotEnabled;
-    const final_event_count: i64 = @intCast(engine.total_events);
+    const scope = try cdcSessionScope(call_stmt, context, 0);
+    const final_event_count: i64 = @intCast((try retainedCdcStats(scope, context)).event_count);
     engine.stop();
     cdc_capture.setCapturing(false); // SONNY-7111
     return oneRow(allocator, &.{ "status", "final_event_count" }, &.{ Value{ .Str = "stopped" }, Value{ .Int = final_event_count } });
 }
 
-fn handleCdcStart(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror!ExecutionResult {
+fn handleCdcStart(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: execution.ExecutionContext) anyerror!ExecutionResult {
     // CANARY: REQ=REQ-CDC-PROC-026; FEATURE="CDCProcedures"; ASPECT=Start; STATUS=TESTED; TEST=tests/test_sonny6570_cdc_honesty.zig; OWNER=cdc; UPDATED=2026-11-15
     global_cdc_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer global_cdc_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -1420,6 +1426,8 @@ fn handleCdcStart(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror!E
     // checkpoint_restored = true; the engine has no checkpoint, and
     // recovered_event_count recovered nothing).
     const engine = global_cdc_engine orelse return error.CdcNotEnabled;
+    const scope = try cdcSessionScope(call_stmt, context, 0);
+    const stats = try retainedCdcStats(scope, context);
     engine.start() catch |err| switch (err) {
         // error-policy: A — geode.cdc.start is intentionally idempotent;
         // an already-running engine still reports status="started".
@@ -1430,7 +1438,7 @@ fn handleCdcStart(allocator: std.mem.Allocator, _: ast.CallProcedure) anyerror!E
         else => return err,
     };
     cdc_capture.setCapturing(true); // SONNY-7111
-    return oneRow(allocator, &.{ "status", "event_count" }, &.{ Value{ .Str = "started" }, Value{ .Int = @intCast(engine.total_events) } });
+    return oneRow(allocator, &.{ "status", "event_count" }, &.{ Value{ .Str = "started" }, Value{ .Int = @intCast(stats.event_count) } });
 }
 
 // ===========================================================================
