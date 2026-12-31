@@ -5711,7 +5711,7 @@ REQ-SONNY-6753-GRPC-SHUTDOWN-CANCEL,GrpcServerLifecycle,Regression,TESTED,,,tran
 REQ-SONNY-6757-GRPC-HANDSHAKE-LEAK,GrpcServerLifecycle,Regression,TESTED,,,transport,2026-11-18,tests/test_sonny6757_grpc_handshake_leak.zig,14
 REQ-SONNY-6758-TXN-UNDO-LOG-CLOSE,TransactionManagement,ShutdownClose,TESTED,,,storage,2026-11-18,tests/test_sonny6758_txn_undo_log_close.zig,14
 REQ-SONNY-6759-GRPC-DISCONNECT-CANCEL,GrpcServerLifecycle,PerRpcCancel,TESTED,,,transport,2026-11-18,src/transport/grpc_cancel_watch.zig,27
-REQ-SONNY-6759-GRPC-DISCONNECT-CANCEL,GrpcServerLifecycle,Regression,TESTED,,,transport,2026-11-18,tests/test_sonny6759_grpc_disconnect_cancel.zig,19
+REQ-SONNY-6759-GRPC-DISCONNECT-CANCEL,GrpcServerLifecycle,Regression,TESTED,,,transport,2026-12-31,tests/test_sonny6759_grpc_disconnect_cancel.zig,19
 REQ-SONNY-6844-SUPERSEDED-PROPOSAL,DistributedCluster,ProposalCarriesTerm,TESTED,,,distributed,2026-11-20,src/distributed/raft_consensus.zig,3761
 REQ-SONNY-6844-SUPERSEDED-PROPOSAL,DistributedCluster,ProposalIdentityDecision,TESTED,,,distributed,2026-11-20,src/distributed/cluster.zig,374
 REQ-SONNY-6844-SUPERSEDED-PROPOSAL,DistributedCluster,ProposalTermChecked,TESTED,,,distributed,2026-11-20,tests/test_sonny6844_superseded_proposal.zig,26

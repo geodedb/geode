@@ -12,17 +12,18 @@
 // binding of which survives its WHERE (minutes of work). Case 1: the client
 // closes its TCP connection. Case 2: the client sends RST_STREAM (CANCEL) for
 // the statement's stream and keeps the connection open. In each case the
-// server's CPU time (/proc/<pid>/stat) must fall to idle within 20 s, and the
+// join worker must go idle within 20 s (see reader_idle.zig), and the
 // server must still answer a new gRPC connection. A SIGTERM at the end must
 // still exit 0 (the shutdown flag still cancels).
 //
-// CANARY: REQ=REQ-SONNY-6759-GRPC-DISCONNECT-CANCEL; FEATURE="GrpcServerLifecycle"; ASPECT=Regression; STATUS=TESTED; TEST=tests/test_sonny6759_grpc_disconnect_cancel.zig; OWNER=transport; UPDATED=2026-11-18
+// CANARY: REQ=REQ-SONNY-6759-GRPC-DISCONNECT-CANCEL; FEATURE="GrpcServerLifecycle"; ASPECT=Regression; STATUS=TESTED; TEST=tests/test_sonny6759_grpc_disconnect_cancel.zig; OWNER=transport; UPDATED=2026-12-31
 
 const std = @import("std");
 const builtin = @import("builtin");
 const geode = @import("geode");
 const geode_test_bin = @import("geode_test_bin");
 const util = @import("proto_test_util.zig");
+const reader_idle = @import("reader_idle.zig");
 const testing = std.testing;
 const linux = std.os.linux;
 
@@ -68,41 +69,6 @@ fn waitExit(pid: std.posix.pid_t, deadline_ms: i64) ?u32 {
 }
 
 /// Process `pid`'s CPU time so far (user + system), in clock ticks (1/100 s).
-fn procCpuTicks(pid: std.posix.pid_t) u64 {
-    var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/stat", .{pid}) catch return 0;
-    var buf: [1024]u8 = undefined;
-    const fd = std.c.open(path, .{});
-    if (fd < 0) return 0;
-    defer _ = std.c.close(fd);
-    const got = std.c.read(fd, &buf, buf.len);
-    if (got <= 0) return 0;
-    const text = buf[0..@intCast(got)];
-    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return 0;
-    var fields = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
-    var i: usize = 3;
-    var total: u64 = 0;
-    while (fields.next()) |f| : (i += 1) {
-        if (i == 14 or i == 15) total += std.fmt.parseInt(u64, f, 10) catch 0;
-        if (i == 15) break;
-    }
-    return total;
-}
-
-/// Milliseconds until the server spends under 30 ticks in a second, or null
-/// if it stays busy for `limit_ms`.
-fn idleWithin(pid: std.posix.pid_t, limit_ms: i64) ?i64 {
-    const t0 = nowMs();
-    var prev = procCpuTicks(pid);
-    while (nowMs() - t0 < limit_ms) {
-        sleepMs(1_000);
-        const now_t = procCpuTicks(pid);
-        if (now_t -| prev < 30) return nowMs() - t0;
-        prev = now_t;
-    }
-    return null;
-}
-
 /// The join, run over the real gRPC listener on its own thread. The client
 /// is set up (connected, authenticated) before the thread starts, so the
 /// test knows the socket and the statement's stream id.
@@ -196,14 +162,20 @@ fn runCase(allocator: std.mem.Allocator, addr: []const u8, pid: std.posix.pid_t,
     defer q.finish(allocator, thread);
 
     sleepMs(1_500);
-    const busy_from = procCpuTicks(pid);
+    // A busy process alone cannot identify the join. Eight polling workers
+    // can spend over 30 ticks/s in aggregate even before the first query.
+    // Retain the busy check and follow the actual query worker as well.
+    var window = reader_idle.Window{};
+    try window.capture(pid);
+    const busy_from = reader_idle.procCpuTicks(pid);
     sleepMs(1_000);
-    const busy = procCpuTicks(pid) -| busy_from;
+    const busy = reader_idle.procCpuTicks(pid) -| busy_from;
     if (busy < 50 or q.done.load(.acquire)) {
         std.debug.print("SONNY-6759 {s}: the join was not running (ticks {d}, done {})\n", .{ @tagName(how), busy, q.done.load(.acquire) });
         return error.SlowProbeWasNotSlow;
     }
 
+    const hot_tid = try window.worker(pid);
     switch (how) {
         // FIN to the server; the query thread's read then fails and returns.
         .close_connection => _ = std.c.shutdown(q.socket(), 2),
@@ -214,7 +186,7 @@ fn runCase(allocator: std.mem.Allocator, addr: []const u8, pid: std.posix.pid_t,
             if (wrote != frame.len) return error.RstStreamWriteFailed;
         },
     }
-    const idle = idleWithin(pid, 75_000);
+    const idle = reader_idle.idleAfter(pid, hot_tid, reader_idle.nowMillis(), 75_000);
     if (idle) |ms| {
         std.debug.print("SONNY-6759 {s}: the server was idle {d} ms after the client left (bound {d} ms)\n", .{ @tagName(how), ms, idle_deadline_ms });
     } else {
@@ -252,7 +224,7 @@ test "SONNY-6759: a gRPC client that disconnects or resets its stream cancels it
     try util.waitForGrpcServerReady(allocator, grpc_addr, 30_000);
 
     try seed(allocator, grpc_addr);
-    if (idleWithin(pid, 60_000) == null) return error.ServerNeverIdleAfterSeed;
+    if (reader_idle.idleAfter(pid, null, reader_idle.nowMillis(), 60_000) == null) return error.ServerNeverIdleAfterSeed;
 
     const closed = try runCase(allocator, grpc_addr, pid, .close_connection);
     try expectServerAnswers(allocator, grpc_addr);
