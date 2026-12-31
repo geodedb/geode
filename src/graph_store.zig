@@ -10900,7 +10900,10 @@ pub const GraphStore = struct {
     // new_len) tear is reachable. For the fits-in-capacity append (ptr unchanged,
     // len release-stored after the slot write) the same acquire load guarantees a
     // reader that sees the new len also sees the fully-written slot.
-    fn adjItemsSnapshot(list: *const std.ArrayList(u64)) []const u64 {
+    // Take this snapshot while the cache slot is stable. Preserve the
+    // acquire order for an append to the adjacency list itself.
+    fn adjItemsSnapshot(entry: *const AdjList) []const u64 {
+        const list = &entry.list;
         const len = @atomicLoad(usize, &list.items.len, .acquire);
         const ptr = list.items.ptr;
         return ptr[0..len];
@@ -10910,14 +10913,12 @@ pub const GraphStore = struct {
     // not "no edges".
     fn outAdjItems(self: *const GraphStore, node_id: u64) !?[]const u64 {
         const cache: *AdjCache = @constCast(&self.outgoing_edges);
-        const p = (try cache.getOrHydratePtr(node_id)) orelse return null;
-        return adjItemsSnapshot(&p.list);
+        return cache.getOrHydrateProjected(node_id, []const u64, adjItemsSnapshot);
     }
 
     fn inAdjItems(self: *const GraphStore, node_id: u64) !?[]const u64 {
         const cache: *AdjCache = @constCast(&self.incoming_edges);
-        const p = (try cache.getOrHydratePtr(node_id)) orelse return null;
-        return adjItemsSnapshot(&p.list);
+        return cache.getOrHydrateProjected(node_id, []const u64, adjItemsSnapshot);
     }
 
     // CANARY: REQ=REQ-SONNY-6607-ADJACENCY-PROPERTY-READ-FAILURE; FEATURE="StorageIntegrity"; ASPECT=ErrorReturningGetters; STATUS=TESTED; TEST=tests/test_sonny6607_adjacency_property_read_failure.zig; OWNER=storage; UPDATED=2026-11-15
@@ -10928,15 +10929,13 @@ pub const GraphStore = struct {
     pub fn getOutgoingEdgeIdsOrError(self: *const GraphStore, node_id: u64) !?[]const u64 {
         if (@import("builtin").is_test) _ = test_outgoing_reads.fetchAdd(1, .monotonic);
         const cache: *AdjCache = @constCast(&self.outgoing_edges);
-        const p = (try cache.getOrHydratePtr(node_id)) orelse return null;
-        return adjItemsSnapshot(&p.list);
+        return cache.getOrHydrateProjected(node_id, []const u64, adjItemsSnapshot);
     }
 
     /// SONNY-6607 (1): `getIncomingEdgeIds`, as `getOutgoingEdgeIdsOrError`.
     pub fn getIncomingEdgeIdsOrError(self: *const GraphStore, node_id: u64) !?[]const u64 {
         const cache: *AdjCache = @constCast(&self.incoming_edges);
-        const p = (try cache.getOrHydratePtr(node_id)) orelse return null;
-        return adjItemsSnapshot(&p.list);
+        return cache.getOrHydrateProjected(node_id, []const u64, adjItemsSnapshot);
     }
 
     /// ENG-3983: FAIL-CLOSED adjacency reads. `getOutgoingEdgeIds` /
@@ -10950,14 +10949,12 @@ pub const GraphStore = struct {
     /// mutation path can refuse the write instead of silently corrupting.
     pub fn getOutgoingEdgeIdsChecked(self: *const GraphStore, node_id: u64) ![]const u64 {
         const cache: *AdjCache = @constCast(&self.outgoing_edges);
-        const p = (try cache.getOrHydratePtr(node_id)) orelse return &[_]u64{};
-        return adjItemsSnapshot(&p.list);
+        return (try cache.getOrHydrateProjected(node_id, []const u64, adjItemsSnapshot)) orelse &[_]u64{};
     }
 
     pub fn getIncomingEdgeIdsChecked(self: *const GraphStore, node_id: u64) ![]const u64 {
         const cache: *AdjCache = @constCast(&self.incoming_edges);
-        const p = (try cache.getOrHydratePtr(node_id)) orelse return &[_]u64{};
-        return adjItemsSnapshot(&p.list);
+        return (try cache.getOrHydrateProjected(node_id, []const u64, adjItemsSnapshot)) orelse &[_]u64{};
     }
 
     pub fn getOutgoingEdges(self: *const GraphStore, allocator: std.mem.Allocator, node_id: u64) ![]Edge {

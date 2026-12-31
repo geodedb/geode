@@ -331,3 +331,36 @@ test "BoundedNodeCache: a hydrate-insert never evicts the key it inserts (stale 
     try testing.expectEqualStrings("x", got.name);
     cache.reclaimRetired();
 }
+
+// CANARY: REQ=REQ-SONNY-668-PATH-READ-CACHE; FEATURE="RetrievalReady"; ASPECT=TraversalSnapshot; STATUS=TESTED; TEST=tests/test_bounded_node_cache.zig; OWNER=storage; UPDATED=2026-12-31
+test "SONNY-668 projected adjacency reads retain the borrowed payload through growth and eviction" {
+    const a = testing.allocator;
+    var eng = FakeEngine.init(a);
+    defer eng.deinit();
+    try eng.put(7, "outbound");
+    var cache = try Cache.init(a, .{
+        .cap = 2 * node_cache.SHARD_COUNT,
+        .free_fn = freeFakeVal,
+        .hydrate_fn = FakeEngine.hydrate,
+        .hydrate_ctx = &eng,
+    });
+    defer cache.deinit();
+
+    const capture = struct {
+        fn name(v: *const FakeVal) []const u8 {
+            return v.name;
+        }
+    }.name;
+    try testing.expect((try cache.getOrHydrateProjected(6, []const u8, capture)) == null);
+    const first = (try cache.getOrHydrateProjected(7, []const u8, capture)).?;
+    const hit = (try cache.getOrHydrateProjected(7, []const u8, capture)).?;
+    try testing.expectEqual(@as(usize, 2), eng.hydrate_calls);
+    try testing.expectEqualStrings("outbound", first);
+    try testing.expectEqual(first.ptr, hit.ptr);
+    for (8..8 + node_cache.SHARD_COUNT * 16) |id| {
+        try cache.put(id, try makeVal(a, id, "next"));
+    }
+    try testing.expect(cache.retiredCount() > 0);
+    try testing.expectEqualStrings("outbound", first);
+    try testing.expectEqualStrings("outbound", hit);
+}
