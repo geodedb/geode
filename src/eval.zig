@@ -3177,6 +3177,20 @@ pub fn popKnnMemo(prev: ?*KnnMemo) void {
     active_knn_memo = prev;
 }
 
+/// Read only this statement's actual, row-invariant knn result. No
+/// recalculation or access to another query's scope is allowed. If the
+/// memo wasn't installed, or storing its entry failed, keep scanning.
+pub fn cachedKnnIds(args: []*ast.Expr, buf: []u64) ?[]const u64 {
+    const memo = active_knn_memo orelse return null;
+    const value = memo.map.get(@intFromPtr(args.ptr)) orelse return null;
+    if (value != .List or value.List.len > buf.len) return null;
+    for (value.List, 0..) |item, i| {
+        if (item != .Int) return null;
+        buf[i] = std.math.cast(u64, item.Int) orelse return null;
+    }
+    return buf[0..value.List.len];
+}
+
 /// True when NONE of `args` references a bound variable — i.e. the knn() call is
 /// constant across candidate rows and safe to evaluate once + memoize.
 fn knnArgsRowInvariant(args: []const *ast.Expr) bool {

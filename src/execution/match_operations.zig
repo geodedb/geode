@@ -10799,6 +10799,14 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
             // silently drops evicted/cold rows on a bounded cache. Walk the
             // authoritative per-graph id set instead (engine-fallback bodies,
             // detached — see getNodePtrForScan).
+            // The tenant/RLS executor cannot evaluate a query expression until
+            // it has a visible row. Let WHERE do that work once, then use
+            // its own memo to skip non-hit ids in the same label posting.
+            const search = if (use_label_candidates and !has_relationship and hit_ids == null)
+                planned_read_runtime.knnSearch(&q)
+            else
+                null;
+            var knn_ids: ?[]const u64 = null;
             var full_iter = store.iterateNodesInGraph(filter_graph);
             var cand_idx: usize = 0;
             while (true) {
@@ -10815,6 +10823,9 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                     if (cand_idx >= simple_node_candidates.items.len) break;
                     const nid = simple_node_candidates.items[cand_idx];
                     cand_idx += 1;
+                    if (knn_ids) |ids| {
+                        if (std.mem.indexOfScalar(u64, ids, nid) == null) continue;
+                    }
                     break :blk (try store.getNodePtrForScan(nid)) orelse continue;
                 } else blk: {
                     break :blk (try full_iter.next()) orelse break;
@@ -10945,6 +10956,9 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                         };
                     };
 
+                    if (search) |call| {
+                        if (knn_ids == null) knn_ids = eval.cachedKnnIds(call.Call.args, &id_buf);
+                    }
                     if (!passes_where) {
                         // env_names/env_values are released by this iteration's
                         // `defer` (see the ownership note above) — no longer

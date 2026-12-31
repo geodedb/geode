@@ -276,7 +276,7 @@ pub fn containsVariableReference(root: ast.Expr) bool {
             }
             break :blk false;
         },
-        .List => |list| blk: {
+        .List, .ArrayLit => |list| blk: {
             for (list) |item| {
                 if (containsVariableReference(item.*)) break :blk true;
             }
@@ -468,7 +468,7 @@ pub fn whereExprReferencesVar(root: ast.Expr, var_name: []const u8) bool {
             }
             break :blk false;
         },
-        .List => |list| blk: {
+        .List, .ArrayLit => |list| blk: {
             for (list) |item| {
                 if (whereExprReferencesVar(item.*, var_name)) break :blk true;
             }
