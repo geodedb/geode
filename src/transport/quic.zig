@@ -2074,11 +2074,26 @@ pub const QuicStream = struct {
     }
 };
 
-/// Resolve a hostname to an IPv4 address string.
+const ResolvedHost = struct { ip: []const u8, allocated: bool };
+
+/// Resolve a peer hostname to an IPv4 address string.
 /// If the host is already an IP address, returns it unchanged (no allocation).
 /// If it's a hostname, performs DNS resolution and returns an allocated IP string
 /// that the caller must free.
-fn resolveHostToIp(allocator: std.mem.Allocator, host: []const u8) !struct { ip: []const u8, allocated: bool } {
+fn resolveHostToIp(allocator: std.mem.Allocator, host: []const u8) !ResolvedHost {
+    return resolveAddress(allocator, host, false);
+}
+
+/// Resolve a local listener, also trying IPv6 when a DNS name has no A
+/// record. Return an owned address. Peer resolution stays IPv4-first and
+/// does not issue additional queries on the periodic refresh path.
+pub fn resolveListenIpAlloc(allocator: std.mem.Allocator, host: []const u8) ![]u8 {
+    const r = try resolveAddress(allocator, host, true);
+    if (r.allocated) return @constCast(r.ip);
+    return allocator.dupe(u8, r.ip);
+}
+
+fn resolveAddress(allocator: std.mem.Allocator, host: []const u8, comptime listener: bool) !ResolvedHost {
     // Fast path: already an IP address.
     if (std.Io.net.IpAddress.parseIp4(host, 0)) |_| {
         return .{ .ip = host, .allocated = false };
@@ -2109,11 +2124,22 @@ fn resolveHostToIp(allocator: std.mem.Allocator, host: []const u8) !struct { ip:
     for (candidates) |candidate| {
         // ResolveResult.addresses is []const []const u8 — each entry is an
         // IP address string like "172.176.193.24" (not binary bytes).
-        var result = client.resolveA(candidate) catch continue;
-        defer result.deinit(allocator);
-        if (result.addresses.len > 0) {
-            const ip_str = try allocator.dupe(u8, result.addresses[0]);
-            return .{ .ip = ip_str, .allocated = true };
+        const families: []const std.Io.net.IpAddress.Family = if (listener) &.{ .ip4, .ip6 } else &.{.ip4};
+        for (families) |family| {
+            var result = (if (family == .ip6) client.resolveAAAA(candidate) else client.resolveA(candidate)) catch continue;
+            defer result.deinit(allocator);
+            if (result.addresses.len == 0) continue;
+            const ip = result.addresses[0];
+            if (listener) {
+                const addr = std.Io.net.IpAddress.parse(ip, 0) catch return error.InvalidAddress;
+                // Only a literal wildcard on the command line may select all interfaces.
+                const wildcard = switch (addr) {
+                    .ip4 => |v4| std.mem.allEqual(u8, &v4.bytes, 0),
+                    .ip6 => |v6| std.mem.allEqual(u8, &v6.bytes, 0),
+                };
+                if (wildcard) return error.InvalidAddress;
+            }
+            return .{ .ip = try allocator.dupe(u8, ip), .allocated = true };
         }
     }
 
@@ -2132,9 +2158,8 @@ fn resolveHostToIp(allocator: std.mem.Allocator, host: []const u8) !struct { ip:
 /// literal resolves to itself, so a cluster addressed by raw IPs never churns.
 pub fn resolveHostIpAlloc(allocator: std.mem.Allocator, host: []const u8) ![]u8 {
     const r = try resolveHostToIp(allocator, host);
-    const out = try allocator.dupe(u8, r.ip);
-    if (r.allocated) allocator.free(@constCast(r.ip));
-    return out;
+    if (r.allocated) return @constCast(r.ip);
+    return allocator.dupe(u8, r.ip);
 }
 
 /// The mTLS client CA bundle (GEODE_MTLS_CLIENT_CA), see `loadClientCaTrust`.
