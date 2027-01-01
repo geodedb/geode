@@ -170,3 +170,25 @@ test "F-04: round-trip preserves body bytes exactly" {
 
     try testing.expectEqualStrings(body_text, body);
 }
+
+// The TCP listener reads the header before the peer has logged in: one that
+// never ended held its connection for ever.
+test "a message may have 64 header lines, not 65" {
+    const allocator = testing.allocator;
+    for ([_]usize{ 64, 65 }) |count| {
+        var msg: std.ArrayList(u8) = .empty;
+        defer msg.deinit(allocator);
+        for (1..count) |_| try msg.appendSlice(allocator, "X-Filler: 1\r\n");
+        try msg.appendSlice(allocator, "Content-Length: 2\r\n\r\n{}");
+        var reader = SliceReader{ .data = msg.items };
+        var f = framer.Framer.init(SliceReader.read, &reader);
+        const got = f.readMessage(framer.MAX_LSP_MESSAGE, allocator);
+        if (count == 65) {
+            try testing.expectError(framer.FramerError.InvalidContentLength, got);
+        } else {
+            const body = try got;
+            defer allocator.free(body);
+            try testing.expectEqualStrings("{}", body);
+        }
+    }
+}

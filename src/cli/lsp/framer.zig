@@ -30,6 +30,9 @@ const BUF_SIZE: usize = 4096;
 /// transport-level constant in transport.zig is the source of truth.
 pub const MAX_LSP_MESSAGE: usize = 16 * 1024 * 1024;
 
+/// Header lines one message may have (LSP defines two).
+const max_header_lines = 64;
+
 /// GAP-0825: parse one header line, returning the Content-Length value if the
 /// line's field name is `Content-Length` (ASCII case-insensitive) and its
 /// value is a non-negative integer after trimming optional whitespace.
@@ -130,6 +133,9 @@ pub const Framer = struct {
         var hdr: [256]u8 = undefined;
         var content_length: ?usize = null;
         var first = true;
+        // The TCP listener reads this before the peer has logged in: a
+        // header block that never ends held the connection for ever.
+        var lines: usize = 0;
         while (true) {
             const maybe_line = try self.readLine(&hdr);
             if (maybe_line == null) {
@@ -139,6 +145,8 @@ pub const Framer = struct {
             first = false;
             const line = maybe_line.?;
             if (line.len == 0) break;
+            lines += 1;
+            if (lines > max_header_lines) return FramerError.InvalidContentLength;
             // GAP-0825: LSP/HTTP header field NAMES are case-insensitive
             // (RFC 7230 §3.2) and the optional whitespace (OWS) around the
             // field value is also lenient. Match the `Content-Length` name

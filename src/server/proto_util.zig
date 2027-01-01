@@ -271,6 +271,47 @@ pub fn passwordInterceptApplies(authenticated_user: ?[]const u8, target: []const
     return std.mem.eql(u8, user, target);
 }
 
+pub const PasswordChange = struct {
+    username: []const u8,
+    new_password: []const u8,
+    storage: []u8,
+
+    pub fn deinit(self: PasswordChange, allocator: std.mem.Allocator) void {
+        std.crypto.secureZero(u8, self.storage);
+        allocator.free(self.storage);
+    }
+};
+
+// CANARY: REQ=REQ-APPSEC-PASSWORD-LITERAL; FEATURE="PasswordResetEnforcement"; ASPECT=AlterUserParse; STATUS=TESTED; TEST=tests/test_appsec_access.zig; OWNER=security; UPDATED=2026-12-29
+/// `ALTER USER <name> SET PASSWORD '<new>'`, which QUIC and gRPC answer before
+/// the parser (it must work while a reset is pending). The password is read by
+/// the lexer, as CREATE USER's is, and must end the statement: each transport
+/// looked for the next quote itself, so `'a''b'` set the password to `a` and
+/// reported success. Null for any other statement, which the parser answers.
+pub fn parseAlterUserSetPassword(allocator: std.mem.Allocator, query: []const u8) !?PasswordChange {
+    const whitespace = " \t\r\n";
+    var words = std.mem.tokenizeAny(u8, query, whitespace);
+    for ([_][]const u8{ "ALTER", "USER" }) |word| if (!std.ascii.eqlIgnoreCase(words.next() orelse return null, word)) return null;
+    const username = words.next() orelse return null;
+    if (!std.ascii.eqlIgnoreCase(words.next() orelse return null, "SET")) return null;
+    // The literal may follow PASSWORD with no space.
+    const rest = std.mem.trimStart(u8, words.rest(), whitespace);
+    if (!std.ascii.startsWithIgnoreCase(rest, "PASSWORD")) return null;
+    const tail = std.mem.trimStart(u8, rest["PASSWORD".len..], whitespace);
+    if (tail.len == 0 or (tail[0] != '\'' and tail[0] != '"')) return null;
+
+    var lx = @import("../gql/lexer.zig").Lexer{ .src = tail };
+    const literal = lx.next();
+    if (literal.kind != .string_lit) return null;
+    var end = lx.next();
+    if (end.kind == .semicolon) end = lx.next();
+    if (end.kind != .eof) return null;
+
+    const storage = try allocator.alloc(u8, literal.lexeme.len);
+    const n = @import("../gql/parser.zig").decodeStringLiteral(storage, literal.lexeme, tail[0]);
+    return .{ .username = username, .new_password = storage[0..n], .storage = storage };
+}
+
 /// SONNY-6600: the HELLO refusal messages of `auth_rate_limiter`
 /// (`hello_unavailable_message`, `hello_credential_invalid_message`; that
 /// module is the server executable's, so they are repeated here and kept

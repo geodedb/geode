@@ -309,11 +309,20 @@ pub const FtsStorageAdapter = struct {
     /// durably present on disk).
     const Intent = enum { create, open };
 
-    /// True if `{base_dir}/<name>` already exists on disk. Uses `access`, which
-    /// is a pure existence probe — no directory is created as a side effect.
-    fn indexDirExists(self: *FtsStorageAdapter, name: []const u8) bool {
-        self.base_dir.access(self.io, name, .{}) catch return false;
-        return true;
+    // CANARY: REQ=REQ-APPSEC-FTS-INDEX-PATH; FEATURE="AppSecFuzz"; ASPECT=IndexNameIsNotAPath; STATUS=TESTED; TEST=tests/test_appsec_fts_index_name.zig; OWNER=security; UPDATED=2026-12-29
+    /// True if `base_dir` holds an entry spelled exactly `name`. The entries
+    /// are compared, not the path looked up: a lookup of `./docs`, or of
+    /// `Docs` on a case-insensitive file system, finds the index `docs`, and a
+    /// second engine over one index's WAL loses that index's writes; a lookup
+    /// of `../..` leaves the graph's directory.
+    fn indexDirExists(self: *FtsStorageAdapter, name: []const u8) !bool {
+        var dir = try self.base_dir.openDir(self.io, ".", .{ .iterate = true });
+        defer dir.close(self.io);
+        var it = dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (std.mem.eql(u8, entry.name, name)) return true;
+        }
+        return false;
     }
 
     /// Create a brand-new index named `name`. Errors `IndexExists` if one is
@@ -345,7 +354,7 @@ pub const FtsStorageAdapter = struct {
             defer self.mu.unlock(self.io);
             if (self.indexes.contains(name)) return Error.IndexExists;
         }
-        const exists = self.indexDirExists(name);
+        const exists = try self.indexDirExists(name);
         switch (intent) {
             .create => if (exists) return Error.IndexExists,
             .open => if (!exists) return Error.IndexNotFound,

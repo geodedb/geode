@@ -43,7 +43,8 @@ SHOW CAPABILITIES
 ```
 
 Names may be bare identifiers or quoted strings. `<string>` denotes a
-single-quoted or double-quoted string literal.
+single-quoted or double-quoted string literal; the quote it is written in is
+doubled to stand for itself (`'a''b'` is `a'b`).
 
 ### Read-only requests (SONNY-2751)
 
@@ -66,6 +67,8 @@ With authentication enabled, only Admin may use `SHOW USERS` or
 account use `geode.auth.user_show()` or `geode.auth.user_permissions()`.
 Omit the argument to inspect your own account. An explicit argument must
 be a single nonempty username, and inspecting another account requires Admin.
+`SHOW POLICIES` and `geode.auth.policy_list()` are Admin only too: a condition
+says what is hidden, and from whom.
 
 ### Password policy (SONNY-6331)
 

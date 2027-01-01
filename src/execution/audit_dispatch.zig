@@ -193,6 +193,10 @@ const dispatch_table = std.StaticStringMap(AuditHandler).initComptime(.{
     .{ "audit.cleanup_test_artifacts", handleAuditCleanupTestArtifacts },
 });
 
+pub fn isAuditProcedure(proc_name: []const u8) bool {
+    return refused_procedures.has(proc_name) or dispatch_table.has(proc_name);
+}
+
 /// Execute an audit.* procedure. Returns null if not recognized.
 pub fn execute(
     allocator: std.mem.Allocator,

@@ -295,6 +295,28 @@ test "result pager: page out of bounds returns false" {
     try testing.expect(!result10);
 }
 
+test "result pager: CSV carries the bytes of a value, a table shows them" {
+    const value = "a\x1b[2J\nb,\"c\"";
+    const Column = struct { name: []const u8 };
+    const Row = struct { @"x\"y": []const u8 };
+    const json_data = try std.json.Stringify.valueAlloc(testing.allocator, .{ .columns = &[_]Column{.{ .name = "x\"y" }}, .rows = &[_]Row{.{ .@"x\"y" = value }} }, .{});
+    defer testing.allocator.free(json_data);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json_data, .{});
+    defer parsed.deinit();
+    var pager = result_pager.ResultPager.init(testing.allocator, .{ .page_size = 10 });
+    defer pager.deinit();
+
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    try testing.expect(try pager.displayPage(&output.writer, parsed.value, 0, .csv));
+    const want = "\"x\"\"y\"\r\n\"a\x1b[2J\nb,\"\"c\"\"\"\r\n";
+    try testing.expectEqualStrings(want, output.written()[0..@min(want.len, output.written().len)]);
+
+    output.clearRetainingCapacity();
+    try testing.expect(try pager.displayPage(&output.writer, parsed.value, 0, .table));
+    try testing.expect(std.mem.indexOf(u8, output.written(), "| a\\x1b[2J\\nb,\"c\" |") != null);
+}
+
 // ============================================================================
 // Session State Tests
 // ============================================================================

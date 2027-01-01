@@ -31,25 +31,12 @@ const Value = value_types.Value;
 // `fle_integration.rolePreferringActiveContext` / `.tenantPreferringActiveContext`.
 
 /// Write a string with proper RFC 8259 JSON escaping
-/// Handles GQL doubled single quotes ('') -> single quote (')
 /// CANARY: REQ=REQ-LIB-MIGRATION-JSON-020; FEATURE="JSON Library Migration"; ASPECT=StringEscaping; STATUS=TESTED; OWNER=execution; UPDATED=2026-01-24
 fn writeJsonEscapedString(writer: anytype, s: []const u8) !void {
     var i: usize = 0;
     while (i < s.len) {
         const c = s[i];
         switch (c) {
-            '\'' => {
-                // Check for doubled single quote (GQL escape)
-                if (i + 1 < s.len and s[i + 1] == '\'') {
-                    // Skip the second quote - output only one
-                    try writer.writeByte('\'');
-                    i += 2;
-                } else {
-                    // Single quote not doubled
-                    try writer.writeByte('\'');
-                    i += 1;
-                }
-            },
             '"' => {
                 try writer.writeAll("\\\"");
                 i += 1;
@@ -780,7 +767,7 @@ pub fn writeValue(allocator: std.mem.Allocator, writer: anytype, value: Value) !
         .Bool => |b| try writer.writeAll(if (b) "true" else "false"),
         .Str => |s| {
             try writer.writeByte('"');
-            // Use RFC 8259 compliant JSON string escaping with GQL quote handling
+            // Use RFC 8259 compliant JSON string escaping
             try writeJsonEscapedString(writer, s);
             try writer.writeByte('"');
         },

@@ -700,8 +700,10 @@ pub fn execute(
             }
             const is_read_only = read_only_set.has(proc_name);
             // SONNY-6291: listing every profile is read-only, including on a
-            // cluster follower, but still requires the administrator role.
-            const requires_admin = !is_read_only or std.mem.eql(u8, proc_name, "geode.auth.user_list");
+            // cluster follower, but still requires the administrator role. So
+            // is listing the policies: a condition names what it hides.
+            const requires_admin = !is_read_only or std.mem.eql(u8, proc_name, "geode.auth.user_list") or
+                std.mem.eql(u8, proc_name, "geode.auth.policy_list");
             if (requires_admin and context.role.? != .Admin) {
                 const d = duration.seconds();
                 om.recordAuthzCheck(.deny, .rbac, d);

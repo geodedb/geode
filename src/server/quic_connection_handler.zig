@@ -6765,69 +6765,6 @@ fn validateFederationAuth(username: []const u8, password: []const u8) bool {
     return geode.distributed.cluster_auth.validateClusterToken(password);
 }
 
-/// Parse an ALTER USER <name> SET PASSWORD '<pwd>' statement from raw query text.
-/// Returns the extracted username and new password, or null if the query doesn't match.
-fn parseAlterUserSetPassword(query: []const u8) ?struct { username: []const u8, new_password: []const u8 } {
-    // Case-insensitive prefix match: ALTER USER
-    var pos: usize = 0;
-    const q = query;
-    if (q.len < 30) return null; // minimum: "ALTER USER x SET PASSWORD 'y'"
-
-    // Skip leading whitespace
-    while (pos < q.len and (q[pos] == ' ' or q[pos] == '\t')) pos += 1;
-
-    // Match ALTER
-    if (pos + 5 > q.len) return null;
-    if (!std.ascii.eqlIgnoreCase(q[pos..][0..5], "ALTER")) return null;
-    pos += 5;
-
-    // Skip whitespace
-    while (pos < q.len and q[pos] == ' ') pos += 1;
-
-    // Match USER
-    if (pos + 4 > q.len) return null;
-    if (!std.ascii.eqlIgnoreCase(q[pos..][0..4], "USER")) return null;
-    pos += 4;
-
-    // Skip whitespace
-    while (pos < q.len and q[pos] == ' ') pos += 1;
-
-    // Extract username (until next space)
-    const uname_start = pos;
-    while (pos < q.len and q[pos] != ' ') pos += 1;
-    if (pos == uname_start) return null;
-    const username = q[uname_start..pos];
-
-    // Skip whitespace
-    while (pos < q.len and q[pos] == ' ') pos += 1;
-
-    // Match SET
-    if (pos + 3 > q.len) return null;
-    if (!std.ascii.eqlIgnoreCase(q[pos..][0..3], "SET")) return null;
-    pos += 3;
-
-    // Skip whitespace
-    while (pos < q.len and q[pos] == ' ') pos += 1;
-
-    // Match PASSWORD
-    if (pos + 8 > q.len) return null;
-    if (!std.ascii.eqlIgnoreCase(q[pos..][0..8], "PASSWORD")) return null;
-    pos += 8;
-
-    // Skip whitespace
-    while (pos < q.len and q[pos] == ' ') pos += 1;
-
-    // Extract password from single quotes
-    if (pos >= q.len or q[pos] != '\'') return null;
-    pos += 1; // skip opening quote
-    const pwd_start = pos;
-    while (pos < q.len and q[pos] != '\'') pos += 1;
-    if (pos >= q.len) return null; // no closing quote
-    const new_password = q[pwd_start..pos];
-
-    return .{ .username = username, .new_password = new_password };
-}
-
 /// Validate a password against the default geodeSecure policy without requiring
 /// a SecurityManager instance.  Returns an error message string if the password
 /// fails validation, or null if it passes.
@@ -7833,7 +7770,8 @@ fn handleClientMessage(
             // password reset and for normal password changes.
             {
                 const trimmed = std.mem.trim(u8, exec_req.query, " \t\r\n");
-                if (parseAlterUserSetPassword(trimmed)) |parsed| {
+                if (try proto_util.parseAlterUserSetPassword(gpa, trimmed)) |parsed| {
+                    defer parsed.deinit(gpa);
                     // SONNY-6359: another user's password goes to the parser
                     // (geode.auth.user_reset_password: Admin only, the policy).
                     if (proto_util.passwordInterceptApplies(state.authenticated_user, parsed.username)) {

@@ -362,6 +362,11 @@ pub fn dispatch(
     // without its value, is refused here (exit 2) before the command runs.
     option_check.enforce(subcommand, argv[subcommand_start + 1 ..]);
 
+    // The commands that write a data directory or a backup.
+    for ([_][]const u8{ "serve", "backup", "restore", "migrate", "storage", "user", "auth" }) |name| {
+        if (std.mem.eql(u8, subcommand, name)) @import("../server/data_dir_permissions.zig").restrictNewFiles();
+    }
+
     // Dispatch to subcommand using unified command table
     if (findCommand(&commands, subcommand)) |cmd_entry| {
         logAuditEvent("command", cmd_entry.name, "started");

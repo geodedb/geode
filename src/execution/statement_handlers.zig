@@ -97,7 +97,12 @@ pub fn executeShow(allocator: std.mem.Allocator, s: ast.ShowStatement, context: 
         // Phase 5 wires the persistent catalog.  Column schema matches Phase 5 plan.
         // SONNY-2732: `valid` is false for a stored policy whose expression no
         // longer compiles (kept fail-closed until rewritten).
-        .policies => &[_][]const u8{ "name", "graph", "actions", "enabled", "valid", "using" },
+        .policies => blk: {
+            // CANARY: REQ=REQ-APPSEC-POLICY-LISTING-ADMIN; FEATURE="GPS Policy DDL"; ASPECT=ShowPoliciesAdminOnly; STATUS=TESTED; TEST=tests/test_appsec_access.zig; OWNER=security; UPDATED=2026-12-29
+            // A policy's condition names what it hides, and from whom.
+            try @import("fle_admin.zig").requireAdminFor(allocator, "SHOW POLICIES", context, "policy listing");
+            break :blk &[_][]const u8{ "name", "graph", "actions", "enabled", "valid", "using" };
+        },
         // SONNY-1333: SHOW GRANTS builds its own rows (policies, then the
         // stored per-graph grants) outside the catalog lock: reading the
         // grants takes the security graph's locks.
@@ -112,6 +117,9 @@ pub fn executeShow(allocator: std.mem.Allocator, s: ast.ShowStatement, context: 
 
     // Build rows based on show type
     var rows_list = std.ArrayList([]Value).empty;
+
+    var tables: ?meta_dispatch.VisibleTables = if (s.show_type == .indexes) try meta_dispatch.visibleTables(allocator, context) else null;
+    defer if (tables) |*t| t.deinit();
 
     // Phase 3: Shared lock for SHOW (read-only, allows concurrent access)
     cat.rwlock.lockSharedUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -150,6 +158,7 @@ pub fn executeShow(allocator: std.mem.Allocator, s: ast.ShowStatement, context: 
                 while (iter.next()) |entry| {
                     const info = entry.value_ptr.*;
                     if (!catalog_mod.rowInGraph(info.graph, show_graph)) continue;
+                    if (!tables.?.lists(info.name, info.table_name)) continue;
                     var row = try allocator.alloc(Value, 4);
                     row[0] = Value{ .Str = try allocator.dupe(u8, info.name) };
                     row[1] = Value{ .Str = try allocator.dupe(u8, info.index_type) };

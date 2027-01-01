@@ -32,7 +32,7 @@ from pathlib import Path
 CEILINGS: dict[str, int] = {
     ".": 26,
     "bench": 1,
-    "cli": 85,
+    "cli": 81,
     "client": 76,
     "distributed": 15,
     "eval": 1,
@@ -62,7 +62,7 @@ CEILINGS: dict[str, int] = {
 VALUE_CEILINGS: dict[str, int] = {
     ".": 18,
     "cli": 17,
-    "client": 28,
+    "client": 27,
     "distributed": 3,
     "eval": 5,
     "execution": 15,

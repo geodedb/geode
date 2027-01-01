@@ -768,7 +768,9 @@ Notes:
 
 ### SHOW INDEXES
 
-Lists all indexes in the database.
+Lists the indexes of the session's graph. An automatic index (`auto_idx_...`) is
+listed when `db.labels()` or `db.relationshipTypes()` lists its label or type; no
+index on a label that a policy hides from the session is.
 
 ```gql
 SHOW INDEXES;
@@ -855,8 +857,8 @@ RETURN db.info();
 
 ### db.indexes
 
-Returns index information. It is a procedure: call it, do not use it as an
-expression.
+Returns index information, for the indexes `SHOW INDEXES` lists. It is a
+procedure: call it, do not use it as an expression.
 
 ```gql
 CALL db.indexes();

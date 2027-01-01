@@ -128,6 +128,9 @@ pub fn executeCallProcedure(allocator: std.mem.Allocator, call_stmt: ast.CallPro
     // the CDC_DIAGNOSTICS / CDC_CONTROL frames are (a readwrite or readonly
     // user read cdc.status() and ran cdc.enable() / cdc.disable()).
     if (storage_dispatch.isCdcProcedure(proc_name)) try fle_admin.requireAdminFor(allocator, proc_name, context, "CDC administration");
+    // CANARY: REQ=REQ-APPSEC-AUDIT-PROC-ADMIN; FEATURE="AuditProcedures"; ASPECT=AdminOnly; STATUS=TESTED; TEST=tests/test_appsec_access.zig; OWNER=audit; UPDATED=2026-12-29
+    // The audit log is the Admin's: any user could delete its rotated files.
+    if (audit_dispatch.isAuditProcedure(proc_name)) try fle_admin.requireAdminFor(allocator, proc_name, context, "audit administration");
     // SONNY-6700: storage administration (geode.storage.scrub) likewise.
     if (storage_dispatch.isStorageAdministrationProcedure(proc_name)) try fle_admin.requireAdminFor(allocator, proc_name, context, "storage administration");
 

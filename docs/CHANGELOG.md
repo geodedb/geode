@@ -83,6 +83,46 @@
   `--file` or `--batch`, which never sent it, the option is refused (exit 2).
   Refused too, since 2026-12-24: a user, role, tenant or graph name of over 255
   bytes. `zig build test-audit-forwarded-identity`.
+- **The `audit.*` procedures need Admin (42501).** Any user could call them, among
+  them `audit.cleanup_log_files`, which deletes rotated audit files.
+  `zig build test-appsec-access`.
+- **Listing policies needs Admin (42501).** `SHOW POLICIES`,
+  `geode.auth.policy_list`, `geode.rls.list_deny_policies` and
+  `geode.rls.policy_count` told every user what is hidden, and from whom.
+  `zig build test-appsec-access`.
+- **`SHOW INDEXES` and `db.indexes()` name no hidden label.** The automatic index
+  of every label and relationship type was listed to every session, also those of
+  other graphs and tenants, and those a deny policy hides. An index a user made
+  is not listed to a session whose policy hides its label.
+  `zig build test-appsec-access`.
+- **A stored value cannot control the terminal of who reads it.** `geode query` and
+  `geode shell` printed control characters of values, column names and errors as
+  they were; tables now show them as `\x1b` and JSON as `\u001b`. A value could
+  also add statements to DOT and Mermaid output. CSV is
+  data for other programs: it keeps every byte of a value, quoted as RFC 4180
+  says, unless it is written to a terminal, where control characters are shown
+  as escapes. `zig build test-appsec-output`.
+- **What the server and the offline commands create is readable by their user
+  only.** Files and directories followed the umask, commonly readable by all.
+  Files that exist keep their mode: run `chmod -R go= <data dir>` once after the
+  upgrade. `zig build test-appsec-access`.
+- **The LSP listener refuses a message of more than 64 header lines.** A peer that
+  had not logged in could send them without end. `zig build test-lsp-framer`.
+- **The webhook sink checks the address it connects to.** Another spelling of a
+  private address, a name that resolves to one, or a redirect passed the check
+  on the URL. No server path uses the sink yet. `zig build test-gap0855-webhook`,
+  `test-sonny6494-lib-inline`.
+- **A fulltext index is found under its exact name only.** `geode.fts.search`,
+  `phrase`, `proximity` and `rebuild` looked the name up as a path, so `./docs`
+  opened the index `docs` a second time and `../..` left the graph's directory.
+  `zig build test-appsec-fts-index-name`.
+- **`ALTER USER <self> SET PASSWORD` could set part of the password it was given.**
+  The statement read its password up to the next quote. When that part met the
+  password policy it became the password and the answer was success, on QUIC and
+  gRPC. `CREATE USER`, an Admin's `ALTER USER` and the other string literals of
+  the user and role statements stored `a''b` as written. All now store the
+  literal's value. See "Changed (breaking)" for what users with such a password
+  must do. `zig build test-appsec-access`.
 
 ### Changed (breaking)
 
@@ -172,6 +212,21 @@
   Settings: `GEODE_LSP_LOGIN_TIMEOUT_MS`,
   `GEODE_LSP_IDLE_TIMEOUT_MS`, `GEODE_LSP_MAX_LOGINS`,
   `GEODE_LSP_MAX_SESSIONS`, `GEODE_LSP_MAX_SESSIONS_PER_USER`. `zig build test-audit-lsp-session-limits`.
+- **Quotes in string literals follow ISO/IEC 39075:2024.** Only the quote a
+  literal is written in is doubled: `"a""b"` is `a"b` (was `a""b`) and
+  `"a''b"` is `a''b` (was `a'b`). A value that holds `''` keeps it in JSON
+  output too.
+  Stored values do not change.
+  **A password written with a doubled quote may have to be set again:**
+  - set with one's own `ALTER USER ... SET PASSWORD`: the stored password is the
+    text before the first quote, when that met the password policy (otherwise
+    the statement was refused). Log in with that, or have an Admin reset it, and
+    set the password again. Do so soon, it is shorter than you meant;
+  - set by an Admin, with `CREATE USER` or `ALTER USER`: the stored password is
+    the text with both quotes. Log in with both, and set it again;
+  - one's own `ALTER USER` also reads escapes now, as the other statements do:
+    write a backslash as `\\`. Text after the literal is refused; it was ignored.
+  `zig build test-appsec-access`.
 
 ### Changed
 

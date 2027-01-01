@@ -131,10 +131,9 @@ pub fn execute(
         if (context.role == null) {
             return error.Unauthenticated;
         }
-        const is_read_only = read_only_set.has(proc_name);
-        if (!is_read_only and context.role.? != .Admin) {
-            return error.Unauthorized;
-        }
+        // The listings too: a deny policy names a user and the label hidden
+        // from that user.
+        if (context.role.? != .Admin) return error.Unauthorized;
     }
 
     if (dispatch_table.get(proc_name)) |handler| {
