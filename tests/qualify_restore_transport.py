@@ -460,4 +460,7 @@ if __name__ == "__main__":
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--private-logs", type=Path)
     args = parser.parse_args()
-    qualify(args.binary.resolve(strict=True), args.evidence, args.private_logs)
+    # procfs mount links can be opened but cannot be resolved lexically.
+    binary = args.binary.absolute()
+    binary.stat()
+    qualify(binary, args.evidence, args.private_logs)
