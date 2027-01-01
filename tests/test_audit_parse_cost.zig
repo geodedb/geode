@@ -232,11 +232,19 @@ test "a query twice as long takes about twice as long, and never more than 64 Mi
             _ = arena.reset(.retain_capacity);
             const text = try shape.text(arena.allocator(), n);
             var cost = try costOf(text);
-            const before: i64 = if (last) |l| l.parse_us + l.check_us else cost.parse_us + cost.check_us;
+            var before: i64 = if (last) |l| l.parse_us + l.check_us else cost.parse_us + cost.check_us;
             // Below 100 ms the noise is as large as the growth; past it one
-            // measurement may still be off.
+            // measurement may still be off. The half is measured again with
+            // it: a loaded host does not run at one speed, and a half timed
+            // in a fast moment makes the growth look larger than it is.
             var tries: usize = 1;
-            while (tries < 3 and tooSlow(cost, before)) : (tries += 1) cost = try costOf(text);
+            while (tries < 3 and tooSlow(cost, before)) : (tries += 1) {
+                if (last != null) {
+                    const half = try costOf(try shape.text(arena.allocator(), n / 2));
+                    before = half.parse_us + half.check_us;
+                }
+                cost = try costOf(text);
+            }
             const total = cost.parse_us + cost.check_us;
             const slow = tooSlow(cost, before);
             const large = cost.peak > max_parse_bytes + 64 * 1024;
