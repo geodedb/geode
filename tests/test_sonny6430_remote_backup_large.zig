@@ -103,6 +103,7 @@ fn runGeode(argv: []const []const u8, cwd: []const u8, limit_s: i64) !Run {
     }
     // SONNY-6782: a release build refuses --insecure-tls-skip-verify without GEODE_ALLOW_INSECURE_TLS=1.
     try env.put("GEODE_ALLOW_INSECURE_TLS", "1");
+    try env.put("GEODE_BACKUP_PASSWORD", admin_pw);
     const result = try std.process.run(testing.allocator, threaded.io(), .{
         .argv = argv,
         .environ_map = &env,
@@ -205,4 +206,66 @@ test "SONNY-6430 (1) geode backup create --server completes for a store of tens 
     try testing.expectEqual(announced.?, st.size);
     // The incompressible seed data is all in the backup.
     try testing.expect(st.size >= mib * 1024 * 1024);
+}
+
+fn retainedFiles(allocator: std.mem.Allocator, root: []const u8) !std.StringHashMapUnmanaged([]const u8) {
+    var dir = try std.Io.Dir.cwd().openDir(fsIo(), root, .{ .iterate = true });
+    defer dir.close(fsIo());
+    var saved: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(fsIo())) |entry| {
+        const name = try allocator.dupe(u8, entry.name);
+        try saved.put(allocator, name, try dir.readFileAlloc(fsIo(), name, allocator, .limited(64 << 20)));
+    }
+    return saved;
+}
+
+test "SONNY-4900 download-only returns a complete full archive without changing the server's retained backups" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var root = try test_scratch.ScratchDir.create("sonny4900-download");
+    defer root.remove();
+    const cwd = try std.fs.path.join(a, &.{ root.path(), "cwd" });
+    const data = try std.fs.path.join(a, &.{ root.path(), "data" });
+    const server_files = try std.fs.path.join(a, &.{ data, "backups" });
+    const ca = try std.fs.path.join(a, &.{ data, "server.crt" });
+    try std.Io.Dir.cwd().createDirPath(fsIo(), cwd);
+    var server = try Server.start(testing.allocator, cwd, data);
+    defer server.stop(testing.allocator);
+
+    const prior = try runGeode(&.{
+        geode_binary, "backup",                  "create",   "--server",        server.addr, "--ca-cert", ca,
+        "--user",     util.DefaultAuth.username, "--output", "retained.backup",
+    }, cwd, 60);
+    defer prior.deinit();
+    try testing.expectEqual(@as(?u8, 0), prior.code);
+    const before = try retainedFiles(a, server_files);
+    try testing.expectEqual(@as(u32, 2), before.count());
+    try testing.expect(before.contains("metadata.json"));
+
+    try seed(testing.allocator, server.addr, 1);
+    const result = try runGeode(&.{
+        geode_binary, "backup",                  "create",          "--server",   server.addr, "--ca-cert",       ca,
+        "--user",     util.DefaultAuth.username, "--download-only", "--compress", "--output",  "external.backup",
+    }, cwd, 60);
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    const announced = announcedSize(result.stderr) orelse announcedSize(result.stdout) orelse return error.MissingSize;
+    const path = try std.fs.path.join(a, &.{ cwd, "external.backup" });
+    try testing.expectEqual(announced, (try std.Io.Dir.cwd().statFile(fsIo(), path, .{})).size);
+    const info = try runGeode(&.{ geode_binary, "backup", "info", path }, cwd, 30);
+    defer info.deinit();
+    try testing.expectEqual(@as(?u8, 0), info.code);
+    try testing.expect(std.mem.indexOf(u8, info.stderr, "full") != null or std.mem.indexOf(u8, info.stdout, "full") != null);
+    const after = try retainedFiles(a, server_files);
+    try testing.expectEqual(before.count(), after.count());
+    var it = before.iterator();
+    while (it.next()) |saved| try testing.expectEqualSlices(u8, saved.value_ptr.*, after.get(saved.key_ptr.*) orelse return error.MissingBackup);
+
+    const local = try runGeode(&.{ geode_binary, "backup", "create", "--local", "--data-dir", data, "--download-only", "--output", "invalid.backup" }, cwd, 15);
+    defer local.deinit();
+    try testing.expect(local.code != null and local.code.? != 0);
+    try testing.expect(std.mem.indexOf(u8, local.stderr, "--download-only") != null);
 }
