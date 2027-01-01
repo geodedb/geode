@@ -4,6 +4,9 @@
 
 ### Security
 
+- **`domain_labels` answers the labels of the domain.** It answered 32 bytes of
+  server memory for each label, never written, which could hold what an earlier
+  request left there. `zig build test-appsec-hostile-values`.
 - **Users forwarded on one connection no longer share its session.** A ReadOnly
   user read a graph they may not bind because the peer was on it, read another
   user's uncommitted changes and rolled their transaction back; session
