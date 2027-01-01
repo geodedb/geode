@@ -197,10 +197,14 @@ fn expectDigestsOf(stored: StoredMfa, codes: []const []const u8) !void {
 }
 
 fn codeFor(aa: std.mem.Allocator, secret: []const u8) ![]const u8 {
+    return codeAt(aa, secret, realMillis());
+}
+
+fn codeAt(aa: std.mem.Allocator, secret: []const u8, at: u64) ![]const u8 {
     const flags = geode.util_feature_flags.global();
     defer flags.mfa.clearTestOverride();
     flags.mfa.enableForTests();
-    const code = try mfa.generateCodeFromBase32(aa, secret, realMillis(), 30, 6);
+    const code = try mfa.generateCodeFromBase32(aa, secret, at, 30, 6);
     return std.fmt.allocPrint(aa, "{d:0>6}", .{code});
 }
 
@@ -329,7 +333,7 @@ test "SONNY-6608 (4): an MFA enrollment made over QUIC survives a server restart
     {
         var s = try Server.start(testing.allocator, dir);
         defer s.stop(testing.allocator);
-        _ = adminRow(aa, s.addr, try std.fmt.allocPrint(aa, "CALL geode.auth.mfa_verify('rs6608', '{s}')", .{try codeFor(aa, secret)})) catch |e| {
+        _ = adminRow(aa, s.addr, try std.fmt.allocPrint(aa, "CALL geode.auth.mfa_verify('rs6608', '{s}')", .{try codeAt(aa, secret, realMillis() + 30_000)})) catch |e| {
             std.debug.print("SONNY-6608 (4): after a restart mfa_verify with a code from the enrolled secret was refused\n", .{});
             return e;
         };

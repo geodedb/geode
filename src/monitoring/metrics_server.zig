@@ -119,25 +119,17 @@ pub const MetricsServer = struct {
         };
     }
 
-    /// Stop the metrics HTTP server. Closes the listen fd so the accept loop
-    /// unblocks with `error.SocketNotListening`, then joins the thread.
+    /// Wake accept and keep its descriptor valid until the worker exits.
     pub fn stop(self: *MetricsServer) void {
-        const should_wake_accept = self.server != null;
         self.running.store(false, .release);
-        if (should_wake_accept) wakeAcceptLoop(self.port);
-
-        // Close the listener first so accept() returns with SocketNotListening
-        // on whatever thread is currently blocked inside it.
-        if (self.server) |*s| {
-            if (self.threaded) |*t| {
-                s.deinit(t.io());
-            }
-            self.server = null;
-        }
-
         if (self.accept_thread) |thread| {
+            if (self.server) |s| wakeAcceptLoop(s.socket.address.ip4);
             thread.join();
             self.accept_thread = null;
+        }
+        if (self.server) |*s| {
+            s.deinit(self.threaded.?.io());
+            self.server = null;
         }
 
         if (self.threaded) |*t| {
@@ -331,8 +323,7 @@ pub const MetricsServer = struct {
 
     /// Accept loop. One request at a time — Prometheus scrapes are infrequent
     /// enough that serial handling is well below the budget (~15s cadence).
-    /// Exits when `stop()` closes the listen fd (accept returns
-    /// `error.SocketNotListening`) or when the global shutdown flag is set.
+    /// Stop wakes a blocked accept with a connection to the bound address.
     pub fn acceptLoop(self: *MetricsServer) void {
         const io = self.threaded.?.io();
         while (self.running.load(.acquire)) {
@@ -354,7 +345,8 @@ pub const MetricsServer = struct {
     }
 };
 
-fn wakeAcceptLoop(port: u16) void {
+fn wakeAcceptLoop(bound: std.Io.net.Ip4Address) void {
+    const address = if (@as(u32, @bitCast(bound.bytes)) == 0) std.Io.net.Ip4Address.loopback(bound.port) else bound;
     // CANARY: REQ=REQ-QUIC-HC-172; FEATURE="High-Concurrency Diagnostics"; ASPECT=MetricsAcceptWake; STATUS=IMPL; TEST=test_metrics_server_lifecycle; OWNER=monitoring; UPDATED=2026-05-29
     //
     // Closing a listening socket from another thread does not reliably
@@ -369,8 +361,8 @@ fn wakeAcceptLoop(port: u16) void {
 
     const sa = std.posix.sockaddr.in{
         .family = std.posix.AF.INET,
-        .port = std.mem.nativeToBig(u16, port),
-        .addr = std.mem.nativeToBig(u32, 0x7F000001),
+        .port = std.mem.nativeToBig(u16, address.port),
+        .addr = @bitCast(address.bytes),
         .zero = .{0} ** 8,
     };
     _ = std.c.connect(fd, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in));

@@ -351,6 +351,15 @@ test "MetricsServer start/stop/start is idempotent (regression #749)" {
     try tryConnect(port, 1000);
     server.stop();
 
+    // Exercise stop racing the first accept, including when the kernel
+    // chooses a different ephemeral port on each restart.
+    var ephemeral = metrics_server.MetricsServer.init(allocator, &collector, 0);
+    defer ephemeral.deinit();
+    for (0..32) |_| {
+        try ephemeral.start();
+        ephemeral.stop();
+    }
+
     // Second cycle — this is the one a test harness rerun would trigger.
     // Pre-fix, `start()` is a no-op so this pass is meaningless; post-fix,
     // it must re-bind cleanly without `error.AddressInUse`.
