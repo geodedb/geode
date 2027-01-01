@@ -1495,7 +1495,7 @@ fn extractLiteral(expr: ast.Expr) ?LitValue {
             if (u.op == .Neg) {
                 const inner = extractLiteral(u.expr.*) orelse break :blk null;
                 break :blk switch (inner) {
-                    .Int => |i| LitValue{ .Int = -i },
+                    .Int => |i| LitValue{ .Int = (std.math.negate(i) catch break :blk null) },
                     .Float => |f| LitValue{ .Float = -f },
                     else => null,
                 };
