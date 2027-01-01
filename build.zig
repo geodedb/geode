@@ -926,6 +926,17 @@ fn getGitVersion(b: *std.Build) []const u8 {
     return b.dupe(trimmed);
 }
 
+/// Zig's test runner, corrected so that it compiles under `--fuzz`: 0.16.0's
+/// passes an error return trace to the function for the other kind of trace.
+/// A runner without that line is used as it is.
+fn fuzzableTestRunner(b: *std.Build) std.Build.LazyPath {
+    const lib = b.graph.zig_lib_directory;
+    const runner = lib.handle.readFileAlloc(b.graph.io, "compiler/test_runner.zig", b.allocator, .limited(1 << 20)) catch |err|
+        std.debug.panic("cannot read Zig's test runner: {t}", .{err});
+    const fixed = std.mem.replaceOwned(u8, b.allocator, runner, "std.debug.writeStackTrace(trace, stderr)", "std.debug.writeErrorReturnTrace(trace, stderr)") catch @panic("OOM");
+    return b.addWriteFiles().add("test_runner.zig", fixed);
+}
+
 pub fn build(b: *std.Build) void {
     var target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -10031,6 +10042,39 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_sonny1326_tests.step, 1, test_shard_loads, test_shard_index);
     const sonny1326_step = b.step("test-sonny1326-expression-tenancy", "Run SONNY-1326 regression (shortestPath(), COUNT{}, EXISTS{} and pattern comprehensions are tenant-scoped, fail-closed under strict tenancy)");
     sonny1326_step.dependOn(&run_sonny1326_tests.step);
+
+    // The application-security fuzz targets (fuzz/README.md). Each run is
+    // repeatable (a fixed seed); `--fuzz`, GEODE_FUZZ_ITERS and
+    // GEODE_FUZZ_SEED run them longer.
+    // CANARY: REQ=REQ-APPSEC-FUZZ-005; FEATURE="AppSecFuzz"; ASPECT=BuildIntegration; STATUS=TESTED; TEST=test-appsec-fuzz; OWNER=security; UPDATED=2026-12-29
+    if (!is_windows) {
+        const appsec_mod = b.createModule(.{ .root_source_file = b.path("fuzz/security/root.zig"), .target = target, .optimize = optimize, .link_libc = true });
+
+        const appsec_fuzz_mod = b.createModule(.{ .root_source_file = b.path("fuzz/targets/appsec_fuzz.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        appsec_fuzz_mod.addImport("geode", root_mod);
+        appsec_fuzz_mod.addImport("appsec", appsec_mod);
+        appsec_fuzz_mod.addImport("schema", schema_mod);
+        const appsec_fuzz_tests = b.addTest(.{ .root_module = appsec_fuzz_mod, .test_runner = .{ .path = fuzzableTestRunner(b), .mode = .server } });
+        const run_appsec_fuzz = b.addRunArtifact(appsec_fuzz_tests);
+        shardDep(test_step, &run_appsec_fuzz.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-appsec-fuzz", "Run the application-security fuzz targets over the code that interprets untrusted text (GQL injection, evaluator panics, path traversal, log injection)").dependOn(&run_appsec_fuzz.step);
+
+        const appsec_util_mod = b.createModule(.{ .root_source_file = b.path("tests/proto_test_util.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        appsec_util_mod.addImport("geode", root_mod);
+        appsec_util_mod.addImport("schema", schema_mod);
+        appsec_util_mod.addImport("protobuf", protobuf_mod);
+        appsec_util_mod.addImport("transport/quic", transport_quic_mod);
+        appsec_util_mod.addImport("geode_test_bin", g_geode_test_bin_mod.?);
+        const appsec_wire_mod = b.createModule(.{ .root_source_file = b.path("fuzz/targets/appsec_wire_fuzz.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        appsec_wire_mod.addImport("proto_test_util", appsec_util_mod);
+        appsec_wire_mod.addImport("schema", schema_mod);
+        appsec_wire_mod.addImport("appsec", appsec_mod);
+        const appsec_wire_tests = b.addTest(.{ .root_module = appsec_wire_mod });
+        spawnsBuiltGeode(appsec_wire_tests);
+        const run_appsec_wire = b.addRunArtifact(appsec_wire_tests);
+        shardDep(test_step, &run_appsec_wire.step, 3, test_shard_loads, test_shard_index);
+        b.step("test-appsec-wire-fuzz", "Run the application-security fuzz targets against a real geode serve (no login, no role, one grant, read-only, read-write and admin: injection, authentication and authorization bypass, privilege escalation, path traversal, command injection, SSRF)").dependOn(&run_appsec_wire.step);
+    }
 
     // SONNY-7102: the Lanning tenancy rows. A HELLO's tenant is server-verified
     // against the principal's tenant-binding grants (GAP-0818; real
