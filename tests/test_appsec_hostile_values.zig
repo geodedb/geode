@@ -155,7 +155,14 @@ const param_cases = [_]Case{
     .{ .q = "RETURN jsonb_get($p, '$.a') AS n", .type_name = "JSONB", .bytes = jsonb(200_000), .want = "!22023" },
 };
 
-const all_cases = label_cases ++ regex_cases ++ temporal_cases ++ geometry_cases ++ negation_cases ++ param_cases;
+// A member of a JSON text is converted level by level, by recursion.
+const deep_json = "{\"a\":" ++ "[" ** 100 ++ "]" ** 100 ++ "}";
+const json_cases = [_]Case{
+    .{ .q = "LET j = Json('{\"a\":1}') RETURN j.a AS n", .want = "1;" },
+    .{ .q = "LET j = Json('" ++ deep_json ++ "') RETURN j.a IS NULL AS n", .want = "true;" },
+};
+
+const all_cases = json_cases ++ label_cases ++ regex_cases ++ temporal_cases ++ geometry_cases ++ negation_cases ++ param_cases;
 
 /// A server and a login with the readonly role. A statement that ends or
 /// hangs the server is counted and the server started again, so one run

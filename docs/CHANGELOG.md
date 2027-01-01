@@ -156,6 +156,8 @@
   answers at most 1,000,000 buckets (22023). The `timeseries.*` functions read a
   copy of the series taken under the store's lock. Series are still shared by all
   graphs and tenants. `zig build test-appsec-session-isolation`.
+- **A member of a JSON text nested more than 64 levels is NULL.** The conversion
+  recursed once per level. `zig build test-appsec-hostile-values`.
 
 ### Changed (breaking)
 

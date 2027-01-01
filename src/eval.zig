@@ -2459,6 +2459,9 @@ fn jsonStdValueToValue(allocator: std.mem.Allocator, value: std.json.Value) !Val
 fn parseJsonStructuredValue(allocator: std.mem.Allocator, json_slice: []const u8) ?Value {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_slice, .{}) catch return null;
     defer parsed.deinit();
+    // The conversion recurses once per level, and the text is a client's.
+    // error-policy: A — nested too deep is answered NULL, as other unusable JSON
+    @import("types/jsonb.zig").checkDepth(parsed.value, 0) catch return null;
     return jsonStdValueToValue(allocator, parsed.value) catch null;
 }
 

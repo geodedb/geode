@@ -14,7 +14,7 @@ pub fn isUsable(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemor
     return true;
 }
 
-fn checkDepth(value: std.json.Value, depth: u32) error{TooDeep}!void {
+pub fn checkDepth(value: std.json.Value, depth: u32) error{TooDeep}!void {
     if (depth > MAX_JSONB_DEPTH) return error.TooDeep;
     switch (value) {
         .object => |obj| {
