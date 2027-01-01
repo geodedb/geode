@@ -5147,6 +5147,16 @@ pub fn build(b: *std.Build) void {
     // (SONNY-2439; see tests/perf_gate.zig).
     const perf_gate_mod = b.createModule(.{ .root_source_file = b.path("tests/perf_gate.zig"), .target = target, .optimize = optimize, .link_libc = true });
 
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6311_network.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        mod.addImport("geode", root_mod);
+        mod.addImport("perf_gate", perf_gate_mod);
+        const run_network = b.addRunArtifact(b.addTest(.{ .root_module = mod }));
+        shardDep(test_step, &run_network.step, 1, test_shard_loads, test_shard_index);
+        bench_step.dependOn(&run_network.step);
+        b.step("test-sonny6311-network", "Measure network type parsing, formatting and 8D L2 with variance envelopes").dependOn(&run_network.step);
+    }
+
     // SONNY-6435 (2): the TDE overhead measurement. The storage engine (and
     // the measurement) is built ReleaseFast whatever -Doptimize says, so it
     // times production crypto, not Debug crypto.

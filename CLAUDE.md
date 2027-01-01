@@ -157,11 +157,11 @@ See [docs/TIMESERIES.md](docs/TIMESERIES.md) for the full reference.
 - **VectorI32**: Integer vectors for discrete data and categorical embeddings
 - **HNSW Index Support**: vector indexes with 3 metrics (l2/euclidean, cosine, dot/inner product)
 - **Index use**: `knn` / `vector_knn` read the registered vector index for the property when there is one, otherwise they scan; there is no cost-based selection
-- **Dimensions**: up to 65,535 (`dim: u16`; larger is `VectorTooLarge`). No benchmark in this repository measures the per-distance latency
+- **Dimensions**: up to 65,535 (`dim: u16`; larger is `VectorTooLarge`). The [8D L2 benchmark](docs/SERVER_FEATURES.md#network-codecs-and-vector-distance) measures one distance calculation, not index search.
 
 ### **Advanced Types** (Complete)
 
-- **Network Types**: IPv4/IPv6, CIDR, MAC (`src/types/network.zig`, over the `advanced_types` library; stored and returned through GQL in `zig build test-advanced-property-ga`). No benchmark in this repository measures their parse time
+- **Network Types**: IPv4/IPv6, CIDR, MAC (`src/types/network.zig`, over the `advanced_types` library; stored and returned through GQL in `zig build test-advanced-property-ga`). `zig build test-sonny6311-network -Doptimize=ReleaseFast` measures parsing and formatting, including rejection of malformed and oversized input.
 - **Geographic**: Point, LineString, Polygon with R-tree spatial indexing
 - **Cryptographic**: Hash types, digital signatures, encryption key management
 - **Temporal**: DateTime with timezone support, intervals, duration arithmetic

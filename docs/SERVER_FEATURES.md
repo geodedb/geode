@@ -278,6 +278,30 @@ write-skew detection) is compiled only by its tests
 
 **Persistence**: Binary format with compressed neighbor lists
 
+#### Network codecs and vector distance
+
+Run `GEODE_PERF_GATES=enforce zig build test-sonny6311-network -Doptimize=ReleaseFast`.
+On Linux x86-64 (AMD Ryzen Threadripper PRO 3955WX, Zig 0.16.0, ReleaseFast),
+the median time to parse each pair of alternating valid examples was below
+one microsecond per value. The table shows **ns per operation**, not query
+latency. Formatting uses a fixed buffer and pre-parsed values. Invalid and
+long inputs measure rejection, including early exits, not scanning throughput.
+
+| Type | Parse | Format | Invalid | Long |
+| --- | ---: | ---: | ---: | ---: |
+| IPv4 | 27.86 | 53.04 | 23.19 | 13.18 |
+| IPv6 | 56.35 | 78.22 | 32.53 | 12.54 |
+| CIDR (v4 and v6) | 39.53 | 54.20 | 28.30 | 10.90 |
+| MAC | 17.30 | 22.50 | 15.97 | 12.55 |
+
+On the same run an eight-component `VectorF32.distance` took 4.51 ns
+(median, hot inputs). No scalar baseline or index lookup was timed. Each
+of 31 samples averages eight interleaved batches after calibration and
+warmup. Across the 17 measurements, relative IQR was at most 0.061 and
+p95/median at most 1.118 **for those averages**, not individual calls.
+The gates check variability, not a portable latency guarantee. For storage
+encryption, see [measured TDE overhead](TDE_FILE_LEVEL_ENCRYPTION.md#measured-overhead).
+
 ### 3.3 R-Tree Spatial Index
 
 **Implementation**: `/src/index/spatial_index.zig`, `/src/index/rtree.zig`

@@ -37,7 +37,7 @@ All 7 development phases from the TODO list have been successfully implemented:
 
 ### **Advanced Data Types**
 
-- **50+ Specialized Types**: Network, geographic, cryptographic, temporal
+- **50+ Specialized Types**: Network, geographic, cryptographic, temporal. See [network codec and vector distance measurements](SERVER_FEATURES.md#network-codecs-and-vector-distance) for scope and reproduction.
 - **Vector Operations**: High-dimensional similarity search
 - **JSONB & XML**: Semi-structured data with indexing
 - **Arrays & Ranges**: Multi-dimensional and interval operations
