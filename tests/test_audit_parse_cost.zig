@@ -384,3 +384,64 @@ test "a server answers a long LET and a LET after a long MATCH quickly, in littl
     try testing.expectEqual(0, wrong);
     try testing.expect(util.processAlive(pid));
 }
+
+/// Memory from an allocator that never grows a block where it lies, as when
+/// what follows the block is taken; it counts what is held.
+const Pinned = struct {
+    held: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(self: *Pinned) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Pinned = @ptrCast(@alignCast(ctx));
+        const out = std.heap.smp_allocator.rawAlloc(len, alignment, ra) orelse return null;
+        self.held += len;
+        self.peak = @max(self.peak, self.held);
+        return out;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *Pinned = @ptrCast(@alignCast(ctx));
+        self.held -= memory.len;
+        std.heap.smp_allocator.rawFree(memory, alignment, ra);
+    }
+};
+
+/// `k` items of a chain of 4088 additions each.
+fn wideReturn(a: std.mem.Allocator, k: usize) ![]const u8 {
+    var q: std.ArrayList(u8) = .empty;
+    try q.appendSlice(a, "MATCH (n:C) RETURN ");
+    for (0..k) |i| {
+        if (i > 0) try q.appendSlice(a, ", ");
+        try q.appendSlice(a, "n.v");
+        for (0..4088) |_| try q.appendSlice(a, " + 0");
+        try q.print(a, " AS x{d}", .{i});
+    }
+    return q.items;
+}
+
+test "whether the memory limit refuses a text does not depend on where its blocks lie" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    // Under the limit, but not in blocks that grow by half each time. A long
+    // text has its block at once; `retry` takes the same text the way a short
+    // one goes, refused first.
+    const Parser = geode.gql.parser.Parser;
+    defer Parser.test_reserve_from_text_bytes = null;
+    var pinned: Pinned = .{};
+    const under = try wideReturn(arena.allocator(), 80);
+    const over = try wideReturn(arena.allocator(), 128);
+    for ([_]bool{ false, true }) |retry| {
+        Parser.test_reserve_from_text_bytes = if (retry) std.math.maxInt(usize) else null;
+        var parsed = try geode.parseGql(under, pinned.allocator());
+        parsed.deinit();
+        try testing.expectEqual(0, pinned.held);
+        // Over it: still refused, and no more held either way.
+        try testing.expectError(error.ParseMemoryLimit, geode.parseGql(over, pinned.allocator()));
+        try testing.expectEqual(0, pinned.held);
+    }
+    try testing.expect(pinned.peak <= max_parse_bytes + 64 * 1024);
+}

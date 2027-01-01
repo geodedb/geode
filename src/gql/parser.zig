@@ -947,7 +947,52 @@ pub const Parser = struct {
         return .{ .desc = desc, .nulls = nulls };
     }
 
+    // CANARY: REQ=REQ-APPSEC-PARSE-LIMIT-LAYOUT; FEATURE="ParseLimits"; ASPECT=VerdictDoesNotDependOnLayout; STATUS=TESTED; TEST=tests/test_audit_parse_cost.zig; OWNER=parser; UPDATED=2027-01-01
+    /// `parseWithinLimit`, with the limit judging what the parse takes. The
+    /// arena grows its last node where it lies if the memory after it is free,
+    /// and else takes another one half as large again: a text that needs 36 MiB
+    /// held 72 MiB and was refused, or not, by where its nodes happened to lie.
+    /// With one node of the limit's size nothing has to grow. A long text gets
+    /// it at once; a shorter one, that rarely comes near the limit, when the
+    /// limit has refused it.
     pub fn parseProgram(self: *Parser) ParserError!ast.Program {
+        // Only an arena with nothing of the caller's in it can be emptied.
+        const empty = self.arena.queryCapacity() == 0;
+        if (!empty) return self.parseWithinLimit();
+        if (self.lx.src.len >= test_reserve_from_text_bytes orelse reserve_from_text_bytes) {
+            self.reserveParseArena();
+            return self.parseWithinLimit();
+        }
+        const start = self.*;
+        const lx_start = self.lx.*;
+        return self.parseWithinLimit() catch |err| {
+            if (err != error.ParseMemoryLimit) return err;
+            // The first parse's memory goes before the node is taken.
+            _ = self.arena.reset(.free_all);
+            self.lx.* = lx_start;
+            self.* = start;
+            self.reserveParseArena();
+            return self.parseWithinLimit();
+        };
+    }
+
+    const reserve_from_text_bytes = 96 * 1024;
+    /// A test seam: the length from which this thread's parses reserve at once,
+    /// so that a test can take a long text the other way.
+    pub threadlocal var test_reserve_from_text_bytes: ?usize = null;
+
+    /// One node of at most `max_parse_arena_bytes`. Without the memory for it
+    /// the parse runs as the first did.
+    fn reserveParseArena(self: *Parser) void {
+        // The arena takes half as much again as it is asked for. The bytes are
+        // not written, so what the parse does not use is never touched.
+        const ask = max_parse_arena_bytes / 3 * 2 - 256;
+        const a = self.arena.allocator();
+        const block = a.rawAlloc(ask, .@"1", @returnAddress()) orelse return;
+        a.rawFree(block[0..ask], .@"1", @returnAddress());
+    }
+
+    fn parseWithinLimit(self: *Parser) ParserError!ast.Program {
         // Audit 2026-12-22: whatever the parser takes, it takes from here, so
         // that no path can hold more than `max_parse_arena_bytes` between two
         // checks. (Checked only now and then, a LET of 34 KB held 839 MB.)

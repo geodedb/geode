@@ -1049,6 +1049,12 @@
   the query. A LET or FOR after a MATCH of thousands of variables is no longer
   slow either. EXPLAIN shows such a LET as one part, not as one per definition.
   Regression: `zig build test-audit-parse-cost`, `test-audit-let-definitions`.
+- **Whether a long query was refused for the parser's 64 MiB depended on where
+  the server's memory happened to lie (audit 2026-12-22).** A text near the
+  limit could run on one build and be refused (54000) by another. The limit is
+  the same; the parser now takes room for a long text in one piece before it
+  reads it, and reads a shorter text again that way if the limit refused it.
+  Regression: `zig build test-audit-parse-cost`.
 - **A query whose later part failed could free rows twice (audit 2026-12-22),**
   which could end the server for everyone. Any user who may run queries could
   send one. Released in v0.8.26 and v0.8.27 (not in v0.8.23): a part that fails
