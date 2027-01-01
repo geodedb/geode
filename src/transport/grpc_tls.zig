@@ -1384,6 +1384,11 @@ test "tls: a paused read goes on once everything is sent" {
     defer conn.deinit();
     loggedIn(conn.tio);
     _ = try conn.tio.write_fn(conn.tio.ctx, "s");
+    // Room for all of the filler below with nobody reading (macOS gives a Unix
+    // socket pair 8 KiB).
+    const room: c_int = 256 * 1024;
+    try std.posix.setsockopt(conn.fds[1], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&room));
+    try std.posix.setsockopt(conn.fds[0], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&room));
 
     // The second half of this record is in the SSL object, not in the socket.
     try std.testing.expectEqual(@as(c_int, 20), c.SSL_write(conn.ssl, "0123456789abcdefghij", 20));

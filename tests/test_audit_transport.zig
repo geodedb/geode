@@ -2036,11 +2036,9 @@ test "I4: an audited graph refuses changes it cannot record, and does not open w
             return err;
         };
         // A read is answered: it changes nothing.
-        try testing.expectEqual(Scan{ .rows = 1 }, blk: {
-            var got = try scanByMessage(&client, "MATCH (n:Kept) RETURN n");
-            got.code = undefined;
-            break :blk got;
-        });
+        const kept = try scanByMessage(&client, "MATCH (n:Kept) RETURN n");
+        try testing.expect(!kept.failed);
+        try testing.expectEqual(@as(usize, 1), kept.rows);
         try testing.expectEqual(@as(usize, 0), (try scanByMessage(&client, "MATCH (n:Unrecorded) RETURN n")).rows);
         // A graph that is not listed is not affected.
         try testing.expectEqual(@as(?[5]u8, null), try on.run(aa, "USE GRAPH default", false));

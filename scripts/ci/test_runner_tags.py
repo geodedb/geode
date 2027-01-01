@@ -121,7 +121,8 @@ class RunnerTagTests(unittest.TestCase):
         self.assertIsNotNone(body)
         context = body.index("docker context create devimage-dind")
         create = body.index(
-            "docker buildx create --name devimage-builder --driver docker-container --use devimage-dind"
+            "docker buildx create --name devimage-builder --driver docker-container \\\n"
+            '        --driver-opt "image=${BUILDKIT_IMAGE}" --use devimage-dind'
         )
         build = body.index("docker buildx build --builder devimage-builder")
         self.assertLess(context, create)
@@ -135,7 +136,14 @@ class RunnerTagTests(unittest.TestCase):
                 self.assertIn('REG_USER="$CI_REGISTRY_USER"', body)
                 self.assertIn('REG_PASS="$CI_REGISTRY_PASSWORD"', body)
                 self.assertNotIn("DEV_IMAGE_REGISTRY_", body)
-                self.assertIn('"${CI_REGISTRY_IMAGE}" "${REG_USER}:${REG_PASS}"', body)
+                # The password goes to skopeo on stdin, never on a command line.
+                self.assertIn(
+                    "printf '%s' \"$REG_PASS\" | skopeo login --authfile /tmp/skopeo-auth.json "
+                    '--username "$REG_USER" --password-stdin "$CI_REGISTRY"',
+                    body,
+                )
+                self.assertRegex(body, r'(?m)publish_(devimage|fips) "\$\{CI_REGISTRY_IMAGE\}"$')
+                self.assertNotIn("--dest-creds", body)
 
     def test_heavy_jobs_require_the_container_build_pool(self):
         for name in HEAVY_JOBS:
