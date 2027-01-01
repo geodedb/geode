@@ -588,6 +588,9 @@ jobs:
     - *setup-zig
     - *zig-env
     - *zig-pkg-cache
+    - name: Raise the descriptor limits
+      # Some tests hold more files open than the image's per-process limit.
+      run: sudo sysctl -w kern.maxfiles=131072 kern.maxfilesperproc=65536
     - name: Homebrew OpenSSL prefix
       run: |
         prefix=""
