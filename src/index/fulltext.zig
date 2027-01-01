@@ -140,6 +140,42 @@ pub const FullTextIndex = struct {
         return out;
     }
 
+    // CANARY: REQ=REQ-APPSEC-FTS-SCORES; FEATURE="FullText"; ASPECT=ScoreFromVisibleDocuments; STATUS=TESTED; TEST=tests/test_appsec_session_isolation.zig; OWNER=security; UPDATED=2026-12-23
+    /// Score `results` for `query` again, by BM25 with the counts of
+    /// `results` alone, and sort them. The engine counts every document of the
+    /// index, so its score tells how many documents hold a word, those the
+    /// caller may not see included.
+    pub fn rescoreAmong(self: *FullTextIndex, query: []const u8, results: []SearchResult) !void {
+        const terms = try tokenizer.tokenize(self.allocator, query, null);
+        defer tokenizer.freeTermPostings(self.allocator, terms);
+        var by_node = std.AutoHashMap(u64, usize).init(self.allocator);
+        defer by_node.deinit();
+        for (results, 0..) |*r, i| {
+            r.score = 0;
+            try by_node.put(r.doc_id, i);
+        }
+        for (terms) |posting| {
+            const hits = try self.adapter.searchPositions(self.index_name, self.allocator, posting.term);
+            defer adapter_mod.freePositionalHits(self.allocator, hits);
+            var holding: f64 = 0;
+            for (hits) |hit| {
+                if (by_node.contains(hit.node_id)) holding += 1;
+            }
+            const rarity = @log(1 + @as(f64, @floatFromInt(results.len)) / @max(holding, 1));
+            for (hits) |hit| {
+                const i = by_node.get(hit.node_id) orelse continue;
+                const count: f64 = @floatFromInt(hit.positions.len);
+                results[i].score += rarity * count * 2.2 / (count + 1.2);
+            }
+        }
+        std.mem.sort(SearchResult, results, {}, struct {
+            fn lessThan(_: void, lhs: SearchResult, rhs: SearchResult) bool {
+                if (lhs.score != rhs.score) return lhs.score > rhs.score;
+                return lhs.doc_id < rhs.doc_id;
+            }
+        }.lessThan);
+    }
+
     // ------------------------------------------------------------------
     // Advanced FTS: phrase / proximity / highlight over the REAL engine
     // (GAP-0869). All three operate on the persisted fts-storage postings —

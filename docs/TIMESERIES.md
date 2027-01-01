@@ -121,6 +121,9 @@ CALL geode.ts.bucket_avg(1, 'cpu.load', 0, 3600, 60);                -- 60s buck
 CALL geode.ts.sample_by(1, 'cpu.load', 60000, 0, 3600000, 'max');    -- per-minute max
 ```
 
+A bucket width or interval must be above zero, and a call returns at most
+1,000,000 buckets; anything else fails with 22023.
+
 `last` on an empty/missing series returns 0 rows (not an error). For
 `bucket_avg` / `sample_by`, an empty bucket yields a `NULL` value.
 

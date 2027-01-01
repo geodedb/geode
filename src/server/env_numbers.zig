@@ -72,6 +72,7 @@ const settings = [_]Setting{
     .{ .name = "GEODE_MATCH_MAX_FRONTIER", .range = .{ .min = 1, .max = any.max } },
     .{ .name = "GEODE_READ_EXECUTOR_BUDGET_MB", .range = mb_range },
     .{ .name = "GEODE_WRITE_EXECUTOR_BUDGET_MB", .range = mb_range },
+    .{ .name = "GEODE_USER_MEMORY_MB", .range = mb_range },
     .{ .name = "GEODE_AST_CACHE_SIZE", .range = count_range },
     .{ .name = "GEODE_AST_CACHE_BYTES", .range = any },
     .{ .name = "GEODE_PLAN_CACHE_SIZE", .range = count_range },

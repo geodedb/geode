@@ -123,6 +123,39 @@
   the user and role statements stored `a''b` as written. All now store the
   literal's value. See "Changed (breaking)" for what users with such a password
   must do. `zig build test-appsec-access`.
+- **A message before the login may be 64 KiB.** A client that had not logged in
+  could have the server hold and decode 16 MiB a message. A larger one is
+  refused with 54000. `zig build test-appsec-hostile-values`.
+- **The requests of one user can be held to one memory limit.** Each limit was
+  for one request, so a user who sent many at once multiplied them.
+  `GEODE_USER_MEMORY_MB` limits what all of a user's statements and messages
+  hold together (53200). It is off unless set: set it where several users who do
+  not trust each other share a server. `zig build test-appsec-hostile-values`.
+- **CANCEL needs a login.** `zig build test-appsec-auth-bypass`.
+- **A dropped user stays dropped.** A session opened before `DROP USER` was valid
+  again once the name was created again, and after a restart the next new user
+  could receive the dropped user's graph grants. After upgrading, review `SHOW
+  GRANTS FOR` any user whose name was reused. `zig build
+  test-appsec-auth-bypass`.
+- **A refused HELLO leaves no login.** A HELLO refused after its password was
+  checked (tenant or graph) left the connection with the new identity. `zig
+  build test-appsec-auth-bypass`.
+- **A pending password reset stops every request but the password change,** BACKUP
+  and RESTORE among them. A server whose admin still has to change the password
+  refuses scheduled backups until that is done: change it before upgrading.
+  `zig build test-appsec-auth-bypass`.
+- **A role that does not exist is refused (22023);** it was stored as `user`.
+  `zig build test-appsec-auth-bypass`.
+- **EXPLAIN and PROFILE give no totals to a session that may not see every row,**
+  and `geode.fts.rebuild` gives none either. A fulltext limit is not spent on
+  hidden documents, and scores count only the documents the session may see. A
+  common word costs more to search for such a session. `zig build
+  test-appsec-session-isolation`.
+- **Time-series bounds are checked.** A bucket width or interval of zero or less
+  never ended, and a far timestamp or a large sum ended the server. One call
+  answers at most 1,000,000 buckets (22023). The `timeseries.*` functions read a
+  copy of the series taken under the store's lock. Series are still shared by all
+  graphs and tenants. `zig build test-appsec-session-isolation`.
 
 ### Changed (breaking)
 

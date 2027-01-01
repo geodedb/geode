@@ -271,6 +271,8 @@ pub fn passwordInterceptApplies(authenticated_user: ?[]const u8, target: []const
     return std.mem.eql(u8, user, target);
 }
 
+pub const password_reset_message = "Password reset required. Change password with: ALTER USER <username> SET PASSWORD '<new_password>'";
+
 pub const PasswordChange = struct {
     username: []const u8,
     new_password: []const u8,
@@ -891,12 +893,12 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // executor aborted because its materialization working set crossed the
         // configured budget — a loud, clean refusal instead of the OOM killer.
         // 53200 = SQLSTATE out_of_memory (class 53, insufficient resources).
-        error.WriteQueryBudgetExceeded => .{ .code = "53200", .message = "WriteQueryBudgetExceeded: this write query's working set exceeded GEODE_WRITE_EXECUTOR_BUDGET_MB (default 8192; 0 disables) and was aborted before exhausting server memory. The statement's changes were undone (its undo record counts against the same budget, and so does what the open transactions of all sessions need to undo their changes: end those you can; a transaction whose changes need no more than 1 MiB to undo is not refused for the others). Narrow the MATCH (single-node indexed-equality point writes run engine-direct) or raise the budget" },
+        error.WriteQueryBudgetExceeded => .{ .code = "53200", .message = "WriteQueryBudgetExceeded: this write query's working set exceeded GEODE_WRITE_EXECUTOR_BUDGET_MB (default 8192; 0 disables), or your running requests together exceeded GEODE_USER_MEMORY_MB, and was aborted before exhausting server memory. The statement's changes were undone (its undo record counts against the same budget, and so does what the open transactions of all sessions need to undo their changes: end those you can; a transaction whose changes need no more than 1 MiB to undo is not refused for the others). Narrow the MATCH (single-node indexed-equality point writes run engine-direct) or raise the budget" },
         // GAP-ENT-0044 (T5, 2026-07-05 live OOM): the read executor's
         // materialization working set crossed the configured budget — a loud,
         // clean refusal instead of the OOM killer taking the server.
         // 53200 = SQLSTATE out_of_memory (class 53, insufficient resources).
-        error.ReadQueryBudgetExceeded => .{ .code = "53200", .message = "ReadQueryBudgetExceeded: this read query's working set exceeded GEODE_READ_EXECUTOR_BUDGET_MB (default 8192; 0 disables) and was aborted before exhausting server memory. No data was modified. Narrow the query (indexed GROUP BY/DISTINCT/count shapes are served O(distinct) from the index), add a LIMIT, or raise the budget" },
+        error.ReadQueryBudgetExceeded => .{ .code = "53200", .message = "ReadQueryBudgetExceeded: this read query's working set exceeded GEODE_READ_EXECUTOR_BUDGET_MB (default 8192; 0 disables), or your running requests together exceeded GEODE_USER_MEMORY_MB, and was aborted before exhausting server memory. No data was modified. Narrow the query (indexed GROUP BY/DISTINCT/count shapes are served O(distinct) from the index), add a LIMIT, or raise the budget" },
         // GAP-0959: a node scan reads one version of the data, and could no
         // longer. Both are safe to run again.
         error.ReadSnapshotTooOld => .{ .code = "53200", .message = "ReadSnapshotTooOld: more data changed while this read was running than GEODE_SCAN_SNAPSHOT_MAX_BYTES (default 64 MiB per read; four times that for all reads together, where the user whose reads keep the most gives way first) keeps for it. No data was modified. Run the read again, fetch its pages sooner, narrow it, or raise the limit" },

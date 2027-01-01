@@ -30,6 +30,21 @@ pub const PointF64 = ts_lib.PointF64;
 pub const SeriesKey = ts_lib.SeriesKey;
 pub const Series = ts_lib.Series;
 
+/// The most buckets one bucket_avg / sample_by / moving_avg call may answer.
+pub const max_buckets = 1_000_000;
+
+// CANARY: REQ=REQ-APPSEC-TS-BOUNDS; FEATURE="Timeseries"; ASPECT=BucketBounds; STATUS=TESTED; TEST=tests/test_appsec_session_isolation.zig; OWNER=security; UPDATED=2026-12-22
+/// The buckets of `interval` that cover `[start, end)`. An interval of 0 never
+/// reached the end: the loop appended rows, under the store's lock, until the
+/// process had no memory left. A small one over a wide range did nearly that.
+pub fn bucketCount(start: i64, end: i64, interval: i64) error{InvalidArgs}!usize {
+    if (interval <= 0) return error.InvalidArgs;
+    if (end <= start) return 0;
+    const n = @divTrunc(@as(i128, end) - start - 1, interval) + 1;
+    if (n > max_buckets) return error.InvalidArgs;
+    return @intCast(n);
+}
+
 /// GAP-0865 (a): durability posture for persistent stores.
 ///
 /// * `.fail_closed` (default): any engine open/load error — including the
@@ -675,6 +690,7 @@ pub const Store = struct {
         end_ts: i64,
         allocator: std.mem.Allocator,
     ) ![]ts_lib.store.BucketAvgRow {
+        const buckets = try bucketCount(start_ts, end_ts, bucket_seconds);
         self.lockHere();
         defer self.unlockHere();
 
@@ -684,14 +700,10 @@ pub const Store = struct {
         var results: std.ArrayList(ts_lib.store.BucketAvgRow) = .empty;
         errdefer results.deinit(allocator);
 
-        if (end_ts <= start_ts) return results.toOwnedSlice(allocator);
-
-        const bucket_ms = bucket_seconds;
-        var current_bucket_start = start_ts;
         var pt_idx: usize = 0;
-
-        while (current_bucket_start < end_ts) : (current_bucket_start += bucket_ms) {
-            const bucket_end = current_bucket_start + bucket_ms;
+        for (0..buckets) |bucket| {
+            const current_bucket_start: i64 = @intCast(start_ts + @as(i128, bucket) * bucket_seconds);
+            const bucket_end = @as(i128, current_bucket_start) + bucket_seconds;
             var sum: i128 = 0;
             var count: i64 = 0;
 
@@ -721,6 +733,7 @@ pub const Store = struct {
         agg: ts_lib.store.Aggregation,
         allocator: std.mem.Allocator,
     ) ![]ts_lib.store.SampleRow {
+        const buckets = try bucketCount(start_ts, end_ts, interval_ms);
         self.lockHere();
         defer self.unlockHere();
 
@@ -730,13 +743,10 @@ pub const Store = struct {
         var results: std.ArrayList(ts_lib.store.SampleRow) = .empty;
         errdefer results.deinit(allocator);
 
-        if (end_ts <= start_ts) return results.toOwnedSlice(allocator);
-
-        var current_bucket_start = start_ts;
         var pt_idx: usize = 0;
-
-        while (current_bucket_start < end_ts) : (current_bucket_start += interval_ms) {
-            const bucket_end = current_bucket_start + interval_ms;
+        for (0..buckets) |bucket| {
+            const current_bucket_start: i64 = @intCast(start_ts + @as(i128, bucket) * interval_ms);
+            const bucket_end = @as(i128, current_bucket_start) + interval_ms;
 
             var sum: i128 = 0;
             var count: i64 = 0;
@@ -760,7 +770,7 @@ pub const Store = struct {
             if (count > 0) {
                 switch (agg) {
                     .avg => result_val = @intCast(@divTrunc(sum, count)),
-                    .sum => result_val = @intCast(sum),
+                    .sum => result_val = std.math.cast(i64, sum) orelse return error.IntegerOverflow,
                     .min => result_val = min,
                     .max => result_val = max,
                     .count => result_val = count,

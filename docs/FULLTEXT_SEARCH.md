@@ -89,7 +89,8 @@ CALL geode.fts.search('<index>', '<query>'[, <max>]);
 Returns one row per match with two columns:
 
 - `node` — the matching node's id
-- `score` — the BM25 relevance score
+- `score` — the BM25 relevance score. In a tenant, or under row policies, it
+  counts only the documents the session may see
 
 The optional third argument caps the number of results. The call is reachable
 over the QUIC wire because results ride the generic GQL Execute+rows protocol —

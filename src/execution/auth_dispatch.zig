@@ -788,7 +788,11 @@ fn handleUserCreate(allocator: std.mem.Allocator, _: []const u8, call_stmt: ast.
     // SONNY-6331: the password policy (user_management.createUser applies
     // it; a refusal is an error status, 22000, naming the rule). This
     // applied an older rule: 8 characters, a letter and a digit.
-    const role = user_mgmt.Role.fromString(role_str) orelse .User;
+    const role = user_mgmt.Role.fromString(role_str) orelse {
+        // It was stored as `user`, which reads every graph.
+        log.warn("a user cannot be created with a role that does not exist", &.{Attr.string("role", role_str)});
+        return error.InvalidArgs;
+    };
     // SONNY-6359: every failure is an error status (a duplicate 42710, a
     // reserved name 42939, a failed save 58030); the others answered 00000
     // with a status row "error: <name>".
@@ -865,7 +869,11 @@ fn handleUserImport(allocator: std.mem.Allocator, _: []const u8, call_stmt: ast.
     // existing principal is an account-takeover primitive.
     if (user_mgmt.getUser(username) != null) return error.UserAlreadyExists;
 
-    const role = user_mgmt.Role.fromString(role_str) orelse .User;
+    const role = user_mgmt.Role.fromString(role_str) orelse {
+        // It was stored as `user`, which reads every graph.
+        log.warn("a user cannot be created with a role that does not exist", &.{Attr.string("role", role_str)});
+        return error.InvalidArgs;
+    };
     user_mgmt.createUserWithHash(allocator, username, hash, email, role, false) catch |err| {
         log.warn("geode.auth.user_import failed", &.{Attr.string("error", @errorName(err))});
         // SONNY-3038: not saved, so not imported.

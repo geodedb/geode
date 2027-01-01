@@ -104,7 +104,9 @@ pub fn evalTimeseriesValue(
         .metric = metric_val.Str,
     };
 
-    if (store.getSeries(key)) |series| {
+    if (ts_gql.loadSeries(store, key, allocator) catch |err| return readError(err)) |loaded| {
+        var series = loaded;
+        defer series.points.deinit(allocator);
         if (series.valueAt(ts_val.Int)) |pt| {
             return @as(?Value, .{ .Int = pt.value });
         }
@@ -315,8 +317,17 @@ pub fn evalTimeseriesFunction(
         return null; // Unknown timeseries function
     }
 
-    const ts_result = ts_gql.executeFunction(store, call, allocator) catch return EvalError.OutOfMemory;
+    const ts_result = ts_gql.executeFunction(store, call, allocator) catch |err| return readError(err);
     return try tsValueToCanonical(ts_result, allocator);
+}
+
+fn readError(err: anyerror) EvalError {
+    return switch (err) {
+        error.InvalidArgs => EvalError.InvalidArgs,
+        error.IntegerOverflow => EvalError.IntegerOverflow,
+        error.OutOfMemory => EvalError.OutOfMemory,
+        else => EvalError.Unsupported,
+    };
 }
 
 fn parseAggregation(s: []const u8) ?ts_module.lib.store.Aggregation {

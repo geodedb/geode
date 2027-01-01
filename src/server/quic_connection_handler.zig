@@ -83,6 +83,7 @@ const graph_store = geode.graph_store;
 const read_regime = geode.read_regime;
 const proto_util = geode.proto_util;
 const request_decode = geode.request_decode;
+const user_memory = geode.user_memory;
 const gql_print = geode.printer;
 const gql_ast = geode.gql.ast;
 const backup_manager = geode.backup_manager;
@@ -2143,9 +2144,15 @@ pub const BufferedProtoReader = struct {
     buffer: std.ArrayList(u8),
     start_index: usize = 0,
     read_buf: [4096]u8 = undefined,
-    /// SONNY-3232: the declared length of a message refused as over
-    /// `max_client_message_bytes` (for the 54000 answer).
+    /// SONNY-3232: the declared length of a message refused as too large (for
+    /// the 54000 answer).
     oversize_declared_len: u32 = 0,
+    /// Whether the client has logged in, set before each read. Until then a
+    /// message is held to `request_decode.max_anonymous_bytes`.
+    logged_in: bool = false,
+    /// What the message being read or handled holds of its user's memory.
+    charge: user_memory.Charge = .{},
+    over_user_memory: bool = false,
     /// #864 §10 per-stream stall observability.  Monotonic-clock
     /// timestamp of the most recent `nextMessage` iteration (either a
     /// successful message delivery, an EOF, a WouldBlock tick, or a
@@ -2214,6 +2221,7 @@ pub const BufferedProtoReader = struct {
     }
 
     pub fn deinit(self: *BufferedProtoReader) void {
+        self.charge.release();
         self.buffer.deinit(self.allocator);
     }
 
@@ -2303,6 +2311,16 @@ pub const BufferedProtoReader = struct {
         };
     }
 
+    /// Set before each read.
+    fn setSession(self: *BufferedProtoReader, state: *const ServerState) void {
+        self.logged_in = isLoggedIn(state);
+        self.charge.setUser(state.authenticated_user);
+    }
+
+    fn maxMessageBytes(self: *const BufferedProtoReader) u32 {
+        return if (self.logged_in) max_client_message_bytes else request_decode.max_anonymous_bytes;
+    }
+
     fn decodeBufferedMessage(self: *BufferedProtoReader) !?schema.ClientPacket {
         // REQ-QUIC-FIRST-STREAM-OWNER-LIFETIME (2026-06-10): defensive framing
         // guard. The diagnosed SIGSEGV was a GP fault in `std.mem.readInt` at the
@@ -2321,21 +2339,31 @@ pub const BufferedProtoReader = struct {
             return error.CorruptStreamFraming;
         }
         const unread = self.buffer.items[self.start_index..];
-        if (unread.len < 4) return null;
+        if (unread.len < 4) {
+            self.charge.release();
+            return null;
+        }
 
         const len_bytes = unread[0..4];
         const msg_len = std.mem.readInt(u32, len_bytes, .big);
-        if (msg_len > max_client_message_bytes) {
+        if (msg_len > self.maxMessageBytes()) {
             log.err("MessageTooLarge: msg_len={d} bytes_in_buf={d} start_index={d}", &.{ Attr.int("msg_len", @intCast(msg_len)), Attr.int("buf_len", @intCast(self.buffer.items.len)), Attr.int("start", @intCast(self.start_index)) });
             self.oversize_declared_len = msg_len;
             return error.MessageTooLarge;
         }
 
+        // The last message is done with; this one is charged from its first byte.
+        if (!self.charge.cover(msg_len)) {
+            self.oversize_declared_len = msg_len;
+            self.over_user_memory = true;
+            return error.MessageTooLarge;
+        }
         if (unread.len < 4 + msg_len) return null;
 
         const msg_bytes = unread[4..][0..msg_len];
-        const msg = request_decode.decode(schema.ClientPacket, self.allocator, msg_bytes) catch |err| {
-            if (err == error.MessageTooComplex) {
+        const msg = request_decode.decode(schema.ClientPacket, self.allocator, msg_bytes, &self.charge) catch |err| {
+            if (err == error.MessageTooComplex or err == error.UserMemoryExceeded) {
+                self.over_user_memory = err == error.UserMemoryExceeded;
                 self.oversize_declared_len = msg_len;
                 return error.MessageTooLarge;
             }
@@ -2740,21 +2768,33 @@ fn sendPostFilterError(allocator: std.mem.Allocator, stream: *quic_transport.Qui
 /// reads: 16 MiB (docs/USAGE.md).
 pub const max_client_message_bytes: u32 = 16 * 1024 * 1024;
 
+fn isLoggedIn(state: *const ServerState) bool {
+    return state.authenticated_user != null or !user_mgmt.isAuthEnabled();
+}
+
 // CANARY: REQ=REQ-SONNY-3232-OVERSIZE-REFUSAL; FEATURE="QuicTransport"; ASPECT=OversizeMessageRefusedFast; STATUS=TESTED; TEST=tests/test_sonny3232_quic_request_size.zig; OWNER=transport; UPDATED=2026-11-13
 /// SONNY-3232: refuse a client message over the maximum size: answer 54000
 /// on the stream (best effort) and close the connection with
 /// `app_error.message_too_large`, so the client fails at once. The stream
 /// used to end with no reply while the client, held by the stream window it
 /// could no longer use, blocked until its own writer deadline.
-fn refuseMessageTooLarge(allocator: std.mem.Allocator, stream: *quic_transport.QuicStream, declared_len: u32) void {
+fn refuseMessageTooLarge(allocator: std.mem.Allocator, stream: *quic_transport.QuicStream, reader: *const BufferedProtoReader) void {
+    const declared_len = reader.oversize_declared_len;
+    const max = reader.maxMessageBytes();
     log.warn("refusing a client message over the maximum size; closing its connection", &.{
         Attr.int("msg_len", @intCast(declared_len)),
-        Attr.int("max", @intCast(max_client_message_bytes)),
+        Attr.int("max", @intCast(max)),
     });
-    var buf: [192]u8 = undefined;
-    // Under the size limit, the message was refused for what it decodes to.
-    const message = if (declared_len <= max_client_message_bytes) request_decode.too_complex_message else std.fmt.bufPrint(&buf, "request message of {d} bytes exceeds the maximum message size of {d} bytes (16 MiB); split it or use parameters", .{ declared_len, max_client_message_bytes }) catch "request message exceeds the maximum message size of 16777216 bytes (16 MiB)";
-    sendExecuteError(allocator, stream, "54000", message, &.{}, &.{}) catch {};
+    var buf: [224]u8 = undefined;
+    const message = if (reader.over_user_memory)
+        std.fmt.bufPrint(&buf, "your requests in progress hold all the memory a user may use (" ++ user_memory.env_var_name ++ "); retry when one has ended", .{})
+    else if (declared_len <= max)
+        request_decode.too_complex_message
+    else if (!reader.logged_in)
+        std.fmt.bufPrint(&buf, "request message of {d} bytes exceeds the {d} bytes accepted before login; send HELLO first", .{ declared_len, max })
+    else
+        std.fmt.bufPrint(&buf, "request message of {d} bytes exceeds the maximum message size of {d} bytes (16 MiB); split it or use parameters", .{ declared_len, max });
+    sendExecuteError(allocator, stream, if (reader.over_user_memory) "53200" else "54000", message catch "request message is too large", &.{}, &.{}) catch {};
     stream.closeConnection(quic_transport.app_error.message_too_large);
 }
 
@@ -4167,10 +4207,11 @@ fn runStreamQueryLoopWithReader(
     line_reader.session = state;
     defer line_reader.session = null;
     while (true) {
+        line_reader.setSession(state);
         const packet_opt = line_reader.nextMessage() catch |err| {
             if (isIdleStreamReadError(err)) return;
             if (err == error.MessageTooLarge) {
-                refuseMessageTooLarge(gpa, stream, line_reader.oversize_declared_len);
+                refuseMessageTooLarge(gpa, stream, line_reader);
                 return;
             }
             if (err == error.WouldBlock) {
@@ -5976,6 +6017,7 @@ fn processCooperativeFirstStream(ctx: *FirstStreamOwnerContext) CooperativeFirst
             }
         } else {
             const read_generation = ctx.stream.readGeneration();
+            ctx.reader.setSession(&ctx.state);
             const packet_opt = ctx.reader.nextMessageNonBlocking() catch |err| {
                 if (err == error.WouldBlock) {
                     if (ctx.transactionLeft()) {
@@ -5988,7 +6030,7 @@ fn processCooperativeFirstStream(ctx: *FirstStreamOwnerContext) CooperativeFirst
                     return .keep;
                 }
                 if (err == error.MessageTooLarge) {
-                    refuseMessageTooLarge(gpa, ctx.stream, ctx.reader.oversize_declared_len);
+                    refuseMessageTooLarge(gpa, ctx.stream, &ctx.reader);
                     return .done;
                 }
                 if (isIdleStreamReadError(err)) return .done;
@@ -6308,6 +6350,7 @@ pub fn handleQuicConnection(
     line_reader.absolute_deadline_ns = hello_read_start_ns +| hello_read_timeout_ns;
     const hello_done = hello_blk: {
         while (true) {
+            line_reader.setSession(&state);
             const packet_opt = line_reader.nextMessage() catch |err| {
                 if (err == error.EndOfStream) return;
                 if (err == error.Timeout and line_reader.deadline_read_done) {
@@ -6325,7 +6368,7 @@ pub fn handleQuicConnection(
                     }
                     continue;
                 }
-                if (err == error.MessageTooLarge) refuseMessageTooLarge(gpa, stream, line_reader.oversize_declared_len);
+                if (err == error.MessageTooLarge) refuseMessageTooLarge(gpa, stream, &line_reader);
                 log.err("Protobuf read error during HELLO", &.{Attr.string("error", @errorName(err))});
                 pre_hello_exit = .hello_read_error;
                 return err;
@@ -7296,6 +7339,17 @@ fn handleClientMessage(
             return;
         }
     }
+    // CANARY: REQ=REQ-APPSEC-RESET-GATE; FEATURE="PasswordResetEnforcement"; ASPECT=QuicEveryMessage; STATUS=TESTED; TEST=tests/test_appsec_auth_bypass.zig; OWNER=security; UPDATED=2026-12-22
+    // A session that must change its password may do that and nothing else.
+    // EXECUTE looks at the statement itself; only EXECUTE did, so BACKUP and
+    // RESTORE ran.
+    if (state.password_reset_required) switch (msg) {
+        .hello, .ping, .cancel, .execute, .begin, .commit, .rollback => {},
+        .backup => return sendQuicMessage(gpa, stream, .{ .backup = .{ .success = false, .message = try gpa.dupe(u8, proto_util.password_reset_message) } }),
+        .restore => return sendQuicMessage(gpa, stream, .{ .restore = .{ .success = false, .message = try gpa.dupe(u8, proto_util.password_reset_message) } }),
+        .upload_backup => return sendQuicMessage(gpa, stream, .{ .upload_backup = .{ .success = false, .message = try gpa.dupe(u8, proto_util.password_reset_message) } }),
+        else => return sendExecuteError(gpa, stream, "08P01", proto_util.password_reset_message, &.{}, &.{}),
+    };
     // CANARY: REQ=REQ-SONNY-2799-SESSION-UNDO-TXN; FEATURE="TransactionUndoLog"; ASPECT=QuicPerMessage; STATUS=TESTED; TEST=tests/test_sonny2805_txn_sessions.zig; OWNER=engine; UPDATED=2026-09-26
     // CANARY: REQ=REQ-SONNY-2823-SESSION-ENGINE-TXN; FEATURE="TransactionManagement"; ASPECT=QuicPerMessage; STATUS=TESTED; TEST=tests/test_sonny2823_session_engine_txn.zig; OWNER=storage; UPDATED=2026-09-26
     // Past its time the transaction ends before the client's next message, a
@@ -7320,6 +7374,13 @@ fn handleClientMessage(
             // sibling that binds per-stream (the Go driver's current behavior,
             // DECISION-D-16b-01) is never refused as "unbound" at execute time.
             state.own_hello_seen = true;
+            // CANARY: REQ=REQ-APPSEC-REFUSED-HELLO; FEATURE="AuthenticationHandshake"; ASPECT=RefusedHelloHasNoIdentity; STATUS=TESTED; TEST=tests/test_appsec_auth_bypass.zig; OWNER=security; UPDATED=2026-12-22
+            // The checks after the password (tenant, graph) need the new
+            // identity in place. If one refuses it, the connection is logged
+            // out: it kept the new role in the session it had before.
+            var identity_changed = false;
+            var accepted = false;
+            defer if (identity_changed and !accepted) invalidateAuthenticatedSession(gpa, state);
             var caps = std.ArrayList([]const u8).initCapacity(gpa, 3) catch return error.OutOfMemory;
             try caps.append(gpa, try gpa.dupe(u8, "QUIC"));
             try caps.append(gpa, try gpa.dupe(u8, "TLS1.3"));
@@ -7368,6 +7429,8 @@ fn handleClientMessage(
                     cb.secureZero(@constCast(p)); // SECURITY (S7): Zero plaintext password before freeing
                     gpa.free(p);
                 }
+                state.authenticated_user = null;
+                identity_changed = true;
                 state.authenticated_user = try gpa.dupe(u8, hello_req.username);
                 state.authenticated_role = @intFromEnum(user_mgmt.Role.ReadWrite);
                 state.authenticated_auth_version = 0;
@@ -7429,6 +7492,8 @@ fn handleClientMessage(
                     cb.secureZero(@constCast(p)); // SECURITY (S7): Zero plaintext password before freeing
                     gpa.free(p);
                 }
+                state.authenticated_user = null;
+                identity_changed = true;
                 state.authenticated_user = try gpa.dupe(u8, hello_req.username);
                 state.authenticated_role = @intFromEnum(auth_result.role);
                 state.authenticated_auth_version = auth_result.auth_version;
@@ -7691,6 +7756,7 @@ fn handleClientMessage(
 
             const session_id = try generateSessionId(gpa);
             state.audit_session = query_audit.sessionTag(session_id);
+            accepted = true;
             const resp = schema.QuicServerMessage{ .hello = .{
                 .success = true,
                 .session_id = session_id,
@@ -7798,7 +7864,7 @@ fn handleClientMessage(
 
             // Block all other queries when password reset is required
             if (state.password_reset_required) {
-                try sendExecuteError(gpa, stream, "08P01", "Password reset required. Change password with: ALTER USER <username> SET PASSWORD '<new_password>'", &.{}, &.{});
+                try sendExecuteError(gpa, stream, "08P01", proto_util.password_reset_message, &.{}, &.{});
                 return;
             }
 
@@ -8906,8 +8972,8 @@ fn handleClientMessage(
                             }
 
                             const store = graph_store.getGlobalStore(gpa);
-                            const profile_node_count: u64 = @intCast(store.getNodeCount());
-                            const profile_edge_count: u64 = @intCast(store.getEdgeCount());
+                            const profile_node_count: u64 = if (planned_read_runtime.sessionIsRestricted(exec_context)) 0 else @intCast(store.getNodeCount());
+                            const profile_edge_count: u64 = if (planned_read_runtime.sessionIsRestricted(exec_context)) 0 else @intCast(store.getEdgeCount());
                             const profile_is_dirty = store.isDirty();
 
                             if (needs_store_lock) {
@@ -8996,8 +9062,8 @@ fn handleClientMessage(
 
                     // Capture store stats while under lock
                     const store = graph_store.getGlobalStore(gpa);
-                    const profile_node_count: u64 = @intCast(store.getNodeCount());
-                    const profile_edge_count: u64 = @intCast(store.getEdgeCount());
+                    const profile_node_count: u64 = if (planned_read_runtime.sessionIsRestricted(exec_context)) 0 else @intCast(store.getNodeCount());
+                    const profile_edge_count: u64 = if (planned_read_runtime.sessionIsRestricted(exec_context)) 0 else @intCast(store.getEdgeCount());
                     const profile_is_dirty = store.isDirty();
 
                     // CANARY: REQ=REQ-SEC-RLS-ALGO-001; FEATURE="RLS Algorithm Filtering"; ASPECT=QUICProfileWire; STATUS=IMPL; OWNER=security; UPDATED=2026-04-01

@@ -347,7 +347,7 @@ dangling. The corrected semantics:
 > tenant and reported success with rows left behind.) A drop that removes a
 > parent's children first and then fails on the parent leaves those children
 > dropped.
-
+>
 > **Order and retry (SONNY-6567).** A cascade drop first **marks the tenant
 > as being dropped** (`active = false` in `geode.tenant.list` / `show`,
 > written to the registry file before anything is removed; no child tenant
@@ -542,6 +542,14 @@ key) accordingly: a deployment that needs cryptographic at-rest separation
 between tenants today must isolate at a higher level (e.g. a separate Geode
 instance / data directory per tenant), since a shared instance shares the at-rest
 key across tenants.
+
+## Memory limit per user
+
+The read and write budgets limit one statement, so a user who runs many at once
+multiplies them. `GEODE_USER_MEMORY_MB` limits what all statements and messages
+of one user hold together (53200 past it). It is off by default: **set it where
+several users who do not trust each other share a server.** Clients that share
+one account share the limit.
 
 ## Checklist
 

@@ -12832,6 +12832,8 @@ pub fn build(b: *std.Build) void {
         .{ "tests/test_sonny6606_meta_schema_scope.zig", "test-sonny6606-meta-schema-scope", "Run SONNY-6606 item 1 regression (db.labels, db.relationshipTypes, db.propertyKeys and SHOW TABLES list the session graph's schema only, never another graph's or __geode_security's, for an admin and a readonly user on a real server)" },
         .{ "tests/test_appsec_access.zig", "test-appsec-access", "Run the login and listing regression (whole password literals on QUIC and gRPC and in CREATE / ALTER USER, only a literal's own quote is doubled; audit procedures and policy listings are Admin only; SHOW INDEXES and db.indexes() name no label hidden by a policy, graph or tenant; owner-only files; a real server)" },
         .{ "tests/test_appsec_output.zig", "test-appsec-output", "Run the client output regression (no control character of a stored value reaches the terminal from geode query, the shell, DOT or Mermaid; CSV keeps the bytes, quoted as RFC 4180 says)" },
+        .{ "tests/test_appsec_auth_bypass.zig", "test-appsec-auth-bypass", "Run the authentication bypass regression (CANCEL needs a login; a dropped user's session and grants do not come back with the name or after a restart; a refused HELLO leaves no login; a pending password reset stops BACKUP; whole password literals; Admin-only audit procedures; unknown roles; a real server over QUIC and gRPC)" },
+        .{ "tests/test_appsec_session_isolation.zig", "test-appsec-session-isolation", "Run the session isolation regression (EXPLAIN and PROFILE totals, fulltext limits, scores and index listings keep to the session's graph, tenant and RLS policies; time-series bucket bounds; a real server over QUIC)" },
         .{ "tests/test_sonny6606_broken_graph_logs.zig", "test-sonny6606-broken-graph-logs", "Run SONNY-6606 item 3 regression (a graph whose manifest cannot be read is reported once per boot, not at every registry save and full checkpoint)" },
         .{ "tests/test_sonny6606_backup_handshake_timeout.zig", "test-sonny6606-backup-handshake-timeout", "Run SONNY-6606 item 4 regression (backup create and restore --server give up on a server that does not answer the QUIC handshake within --timeout, not after geode-client-zig's fixed 30 s)" },
         .{ "tests/test_sonny6606_repl_connect_credentials.zig", "test-sonny6606-repl-connect-credentials", "Run SONNY-6606 item 5 regression (geode shell \\connect authenticates with the credentials the shell logged in with and reaches a second authenticating server)" },
@@ -19848,6 +19850,9 @@ pub fn build(b: *std.Build) void {
         "security.key_rotation.test.",
         "pagination.calibration.test.",
         "server.request_decode.test.",
+        "user_memory.test.",
+        "types.arrays.test.",
+        "types.jsonb.test.",
     } });
     const run_sonny6494_lib_inline_tests = b.addRunArtifact(sonny6494_lib_inline_tests);
     shardDep(test_step, &run_sonny6494_lib_inline_tests.step, 1, test_shard_loads, test_shard_index);

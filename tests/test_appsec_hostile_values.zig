@@ -9,7 +9,9 @@
 //     cut in an element, a TIME outside the day, JSONB nested without limit, a
 //     polygon that says it has 2^28 points);
 //   - an empty list element is two bytes on the wire, so a message of a few MB
-//     decoded to gigabytes.
+//     decoded to gigabytes;
+//   - each request had its own limits, so one user's requests together took
+//     any amount of memory.
 //
 // Also: domain_labels answered memory it had not written.
 //
@@ -310,4 +312,77 @@ fn expectTooComplex(reply: schema.ExecutionResponse) !void {
         .@"error" => |e| try testing.expectEqualStrings("54000", e.code),
         else => return error.ExpectedTooComplex,
     }
+}
+
+fn varint(w: *std.Io.Writer, value: usize) !void {
+    var v = value;
+    while (v >= 0x80) : (v >>= 7) try w.writeByte(@as(u8, @truncate(v)) | 0x80);
+    try w.writeByte(@intCast(v));
+}
+
+/// A framed EXECUTE of `RETURN 1` with `n` empty parameters, two bytes each.
+fn emptyParamsFrame(n: usize) ![]u8 {
+    var body: std.Io.Writer.Allocating = .init(gpa);
+    defer body.deinit();
+    try body.writer.writeAll("\x12\x08RETURN 1");
+    for (0..n) |_| try body.writer.writeAll("\x1a\x00");
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    try out.writer.writeAll(&.{ 0, 0, 0, 0, 0x12 }); // ClientPacket.execute
+    try varint(&out.writer, body.written().len);
+    try out.writer.writeAll(body.written());
+    const frame = try out.toOwnedSlice();
+    std.mem.writeInt(u32, frame[0..4], @intCast(frame.len - 4), .big);
+    return frame;
+}
+
+fn expectTooLarge(client: *util.QuicProtoClient, n: usize, code: []const u8) !void {
+    const frame = try emptyParamsFrame(n);
+    defer gpa.free(frame);
+    client.stream.writeAll(frame) catch {}; // refused before it is all read
+    var packet = client.readPacketWait(gpa, .{ .while_server_alive_ms = 60_000 }) catch |err| {
+        // The answer is best effort: the server closes the connection with it.
+        if (err == error.ConnectionClosed or err == error.EndOfStream) return;
+        std.debug.print("{d} empty parameters: {s}\n", .{ n, @errorName(err) });
+        return err;
+    };
+    defer packet.deinit(gpa);
+    try testing.expectEqualStrings(code, packet.quic.?.execute.payload.?.@"error".code);
+}
+
+test "appsec: the requests of a user share one memory limit" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var dir = try scratch.ScratchDir.create("appsec-user-memory");
+    defer dir.remove();
+    const data_dir = try std.fs.path.join(gpa, &.{ dir.path(), "data" });
+    defer gpa.free(data_dir);
+    try std.Io.Dir.cwd().createDirPath(testing.io, data_dir);
+    const addr = try util.formatAddr(gpa, try util.getRandomPort());
+    defer gpa.free(addr);
+    const cmd = try std.fmt.allocPrint(gpa, "GEODE_USER_MEMORY_MB=16 exec '{s}' serve --listen {s} --data-dir '{s}' --lsp-port=0", .{ geode_test_bin.geode_exe, addr, data_dir });
+    defer gpa.free(cmd);
+    var server = try util.spawnServer(gpa, &.{ "/bin/sh", "-c", cmd }, util.TestEnv.standard());
+    defer server.deinit();
+    try util.waitForServerReady(gpa, addr, 120_000);
+
+    var failures: usize = 0;
+    var s = try Session.open(addr, util.defaultUsername(), util.defaultPassword(), null, &failures);
+    defer s.close();
+    {
+        var seed: std.ArrayList(u8) = .empty;
+        defer seed.deinit(gpa);
+        try seed.appendSlice(gpa, "CREATE ");
+        for (0..400) |i| try seed.print(gpa, "{s}(:N {{i: {d}}})", .{ if (i == 0) "" else ", ", i });
+        try s.does(seed.items);
+    }
+    // One statement and one message over the limit, then neither holds any of it.
+    try s.is("MATCH (a:N), (b:N) RETURN a.i AS x, b.i AS y ORDER BY y, x", "!53200");
+    {
+        var c = try Session.open(addr, util.defaultUsername(), util.defaultPassword(), null, &failures);
+        defer c.close();
+        try expectTooLarge(&c.client, (32 << 20) / @sizeOf(schema.Param), "53200");
+    }
+    try s.is("MATCH (a:N) RETURN count(a) AS n", "400;");
+    try testing.expectEqual(@as(usize, 0), failures);
 }

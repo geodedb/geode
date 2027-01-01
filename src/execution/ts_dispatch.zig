@@ -140,6 +140,16 @@ fn keyOf(a: []*ast.Expr) !ts.SeriesKey {
     return .{ .device_id = @intCast(device_i64), .metric = try literalString(a[1]) };
 }
 
+/// What the caller got wrong is told as that; the rest is `Unsupported`.
+fn storeError(err: anyerror) error{ InvalidArgs, IntegerOverflow, OutOfMemory, Unsupported } {
+    return switch (err) {
+        error.InvalidArgs => error.InvalidArgs,
+        error.IntegerOverflow => error.IntegerOverflow,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Unsupported,
+    };
+}
+
 /// Project the YIELD columns when present (e.g. `YIELD value` only), matching
 /// the FTS path exactly. The YIELD names match the result columns
 /// case-insensitively.
@@ -182,7 +192,7 @@ fn handleInsert(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure) !Exe
     const key = try keyOf(a);
     const pt = ts.Point{ .ts = try literalInt(a[2]), .value = try literalInt(a[3]) };
     const store = try resolveStore();
-    store.insertMany(key, &.{pt}) catch return error.Unsupported;
+    store.insertMany(key, &.{pt}) catch |err| return storeError(err);
     const result = try insertedTable(allocator, 1);
     return try maybeYield(allocator, result, call_stmt);
 }
@@ -216,7 +226,7 @@ fn handleInsertMany(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure) 
     }
 
     const store = try resolveStore();
-    store.insertMany(key, pts) catch return error.Unsupported;
+    store.insertMany(key, pts) catch |err| return storeError(err);
 
     const result = try insertedTable(allocator, @intCast(points_list.len));
     return try maybeYield(allocator, result, call_stmt);
@@ -240,7 +250,7 @@ fn handleRange(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure) !Exec
     // the i64 values into the result rows (by value) and free the intermediate
     // slice here. The result rows hold only scalar Ints (no owned heap memory),
     // so ExecutionResult.deinit's value-free path is a no-op for them.
-    const pts = store.queryRange(key, start_ts, end_ts, allocator) catch return error.Unsupported;
+    const pts = store.queryRange(key, start_ts, end_ts, allocator) catch |err| return storeError(err);
     defer allocator.free(pts);
 
     const columns = try allocator.alloc([]const u8, 2);
@@ -304,7 +314,7 @@ fn handleBucketAvg(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure) !
     const bucket_seconds = try literalInt(a[4]);
     const store = try resolveStore();
 
-    const out = store.timeBucketAvg(key, bucket_seconds, start_ts, end_ts, allocator) catch return error.Unsupported;
+    const out = store.timeBucketAvg(key, bucket_seconds, start_ts, end_ts, allocator) catch |err| return storeError(err);
     defer allocator.free(out);
 
     const columns = try allocator.alloc([]const u8, 2);
@@ -342,7 +352,7 @@ fn handleSampleBy(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure) !E
     const agg = parseAggregation(agg_str) orelse return error.InvalidArgs;
     const store = try resolveStore();
 
-    const out = store.sampleBy(key, interval_ms, start_ts, end_ts, agg, allocator) catch return error.Unsupported;
+    const out = store.sampleBy(key, interval_ms, start_ts, end_ts, agg, allocator) catch |err| return storeError(err);
     defer allocator.free(out);
 
     const columns = try allocator.alloc([]const u8, 2);

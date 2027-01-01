@@ -68,6 +68,7 @@ const GrpcServer = grpc_zig.GrpcServer;
 pub const GrpcTransport = grpc_zig.Transport;
 const proto_util = geode.proto_util;
 const request_decode = geode.request_decode;
+const user_memory = geode.user_memory;
 const server_flags = geode.server_flags;
 const diagnostics = geode.diagnostics;
 const execution = geode.execution;
@@ -188,6 +189,8 @@ const AdminSessionStatus = enum {
     missing,
     invalidated,
     forbidden,
+    /// The session must change its password first.
+    reset_required,
 };
 
 fn envFlagEnabled(allocator: std.mem.Allocator, name: []const u8) bool {
@@ -246,6 +249,25 @@ fn helloSessionRefused(allocator: std.mem.Allocator, caps: std.ArrayList([]const
         .capabilities = caps,
     };
     return encodeMessage(allocator, resp);
+}
+
+const user_memory_message = "Your requests in progress hold all the memory a user may use (" ++ user_memory.env_var_name ++ "); retry when one has ended";
+
+/// Whether an encoded ExecuteRequest is over the size read from a client that
+/// has not logged in and names no session of this server. It is refused before
+/// it is decoded (request_decode.zig). One that names a session is charged to
+/// the session's user.
+fn isLargeWithoutSession(request_bytes: []const u8, charge: *user_memory.Charge) bool {
+    if (request_bytes.len <= request_decode.max_anonymous_bytes) return false;
+    const store = getSessionStore() orelse return true;
+    const session_id = request_decode.lengthDelimitedField(request_bytes, 1) orelse return true;
+    const entry = store.acquire(session_id) orelse return true;
+    defer store.release(entry);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    entry.mutex.lockUncancelable(io);
+    defer entry.mutex.unlock(io);
+    charge.setUser(entry.state.authenticated_user);
+    return false;
 }
 
 fn throttleInvalidSessionProbe() void {
@@ -1158,6 +1180,7 @@ fn authorizeAdminSession(session_id: []const u8, allocator: std.mem.Allocator) !
     const role = @as(user_mgmt.Role, @enumFromInt(role_raw));
     if (role != .Admin) return .forbidden;
     if (state.authenticated_user == null) return .missing;
+    if (state.password_reset_required) return .reset_required;
     return .ok;
 }
 
@@ -1998,7 +2021,7 @@ fn failClaimedResult(entry: *SessionEntry, claimed_epoch: u64) void {
 /// `failClaimedResult` for the session `request_bytes` (an Execute) names.
 fn failRequestSession(request_bytes: []const u8, claimed_epoch: u64, allocator: std.mem.Allocator) void {
     // Not decodable: it opened no session either.
-    var req = request_decode.decode(schema.ExecuteRequest, allocator, request_bytes) catch return;
+    var req = request_decode.decodeUncharged(schema.ExecuteRequest, allocator, request_bytes) catch return;
     defer req.deinit(allocator);
     const store = getSessionStore() orelse return;
     const entry = store.acquire(req.session_id) orelse return;
@@ -2273,7 +2296,7 @@ pub fn handleExecuteStreaming(request_bytes: []const u8, trans: *GrpcTransport, 
 
     if (!skip_pages) {
         // Extract session_id from the request for data pages
-        var req = try request_decode.decode(schema.ExecuteRequest, allocator, request_bytes);
+        var req = try request_decode.decodeUncharged(schema.ExecuteRequest, allocator, request_bytes);
         defer req.deinit(allocator);
 
         const store = getSessionStore() orelse return error.ServerNotInitialized;
@@ -2314,7 +2337,20 @@ pub fn handleExecuteStreaming(request_bytes: []const u8, trans: *GrpcTransport, 
 }
 
 fn handleLegacyPacket(request_bytes: []const u8, trans: *GrpcTransport, allocator: std.mem.Allocator) ![]u8 {
-    var packet = request_decode.decode(schema.ClientPacket, allocator, request_bytes) catch |err| {
+    var charge: user_memory.Charge = .{};
+    defer charge.release();
+    // ClientPacket.execute is the one request with repeated fields.
+    if (request_decode.lengthDelimitedField(request_bytes, 2)) |execute| {
+        if (isLargeWithoutSession(execute, &charge)) {
+            throttleInvalidSessionProbe();
+            return buildPacketError(allocator, "28000", "Unknown session");
+        }
+    } else if (request_bytes.len > request_decode.max_anonymous_bytes and request_decode.lengthDelimitedField(request_bytes, 14) == null) {
+        // Nor is there a large request but an upload.
+        return buildPacketError(allocator, "22023", "Invalid client packet");
+    }
+    var packet = request_decode.decode(schema.ClientPacket, allocator, request_bytes, &charge) catch |err| {
+        if (err == error.UserMemoryExceeded) return buildPacketError(allocator, "53200", user_memory_message);
         if (err == error.MessageTooComplex) return buildPacketError(allocator, "54000", request_decode.too_complex_message);
         log.err("Failed to decode gRPC packet", &.{Attr.string("error", @errorName(err))});
         return buildPacketError(allocator, "22023", "Invalid client packet");
@@ -2679,7 +2715,7 @@ fn validatePasswordFallback(password: []const u8) ?[]const u8 {
 pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocator: std.mem.Allocator) ![]u8 {
     log.debug("gRPC Handshake", &.{Attr.uint("request_bytes_len", request_bytes.len)});
 
-    var req = request_decode.decode(schema.HelloRequest, allocator, request_bytes) catch |err| {
+    var req = request_decode.decodeUncharged(schema.HelloRequest, allocator, request_bytes) catch |err| {
         log.err("Failed to decode HELLO request", &.{Attr.string("error", @errorName(err))});
         const resp = schema.HelloResponse{
             .success = false,
@@ -3209,7 +3245,20 @@ fn supersedeResult(entry: *SessionEntry, epoch_out: ?*u64) void {
 /// `handlePacket` (see SessionStore).
 pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, epoch_out: ?*u64) ![]u8 {
     proto_util.beginRequest();
-    var req = request_decode.decode(schema.ExecuteRequest, allocator, request_bytes) catch |err| {
+    var charge: user_memory.Charge = .{};
+    defer charge.release();
+    if (isLargeWithoutSession(request_bytes, &charge)) {
+        throttleInvalidSessionProbe();
+        var resp = try buildErrorResponse(allocator, "28000", "Unknown session", &.{}, &.{});
+        defer resp.deinit(allocator);
+        return encodeMessage(allocator, resp);
+    }
+    var req = request_decode.decode(schema.ExecuteRequest, allocator, request_bytes, &charge) catch |err| {
+        if (err == error.UserMemoryExceeded) {
+            var resp = try buildErrorResponse(allocator, "53200", user_memory_message, &.{}, &.{});
+            defer resp.deinit(allocator);
+            return encodeMessage(allocator, resp);
+        }
         if (err == error.MessageTooComplex) {
             var resp = try buildErrorResponse(allocator, "54000", request_decode.too_complex_message, &.{}, &.{});
             defer resp.deinit(allocator);
@@ -3425,7 +3474,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
     // GAP-0284: Block all other queries when password reset is required (parity with QUIC handler).
     // CANARY: REQ=REQ-GAP-0284-PWD-RESET-BLOCK-GRPC; FEATURE="PasswordResetEnforcement"; ASPECT=GrpcExecuteBlock; STATUS=IMPL; OWNER=security; UPDATED=2026-04-01
     if (state.password_reset_required) {
-        var resp = try buildErrorResponse(allocator, "08P01", "Password reset required. Change password with: ALTER USER <username> SET PASSWORD '<new_password>'", &.{}, &.{});
+        var resp = try buildErrorResponse(allocator, "08P01", proto_util.password_reset_message, &.{}, &.{});
         defer resp.deinit(allocator);
         return encodeMessage(allocator, resp);
     }
@@ -4041,8 +4090,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                             }
 
                             const store_ptr = graph_store.getGlobalStore(allocator);
-                            const profile_node_count: u64 = @intCast(store_ptr.getNodeCount());
-                            const profile_edge_count: u64 = @intCast(store_ptr.getEdgeCount());
+                            const profile_node_count: u64 = if (planned_read_runtime.sessionIsRestricted(exec_context)) 0 else @intCast(store_ptr.getNodeCount());
+                            const profile_edge_count: u64 = if (planned_read_runtime.sessionIsRestricted(exec_context)) 0 else @intCast(store_ptr.getEdgeCount());
                             const profile_is_dirty = store_ptr.isDirty();
 
                             if (needs_store_lock) {
@@ -4159,8 +4208,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         .include_mem_curve = store.config.memcurve_profile,
                         .disable_estimates = store.config.disable_estimates,
                         .committed_txns = state.global_commit_ts,
-                        .graph_store_nodes = @intCast(store_ptr.getNodeCount()),
-                        .graph_store_edges = @intCast(store_ptr.getEdgeCount()),
+                        .graph_store_nodes = if (planned_read_runtime.sessionIsRestricted(exec_context)) 0 else @intCast(store_ptr.getNodeCount()),
+                        .graph_store_edges = if (planned_read_runtime.sessionIsRestricted(exec_context)) 0 else @intCast(store_ptr.getEdgeCount()),
                         .graph_store_dirty = store_ptr.isDirty(),
                         .flagger_findings = exec_result.flags.items,
                         .union_part_count = analysis.union_part_count,
@@ -4404,7 +4453,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
 /// `pub` as a SONNY-1221 test seam only; production dispatch must go through
 /// `handlePacket` (see SessionStore).
 pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var req = request_decode.decode(schema.PullRequest, allocator, request_bytes) catch |err| {
+    var req = request_decode.decodeUncharged(schema.PullRequest, allocator, request_bytes) catch |err| {
         log.err("Failed to decode Pull request", &.{Attr.string("error", @errorName(err))});
         var resp = try buildErrorResponse(allocator, "22023", "Invalid pull request", &.{}, &.{});
         defer resp.deinit(allocator);
@@ -4570,7 +4619,7 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
 /// `pub` as a SONNY-2776 test seam only; production dispatch goes through
 /// `handlePacket`.
 pub fn handleBegin(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var req = request_decode.decode(schema.BeginRequest, allocator, request_bytes) catch {
+    var req = request_decode.decodeUncharged(schema.BeginRequest, allocator, request_bytes) catch {
         const resp = schema.BeginResponse{ .session_id = "", .tx_id = "" };
         return encodeMessage(allocator, resp);
     };
@@ -4638,7 +4687,7 @@ pub fn handleBegin(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u
 /// `pub` as a SONNY-2776 test seam only; production dispatch goes through
 /// `handlePacket`.
 pub fn handleCommit(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var req = request_decode.decode(schema.CommitRequest, allocator, request_bytes) catch {
+    var req = request_decode.decodeUncharged(schema.CommitRequest, allocator, request_bytes) catch {
         const resp = schema.CommitResponse{ .success = false };
         return encodeMessage(allocator, resp);
     };
@@ -4745,7 +4794,7 @@ pub fn handleCommit(request_bytes: []const u8, allocator: std.mem.Allocator) ![]
 /// `pub` as a SONNY-2776 test seam only; production dispatch goes through
 /// `handlePacket`.
 pub fn handleRollback(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var req = request_decode.decode(schema.RollbackRequest, allocator, request_bytes) catch {
+    var req = request_decode.decodeUncharged(schema.RollbackRequest, allocator, request_bytes) catch {
         const resp = schema.RollbackResponse{ .success = false };
         return encodeMessage(allocator, resp);
     };
@@ -4820,7 +4869,7 @@ pub fn handleRollback(request_bytes: []const u8, allocator: std.mem.Allocator) !
 
 // CANARY: REQ=REQ-TXN-SAVEPOINT-006; FEATURE="TransactionSavepoints"; ASPECT=GrpcSavepoint; STATUS=IMPL; OWNER=transport; UPDATED=2026-04-01
 pub fn handleSavepoint(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var req = request_decode.decode(schema.SavepointRequest, allocator, request_bytes) catch {
+    var req = request_decode.decodeUncharged(schema.SavepointRequest, allocator, request_bytes) catch {
         const resp = schema.SavepointResponse{ .success = false };
         return encodeMessage(allocator, resp);
     };
@@ -4879,7 +4928,7 @@ pub fn handleSavepoint(request_bytes: []const u8, allocator: std.mem.Allocator) 
 
 // CANARY: REQ=REQ-TXN-SAVEPOINT-007; FEATURE="TransactionSavepoints"; ASPECT=GrpcRollbackTo; STATUS=IMPL; OWNER=transport; UPDATED=2026-04-01
 pub fn handleRollbackTo(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var req = request_decode.decode(schema.RollbackToRequest, allocator, request_bytes) catch {
+    var req = request_decode.decodeUncharged(schema.RollbackToRequest, allocator, request_bytes) catch {
         const resp = schema.RollbackToResponse{ .success = false };
         return encodeMessage(allocator, resp);
     };
@@ -4958,7 +5007,7 @@ fn cdcRefusal(session_id: []const u8, allocator: std.mem.Allocator) !?execution.
         // SONNY-7102: CDC is not tenant-scoped; refused under strict tenancy.
         .ok => execution.cdcTenancyRefusal(),
         .missing, .invalidated => .unauthenticated,
-        .forbidden => .not_admin,
+        .forbidden, .reset_required => .not_admin,
     };
 }
 
@@ -5007,7 +5056,7 @@ fn sendCdcReply(trans: *GrpcTransport, reply: CdcReply, allocator: std.mem.Alloc
 
 fn handleCdcDiag(request_bytes: []const u8, allocator: std.mem.Allocator) !CdcReply {
     // SEC-002 (#849): authenticate before exposing any diagnostic data.
-    var req = request_decode.decode(schema.CdcDiagnosticsRequest, allocator, request_bytes) catch return .invalid;
+    var req = request_decode.decodeUncharged(schema.CdcDiagnosticsRequest, allocator, request_bytes) catch return .invalid;
     defer req.deinit(allocator);
     if (try cdcRefusal(req.session_id, allocator)) |refusal| {
         var name_buf: [256]u8 = undefined;
@@ -5023,7 +5072,7 @@ fn handleCdcDiag(request_bytes: []const u8, allocator: std.mem.Allocator) !CdcRe
 fn handleCdcCtrl(request_bytes: []const u8, allocator: std.mem.Allocator) !CdcReply {
     // SEC-002 (#849): authenticate before touching the CDC engine. This
     // gates the native gRPC path and the legacy handleLegacyPacket shim.
-    var req = request_decode.decode(schema.CdcControlRequest, allocator, request_bytes) catch {
+    var req = request_decode.decodeUncharged(schema.CdcControlRequest, allocator, request_bytes) catch {
         var inval_resp = schema.CdcControlResponse{
             .success = false,
             .status = try allocator.dupe(u8, "INVALID_REQUEST"),
@@ -5046,7 +5095,7 @@ fn handleCdcCtrl(request_bytes: []const u8, allocator: std.mem.Allocator) !CdcRe
 }
 
 fn handleBackup(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var req = request_decode.decode(schema.BackupRequest, allocator, request_bytes) catch {
+    var req = request_decode.decodeUncharged(schema.BackupRequest, allocator, request_bytes) catch {
         const resp = schema.BackupResponse{
             .success = false,
             .message = try allocator.dupe(u8, "Invalid backup request"),
@@ -5075,6 +5124,13 @@ fn handleBackup(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
             const resp = schema.BackupResponse{
                 .success = false,
                 .message = try allocator.dupe(u8, "Permission denied: Admin role required for backup operations"),
+            };
+            return encodeMessage(allocator, resp);
+        },
+        .reset_required => {
+            const resp = schema.BackupResponse{
+                .success = false,
+                .message = try allocator.dupe(u8, proto_util.password_reset_message),
             };
             return encodeMessage(allocator, resp);
         },
@@ -5140,7 +5196,7 @@ fn sessionUsername(session_id: []const u8, buf: []u8) []const u8 {
 }
 
 fn handleRestore(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var req = request_decode.decode(schema.RestoreRequest, allocator, request_bytes) catch {
+    var req = request_decode.decodeUncharged(schema.RestoreRequest, allocator, request_bytes) catch {
         const resp = schema.RestoreResponse{
             .success = false,
             .message = try allocator.dupe(u8, "Invalid restore request"),
@@ -5169,6 +5225,13 @@ fn handleRestore(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 
             const resp = schema.RestoreResponse{
                 .success = false,
                 .message = try allocator.dupe(u8, "Permission denied: Admin role required for restore operations"),
+            };
+            return encodeMessage(allocator, resp);
+        },
+        .reset_required => {
+            const resp = schema.RestoreResponse{
+                .success = false,
+                .message = try allocator.dupe(u8, proto_util.password_reset_message),
             };
             return encodeMessage(allocator, resp);
         },
@@ -5214,7 +5277,7 @@ fn handleRestore(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 
 }
 
 fn handleUploadBackup(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var req = request_decode.decode(schema.UploadBackupRequest, allocator, request_bytes) catch {
+    var req = request_decode.decodeUncharged(schema.UploadBackupRequest, allocator, request_bytes) catch {
         const resp = schema.UploadBackupResponse{
             .success = false,
             .message = try allocator.dupe(u8, "Invalid upload request"),
@@ -5243,6 +5306,13 @@ fn handleUploadBackup(request_bytes: []const u8, allocator: std.mem.Allocator) !
             const resp = schema.UploadBackupResponse{
                 .success = false,
                 .message = try allocator.dupe(u8, "Permission denied: Admin role required for backup upload"),
+            };
+            return encodeMessage(allocator, resp);
+        },
+        .reset_required => {
+            const resp = schema.UploadBackupResponse{
+                .success = false,
+                .message = try allocator.dupe(u8, proto_util.password_reset_message),
             };
             return encodeMessage(allocator, resp);
         },

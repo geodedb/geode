@@ -1257,6 +1257,10 @@ The server reads none of `GEODE_PAGE_SIZE`, `GEODE_DISK_ENCRYPTION`,
   the tick's. To run without checkpoints until shutdown (tests that need a
   crash to replay the WAL), give a long `--persist-interval`.
 
+**Memory limits**:
+
+- `GEODE_USER_MEMORY_MB`: What all requests of one user may use together, in MB (default `0`: no limit). Past it a request is refused with 53200. Clients that share one account share the limit
+
 The server reads none of `GEODE_WAL_ENCRYPTION`, `GEODE_WAL_SEGMENT_SIZE`,
 `GEODE_WAL_FLUSH_MODE`, `GEODE_WAL_FLUSH_EVERY_N`, `GEODE_WAL_FLUSH_WINDOW_MS`
 (corrected 2026-11-12, SONNY-6430): the WAL is encrypted with
@@ -1338,6 +1342,7 @@ counts as unset. The defaults are those of a release build.
 | `GEODE_MATCH_MAX_FRONTIER` | unset | 1 to 18446744073709551615 | most paths a MATCH keeps while it expands; unset = no limit |
 | `GEODE_READ_EXECUTOR_BUDGET_MB` | 8192 | 0 to 17592186044415 | memory of one read, MiB; 0 = no limit |
 | `GEODE_WRITE_EXECUTOR_BUDGET_MB` | 8192 | 0 to 17592186044415 | memory of one write statement, with what the transaction it runs in holds already, and of all sessions' open transactions and running write statements together (a transaction whose changes need no more than 1 MiB to undo is not refused for the others), MiB; past it 53200; 0 = no limit |
+| `GEODE_USER_MEMORY_MB` | 0 | 0 to 17592186044415 | memory all requests of one user hold together (statements and decoded messages), MiB; past it 53200; 0 = no limit |
 | `GEODE_AST_CACHE_SIZE` | 2048 | 0 to 4294967295 | parsed statements kept; 0 = none |
 | `GEODE_AST_CACHE_BYTES` | 268435456 | 0 to 18446744073709551615 | memory of those statements, bytes; 0 = no limit |
 | `GEODE_PLAN_CACHE_SIZE` | 512 | 0 to 4294967295 | plans kept; 0 = none |

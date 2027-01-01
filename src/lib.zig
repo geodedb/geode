@@ -887,6 +887,7 @@ pub const write_budget = @import("write_budget.zig");
 // GAP-ENT-0044/0045 (T5): read-executor working-set budget + cancel-on-
 // disconnect — re-exported for the budget/cancel regression tests.
 pub const read_budget = @import("read_budget.zig");
+pub const user_memory = @import("user_memory.zig");
 pub const read_gate = @import("storage/read_gate.zig");
 // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-030; FEATURE="AuthDDLPersistence"; ASPECT=LibExport; STATUS=IMPL; OWNER=security; UPDATED=2026-05-12
 // Re-export auth_dispatch so server_init can install callbacks without needing a
@@ -1089,4 +1090,7 @@ test "sonny6494-lib: inline test roots" {
     _ = @import("security/key_rotation.zig");
     _ = @import("pagination/calibration.zig");
     _ = @import("server/request_decode.zig");
+    _ = @import("user_memory.zig");
+    _ = @import("types/arrays.zig");
+    _ = @import("types/jsonb.zig");
 }

@@ -164,8 +164,6 @@ fn handleFtsSearch(
     // with `facade.allocator`; freeing it with the request allocator is an
     // invalid free that crashes over the wire (the request and global allocators
     // differ on the server; they only coincide in the in-process test harness).
-    const hits = facade.search(query_text, max_results) catch return error.Unsupported;
-    defer facade.allocator.free(hits);
 
     // Spec geode-vectorization-and-reranking (FTS data boundary): over-fetch
     // ids -> resolve under database-enforced authorization -> discard
@@ -173,7 +171,7 @@ fn handleFtsSearch(
     // CANARY: REQ=REQ-FTS-ROW-VISIBILITY-001; FEATURE="FullText"; ASPECT=SearchRowFilter; STATUS=TESTED; TEST=tests/test_fts_authorization.zig; OWNER=security; UPDATED=2026-08-28
     var label_arena = std.heap.ArenaAllocator.init(allocator);
     defer label_arena.deinit();
-    var authorized = try filterAuthorizedHits(allocator, graph, hits, filter_tenant, try indexLabels(label_arena.allocator(), context, graph, index_name));
+    var authorized = try visibleHits(allocator, facade, .{ .ranked = query_text }, max_results, graph, filter_tenant, try indexLabels(label_arena.allocator(), context, graph, index_name));
     defer authorized.deinit(allocator);
 
     // Build the (node, score) binding table. Column names are dupe'd so they own
@@ -244,8 +242,6 @@ fn handleFtsPhrase(
     const filter_tenant = try resolveHandlerScope(context);
 
     const facade = try resolveFacade(graph, index_name);
-    const hits = facade.phraseSearch(phrase_text, max_results) catch return error.Unsupported;
-    defer facade.allocator.free(hits);
 
     // Spec geode-vectorization-and-reranking (FTS data boundary): over-fetch
     // ids -> resolve under database-enforced authorization -> discard
@@ -253,7 +249,7 @@ fn handleFtsPhrase(
     // CANARY: REQ=REQ-FTS-ROW-VISIBILITY-001; FEATURE="FullText"; ASPECT=PhraseRowFilter; STATUS=TESTED; TEST=tests/test_fts_authorization.zig; OWNER=security; UPDATED=2026-08-28
     var label_arena = std.heap.ArenaAllocator.init(allocator);
     defer label_arena.deinit();
-    var authorized = try filterAuthorizedHits(allocator, graph, hits, filter_tenant, try indexLabels(label_arena.allocator(), context, graph, index_name));
+    var authorized = try visibleHits(allocator, facade, .{ .phrase = phrase_text }, max_results, graph, filter_tenant, try indexLabels(label_arena.allocator(), context, graph, index_name));
     defer authorized.deinit(allocator);
 
     return try buildNodeScoreResult(allocator, call_stmt, authorized.items);
@@ -301,11 +297,6 @@ fn handleFtsProximity(
     const filter_tenant = try resolveHandlerScope(context);
 
     const facade = try resolveFacade(graph, index_name);
-    const hits = facade.proximitySearch(query_text, distance, max_results) catch |err| switch (err) {
-        error.TooFewTerms => return error.InvalidArgs,
-        else => return error.Unsupported,
-    };
-    defer facade.allocator.free(hits);
 
     // Spec geode-vectorization-and-reranking (FTS data boundary): over-fetch
     // ids -> resolve under database-enforced authorization -> discard
@@ -313,7 +304,7 @@ fn handleFtsProximity(
     // CANARY: REQ=REQ-FTS-ROW-VISIBILITY-001; FEATURE="FullText"; ASPECT=ProximityRowFilter; STATUS=TESTED; TEST=tests/test_fts_authorization.zig; OWNER=security; UPDATED=2026-08-28
     var label_arena = std.heap.ArenaAllocator.init(allocator);
     defer label_arena.deinit();
-    var authorized = try filterAuthorizedHits(allocator, graph, hits, filter_tenant, try indexLabels(label_arena.allocator(), context, graph, index_name));
+    var authorized = try visibleHits(allocator, facade, .{ .near = .{ .terms = query_text, .distance = distance } }, max_results, graph, filter_tenant, try indexLabels(label_arena.allocator(), context, graph, index_name));
     defer authorized.deinit(allocator);
 
     return try buildNodeScoreResult(allocator, call_stmt, authorized.items);
@@ -412,7 +403,8 @@ fn handleFtsRebuild(
     const rows = try allocator.alloc([]Value, 1);
     const row = try allocator.alloc(Value, 2);
     row[0] = Value{ .Str = try allocator.dupe(u8, index_name) };
-    row[1] = Value{ .Int = @intCast(nodes_indexed) };
+    // The count covers rows the session may not see (REQ-APPSEC-HIDDEN-COUNTS).
+    row[1] = if (@import("planned_read_runtime.zig").sessionIsRestricted(context)) .{ .Null = {} } else .{ .Int = @intCast(nodes_indexed) };
     rows[0] = row;
 
     // SONNY-2755: the result frees the `index` string it dupes; it leaked.
@@ -427,6 +419,55 @@ fn handleFtsRebuild(
         result = try filterYieldColumns(allocator, result, yield_items);
     }
     return result;
+}
+
+const Search = union(enum) {
+    ranked: []const u8,
+    phrase: []const u8,
+    near: struct { terms: []const u8, distance: u32 },
+};
+
+// CANARY: REQ=REQ-APPSEC-FTS-LIMIT; FEATURE="FullText"; ASPECT=LimitCountsVisibleHits; STATUS=TESTED; TEST=tests/test_appsec_session_isolation.zig; OWNER=security; UPDATED=2026-12-22
+/// The best `max` hits the caller may see (0: all). The limit was applied to all hits
+/// and the hidden ones then dropped: fewer rows than there were, and a missing
+/// row told of a hidden document that matched.
+fn visibleHits(
+    allocator: std.mem.Allocator,
+    facade: *fulltext.FullTextIndex,
+    query: Search,
+    max: usize,
+    graph: []const u8,
+    filter_tenant: ?[]const u8,
+    index_labels: []const []const u8,
+) !std.ArrayList(fulltext.FullTextIndex.SearchResult) {
+    // Whether rows can be hidden, not whether any are: the way hits are scored
+    // must not tell either.
+    const may_hide = filter_tenant != null or match_operations.rlsMayDenyForSession();
+    var fetch = if (may_hide) 0 else max;
+    while (true) {
+        // The facade allocates with its own allocator, not the request's.
+        const hits = (switch (query) {
+            .ranked => |text| facade.search(text, fetch),
+            .phrase => |text| facade.phraseSearch(text, fetch),
+            .near => |near| facade.proximitySearch(near.terms, near.distance, fetch),
+        }) catch |err| return if (err == error.TooFewTerms) error.InvalidArgs else error.Unsupported;
+        defer facade.allocator.free(hits);
+        var visible = try filterAuthorizedHits(allocator, graph, hits, filter_tenant, index_labels);
+        if (may_hide) {
+            errdefer visible.deinit(allocator);
+            facade.rescoreAmong(switch (query) {
+                .ranked, .phrase => |text| text,
+                .near => |near| near.terms,
+            }, visible.items) catch return error.Unsupported;
+        }
+        if (fetch == 0 and max == 0) return visible;
+        if (fetch == 0 or visible.items.len >= max or hits.len < fetch) {
+            visible.shrinkRetainingCapacity(@min(visible.items.len, max));
+            return visible;
+        }
+        visible.deinit(allocator);
+        fetch *|= 4;
+    }
 }
 
 /// Filter fts-storage hits down to the rows the caller is authorized to see.
