@@ -15,6 +15,10 @@
   an escaped character with `?` are optional wherever they stand, and `[..]+`
   works in patterns of more than 255 bytes.
   `zig build test-appsec-hostile-values`.
+- **Dates, times and polygons outside their range do not end the server.** A
+  CAST of a far DATE to TIMESTAMP answers 22008, and a time outside the day or a
+  polygon that says it has more points than it holds is no value of its type.
+  `zig build test-appsec-hostile-values`.
 - **Users forwarded on one connection no longer share its session.** A ReadOnly
   user read a graph they may not bind because the peer was on it, read another
   user's uncommitted changes and rolled their transaction back; session
