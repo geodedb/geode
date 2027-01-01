@@ -458,12 +458,12 @@ test "no bytes of a query, a value or a name end the server" {
     const pid = server.child.id orelse return error.ServerEnded;
     try testing.expect(util.processAlive(pid));
 
-    // No thread runs on. Background work may take the first tries.
+    // No thread runs on. Background work may take the first tries. By thread:
+    // a release server's poll workers together use more than half a core while
+    // a connection is open, each of them a little.
     const used = for (0..10) |_| {
-        const before = try cpuTicks(pid);
-        sleepMs(2000);
-        const ticks = try cpuTicks(pid) - before;
-        std.debug.print("{d} CPU ticks in 2 s\n", .{ticks});
+        const ticks = try busiestThreadTicks(a, pid, 2000);
+        std.debug.print("{d} CPU ticks in 2 s on the busiest thread\n", .{ticks});
         // One busy thread uses 200.
         if (ticks < 100) break ticks;
     } else 200;
@@ -475,11 +475,34 @@ test "no bytes of a query, a value or a name end the server" {
     std.debug.print("stopped in {d} ms\n", .{nowMs() - began});
 }
 
-/// The CPU time of process `pid`, in ticks of 10 ms.
-fn cpuTicks(pid: std.posix.pid_t) !u64 {
+/// The most CPU time one thread of process `pid` uses in `ms`, in ticks of
+/// 10 ms. A thread that starts in that time counts from nothing.
+fn busiestThreadTicks(a: std.mem.Allocator, pid: std.posix.pid_t, ms: u64) !u64 {
+    var before: std.AutoHashMapUnmanaged(std.posix.pid_t, u64) = .empty;
+    defer before.deinit(a);
+    var most: u64 = 0;
+    for (0..2) |pass| {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var path_buf: [64]u8 = undefined;
+        var tasks = try std.Io.Dir.cwd().openDir(io, try std.fmt.bufPrint(&path_buf, "/proc/{d}/task", .{pid}), .{ .iterate = true });
+        defer tasks.close(io);
+        var it = tasks.iterate();
+        while (try it.next(io)) |entry| {
+            const tid = try std.fmt.parseInt(std.posix.pid_t, entry.name, 10);
+            // A thread may end between the listing and the read.
+            const ticks = cpuTicks(pid, tid) catch continue;
+            if (pass == 0) try before.put(a, tid, ticks) else most = @max(most, ticks -| (before.get(tid) orelse 0));
+        }
+        if (pass == 0) sleepMs(ms);
+    }
+    return most;
+}
+
+/// The CPU time of thread `tid` of process `pid`, in ticks of 10 ms.
+fn cpuTicks(pid: std.posix.pid_t, tid: std.posix.pid_t) !u64 {
     var path_buf: [64]u8 = undefined;
     var buf: [1024]u8 = undefined;
-    const stat = try std.Io.Dir.cwd().readFile(std.Io.Threaded.global_single_threaded.io(), try std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}), &buf);
+    const stat = try std.Io.Dir.cwd().readFile(std.Io.Threaded.global_single_threaded.io(), try std.fmt.bufPrint(&path_buf, "/proc/{d}/task/{d}/stat", .{ pid, tid }), &buf);
     // utime and stime are the 12th and 13th field after the name.
     var fields = std.mem.tokenizeScalar(u8, stat[(std.mem.lastIndexOfScalar(u8, stat, ')') orelse return error.NoStat) + 1 ..], ' ');
     for (0..11) |_| _ = fields.next();

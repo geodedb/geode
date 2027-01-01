@@ -271,7 +271,7 @@ const Bench = struct {
 };
 
 fn killTheUndo(tde: bool) !void {
-    if (tde) _ = setenv("GEODE_TDE_KEY", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 1);
+    if (tde) _ = setenv("GEODE_TDE_KEY", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 1); // gitleaks:allow (test key)
     defer if (tde) {
         _ = unsetenv("GEODE_TDE_KEY");
     };

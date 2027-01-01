@@ -114,11 +114,21 @@ pub const TestEnv = struct {
 // Server Handle
 // ============================================================================
 
+/// Darwin's 104-byte siginfo_t, as far as `si_pid`.
+const DarwinSiginfo = extern struct { signo: c_int, err: c_int, code: c_int, pid: c_int, rest: [88]u8 align(8) };
+extern "c" fn waitid(idtype: c_int, id: c_uint, info: *DarwinSiginfo, options: c_int) c_int;
+
 /// SONNY-2394 (GAP-0203): non-reaping liveness probe for a spawned child.
 /// `waitid(WNOWAIT)` reports an exited (zombie) child without reaping it, so
 /// `ServerHandle.deinit`'s wait still works. True while the process has not
 /// exited (running OR stopped).
 pub fn processAlive(pid: posix.pid_t) bool {
+    if (comptime builtin.os.tag == .macos) {
+        var info = std.mem.zeroes(DarwinSiginfo);
+        // P_PID; WNOHANG | WEXITED | WNOWAIT.
+        if (waitid(1, @intCast(pid), &info, 0x01 | 0x04 | 0x20) != 0) return false;
+        return info.pid == 0;
+    }
     if (comptime builtin.os.tag != .linux) return true;
     const linux = std.os.linux;
     var info = std.mem.zeroes(linux.siginfo_t);

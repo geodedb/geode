@@ -12,6 +12,7 @@
 const std = @import("std");
 const geode_test_bin = @import("geode_test_bin");
 const testing = std.testing;
+const builtin = @import("builtin");
 const geode = @import("geode");
 const auth_graph_manager_mod = @import("auth_graph_manager");
 const util = @import("proto_test_util.zig");
@@ -45,7 +46,7 @@ const Server = struct {
     fn start(aa: std.mem.Allocator, data_dir: []const u8, env: []const []const u8) !Server {
         const quic_addr = try util.formatAddr(aa, try util.getRandomPort());
         const grpc_addr = try util.formatAddr(aa, try util.getRandomTcpPort());
-        var handle = try util.spawnServer(A, &.{ geode_test_bin.geode_exe, "serve", "--listen", quic_addr, "--listen-grpc", grpc_addr, "--data-dir", data_dir }, try std.mem.concat(aa, []const u8, &.{ util.TestEnv.grpcPlaintext(), env }));
+        var handle = try util.spawnServer(A, &.{ geode_test_bin.geode_exe, "serve", "--listen", quic_addr, "--listen-grpc", grpc_addr, "--data-dir", data_dir }, try std.mem.concat(aa, []const u8, &.{ util.TestEnv.grpcPlaintext(), &.{"GEODE_QUIC_STALL_CANCEL_MS=600000"}, env }));
         errdefer handle.deinit();
         try util.waitForServerReady(A, quic_addr, 180_000);
         return .{ .handle = handle, .quic_addr = quic_addr, .grpc_addr = grpc_addr };
@@ -111,6 +112,7 @@ const Client = union(Transport) {
 const Job = struct {
     server: *const Server,
     transport: Transport,
+    sending: std.atomic.Value(bool) = .init(false),
     q: []const u8,
     begin: u64 = 0,
     end: u64 = 0,
@@ -119,13 +121,23 @@ const Job = struct {
 
     /// On a connection of its own, as other clients are.
     fn run(self: *Job) void {
-        self.finish() catch |err| self.note(@errorName(err));
+        self.finish() catch |err| {
+            self.note(@errorName(err));
+            self.sending.store(true, .release);
+        };
+    }
+
+    /// Wait until the statement is sent (or the job failed): connecting can
+    /// take longer than a release server's whole "long" read.
+    fn awaitSent(self: *const Job) void {
+        while (!self.sending.load(.acquire)) nap(1);
     }
 
     fn finish(self: *Job) !void {
         var c = try Client.connect(self.server, self.transport);
         defer c.deinit();
         self.begin = nowMs();
+        self.sending.store(true, .release);
         var r = try c.exec(self.q);
         self.end = nowMs();
         defer r.deinit(A);
@@ -147,6 +159,10 @@ const Job = struct {
     }
 };
 
+/// The `S` nodes a World holds. The long read compares every pair of them; an
+/// optimized server does that about nine times as fast, so it gets more.
+const world_nodes: usize = if (builtin.mode == .Debug) 500 else 1500;
+
 const World = struct {
     arena: std.heap.ArenaAllocator,
     tmp: testing.TmpDir,
@@ -167,7 +183,7 @@ const World = struct {
         var c = try Client.connect(&self.server, .quic);
         defer c.deinit();
         var i: usize = 0;
-        while (i < 500) {
+        while (i < world_nodes) {
             var q: std.ArrayList(u8) = .empty;
             try q.appendSlice(aa, "CREATE ");
             for (0..100) |k| {
@@ -176,7 +192,8 @@ const World = struct {
             }
             try c.must(q.items);
         }
-        var k: usize = if (min_ms == 0) 500 else 25;
+        // Small first: a slow machine is already past `min_ms` there.
+        var k: usize = if (min_ms == 0) world_nodes else 5;
         while (true) : (k *= 2) {
             self.long_q = try std.fmt.allocPrint(aa, "MATCH (a:S), (b:S) WHERE a.i < {d} AND a.i + b.i = -1 RETURN count(a)", .{k});
             if (min_ms == 0) return;
@@ -185,7 +202,7 @@ const World = struct {
             if (!std.mem.eql(u8, j.answer(), "ok")) return error.LongReadFailed;
             self.long_ms = j.took();
             std.debug.print("long read: {d} ms\n", .{self.long_ms});
-            if (self.long_ms >= min_ms or k >= 500) return;
+            if (self.long_ms >= min_ms or k >= world_nodes) return;
         }
     }
 
@@ -218,6 +235,7 @@ test "GAP-0959: a long read and one write do not hold up the other reads" {
         for ([_][]const u8{ "CREATE (:W {k: 1})", "MATCH (n:S) WHERE n.i = 1 SET n.v = 3" }) |write| {
             var long = Job{ .server = &w.server, .transport = t, .q = w.long_q };
             const tl = try std.Thread.spawn(.{}, Job.run, .{&long});
+            long.awaitSent();
             nap(w.long_ms / 6);
             var wr = Job{ .server = &w.server, .transport = t, .q = write };
             const tw = try std.Thread.spawn(.{}, Job.run, .{&wr});
@@ -270,6 +288,7 @@ test "GAP-0959: a write that waits too long for a read is refused and writes not
     for (transports()) |t| {
         var long = Job{ .server = &w.server, .transport = t, .q = w.long_q };
         const tl = try std.Thread.spawn(.{}, Job.run, .{&long});
+        long.awaitSent();
         nap(w.long_ms / 8);
         var jobs: [writes.len]Job = undefined;
         var threads: [writes.len]std.Thread = undefined;

@@ -89,9 +89,15 @@ const Grpc = struct {
         };
     }
 
-    /// `q` in a gRPC session of its own; `role` names the FLE role.
+    /// `q` in a gRPC session of its own; `role` names the FLE role. Plaintext
+    /// gRPC is served by Debug builds only (SONNY-6782): others ask over QUIC.
     fn ask(self: *Grpc, user: []const u8, password: []const u8, role: ?[]const u8, q: []const u8) !util.ExecResult {
         const a = testing.allocator;
+        if (!util.grpc_plaintext_served) {
+            var q_client = if (role) |r| try self.server.asRole(user, password, r) else try self.server.as(user, password);
+            defer q_client.deinit();
+            return q_client.executeAndCollect(a, q, util.emptyParams(), 100);
+        }
         const session = blk: {
             var c = try util.GrpcProtoClient.connect(a, self.grpc_addr);
             defer c.deinit();
