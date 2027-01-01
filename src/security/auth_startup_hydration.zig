@@ -120,12 +120,18 @@ pub fn mfaPersistCallbacks(agm: *AuthGraphManager) auth_dispatch.MfaPersistCallb
         .enroll_fn = &mfaEnroll,
         .set_enabled_fn = &mfaSetEnabled,
         .set_attempts_fn = &mfaSetAttempts,
+        .redeem_recovery_fn = &mfaRedeemRecovery,
     };
 }
 
 fn mfaEnroll(ctx: ?*anyopaque, username: []const u8, secret_base32: []const u8, recovery_digests: []const [32]u8) anyerror!void {
     const agm: *AuthGraphManager = @ptrCast(@alignCast(ctx.?));
     try agm.enrollMfaWriteThrough(&agm.hmac_key, username, secret_base32, recovery_digests);
+}
+
+fn mfaRedeemRecovery(ctx: ?*anyopaque, username: []const u8, digest: *const [32]u8) anyerror!bool {
+    const agm: *AuthGraphManager = @ptrCast(@alignCast(ctx orelse return error.AuthUnavailable));
+    return agm.redeemMfaRecoveryDigestWriteThrough(&agm.hmac_key, username, digest);
 }
 
 fn mfaSetAttempts(ctx: ?*anyopaque, username: []const u8, fail_count: u32, lockout_until_ms: i64, last_totp_step: u64) anyerror!void {

@@ -374,6 +374,7 @@ fn storeMfaCredential(username: []const u8, secret_base32: []const u8, recovery_
 /// (no auth graph, as in unit tests) the procedures change process memory
 /// only, as grants do.
 pub const MfaPersistCallbacks = struct {
+    redeem_recovery_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8, digest: *const [32]u8) anyerror!bool = null,
     ctx: ?*anyopaque = null,
     /// Store `username`'s enrollment (secret, recovery-code digests) with
     /// MFA turned off until a code verifies against it.
@@ -1399,7 +1400,27 @@ fn ownedRow(allocator: std.mem.Allocator, names: []const []const u8, values: []c
 
 // CANARY: REQ=REQ-SONNY-6623-SHARED-MFA-LIMITER; FEATURE="MFA authentication"; ASPECT=OneLimiterForEveryCodeCheck; STATUS=TESTED; TEST=tests/test_sonny6623_mfa_enable_limit.zig; OWNER=security; UPDATED=2026-11-15
 /// SONNY-6623: who checks a code (`limitedMfaCodeCheck`).
-const MfaCodeCheck = enum { verify, enable };
+const MfaCodeCheck = enum { verify, enable, login, recovery };
+
+// CANARY: REQ=REQ-SONNY-6603-LOGIN-RECOVERY; FEATURE="MFA authentication"; ASPECT=DurableRecoveryLoginLimiter; STATUS=TESTED; TEST=tests/test_sonny6619_mfa_limits.zig; OWNER=security; UPDATED=2026-12-20
+/// Second-factor only; the caller must first authenticate the password.
+pub fn verifyLoginRecovery(allocator: std.mem.Allocator, username: []const u8, code: []const u8) !void {
+    const guard = auth_ddl_lock.acquire();
+    defer guard.release();
+    if (g_mfa_persist.set_attempts_fn == null or g_mfa_persist.redeem_recovery_fn == null) return error.AuthUnavailable;
+    if (!try limitedMfaCodeCheck(allocator, username, code, .recovery)) return error.InvalidMfaCode;
+}
+
+// CANARY: REQ=REQ-SONNY-6603-LOGIN-TOTP; FEATURE="MFA authentication"; ASPECT=DurableLoginAttemptLimiter; STATUS=TESTED; TEST=tests/test_sonny6619_mfa_limits.zig; OWNER=security; UPDATED=2026-12-20
+/// A second-factor check only: callers must authenticate the password and
+/// determine that MFA is enabled before calling. Fail closed without durable
+/// attempt storage; serialize with enrollment and other security changes.
+pub fn verifyLoginTotp(allocator: std.mem.Allocator, username: []const u8, token: []const u8) !void {
+    const guard = auth_ddl_lock.acquire();
+    defer guard.release();
+    if (g_mfa_persist.set_attempts_fn == null) return error.AuthUnavailable;
+    if (!try limitedMfaCodeCheck(allocator, username, token, .login)) return error.InvalidMfaCode;
+}
 
 /// Check `token` against `username`'s stored TOTP secret under the MFA
 /// attempt limiter (GAP-0502, SONNY-6602, SONNY-6619), for mfa_verify and
@@ -1441,7 +1462,11 @@ fn limitedMfaCodeCheck(allocator: std.mem.Allocator, username: []const u8, token
     defer freeMfaSecret(allocator, stored_secret);
 
     var is_valid = false;
-    if (well_formed) {
+    if (who == .recovery) {
+        const redeem = g_mfa_persist.redeem_recovery_fn orelse return error.AuthUnavailable;
+        const digest = mfa_mod.hashRecoveryCode(token);
+        is_valid = redeem(g_mfa_persist.ctx, username, &digest) catch return error.AuthUnavailable;
+    } else if (well_formed) {
         const code = std.fmt.parseInt(u32, token, 10) catch unreachable; // six digits
         // HMAC-SHA1 TOTP with +/-1 window (90s tolerance)
         // CANARY: REQ=REQ-SONNY-6598-MFA-VERIFY-ERRORS; FEATURE="AuthOutcomeClassification"; ASPECT=MfaVerifyErrors; STATUS=TESTED; TEST=tests/test_sonny6598_verify_outcomes.zig; OWNER=security; UPDATED=2026-11-15
@@ -1468,7 +1493,12 @@ fn limitedMfaCodeCheck(allocator: std.mem.Allocator, username: []const u8, token
         } else {
             to_store = try recordMfaFailure(username, now_ms);
         }
-        g_mfa_attempts.getPtr(username).?.last_totp_step = step;
+        const rec = g_mfa_attempts.getPtr(username).?;
+        rec.last_totp_step = step;
+        if (who == .login or who == .recovery) {
+            to_store = .{ .fail_count = rec.fail_count, .lockout_until_ms = rec.lockout_until_ms };
+            rec.stored = true;
+        }
     }
     if (to_store) |st| try storeMfaAttempts(username, st, step);
 

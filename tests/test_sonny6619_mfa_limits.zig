@@ -249,6 +249,80 @@ test "SONNY-6619 (2): the server's MFA lockout is stored and survives a restart;
     try w.agm.verifyChain(&HMAC_KEY);
 }
 
+test "SONNY-6603 login TOTP requires persistence and shares the durable limiter" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime !@hasDecl(auth_dispatch, "verifyLoginTotp")) return error.LoginVerifierMissing;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const ga = w.arena.allocator();
+    const flags = geode.util_feature_flags.global();
+    defer flags.mfa.clearTestOverride();
+    flags.mfa.enableForTests();
+    try installMfaPersistence(&w.agm);
+    try fx.expectRuns(ga, w.admin, "CREATE USER login6603 SET PASSWORD '" ++ user_pw ++ "'");
+    const issued = try setup(ga, w.admin, "login6603");
+    const code = try codeFor(ga, issued.secret);
+    uninstallMfaPersistence();
+    try testing.expectError(error.AuthUnavailable, auth_dispatch.verifyLoginTotp(ga, "login6603", code));
+    const unavailable = struct {
+        fn persist(_: ?*anyopaque, _: []const u8, _: u32, _: i64, _: u64) anyerror!void {
+            return error.AuthUnavailable;
+        }
+    };
+    auth_dispatch.setMfaPersistCallbacks(.{ .set_attempts_fn = unavailable.persist });
+    try testing.expectError(error.AuthUnavailable, auth_dispatch.verifyLoginTotp(ga, "login6603", code));
+    try testing.expectError(error.AuthUnavailable, auth_dispatch.verifyLoginTotp(ga, "login6603", "bad"));
+    try installMfaPersistence(&w.agm);
+    // A failed persistence callback does not roll back the in-memory replay fence.
+    try testing.expectError(error.InvalidMfaCode, auth_dispatch.verifyLoginTotp(ga, "login6603", code));
+    const next = try mfa.generateCodeFromBase32(ga, issued.secret, realMillis() + 30_000, 30, 6);
+    try auth_dispatch.verifyLoginTotp(ga, "login6603", try std.fmt.allocPrint(ga, "{d:0>6}", .{next}));
+    try testing.expectError(error.InvalidMfaCode, auth_dispatch.verifyLoginTotp(ga, "login6603", "bad"));
+    const uid = (try storedUser(&w.agm, "login6603")).id;
+    try testing.expectEqual(@as(u32, 1), (try w.agm.mfaAttempts(uid)).?.fail_count);
+    try restart(&w.agm);
+    for (0..4) |_| try testing.expectError(error.InvalidMfaCode, auth_dispatch.verifyLoginTotp(ga, "login6603", "bad"));
+    try restart(&w.agm);
+    try testing.expectError(error.MfaRateLimited, auth_dispatch.verifyLoginTotp(ga, "login6603", code));
+}
+
+test "SONNY-6603 recovery login shares persisted attempts and rejects reuse" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime !@hasDecl(auth_dispatch, "verifyLoginRecovery")) return error.RecoveryLoginVerifierMissing;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const ga = w.arena.allocator();
+    const flags = geode.util_feature_flags.global();
+    defer flags.mfa.clearTestOverride();
+    flags.mfa.enableForTests();
+    try installMfaPersistence(&w.agm);
+    try fx.expectRuns(ga, w.admin, "CREATE USER recovery6603 SET PASSWORD '" ++ user_pw ++ "'");
+    const issued = try setup(ga, w.admin, "recovery6603");
+    try fx.expectRuns(ga, w.admin, try std.fmt.allocPrint(ga, "CALL geode.auth.mfa_enable('recovery6603', '{s}')", .{try codeFor(ga, issued.secret)}));
+    uninstallMfaPersistence();
+    try testing.expectError(error.AuthUnavailable, auth_dispatch.verifyLoginRecovery(ga, "recovery6603", issued.codes[0]));
+    try installMfaPersistence(&w.agm);
+    const unavailable = struct {
+        fn redeem(_: ?*anyopaque, _: []const u8, _: *const [32]u8) anyerror!bool {
+            return error.AuthUnavailable;
+        }
+    };
+    var callbacks = hydration.mfaPersistCallbacks(&w.agm);
+    callbacks.redeem_recovery_fn = unavailable.redeem;
+    auth_dispatch.setMfaPersistCallbacks(callbacks);
+    try testing.expectError(error.AuthUnavailable, auth_dispatch.verifyLoginRecovery(ga, "recovery6603", issued.codes[0]));
+    try installMfaPersistence(&w.agm);
+    try auth_dispatch.verifyLoginRecovery(ga, "recovery6603", issued.codes[0]);
+    try restart(&w.agm);
+    try testing.expectError(error.InvalidMfaCode, auth_dispatch.verifyLoginRecovery(ga, "recovery6603", issued.codes[0]));
+    for (0..4) |_| try testing.expectError(error.InvalidMfaCode, auth_dispatch.verifyLoginTotp(ga, "recovery6603", "bad"));
+    try restart(&w.agm);
+    try testing.expectError(error.MfaRateLimited, auth_dispatch.verifyLoginRecovery(ga, "recovery6603", issued.codes[1]));
+    try w.agm.verifyChain(&HMAC_KEY);
+}
+
 fn buildSm(w: *World) !hydration.LoadedSecurityManager {
     return hydration.hydrateSecurityManager(testing.allocator, &w.agm, HMAC_KEY);
 }
