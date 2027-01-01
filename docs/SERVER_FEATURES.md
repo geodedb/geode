@@ -280,7 +280,8 @@ write-skew detection) is compiled only by its tests
 
 #### Network codecs and vector distance
 
-Run `GEODE_PERF_GATES=enforce zig build test-sonny6311-network -Doptimize=ReleaseFast`.
+Run `zig build test-sonny6311-network -Doptimize=ReleaseFast`.
+For strict variance checks, use the test harness's [enforcement mode](../tests/perf_gate.zig).
 On Linux x86-64 (AMD Ryzen Threadripper PRO 3955WX, Zig 0.16.0, ReleaseFast),
 the median time to parse each pair of alternating valid examples was below
 one microsecond per value. The table shows **ns per operation**, not query
