@@ -816,6 +816,10 @@ pub const ExecutionContext = struct {
     // Input parameter bindings provided by client (query-level parameters)
     query_param_names: []const []const u8 = &.{},
     query_param_values: []const value_types.Value = &.{},
+    // SONNY-6537: incoming record fields, separate from request parameters.
+    correlated_names: []const []const u8 = &.{},
+    correlated_values: []const value_types.Value = &.{},
+
     // CANARY: REQ=REQ-PERF-PLAN-LIFECYCLE-004; FEATURE="PlanCacheLifecycle"; ASPECT=ExecutionHints; STATUS=TESTED; OWNER=engine; UPDATED=2026-02-17
     // Issue #452: Optimizer hints from shared plan cache for advisory index/scan selection
     optimizer_hints: ?*const @import("server/query_plan_cache.zig").OptimizerHints = null,
@@ -870,6 +874,13 @@ pub const ExecutionContext = struct {
     // dedup path) but cannot dedup an EXTERNAL client retry (client adoption of
     // field 5 closes that residual). Borrowed; valid for the request's lifetime.
     idempotency_key: ?[]const u8 = null,
+
+    pub fn joinsOuter(self: *const ExecutionContext, name: []const u8, candidate: value_types.Value) bool {
+        for (self.correlated_names, self.correlated_values) |field, value| {
+            if (std.mem.eql(u8, field, name)) return valuesEqual(value, candidate);
+        }
+        return true;
+    }
 };
 
 threadlocal var g_active_context: ?*const ExecutionContext = null;

@@ -78,8 +78,8 @@ pub const ExecutionCallbacks = struct {
     /// (`Env.get` reads a subquery's own bindings first, so they are seen
     /// first). SONNY-6537: a correlated MATCH uses the binding-aware chain
     /// executor to join the incoming row before projection (14.4 SR 5 c),
-    /// GR 1). Redefining an incoming field through UNWIND, FOR or LET is
-    /// refused, as is a collision between a variable and a parameter
+    /// GR 1). Leading FOR, UNWIND and LET join against the incoming row.
+    /// Refuse a collision between a variable and a parameter
     /// with a different value. A subquery
     /// that mentions no variable of the row, nor a parameter a nested scope
     /// bound, runs once per statement that changes nothing (`subquery_cache`).
@@ -122,7 +122,13 @@ pub const ExecutionCallbacks = struct {
             } else false;
             if (seen) continue;
             if (names.binds(name)) {
-                if (names.definitions.contains(name)) return error.UnsupportedQueryShape;
+                if (names.definitions.contains(name)) {
+                    const projection = q.initial_with orelse if (q.is_initial_with) q.with_clause else null;
+                    const supported = if (q.unwind_clause) |u| std.mem.eql(u8, u.variable, name) else if (q.for_statement) |f| std.mem.eql(u8, f.variable, name) else if (projection) |p| q.match.chains.len == 0 and q.with_clause != null and for (p.items) |item| {
+                        if (item.alias != null and std.mem.eql(u8, item.alias.?, name)) break true;
+                    } else false else false;
+                    if (!supported) return error.UnsupportedQueryShape;
+                }
                 needs_binding_join = true;
             }
             try param_names.append(allocator, name);
@@ -165,6 +171,8 @@ pub const ExecutionCallbacks = struct {
             if (e.result) |r| return .{ .result = r, .cached = true };
         };
         var sub_ctx = ctx.*;
+        sub_ctx.correlated_names = param_names.items[0..outer];
+        sub_ctx.correlated_values = param_values.items[0..outer];
         sub_ctx.query_param_names = param_names.items;
         sub_ctx.query_param_values = param_values.items;
         subquery_cache.noteRun();

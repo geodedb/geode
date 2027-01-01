@@ -880,6 +880,7 @@ fn expandForTable(allocator: std.mem.Allocator, header: ast.ForLoop, table: ForT
         defer if (items.owned) allocator.free(items.values);
         try rows.ensureUnusedCapacity(allocator, items.values.len);
         for (items.values, 0..) |item, idx| {
+            if (!context.joinsOuter(header.variable, item)) continue;
             const new_row = try allocator.alloc(Value, extra + row.len);
             var v: usize = 0;
             new_row[v] = item;

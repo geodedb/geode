@@ -1130,6 +1130,9 @@ pub fn executeQueryWithBindingsImpl(allocator: std.mem.Allocator, q: ast.Query, 
                     item.expr.Ident.orig
                 else
                     "?column?";
+                if (q.is_initial_with and !context.joinsOuter(name, val)) {
+                    return .{ .columns = &.{}, .rows = &.{}, .flags = .empty };
+                }
                 with_names.appendAssumeCapacity(name);
                 with_values.appendAssumeCapacity(val);
             }
