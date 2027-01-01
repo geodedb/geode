@@ -87,6 +87,11 @@ pub fn generateCodeFromBase32(allocator: std.mem.Allocator, secret_base32: []con
     return ext_mfa.generateCode(allocator, secret_base32, timestamp_ms, mfa_policy.codeConfig(step_seconds, digits, 1));
 }
 
+pub fn verifyCodeOnce(allocator: std.mem.Allocator, secret_base32: []const u8, timestamp_ms: u64, code: u32, last_step: *u64) !bool {
+    if (!globallyEnabled()) return error.FeatureDisabled;
+    return ext_mfa.verifyCodeOnce(allocator, secret_base32, timestamp_ms, code, last_step, mfa_policy.codeConfig(30, 6, 1));
+}
+
 pub fn verifyCode(allocator: std.mem.Allocator, secret_base32: []const u8, timestamp_ms: u64, code: u32, step_seconds: u64, digits: u8, window: i32) !bool {
     if (!globallyEnabled()) return error.FeatureDisabled;
     return ext_mfa.verifyCode(allocator, secret_base32, timestamp_ms, code, mfa_policy.codeConfig(step_seconds, digits, window));

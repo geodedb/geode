@@ -1274,6 +1274,7 @@ pub const UserStorageBackend = struct {
     pub const MfaAttemptState = struct {
         fail_count: u32 = 0,
         lockout_until_ms: i64 = 0,
+        last_totp_step: u64 = 0,
     };
 
     fn loadMfaAttemptsFromGraph(self: *Self) !void {
@@ -1291,6 +1292,7 @@ pub const UserStorageBackend = struct {
         const count = try getIntProp(self.store, node_id, "fail_count", 0);
         return .{
             .fail_count = std.math.cast(u32, count) orelse std.math.maxInt(u32),
+            .last_totp_step = std.math.cast(u64, try getIntProp(self.store, node_id, "last_totp_step", 0)) orelse return error.InvalidData,
             .lockout_until_ms = try getIntProp(self.store, node_id, "lockout_until_ms", 0),
         };
     }
@@ -1300,6 +1302,7 @@ pub const UserStorageBackend = struct {
         if (self.mfa_attempt_nodes.get(user_id)) |node_id| {
             try self.store.setNodeProperty(node_id, "fail_count", .{ .Int = state.fail_count });
             try self.store.setNodeProperty(node_id, "lockout_until_ms", .{ .Int = state.lockout_until_ms });
+            try self.store.setNodeProperty(node_id, "last_totp_step", .{ .Int = @intCast(state.last_totp_step) });
             return;
         }
         const node_id = try self.createEntityNode(MFA_ATTEMPTS_LABEL);
@@ -1308,6 +1311,7 @@ pub const UserStorageBackend = struct {
         try self.store.setNodeProperty(node_id, "user_id", .{ .Int = safeI64(user_id) });
         try self.store.setNodeProperty(node_id, "fail_count", .{ .Int = state.fail_count });
         try self.store.setNodeProperty(node_id, "lockout_until_ms", .{ .Int = state.lockout_until_ms });
+        try self.store.setNodeProperty(node_id, "last_totp_step", .{ .Int = @intCast(state.last_totp_step) });
         try self.mfa_attempt_nodes.put(user_id, node_id);
     }
 

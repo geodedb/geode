@@ -239,6 +239,7 @@ const MfaAttemptRecord = struct {
     /// for the user (a lockout stored, or loaded at startup), so a success
     /// must store the reset.
     stored: bool = false,
+    last_totp_step: u64 = 0,
 };
 
 /// SONNY-6619: an attempt state to store (`MfaPersistCallbacks.set_attempts_fn`).
@@ -356,6 +357,7 @@ fn storeMfaCredential(username: []const u8, secret_base32: []const u8, recovery_
     defer g_mfa_store_mu.unlock(std.Io.Threaded.global_single_threaded.io());
     ensureMfaStoreInit();
     try g_mfa_store.ensureUnusedCapacity(1);
+    if (g_mfa_attempts.getPtr(username)) |rec| rec.last_totp_step = 0;
     // Replace the old entry, if any.
     if (g_mfa_store.fetchRemove(username)) |old_kv| freeMfaCredential(old_kv.key, old_kv.value);
     g_mfa_store.putAssumeCapacityNoClobber(key_copy, .{
@@ -379,7 +381,7 @@ pub const MfaPersistCallbacks = struct {
     /// Set `username`'s stored `mfa_enabled`.
     set_enabled_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8, enabled: bool) anyerror!void = null,
     /// SONNY-6619: store `username`'s attempt state (MfaAttempts).
-    set_attempts_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8, fail_count: u32, lockout_until_ms: i64) anyerror!void = null,
+    set_attempts_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8, fail_count: u32, lockout_until_ms: i64, last_totp_step: u64) anyerror!void = null,
 };
 
 var g_mfa_persist: MfaPersistCallbacks = .{};
@@ -529,7 +531,7 @@ fn clearMfaRateLimit(username: []const u8) bool {
 /// SONNY-6619: load a stored MfaAttempts record (startup,
 /// `auth_startup_hydration.hydrateMfaEnrollments`): a lockout survives a
 /// restart. The count also loads (the offline commands store every attempt).
-pub fn loadMfaAttempts(username: []const u8, fail_count: u32, lockout_until_ms: i64) !void {
+pub fn loadMfaAttempts(username: []const u8, fail_count: u32, lockout_until_ms: i64, last_totp_step: u64) !void {
     g_mfa_store_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer g_mfa_store_mu.unlock(std.Io.Threaded.global_single_threaded.io());
     try reserveMfaAttemptRecord(username);
@@ -538,6 +540,7 @@ pub fn loadMfaAttempts(username: []const u8, fail_count: u32, lockout_until_ms: 
         .fail_count = fail_count,
         .last_attempt_ms = 0,
         .lockout_until_ms = lockout_until_ms,
+        .last_totp_step = last_totp_step,
         .stored = fail_count != 0 or lockout_until_ms != 0,
     };
 }
@@ -546,10 +549,11 @@ pub fn loadMfaAttempts(username: []const u8, fail_count: u32, lockout_until_ms: 
 /// the write-through takes graph locks). A lockout that cannot be stored
 /// still holds in this process; it is logged, as is a reset that cannot be
 /// stored (the stored lockout then outlives a restart: fail closed).
-fn storeMfaAttempts(username: []const u8, to_store: MfaAttemptsToStore) void {
+fn storeMfaAttempts(username: []const u8, to_store: MfaAttemptsToStore, step: u64) !void {
     const f = g_mfa_persist.set_attempts_fn orelse return;
-    f(g_mfa_persist.ctx, username, to_store.fail_count, to_store.lockout_until_ms) catch |err| {
+    f(g_mfa_persist.ctx, username, to_store.fail_count, to_store.lockout_until_ms, step) catch |err| {
         log.err("geode.auth.mfa_verify/mfa_enable: the MFA attempt state could not be stored in the security graph", &.{ Attr.string("user", username), Attr.string("error", @errorName(err)) });
+        return error.AuthUnavailable;
     };
 }
 
@@ -1412,7 +1416,11 @@ const MfaCodeCheck = enum { verify, enable };
 ///   memory) is that error, not counted (SONNY-6598).
 ///
 /// True when the code verifies.
+// CANARY: REQ=REQ-SONNY-8473; FEATURE="MFA authentication"; ASPECT=SingleUseTotp; STATUS=TESTED; TEST=tests/test_sonny6608_mfa_persist.zig; OWNER=security; UPDATED=2027-01-01
 fn limitedMfaCodeCheck(allocator: std.mem.Allocator, username: []const u8, token: []const u8, who: MfaCodeCheck) !bool {
+    const guard = auth_ddl_lock.acquire();
+    defer guard.release();
+    var step: u64 = 0;
     const now_ms = compat_milliTimestamp();
     {
         g_mfa_store_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -1422,6 +1430,7 @@ fn limitedMfaCodeCheck(allocator: std.mem.Allocator, username: []const u8, token
         // SONNY-6602: the record this attempt is counted in exists before
         // the code is checked, or the attempt is refused.
         try reserveMfaAttemptRecord(username);
+        step = g_mfa_attempts.get(username).?.last_totp_step;
     }
 
     const well_formed = isSixDigitCode(token);
@@ -1440,7 +1449,7 @@ fn limitedMfaCodeCheck(allocator: std.mem.Allocator, username: []const u8, token
         // unusable stored secret, out of memory) is that error, not counted
         // toward the MFA lockout. It was `catch false`: 28000 "invalid
         // code", counted.
-        is_valid = mfa_mod.verifyCode(allocator, stored_secret, @as(u64, @intCast(now_ms)), code, 30, 6, 1) catch |err| {
+        is_valid = mfa_mod.verifyCodeOnce(allocator, stored_secret, @as(u64, @intCast(now_ms)), code, &step) catch |err| {
             log.err("geode.auth.mfa_* : the TOTP check could not run; not counted as a failed attempt", &.{ Attr.string("user", username), Attr.string("error", @errorName(err)) });
             return err;
         };
@@ -1454,12 +1463,14 @@ fn limitedMfaCodeCheck(allocator: std.mem.Allocator, username: []const u8, token
         g_mfa_store_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer g_mfa_store_mu.unlock(std.Io.Threaded.global_single_threaded.io());
         if (is_valid) {
-            if (clearMfaRateLimit(username)) to_store = .{ .fail_count = 0, .lockout_until_ms = 0 };
+            _ = clearMfaRateLimit(username);
+            to_store = .{ .fail_count = 0, .lockout_until_ms = 0 };
         } else {
             to_store = try recordMfaFailure(username, now_ms);
         }
+        g_mfa_attempts.getPtr(username).?.last_totp_step = step;
     }
-    if (to_store) |st| storeMfaAttempts(username, st);
+    if (to_store) |st| try storeMfaAttempts(username, st, step);
 
     if (!well_formed and who == .enable) return error.InvalidArgs;
     return is_valid;

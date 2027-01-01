@@ -83,7 +83,7 @@ pub fn hydrateMfaEnrollments(allocator: std.mem.Allocator, agm: *AuthGraphManage
         defer if (digests) |d| allocator.free(d);
         try auth_dispatch.loadMfaEnrollment(rec.getUsername(), secret, digests orelse &.{});
         // SONNY-6619: a stored lockout (or offline count) survives a restart.
-        if ((try agm.mfaAttempts(id))) |a| try auth_dispatch.loadMfaAttempts(rec.getUsername(), a.fail_count, a.lockout_until_ms);
+        if ((try agm.mfaAttempts(id))) |a| try auth_dispatch.loadMfaAttempts(rec.getUsername(), a.fail_count, a.lockout_until_ms, a.last_totp_step);
         loaded += 1;
     }
     return loaded;
@@ -128,9 +128,9 @@ fn mfaEnroll(ctx: ?*anyopaque, username: []const u8, secret_base32: []const u8, 
     try agm.enrollMfaWriteThrough(&agm.hmac_key, username, secret_base32, recovery_digests);
 }
 
-fn mfaSetAttempts(ctx: ?*anyopaque, username: []const u8, fail_count: u32, lockout_until_ms: i64) anyerror!void {
+fn mfaSetAttempts(ctx: ?*anyopaque, username: []const u8, fail_count: u32, lockout_until_ms: i64, last_totp_step: u64) anyerror!void {
     const agm: *AuthGraphManager = @ptrCast(@alignCast(ctx.?));
-    try agm.setMfaAttemptsWriteThrough(&agm.hmac_key, username, .{ .fail_count = fail_count, .lockout_until_ms = lockout_until_ms });
+    try agm.setMfaAttemptsWriteThrough(&agm.hmac_key, username, .{ .fail_count = fail_count, .lockout_until_ms = lockout_until_ms, .last_totp_step = last_totp_step });
 }
 
 fn mfaSetEnabled(ctx: ?*anyopaque, username: []const u8, enabled: bool) anyerror!void {

@@ -2054,6 +2054,14 @@ pub const AuthGraphManager = struct {
         // Undone in reverse: the digests first, then the record (which seals).
         errdefer self.restoreUserRecord(hmac_key, old);
         errdefer self.storage.setMfaRecoveryDigests(uid, old_digests orelse @as([]const [32]u8, &.{})) catch |err| logRestoreFailure("MFA recovery codes", err);
+        // A fresh enrollment has its own replay window. Retain lockout state.
+        const old_attempts = try self.storage.getMfaAttempts(uid);
+        errdefer if (old_attempts) |a| self.storage.setMfaAttempts(uid, a) catch |err| logRestoreFailure("MFA attempts", err);
+        if (old_attempts) |a| {
+            var reset = a;
+            reset.last_totp_step = 0;
+            try self.storage.setMfaAttempts(uid, reset);
+        }
         try self.storage.updateUser(uid, null, null, null, false, sealed);
         try self.recomputeAndStoreUserHmac(uid, hmac_key);
         try self.storage.setMfaRecoveryDigests(uid, digests);
@@ -2945,6 +2953,14 @@ fn computeMfaAttemptsHmacFromNode(hmac_key: *const [32]u8, store: *graph_store.G
         .{ .key = "lockout_until_ms", .value = lock_str },
         .{ .key = "user_id", .value = uid_str },
     };
+    // SONNY-8473: records predating replay tracking have no step.
+    const step = try int(store, node_id, "last_totp_step", 0);
+    if (step != 0) {
+        var step_buf: [20]u8 = undefined;
+        const step_str = try std.fmt.bufPrint(&step_buf, "{d}", .{step});
+        const extended = props ++ [_]auth_hmac.KeyValue{.{ .key = "last_totp_step", .value = step_str }};
+        return computeRecordHmacChecked(hmac_key, &extended);
+    }
     return computeRecordHmacChecked(hmac_key, &props);
 }
 

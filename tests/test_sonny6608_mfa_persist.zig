@@ -272,7 +272,12 @@ test "SONNY-6608 (4): a reload of the security graph loads the enrollments back;
 
     try fx.expectRuns(ga, w.admin, "CREATE USER hy6608 SET PASSWORD '" ++ user_pw ++ "'");
     const issued = try setup(ga, w.admin, "hy6608");
-    try fx.expectRuns(ga, w.admin, try std.fmt.allocPrint(ga, "CALL geode.auth.mfa_enable('hy6608', '{s}')", .{try codeFor(ga, issued.secret)}));
+    // SONNY-8473: consume the preceding step, leaving the current one for
+    // the independent positive check after restart.
+    const previous = try mfa.generateCodeFromBase32(ga, issued.secret, realMillis() - 30_000, 30, 6);
+    try fx.expectRuns(ga, w.admin, try std.fmt.allocPrint(ga, "CALL geode.auth.mfa_enable('hy6608', '{d:0>6}')", .{previous}));
+    const replay = try std.fmt.allocPrint(ga, "CALL geode.auth.mfa_verify('hy6608', '{d:0>6}')", .{previous});
+    _ = try fx.expectRefused(ga, w.admin, replay, "28000");
 
     // "Restart": the process state goes, the security graph is opened again.
     auth_dispatch.deinitMfaStore();
@@ -298,7 +303,8 @@ test "SONNY-6608 (4): a reload of the security graph loads the enrollments back;
         try testing.expectEqual(issued.codes.len, cred.recovery_codes.len);
         for (issued.codes, cred.recovery_codes) |c, d| try testing.expectEqual(mfa.hashRecoveryCode(c), d);
     }
-    // The loaded secret verifies codes.
+    _ = try fx.expectRefused(ga, w.admin, replay, "28000");
+    // A later step still verifies with the loaded secret.
     try fx.expectRuns(ga, w.admin, try std.fmt.allocPrint(ga, "CALL geode.auth.mfa_verify('hy6608', '{s}')", .{try codeFor(ga, issued.secret)}));
 
     // DROP USER: the stored record and the loaded enrollment go; a user made

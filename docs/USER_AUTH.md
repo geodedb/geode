@@ -1028,7 +1028,11 @@ What exists:
   login and that no procedure redeems the recovery codes.
 - `geode.auth.mfa_verify(user, code)` checks a code against the stored
   secret when it is called (an application may use it for its own step-up
-  check). It is rate limited: five failures lock the user's verifications
+  check). A successful check consumes the matching 30-second step. Wait
+  for a newer code after `mfa_enable`: the two procedures share the last
+  accepted step with offline verification through the sealed `MfaAttempts`
+  record. A restart does not make a code reusable (SONNY-8473).
+  It is rate limited: five failures lock the user's verifications
   out for five minutes. The attempt is counted in a record made before the
   code is checked; if that record cannot be made (out of memory) the
   verification is refused with `53000` and the code is not checked, so the

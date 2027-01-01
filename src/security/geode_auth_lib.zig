@@ -209,6 +209,7 @@ pub const User = struct {
     is_superuser: bool,
     mfa_enabled: bool,
     mfa_secret: ?[]const u8,
+    last_totp_step: u64 = 0,
     // Single-use recovery codes (strings) consumed on successful use. Optional.
     recovery_codes: ?std.ArrayList([]const u8) = null,
     attributes: std.StringHashMap([]const u8),
@@ -2117,6 +2118,7 @@ pub const SecurityManager = struct {
             crypto_backend.secureZero(@constCast(old));
             self.allocator.free(old);
         }
+        user.last_totp_step = 0;
         user.mfa_secret = secret_copy;
         if (user.recovery_codes) |*old| {
             for (old.items) |c| self.allocator.free(c);
@@ -2301,7 +2303,7 @@ pub const SecurityManager = struct {
         if (!used_recovery) {
             // Verify TOTP code (30s step, 6 digits, +/-1 window)
             const now = @as(u64, @intCast(compat_milliTimestamp()));
-            if (!try ext_mfa.verifyCode(self.allocator, user.mfa_secret.?, now, code, mfa_policy.codeConfig(30, 6, 1))) {
+            if (!try ext_mfa.verifyCodeOnce(self.allocator, user.mfa_secret.?, now, code, &user.last_totp_step, mfa_policy.codeConfig(30, 6, 1))) {
                 try self.audit_log.logMfaChallengeFailure(user.id, "totp", "invalid_code");
                 return error.MFAInvalidCode;
             }
