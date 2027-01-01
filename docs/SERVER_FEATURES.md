@@ -92,7 +92,7 @@ Geode implements ARIES-style write-ahead logging with advanced features:
    - Per-record encryption with derived nonces
    - Nonce derivation: `LSN (8 bytes) + WyHash(payload_len) (4 bytes)`
    - Overhead: 28 bytes per record (12-byte nonce + 16-byte tag)
-   - <1% performance impact
+   - See [measured TDE overhead](TDE_FILE_LEVEL_ENCRYPTION.md#measured-overhead) for results with synchronous and deferred WAL writes. These are not isolated WAL encryption timings.
 
 3. **Automatic Compaction**:
    - Cadence-based: checkpoint every N commits (default 10)
@@ -272,16 +272,9 @@ write-skew detection) is compiled only by its tests
 
 **SIMD Acceleration**:
 
-- Enabled for vectors ≥8 dimensions
-- 8x speedup for L2 distance calculation
-- Platform-specific optimizations (AVX2, NEON)
+`VectorF32.distanceSIMD` in `src/types/vector.zig` processes eight floats at a time. This describes the scalar distance function's implementation, not an eightfold index speedup or a latency bound for an HNSW search.
 
-**Performance**:
-
-- 8D L2 distance: <50ns
-- 10k vector search: ~1-5ms at 90% recall
-- Build time: ~100-500μs per vector
-- Supports up to 65,535 dimensions
+**Dimension limit**: 65,535.
 
 **Persistence**: Binary format with compressed neighbor lists
 

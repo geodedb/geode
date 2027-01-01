@@ -28,7 +28,7 @@ Geode is a feature-complete single-tenant graph database implementing the **ISO/
 
 ### **Performance & Scalability**
 
-- **13.18x I/O Performance** - Memory-mapped operations with optimization
+- **Memory-mapped ID maps** - Read an immutable snapshot and keep subsequent changes in an overlay.
 - **Query Planner** - Rule-based index use; EXPLAIN shows per-operator cost estimates (no cost-based plan choice)
 - **Backup/Restore CLI** - `geode backup create` / `geode restore <file> --data-dir <dir>` (engine-backed, full graph data round-trip; the restore is offline, into a new or empty directory, and verified before it reports success). Backups are local files: geode has no S3/object-storage path for backup or restore (copy files with your own tool; an `s3://` output or source is refused). GQL `BACKUP`/`RESTORE` *statements* are not implemented (use the CLI). Payload compression: `none` or `gzip` (`--compress`); see [Known Limitations](CLAUDE.md#known-limitations).
 - **Multi-Shard Support** - Up to 32 shards with automatic coordination
@@ -207,9 +207,8 @@ COMMIT;
 
 ### **Storage Performance**
 
-- **I/O Operations**: 13.18x improvement (5,754μs → 436μs)
-- **Vector Operations**: 8x SIMD speedup for vectors ≥8 dimensions
-- **Memory Usage**: <2% overhead for security features
+- **Vector operations**: `VectorF32` uses eight-lane SIMD for chunks of Euclidean distance calculations. Lane count is not a measured speedup.
+- **Encryption**: See [measured TDE overhead](docs/TDE_FILE_LEVEL_ENCRYPTION.md#measured-overhead) for the impact of WAL sync mode and buffer pool misses.
 
 ## 🔐 Security Features
 
