@@ -380,6 +380,7 @@ pub const MfaPersistCallbacks = struct {
     /// MFA turned off until a code verifies against it.
     enroll_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8, secret_base32: []const u8, recovery_digests: []const [32]u8) anyerror!void = null,
     /// Set `username`'s stored `mfa_enabled`.
+    enabled_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8) anyerror!bool = null,
     set_enabled_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8, enabled: bool) anyerror!void = null,
     /// SONNY-6619: store `username`'s attempt state (MfaAttempts).
     set_attempts_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8, fail_count: u32, lockout_until_ms: i64, last_totp_step: u64) anyerror!void = null,
@@ -1400,6 +1401,19 @@ fn ownedRow(allocator: std.mem.Allocator, names: []const []const u8, values: []c
 
 // CANARY: REQ=REQ-SONNY-6623-SHARED-MFA-LIMITER; FEATURE="MFA authentication"; ASPECT=OneLimiterForEveryCodeCheck; STATUS=TESTED; TEST=tests/test_sonny6623_mfa_enable_limit.zig; OWNER=security; UPDATED=2026-11-15
 /// SONNY-6623: who checks a code (`limitedMfaCodeCheck`).
+/// Enforce the stored user policy after primary authentication, before publishing
+/// any session. Enrollment alone is not enablement. Missing authority fails closed.
+pub fn enforceLoginMfa(allocator: std.mem.Allocator, username: []const u8, totp: ?[]const u8, recovery: ?[]const u8) !void {
+    const guard = auth_ddl_lock.acquire();
+    defer guard.release();
+    if (totp != null and recovery != null) return error.InvalidArgs;
+    const enabled = g_mfa_persist.enabled_fn orelse return error.AuthUnavailable;
+    if (!try enabled(g_mfa_persist.ctx, username)) return;
+    if (totp) |proof| return verifyLoginTotp(allocator, username, proof);
+    if (recovery) |proof| return verifyLoginRecovery(allocator, username, proof);
+    return error.MfaRequired;
+}
+
 const MfaCodeCheck = enum { verify, enable, login, recovery };
 
 // CANARY: REQ=REQ-SONNY-6603-LOGIN-RECOVERY; FEATURE="MFA authentication"; ASPECT=DurableRecoveryLoginLimiter; STATUS=TESTED; TEST=tests/test_sonny6619_mfa_limits.zig; OWNER=security; UPDATED=2026-12-20

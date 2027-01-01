@@ -853,6 +853,9 @@ fn lspCredentialsVerifyFn(ctx: *anyopaque, username: []const u8, password: []con
         });
         return .invalid;
     };
+    // This credential callback cannot carry a second factor. Never let it
+    // bypass the stored MFA policy; MFA users must use a proof-capable login.
+    geode.auth_dispatch.enforceLoginMfa(args.allocator, username, null, null) catch return .invalid;
     if (limiter) |l| l.recordSuccessForPrincipal(peer_ip, username);
     if (result.password_reset_required) {
         log.warn("LSP login refused: the user must change their password first", &.{Attr.string("username", username)});

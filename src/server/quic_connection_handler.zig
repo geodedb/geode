@@ -7300,6 +7300,18 @@ fn handleClientMessage(
                     return;
                 };
 
+                geode.auth_dispatch.enforceLoginMfa(gpa, hello_req.username, hello_req.totp_code, hello_req.recovery_code) catch |mfa_err| {
+                    audit_mod.logLoginRefusal(gpa, hello_req.username, mfa_err);
+                    const resp = schema.QuicServerMessage{ .hello = .{
+                        .success = false,
+                        .session_id = try gpa.dupe(u8, ""),
+                        .error_message = try gpa.dupe(u8, "MFA verification required or failed"),
+                        .capabilities = caps,
+                    } };
+                    try sendQuicMessage(gpa, stream, resp);
+                    return;
+                };
+
                 // S6: Successful authentication — reset this principal's counter.
                 if (g_auth_rate_limiter) |limiter| limiter.recordSuccessForPrincipal(peer_ip, hello_req.username);
 

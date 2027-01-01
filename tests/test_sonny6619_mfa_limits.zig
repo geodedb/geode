@@ -249,6 +249,64 @@ test "SONNY-6619 (2): the server's MFA lockout is stored and survives a restart;
     try w.agm.verifyChain(&HMAC_KEY);
 }
 
+test "SONNY-6603 login policy uses stored enabled state and refuses missing proof" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime !@hasDecl(auth_dispatch, "enforceLoginMfa")) return error.LoginPolicyMissing;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const ga = w.arena.allocator();
+    const flags = geode.util_feature_flags.global();
+    defer flags.mfa.clearTestOverride();
+    flags.mfa.enableForTests();
+    try installMfaPersistence(&w.agm);
+    try fx.expectRuns(ga, w.admin, "CREATE USER policy6603 SET PASSWORD '" ++ user_pw ++ "'");
+    try auth_dispatch.enforceLoginMfa(ga, "policy6603", null, null);
+    const issued = try setup(ga, w.admin, "policy6603");
+    try auth_dispatch.enforceLoginMfa(ga, "policy6603", null, null);
+    const version_before_enable = (try storedUser(&w.agm, "policy6603")).auth_version;
+    const epoch_before_enable = um.authInvalidationEpoch();
+    try fx.expectRuns(ga, w.admin, try std.fmt.allocPrint(ga, "CALL geode.auth.mfa_enable('policy6603', '{s}')", .{try codeFor(ga, issued.secret)}));
+    try testing.expect(um.authInvalidationEpoch() != epoch_before_enable);
+    try testing.expect((try storedUser(&w.agm, "policy6603")).auth_version > version_before_enable);
+    const epoch_after_enable = um.authInvalidationEpoch();
+    const callbacks = hydration.mfaPersistCallbacks(&w.agm);
+    if (callbacks.set_enabled_fn.?(callbacks.ctx, "missing6603", true)) |_| {
+        return error.MissingUserAccepted;
+    } else |_| {}
+    try testing.expectEqual(epoch_after_enable, um.authInvalidationEpoch());
+    try testing.expectError(error.MfaRequired, auth_dispatch.enforceLoginMfa(ga, "policy6603", null, null));
+    const socket_rc = std.os.linux.socket(std.os.linux.AF.INET, std.os.linux.SOCK.STREAM, 0);
+    if (@as(isize, @bitCast(socket_rc)) < 0) return error.SocketFailed;
+    const fd: i32 = @intCast(socket_rc);
+    defer _ = std.os.linux.close(fd);
+    var trans: grpc.GrpcTransport = .{
+        .stream = .{ .socket = .{ .handle = fd, .address = undefined } },
+        .io = io(),
+        .allocator = ga,
+        .last_stream_id = 1,
+    };
+    const request = try fx.encodeProto(ga, schema.HelloRequest{ .username = "policy6603", .password = user_pw });
+    const refused = try fx.decodeProto(schema.HelloResponse, ga, try grpc.handleHandshake(request, &trans, ga));
+    try testing.expect(!refused.success);
+    try testing.expectEqualStrings("", refused.session_id);
+    var proved_request = try fx.decodeProto(schema.HelloRequest, ga, request);
+    const fresh = try mfa.generateCodeFromBase32(ga, issued.secret, realMillis() + 30_000, 30, 6);
+    proved_request.totp_code = try std.fmt.allocPrint(ga, "{d:0>6}", .{fresh});
+    const accepted = try fx.decodeProto(schema.HelloResponse, ga, try grpc.handleHandshake(try fx.encodeProto(ga, proved_request), &trans, ga));
+    try testing.expect(accepted.success);
+    try testing.expect(accepted.session_id.len != 0);
+    try testing.expectError(error.InvalidMfaCode, auth_dispatch.enforceLoginMfa(ga, "policy6603", "bad", null));
+    try testing.expectError(error.InvalidArgs, auth_dispatch.enforceLoginMfa(ga, "policy6603", "123456", issued.codes[0]));
+    try testing.expectError(error.InvalidMfaCode, auth_dispatch.enforceLoginMfa(ga, "policy6603", proved_request.totp_code, null));
+    try auth_dispatch.enforceLoginMfa(ga, "policy6603", null, issued.codes[0]);
+    try restart(&w.agm);
+    try testing.expectError(error.InvalidMfaCode, auth_dispatch.enforceLoginMfa(ga, "policy6603", null, issued.codes[0]));
+    try testing.expectError(error.AuthUnavailable, auth_dispatch.enforceLoginMfa(ga, "missing6603", null, null));
+    uninstallMfaPersistence();
+    try testing.expectError(error.AuthUnavailable, auth_dispatch.enforceLoginMfa(ga, "policy6603", null, null));
+}
+
 test "SONNY-6603 login TOTP requires persistence and shares the durable limiter" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (comptime !@hasDecl(auth_dispatch, "verifyLoginTotp")) return error.LoginVerifierMissing;

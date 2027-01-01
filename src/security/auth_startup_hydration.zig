@@ -118,6 +118,7 @@ pub fn mfaPersistCallbacks(agm: *AuthGraphManager) auth_dispatch.MfaPersistCallb
     return .{
         .ctx = @ptrCast(agm),
         .enroll_fn = &mfaEnroll,
+        .enabled_fn = &mfaEnabled,
         .set_enabled_fn = &mfaSetEnabled,
         .set_attempts_fn = &mfaSetAttempts,
         .redeem_recovery_fn = &mfaRedeemRecovery,
@@ -139,9 +140,16 @@ fn mfaSetAttempts(ctx: ?*anyopaque, username: []const u8, fail_count: u32, locko
     try agm.setMfaAttemptsWriteThrough(&agm.hmac_key, username, .{ .fail_count = fail_count, .lockout_until_ms = lockout_until_ms, .last_totp_step = last_totp_step });
 }
 
+fn mfaEnabled(ctx: ?*anyopaque, username: []const u8) anyerror!bool {
+    const agm: *AuthGraphManager = @ptrCast(@alignCast(ctx orelse return error.AuthUnavailable));
+    const user = agm.storage.getUserByUsername(username) orelse return error.AuthUnavailable;
+    return user.mfa_enabled;
+}
+
 fn mfaSetEnabled(ctx: ?*anyopaque, username: []const u8, enabled: bool) anyerror!void {
     const agm: *AuthGraphManager = @ptrCast(@alignCast(ctx.?));
     try agm.setMfaEnabledWriteThrough(&agm.hmac_key, username, enabled);
+    geode.user_management.notePersistentAuthMutation();
 }
 
 /// SONNY-6614: SecurityManager as the server builds it at startup

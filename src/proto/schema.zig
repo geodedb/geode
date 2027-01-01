@@ -45,6 +45,8 @@ pub const HelloRequest = struct {
     wanted_conformance: []const u8 = "",
     graph: ?[]const u8 = null,
     role: ?[]const u8 = null, // FLE role for field-level access control
+    totp_code: ?[]const u8 = null,
+    recovery_code: ?[]const u8 = null,
 
     pub const _desc_table = .{
         .username = fd(1, .{ .scalar = .string }),
@@ -55,6 +57,8 @@ pub const HelloRequest = struct {
         .wanted_conformance = fd(6, .{ .scalar = .string }),
         .graph = fd(7, .{ .scalar = .string }),
         .role = fd(8, .{ .scalar = .string }),
+        .totp_code = fd(11, .{ .scalar = .string }),
+        .recovery_code = fd(12, .{ .scalar = .string }),
     };
 
     pub fn deinit(self: *HelloRequest, allocator: std.mem.Allocator) void {

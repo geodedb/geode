@@ -2598,6 +2598,16 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
             return encodeMessage(allocator, resp);
         };
 
+        geode.auth_dispatch.enforceLoginMfa(allocator, req.username, req.totp_code, req.recovery_code) catch |mfa_err| {
+            audit_mod.logLoginRefusal(allocator, req.username, mfa_err);
+            return encodeMessage(allocator, schema.HelloResponse{
+                .success = false,
+                .session_id = "",
+                .error_message = "MFA verification required or failed",
+                .capabilities = caps,
+            });
+        };
+
         // S6: Successful authentication — reset this principal's counter.
         if (auth_rate_limiter_mod.getGlobalRateLimiter()) |limiter| {
             limiter.recordSuccessForPrincipal(peer_ip, req.username);

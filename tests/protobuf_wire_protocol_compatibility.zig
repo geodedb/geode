@@ -174,3 +174,28 @@ test "protobuf: Status encoding" {
 
     try testing.expectEqualStrings("00000", decoded.status_class);
 }
+
+test "SONNY-6603 HELLO MFA fields preserve legacy frames" {
+    const a = testing.allocator;
+    if (comptime !@hasField(schema.HelloRequest, "totp_code") or !@hasField(schema.HelloRequest, "recovery_code")) return error.MfaWireFieldsMissing;
+    const legacy_wire = [_]u8{ 0x0a, 0x01, 'u' };
+    var legacy_reader: std.Io.Reader = .fixed(&legacy_wire);
+    var legacy = try protobuf.decode(schema.HelloRequest, &legacy_reader, a);
+    defer legacy.deinit(a);
+    try testing.expect(legacy.totp_code == null);
+    try testing.expect(legacy.recovery_code == null);
+    // Literal field 11 and 12 tags independently check the wire contract.
+    const wire = [_]u8{ 0x5a, 0x06, '1', '2', '3', '4', '5', '6', 0x62, 0x01, 'r' };
+    var reader: std.Io.Reader = .fixed(&wire);
+    var decoded = try protobuf.decode(schema.HelloRequest, &reader, a);
+    defer decoded.deinit(a);
+    try testing.expectEqualStrings("123456", decoded.totp_code.?);
+    try testing.expectEqualStrings("r", decoded.recovery_code.?);
+    const encoded = try encodeToBytes(a, schema.HelloRequest{ .totp_code = "123456", .recovery_code = "r" });
+    defer a.free(encoded);
+    var again_reader: std.Io.Reader = .fixed(encoded);
+    var again = try protobuf.decode(schema.HelloRequest, &again_reader, a);
+    defer again.deinit(a);
+    try testing.expectEqualStrings("123456", again.totp_code.?);
+    try testing.expectEqualStrings("r", again.recovery_code.?);
+}
