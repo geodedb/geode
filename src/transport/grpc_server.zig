@@ -67,6 +67,7 @@ const GrpcServer = grpc_zig.GrpcServer;
 /// a real accepted socket.
 pub const GrpcTransport = grpc_zig.Transport;
 const proto_util = geode.proto_util;
+const request_decode = geode.request_decode;
 const server_flags = geode.server_flags;
 const diagnostics = geode.diagnostics;
 const execution = geode.execution;
@@ -1996,9 +1997,8 @@ fn failClaimedResult(entry: *SessionEntry, claimed_epoch: u64) void {
 
 /// `failClaimedResult` for the session `request_bytes` (an Execute) names.
 fn failRequestSession(request_bytes: []const u8, claimed_epoch: u64, allocator: std.mem.Allocator) void {
-    var reader: std.Io.Reader = .fixed(request_bytes);
     // Not decodable: it opened no session either.
-    var req = protobuf.decode(schema.ExecuteRequest, &reader, allocator) catch return;
+    var req = request_decode.decode(schema.ExecuteRequest, allocator, request_bytes) catch return;
     defer req.deinit(allocator);
     const store = getSessionStore() orelse return;
     const entry = store.acquire(req.session_id) orelse return;
@@ -2273,8 +2273,7 @@ pub fn handleExecuteStreaming(request_bytes: []const u8, trans: *GrpcTransport, 
 
     if (!skip_pages) {
         // Extract session_id from the request for data pages
-        var reader: std.Io.Reader = .fixed(request_bytes);
-        var req = try protobuf.decode(schema.ExecuteRequest, &reader, allocator);
+        var req = try request_decode.decode(schema.ExecuteRequest, allocator, request_bytes);
         defer req.deinit(allocator);
 
         const store = getSessionStore() orelse return error.ServerNotInitialized;
@@ -2315,8 +2314,8 @@ pub fn handleExecuteStreaming(request_bytes: []const u8, trans: *GrpcTransport, 
 }
 
 fn handleLegacyPacket(request_bytes: []const u8, trans: *GrpcTransport, allocator: std.mem.Allocator) ![]u8 {
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var packet = protobuf.decode(schema.ClientPacket, &reader, allocator) catch |err| {
+    var packet = request_decode.decode(schema.ClientPacket, allocator, request_bytes) catch |err| {
+        if (err == error.MessageTooComplex) return buildPacketError(allocator, "54000", request_decode.too_complex_message);
         log.err("Failed to decode gRPC packet", &.{Attr.string("error", @errorName(err))});
         return buildPacketError(allocator, "22023", "Invalid client packet");
     };
@@ -2744,8 +2743,7 @@ fn validatePasswordFallback(password: []const u8) ?[]const u8 {
 pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocator: std.mem.Allocator) ![]u8 {
     log.debug("gRPC Handshake", &.{Attr.uint("request_bytes_len", request_bytes.len)});
 
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var req = protobuf.decode(schema.HelloRequest, &reader, allocator) catch |err| {
+    var req = request_decode.decode(schema.HelloRequest, allocator, request_bytes) catch |err| {
         log.err("Failed to decode HELLO request", &.{Attr.string("error", @errorName(err))});
         const resp = schema.HelloResponse{
             .success = false,
@@ -3275,8 +3273,12 @@ fn supersedeResult(entry: *SessionEntry, epoch_out: ?*u64) void {
 /// `handlePacket` (see SessionStore).
 pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, epoch_out: ?*u64) ![]u8 {
     proto_util.beginRequest();
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var req = protobuf.decode(schema.ExecuteRequest, &reader, allocator) catch |err| {
+    var req = request_decode.decode(schema.ExecuteRequest, allocator, request_bytes) catch |err| {
+        if (err == error.MessageTooComplex) {
+            var resp = try buildErrorResponse(allocator, "54000", request_decode.too_complex_message, &.{}, &.{});
+            defer resp.deinit(allocator);
+            return encodeMessage(allocator, resp);
+        }
         log.err("Failed to decode Execute request", &.{Attr.string("error", @errorName(err))});
         var resp = try buildErrorResponse(allocator, "22023", "Invalid execute request", &.{}, &.{});
         defer resp.deinit(allocator);
@@ -4465,8 +4467,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
 /// `pub` as a SONNY-1221 test seam only; production dispatch must go through
 /// `handlePacket` (see SessionStore).
 pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var req = protobuf.decode(schema.PullRequest, &reader, allocator) catch |err| {
+    var req = request_decode.decode(schema.PullRequest, allocator, request_bytes) catch |err| {
         log.err("Failed to decode Pull request", &.{Attr.string("error", @errorName(err))});
         var resp = try buildErrorResponse(allocator, "22023", "Invalid pull request", &.{}, &.{});
         defer resp.deinit(allocator);
@@ -4632,8 +4633,7 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
 /// `pub` as a SONNY-2776 test seam only; production dispatch goes through
 /// `handlePacket`.
 pub fn handleBegin(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var req = protobuf.decode(schema.BeginRequest, &reader, allocator) catch {
+    var req = request_decode.decode(schema.BeginRequest, allocator, request_bytes) catch {
         const resp = schema.BeginResponse{ .session_id = "", .tx_id = "" };
         return encodeMessage(allocator, resp);
     };
@@ -4701,8 +4701,7 @@ pub fn handleBegin(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u
 /// `pub` as a SONNY-2776 test seam only; production dispatch goes through
 /// `handlePacket`.
 pub fn handleCommit(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var req = protobuf.decode(schema.CommitRequest, &reader, allocator) catch {
+    var req = request_decode.decode(schema.CommitRequest, allocator, request_bytes) catch {
         const resp = schema.CommitResponse{ .success = false };
         return encodeMessage(allocator, resp);
     };
@@ -4809,8 +4808,7 @@ pub fn handleCommit(request_bytes: []const u8, allocator: std.mem.Allocator) ![]
 /// `pub` as a SONNY-2776 test seam only; production dispatch goes through
 /// `handlePacket`.
 pub fn handleRollback(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var req = protobuf.decode(schema.RollbackRequest, &reader, allocator) catch {
+    var req = request_decode.decode(schema.RollbackRequest, allocator, request_bytes) catch {
         const resp = schema.RollbackResponse{ .success = false };
         return encodeMessage(allocator, resp);
     };
@@ -4885,8 +4883,7 @@ pub fn handleRollback(request_bytes: []const u8, allocator: std.mem.Allocator) !
 
 // CANARY: REQ=REQ-TXN-SAVEPOINT-006; FEATURE="TransactionSavepoints"; ASPECT=GrpcSavepoint; STATUS=IMPL; OWNER=transport; UPDATED=2026-04-01
 pub fn handleSavepoint(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var req = protobuf.decode(schema.SavepointRequest, &reader, allocator) catch {
+    var req = request_decode.decode(schema.SavepointRequest, allocator, request_bytes) catch {
         const resp = schema.SavepointResponse{ .success = false };
         return encodeMessage(allocator, resp);
     };
@@ -4945,8 +4942,7 @@ pub fn handleSavepoint(request_bytes: []const u8, allocator: std.mem.Allocator) 
 
 // CANARY: REQ=REQ-TXN-SAVEPOINT-007; FEATURE="TransactionSavepoints"; ASPECT=GrpcRollbackTo; STATUS=IMPL; OWNER=transport; UPDATED=2026-04-01
 pub fn handleRollbackTo(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var req = protobuf.decode(schema.RollbackToRequest, &reader, allocator) catch {
+    var req = request_decode.decode(schema.RollbackToRequest, allocator, request_bytes) catch {
         const resp = schema.RollbackToResponse{ .success = false };
         return encodeMessage(allocator, resp);
     };
@@ -5074,8 +5070,7 @@ fn sendCdcReply(trans: *GrpcTransport, reply: CdcReply, allocator: std.mem.Alloc
 
 fn handleCdcDiag(request_bytes: []const u8, allocator: std.mem.Allocator) !CdcReply {
     // SEC-002 (#849): authenticate before exposing any diagnostic data.
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var req = protobuf.decode(schema.CdcDiagnosticsRequest, &reader, allocator) catch return .invalid;
+    var req = request_decode.decode(schema.CdcDiagnosticsRequest, allocator, request_bytes) catch return .invalid;
     defer req.deinit(allocator);
     if (try cdcRefusal(req.session_id, allocator)) |refusal| {
         var name_buf: [256]u8 = undefined;
@@ -5091,8 +5086,7 @@ fn handleCdcDiag(request_bytes: []const u8, allocator: std.mem.Allocator) !CdcRe
 fn handleCdcCtrl(request_bytes: []const u8, allocator: std.mem.Allocator) !CdcReply {
     // SEC-002 (#849): authenticate before touching the CDC engine. This
     // gates the native gRPC path and the legacy handleLegacyPacket shim.
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var req = protobuf.decode(schema.CdcControlRequest, &reader, allocator) catch {
+    var req = request_decode.decode(schema.CdcControlRequest, allocator, request_bytes) catch {
         var inval_resp = schema.CdcControlResponse{
             .success = false,
             .status = try allocator.dupe(u8, "INVALID_REQUEST"),
@@ -5115,8 +5109,7 @@ fn handleCdcCtrl(request_bytes: []const u8, allocator: std.mem.Allocator) !CdcRe
 }
 
 fn handleBackup(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var req = protobuf.decode(schema.BackupRequest, &reader, allocator) catch {
+    var req = request_decode.decode(schema.BackupRequest, allocator, request_bytes) catch {
         const resp = schema.BackupResponse{
             .success = false,
             .message = try allocator.dupe(u8, "Invalid backup request"),
@@ -5210,8 +5203,7 @@ fn sessionUsername(session_id: []const u8, buf: []u8) []const u8 {
 }
 
 fn handleRestore(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var req = protobuf.decode(schema.RestoreRequest, &reader, allocator) catch {
+    var req = request_decode.decode(schema.RestoreRequest, allocator, request_bytes) catch {
         const resp = schema.RestoreResponse{
             .success = false,
             .message = try allocator.dupe(u8, "Invalid restore request"),
@@ -5285,8 +5277,7 @@ fn handleRestore(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 
 }
 
 fn handleUploadBackup(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var reader: std.Io.Reader = .fixed(request_bytes);
-    var req = protobuf.decode(schema.UploadBackupRequest, &reader, allocator) catch {
+    var req = request_decode.decode(schema.UploadBackupRequest, allocator, request_bytes) catch {
         const resp = schema.UploadBackupResponse{
             .success = false,
             .message = try allocator.dupe(u8, "Invalid upload request"),

@@ -82,6 +82,7 @@ const server_flags = geode.server_flags;
 const graph_store = geode.graph_store;
 const read_regime = geode.read_regime;
 const proto_util = geode.proto_util;
+const request_decode = geode.request_decode;
 const gql_print = geode.printer;
 const gql_ast = geode.gql.ast;
 const backup_manager = geode.backup_manager;
@@ -2333,8 +2334,11 @@ pub const BufferedProtoReader = struct {
         if (unread.len < 4 + msg_len) return null;
 
         const msg_bytes = unread[4..][0..msg_len];
-        var reader: std.Io.Reader = .fixed(msg_bytes);
-        const msg = protobuf.decode(schema.ClientPacket, &reader, self.allocator) catch |err| {
+        const msg = request_decode.decode(schema.ClientPacket, self.allocator, msg_bytes) catch |err| {
+            if (err == error.MessageTooComplex) {
+                self.oversize_declared_len = msg_len;
+                return error.MessageTooLarge;
+            }
             log.warn("Failed to decode Protobuf message", &.{Attr.string("error", @errorName(err))});
             return err;
         };
@@ -2748,7 +2752,8 @@ fn refuseMessageTooLarge(allocator: std.mem.Allocator, stream: *quic_transport.Q
         Attr.int("max", @intCast(max_client_message_bytes)),
     });
     var buf: [192]u8 = undefined;
-    const message = std.fmt.bufPrint(&buf, "request message of {d} bytes exceeds the maximum message size of {d} bytes (16 MiB); split it or use parameters", .{ declared_len, max_client_message_bytes }) catch "request message exceeds the maximum message size of 16777216 bytes (16 MiB)";
+    // Under the size limit, the message was refused for what it decodes to.
+    const message = if (declared_len <= max_client_message_bytes) request_decode.too_complex_message else std.fmt.bufPrint(&buf, "request message of {d} bytes exceeds the maximum message size of {d} bytes (16 MiB); split it or use parameters", .{ declared_len, max_client_message_bytes }) catch "request message exceeds the maximum message size of 16777216 bytes (16 MiB)";
     sendExecuteError(allocator, stream, "54000", message, &.{}, &.{}) catch {};
     stream.closeConnection(quic_transport.app_error.message_too_large);
 }

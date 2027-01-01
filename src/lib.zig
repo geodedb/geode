@@ -291,6 +291,7 @@ pub const server_flags = @import("server/server_flags.zig");
 pub const backup_manager = @import("server/backup_manager.zig");
 // Re-export proto_util for unified binary
 pub const proto_util = @import("server/proto_util.zig");
+pub const request_decode = @import("server/request_decode.zig");
 pub const query_audit = @import("server/query_audit.zig");
 // Re-export fd_limit helper so tests can exercise the startup hook directly.
 pub const fd_limit = @import("server/fd_limit.zig");
@@ -1085,4 +1086,5 @@ test "sonny6494-lib: inline test roots" {
     _ = @import("log/logger.zig");
     _ = @import("security/key_rotation.zig");
     _ = @import("pagination/calibration.zig");
+    _ = @import("server/request_decode.zig");
 }

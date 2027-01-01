@@ -7,7 +7,9 @@
 //     integer, and decimal_sub reaching the smallest i128;
 //   - binary parameters whose bytes are not a value of their type (an ARRAY
 //     cut in an element, a TIME outside the day, JSONB nested without limit, a
-//     polygon that says it has 2^28 points).
+//     polygon that says it has 2^28 points);
+//   - an empty list element is two bytes on the wire, so a message of a few MB
+//     decoded to gigabytes.
 //
 // Also: domain_labels answered memory it had not written.
 //
@@ -19,6 +21,8 @@ const geode_test_bin = @import("geode_test_bin");
 const schema = @import("schema");
 const util = @import("proto_test_util.zig");
 const scratch = @import("test_scratch.zig");
+const protobuf = @import("protobuf");
+const wire = geode.grpc_query_transport;
 const Session = @import("appsec_session.zig").Session;
 
 const testing = std.testing;
@@ -217,4 +221,93 @@ test "appsec: hostile values are refused, and the server lives" {
     for (all_cases) |c| try rig.check(c);
     try rig.check(.{ .q = "RETURN 1 AS n", .want = "1;" });
     try testing.expectEqual(@as(usize, 0), rig.failures);
+}
+
+/// An ExecuteRequest of `query` with `maps` parameters, each a map of 240 093
+/// empty entries: 0.46 MiB on the wire, 35.7 MiB decoded (the decoder's list has
+/// just grown by half to hold them).
+fn hugeWhenDecoded(session_id: []const u8, query: []const u8, maps: usize) ![]u8 {
+    const entries = try gpa.alloc(schema.MapEntry, 240_093);
+    defer gpa.free(entries);
+    @memset(entries, .{});
+    var param = [_]schema.Param{.{ .name = "p", .value = .{ .kind = .{ .map_val = .{ .entries = .{ .items = entries, .capacity = entries.len } } } } }};
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    try protobuf.encode(&out.writer, gpa, schema.ExecuteRequest{ .session_id = session_id, .query = query, .params = .empty });
+    var one: std.Io.Writer.Allocating = .init(gpa);
+    defer one.deinit();
+    try protobuf.encode(&one.writer, gpa, schema.ExecuteRequest{ .params = .{ .items = &param, .capacity = 1 } });
+    for (0..maps) |_| try out.writer.writeAll(one.written());
+    return out.toOwnedSlice();
+}
+
+test "appsec: a message that decodes to more than 256 MiB is refused" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var dir = try scratch.ScratchDir.create("appsec-decode");
+    defer dir.remove();
+    const data_dir = try std.fs.path.join(gpa, &.{ dir.path(), "data" });
+    defer gpa.free(data_dir);
+    try std.Io.Dir.cwd().createDirPath(testing.io, data_dir);
+    const quic_addr = try util.formatAddr(gpa, try util.getRandomPort());
+    defer gpa.free(quic_addr);
+    const grpc_addr = try util.formatAddr(gpa, try util.getRandomTcpPort());
+    defer gpa.free(grpc_addr);
+    var server = try util.spawnServer(gpa, &.{ geode_test_bin.geode_exe, "serve", "--listen", quic_addr, "--listen-grpc", grpc_addr, "--data-dir", data_dir, "--lsp-port=0" }, util.TestEnv.grpcPlaintext());
+    defer server.deinit();
+    try util.waitForServerReady(gpa, quic_addr, 120_000);
+    try util.waitForGrpcServerReady(gpa, grpc_addr, 120_000);
+    var failures: usize = 0;
+
+    {
+        const body = try hugeWhenDecoded("", "RETURN 1 AS n", 24);
+        defer gpa.free(body);
+        try testing.expect(body.len < 16 << 20);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try out.writer.writeAll(&.{ 0, 0, 0, 0, 0x12 }); // the frame's length, ClientPacket.execute
+        try out.writer.writeUleb128(body.len);
+        try out.writer.writeAll(body);
+        std.mem.writeInt(u32, out.written()[0..4], @intCast(out.written().len - 4), .big);
+
+        var s = try Session.open(quic_addr, util.defaultUsername(), util.defaultPassword(), null, &failures);
+        defer s.close();
+        try s.client.stream.writeAll(out.written());
+        // As for a message over the size limit (SONNY-3232): the server closes
+        // the connection, and its answer may not get there first.
+        if (s.client.readPacketWait(gpa, .{ .while_server_alive_ms = 60_000 })) |answer| {
+            var packet = answer;
+            defer packet.deinit(gpa);
+            try expectTooComplex(packet.quic.?.execute);
+        } else |err| if (err != error.ConnectionClosed) return err;
+    }
+    {
+        var c = try util.GrpcProtoClient.connect(gpa, grpc_addr);
+        defer c.deinit();
+        var hello = try c.hello(gpa, util.defaultUsername(), util.defaultPassword());
+        defer hello.deinit(gpa);
+        try testing.expect(hello.success);
+        const body = try hugeWhenDecoded(c.session_id, "RETURN 1 AS n", 8);
+        defer gpa.free(body);
+        try testing.expect(body.len < 4 << 20); // what gRPC takes
+        const id = try c.stream_ids.take();
+        try wire.sendRequest(gpa, c.stream, wire.execute_method_path, body, id);
+        const bytes = try wire.readResponseOn(gpa, c.stream, id, .{}) orelse return error.NoReply;
+        defer gpa.free(bytes);
+        var reader: std.Io.Reader = .fixed(bytes);
+        var reply = try protobuf.decode(schema.ExecutionResponse, &reader, gpa);
+        defer reply.deinit(gpa);
+        try expectTooComplex(reply);
+    }
+    var s = try Session.open(quic_addr, util.defaultUsername(), util.defaultPassword(), null, &failures);
+    defer s.close();
+    try s.is("RETURN 1 AS n", "1;");
+    try testing.expectEqual(@as(usize, 0), failures);
+}
+
+fn expectTooComplex(reply: schema.ExecutionResponse) !void {
+    switch (reply.payload orelse return error.NoPayload) {
+        .@"error" => |e| try testing.expectEqualStrings("54000", e.code),
+        else => return error.ExpectedTooComplex,
+    }
 }

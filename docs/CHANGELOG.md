@@ -26,6 +26,12 @@
   element, a TIME outside the day, and a JSONB document that does not parse or
   nests more than 64 levels are refused with 22023; the first function that used
   one ended the server. `zig build test-appsec-hostile-values`.
+- **What a message takes in memory is limited.** An empty list element is two
+  bytes in a message and 80 in the server, so one message of 16 MiB took more
+  than 600 MiB. A request that decodes to more than 256 MiB is refused with
+  54000, over QUIC (which closes the connection, as for one over the size limit)
+  and gRPC; a refused one leaves nothing behind. A message of map rows close to
+  16 MiB stays under the limit. `zig build test-appsec-hostile-values`.
 - **Users forwarded on one connection no longer share its session.** A ReadOnly
   user read a graph they may not bind because the peer was on it, read another
   user's uncommitted changes and rolled their transaction back; session

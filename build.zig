@@ -19781,6 +19781,7 @@ pub fn build(b: *std.Build) void {
         "log.logger.test.",
         "security.key_rotation.test.",
         "pagination.calibration.test.",
+        "server.request_decode.test.",
     } });
     const run_sonny6494_lib_inline_tests = b.addRunArtifact(sonny6494_lib_inline_tests);
     shardDep(test_step, &run_sonny6494_lib_inline_tests.step, 1, test_shard_loads, test_shard_index);
