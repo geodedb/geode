@@ -6,7 +6,7 @@ Fuzz targets, seed corpora and dictionaries for Geode (Zig 0.16).
 
 | Step | Target | What it attacks |
 |------|--------|-----------------|
-| `zig build test-appsec-fuzz` | `targets/appsec_fuzz.zig` | The code that interprets untrusted text, in process: GQL literals, expressions and statements, binary parameters that are no value of their type, `=~` patterns, archive entry names, audit lines |
+| `zig build test-appsec-fuzz` | `targets/appsec_fuzz.zig` | The code that interprets untrusted text, in process: GQL literals, expressions and statements, binary parameters that are no value of their type, time-series calls, `=~` patterns, archive entry names, DOT, Mermaid and terminal output, audit lines, the bind and outbound host checks |
 | `zig build test-appsec-wire-fuzz` | `targets/appsec_wire_fuzz.zig` | A real `geode serve` over QUIC: with no login, and as a user with no role, with one grant, read-only, read-write, and as the admin |
 
 Both send real attack strings (`security/payloads.zig`: GQL/SQL injection,

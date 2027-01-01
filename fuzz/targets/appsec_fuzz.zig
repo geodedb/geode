@@ -5,15 +5,20 @@
 //!   * GQL injection: a value quoted into a statement is that value, and the
 //!     statement is still one RETURN;
 //!   * evaluation: no function call, whatever its arguments, ends the process,
-//!     also when they are binary parameters that are no value of their type, or
-//!     patterns of `=~`;
+//!     also when they are binary parameters that are no value of their type,
+//!     time-series calls over a stored series, or patterns of `=~`;
 //!   * path traversal: a name an archive accepts stays under the restore
 //!     directory;
-//!   * log injection: an audit event is one line and one JSON object.
+//!   * script injection: no value closes the string a diagram puts it in;
+//!   * log injection: an audit event is one line and one JSON object;
+//!   * terminal injection: no value reaches a terminal as a control sequence;
+//!   * bind policy: only a loopback address is taken for one;
+//!   * outbound requests: no host the resolver reads as a private address is
+//!     taken for a public one.
 //!
 //! The server itself, over the wire, is `appsec_wire_fuzz.zig`.
 
-// CANARY: REQ=REQ-APPSEC-FUZZ-003; FEATURE="AppSecFuzz"; ASPECT=InterpreterTargets; STATUS=TESTED; TEST=test-appsec-fuzz; OWNER=security; UPDATED=2026-12-29
+// CANARY: REQ=REQ-APPSEC-FUZZ-003; FEATURE="AppSecFuzz"; ASPECT=InterpreterTargets; STATUS=TESTED; TEST=test-appsec-fuzz; OWNER=security; UPDATED=2026-12-22
 const std = @import("std");
 const testing = std.testing;
 const geode = @import("geode");
@@ -64,14 +69,22 @@ const Interp = struct {
 };
 
 /// How a client may write a string literal; each must round-trip any value.
-const Quoting = enum(u8) { single = '\'', double = '"' };
+const Quoting = enum { single_backslash, single_doubled, double_backslash, double_doubled };
 
 fn quote(a: std.mem.Allocator, value: []const u8, how: Quoting) ![]u8 {
-    const q = @intFromEnum(how);
+    const q: u8 = switch (how) {
+        .single_backslash, .single_doubled => '\'',
+        .double_backslash, .double_doubled => '"',
+    };
+    const escape: u8 = switch (how) {
+        .single_backslash, .double_backslash => '\\',
+        .single_doubled, .double_doubled => q,
+    };
     var out: std.ArrayList(u8) = .empty;
     try out.append(a, q);
     for (value) |c| {
-        if (c == q or c == '\\') try out.append(a, '\\');
+        if (c == q) try out.append(a, escape);
+        if (c == '\\') try out.append(a, '\\');
         try out.append(a, c);
     }
     try out.append(a, q);
@@ -83,8 +96,6 @@ fn fuzzLiteral(ctx: *const Interp, src: *Source) anyerror!void {
     defer arena.deinit();
     const a = arena.allocator();
     const value = try src.payload(a, src.pickClass(), vars);
-    // A doubled quote is read as one, also when it is not the literal's own.
-    for ([_][]const u8{ "''", "\"\"" }) |doubled| if (std.mem.indexOf(u8, value, doubled) != null) return;
     const how = src.pick(Quoting, std.enums.values(Quoting));
     const text = try std.fmt.allocPrint(a, "RETURN {s} AS v", .{try quote(a, value, how)});
     appsec.driver.note(text);
@@ -231,6 +242,71 @@ test "appsec fuzz: an accepted archive entry stays under the restore directory" 
     try appsec.run(void, {}, fuzzArchiveName, 20000);
 }
 
+fn jsonCell(a: std.mem.Allocator, value: anytype) ![]const u8 {
+    return std.json.Stringify.valueAlloc(a, value, .{});
+}
+
+/// Outside a double-quoted string a diagram line holds only its own syntax;
+/// a value that closed its string would put its bytes there.
+fn expectQuotedAway(text: []const u8, escape: ?u8) !void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var in_string = false;
+        var i: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const c = line[i];
+            if (in_string and escape != null and c == escape.?) {
+                i += 1;
+            } else if (c == '"') {
+                in_string = !in_string;
+            } else if (!in_string and (c == '<' or c == '\'' or c == '(' or c == '`' or c == '\\' or c < 0x20 or c >= 0x7f)) {
+                std.debug.print("byte 0x{x} of a value is outside its string: {f}\n", .{ c, std.ascii.hexEscape(line, .lower) });
+                return error.DiagramInjected;
+            }
+        }
+        if (in_string) {
+            std.debug.print("a value broke its string over a line: {f}\n", .{std.ascii.hexEscape(line, .lower)});
+            return error.DiagramInjected;
+        }
+    }
+}
+
+fn fuzzDiagram(_: void, src: *Source) anyerror!void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const label = try src.payload(a, src.pickClass(), vars);
+    const name = try src.payload(a, src.pickClass(), vars);
+    const kind = try src.payload(a, src.pickClass(), vars);
+    appsec.driver.note(name);
+    if (!std.unicode.utf8ValidateSlice(label) or !std.unicode.utf8ValidateSlice(name) or !std.unicode.utf8ValidateSlice(kind)) return;
+    var row: std.ArrayList([]const u8) = .empty;
+    try row.append(a, try jsonCell(a, .{ .id = 1, .labels = [_][]const u8{label}, .properties = .{ .name = name } }));
+    try row.append(a, try jsonCell(a, .{ .id = 2, .from = 1, .to = 1, .label = kind }));
+    const rows = [_]std.ArrayList([]const u8){row};
+
+    var mermaid: std.Io.Writer.Allocating = .init(a);
+    try geode.query_result_accumulator.outputMermaidFormatFromRows(a, &rows, &mermaid.writer);
+    try expectQuotedAway(mermaid.written(), null);
+    // Mermaid renders a label as HTML: no tag but its own line break.
+    var rest: []const u8 = mermaid.written();
+    while (std.mem.indexOfScalar(u8, rest, '<')) |at| {
+        if (!std.mem.startsWith(u8, rest[at..], "<br/>")) {
+            std.debug.print("a tag reaches the diagram: {f}\n", .{std.ascii.hexEscape(mermaid.written(), .lower)});
+            return error.ScriptInjected;
+        }
+        rest = rest[at + "<br/>".len ..];
+    }
+
+    var dot: std.Io.Writer.Allocating = .init(a);
+    try geode.query_result_accumulator.outputDotFormatFromRows(a, &rows, &dot.writer);
+    try expectQuotedAway(dot.written(), '\\');
+}
+
+test "appsec fuzz: no value leaves its string in a DOT or Mermaid diagram" {
+    try appsec.run(void, {}, fuzzDiagram, 10000);
+}
+
 fn fuzzAudit(_: void, src: *Source) anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
@@ -270,6 +346,233 @@ fn fuzzAudit(_: void, src: *Source) anyerror!void {
 
 test "appsec fuzz: an audit event is one line and one object" {
     try appsec.run(void, {}, fuzzAudit, 10000);
+}
+
+/// The reference: what the resolver would connect to is in 127.0.0.0/8 or ::1.
+fn fuzzLoopback(_: void, src: *Source) anyerror!void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hosts = [_][]const u8{ "127.0.0.1", "127.0.0.1.evil.example", "127.1", "[::1]", "::1", "localhost", "localhost.evil.example", "0.0.0.0", "::", "::ffff:10.0.0.1", "10.0.0.1", "127.0.0.1.", "]127.0.0.1[", "127.0.0.256", "127..1" };
+    var host: []const u8 = src.pick([]const u8, &hosts);
+    if (src.oneIn(2)) {
+        const at = src.below(host.len + 1);
+        host = try std.mem.concat(a, u8, &.{ host[0..at], src.pick([]const u8, &.{ ".", "0", "1", "%", "[", "]", "@", "x", " ", "\x00" }), host[at..] });
+    }
+    appsec.driver.note(host);
+    if (!geode.net_policy.isLoopbackHost(host)) return;
+    if (std.mem.eql(u8, host, "localhost")) return;
+    const bare = if (host.len > 2 and host[0] == '[' and host[host.len - 1] == ']') host[1 .. host.len - 1] else host;
+    const addr = std.Io.net.IpAddress.parse(bare, 0) catch {
+        std.debug.print("taken for loopback, but not an address: {f}\n", .{std.ascii.hexEscape(host, .lower)});
+        return error.NotLoopback;
+    };
+    switch (addr) {
+        .ip4 => |v4| if (v4.bytes[0] != 127) return error.NotLoopback,
+        .ip6 => |v6| if (!std.mem.eql(u8, &v6.bytes, &([_]u8{0} ** 15 ++ [_]u8{1}))) return error.NotLoopback,
+    }
+}
+
+test "appsec fuzz: only a loopback address passes for one" {
+    try appsec.run(void, {}, fuzzLoopback, 20000);
+}
+
+/// Collects what the shell writes, through the calls it makes on stdout.
+const ShellOut = struct {
+    writer: *std.Io.Writer,
+    pub fn writeStreamingAll(self: ShellOut, _: std.Io, bytes: []const u8) !void {
+        try self.writer.writeAll(bytes);
+    }
+    pub fn writeAll(self: ShellOut, bytes: []const u8) !void {
+        try self.writer.writeAll(bytes);
+    }
+};
+
+/// The reference, apart from the code under test: a decoded character that a
+/// terminal acts on, other than a tab and the line break that ends a row.
+fn expectInert(format: []const u8, out: []const u8) !void {
+    const view = std.unicode.Utf8View.init(out) catch return error.TerminalBytesInvalid;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        // A tab only moves the cursor on; messages keep theirs.
+        '\n', '\r', '\t' => {},
+        0...8, 11, 12, 14...0x1f, 0x7f...0x9f => {
+            std.debug.print("{s} output holds U+{x:0>4}: {f}\n", .{ format, cp, std.ascii.hexEscape(out, .lower) });
+            return error.TerminalInjection;
+        },
+        else => {},
+    };
+}
+
+/// The fields of one CSV record (RFC 4180) at the start of `text`, which is
+/// moved past it.
+fn readCsvRecord(a: std.mem.Allocator, text: *[]const u8) ![]const []const u8 {
+    var fields: std.ArrayList([]const u8) = .empty;
+    var field: std.ArrayList(u8) = .empty;
+    var in_quotes = false;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text.*[i];
+        if (in_quotes) {
+            if (c != '"') try field.append(a, c) else if (i + 1 < text.len and text.*[i + 1] == '"') {
+                try field.append(a, '"');
+                i += 1;
+            } else in_quotes = false;
+        } else switch (c) {
+            '"' => in_quotes = true,
+            ',' => try fields.append(a, try field.toOwnedSlice(a)),
+            '\r' => {},
+            '\n' => break,
+            else => try field.append(a, c),
+        }
+    }
+    text.* = text.*[@min(i + 1, text.len)..];
+    try fields.append(a, try field.toOwnedSlice(a));
+    return fields.items;
+}
+
+fn fuzzTerminal(_: void, src: *Source) anyerror!void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const render = geode.cli_transport_response;
+    var texts: [3][]const u8 = undefined;
+    for (&texts) |*t| {
+        t.* = try src.payload(a, if (src.oneIn(2)) .terminal else src.pickClass(), vars);
+        if (!std.unicode.utf8ValidateSlice(t.*)) t.* = "\u{9b}2J\x1b]0;x\x07";
+    }
+    const value, const name, const message = texts;
+    appsec.driver.note(value);
+
+    var row: std.ArrayList([]const u8) = .empty;
+    try row.appendSlice(a, &.{ value, "second" });
+    var rows: std.ArrayList(std.ArrayList([]const u8)) = .empty;
+    try rows.append(a, row);
+    var json_row: std.ArrayList(std.json.Value) = .empty;
+    try json_row.appendSlice(a, &.{ .{ .string = value }, .{ .string = "second" } });
+    var json_rows: std.ArrayList(std.ArrayList(std.json.Value)) = .empty;
+    try json_rows.append(a, json_row);
+    const columns = [_]render.ColumnInfo{ .{ .name = name, .type = "STRING" }, .{ .name = "b", .type = "STRING" } };
+
+    for ([_]bool{ false, true }) |failed| {
+        const view: render.TransportResponseView = .{
+            .columns = &columns,
+            .ordered = false,
+            .order_keys = &.{},
+            .status_class = if (failed) "42000" else "00000",
+            .status_subclass = "",
+            .additional_statuses = &.{},
+            .flagger_findings = &.{},
+            .has_error = failed,
+            .error_message = message,
+            .error_status = "42000",
+            .result_kind = .rows,
+            .result_payload = null,
+        };
+        for ([_][]const u8{ "table", "csv", "json" }) |format| {
+            var out: std.Io.Writer.Allocating = .init(a);
+            try render.renderTransportResponse(a, &out.writer, format, &rows, &json_rows, view);
+            const text = out.written();
+            if (failed or !std.mem.eql(u8, format, "csv")) try expectInert(format, text);
+            if (failed) continue;
+            if (format[0] == 't') {
+                // Three rules, the header, the row and the count.
+                if (std.mem.count(u8, text, "\n") != 6) return error.TableRowForged;
+            } else if (format[0] == 'c') {
+                // Data for a program: every byte is kept, inside its field.
+                var rest: []const u8 = text;
+                const header = try readCsvRecord(a, &rest);
+                const record = try readCsvRecord(a, &rest);
+                if (header.len != 2 or record.len != 2 or rest.len != 0) return error.CsvFieldForged;
+                if (!std.mem.eql(u8, record[0], value) or !std.mem.eql(u8, header[0], name)) return error.CsvValueChanged;
+            } else {
+                const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
+                const shown = doc.object.get("rows").?.array.items[0].object;
+                const first = shown.get(name) orelse return error.JsonForged;
+                const want = if (std.mem.eql(u8, name, "b")) "second" else value;
+                if (!std.mem.eql(u8, first.string, want) and !std.mem.eql(u8, first.string, value)) return error.JsonValueChanged;
+            }
+
+            // The same answer in the interactive shell, which reads it as JSON.
+            var response: std.Io.Writer.Allocating = .init(a);
+            try render.renderTransportResponse(a, &response.writer, "json", &rows, &json_rows, view);
+            var shown: std.Io.Writer.Allocating = .init(a);
+            const sink = ShellOut{ .writer = &shown.writer };
+            const Format = enum { table, csv, json };
+            _ = try geode.repl.repl_dispatch.extractAndDisplayResult(a, response.written(), sink, sink, std.meta.stringToEnum(Format, format).?);
+            if (failed or format[0] != 'c') try expectInert(format, shown.written());
+        }
+    }
+}
+
+test "appsec fuzz: no value reaches the terminal as a control sequence" {
+    try appsec.run(void, {}, fuzzTerminal, 10000);
+}
+
+/// Calls with the arguments each one takes, so the numbers reach the code
+/// behind the type checks. `d` series, `i` integer, `a` aggregation,
+/// `m` interpolation method.
+const series_calls = [_][2][]const u8{
+    .{ "CALL geode.ts.insert(", "dii" },
+    .{ "CALL geode.ts.range(", "dii" },
+    .{ "CALL geode.ts.last(", "d" },
+    .{ "CALL geode.ts.bucket_avg(", "diii" },
+    .{ "CALL geode.ts.sample_by(", "diiia" },
+    .{ "RETURN timeseries.value(", "di" },
+    .{ "RETURN timeseries.last_value(", "d" },
+    .{ "RETURN timeseries.value_at(", "di" },
+    .{ "RETURN timeseries.sample_by(", "diiia" },
+    .{ "RETURN timeseries.time_bucket(", "diii" },
+    .{ "RETURN timeseries.interpolate(", "dim" },
+    .{ "RETURN timeseries.moving_avg(", "dii" },
+    .{ "RETURN timeseries.rate(", "di" },
+    .{ "RETURN timeseries.derivative(", "di" },
+    .{ "RETURN timeseries.change_points(", "diiii" },
+    .{ "RETURN timeseries.extract_features(", "dii" },
+    .{ "RETURN timeseries.matrix_profile(", "diii" },
+    .{ "RETURN timeseries.z_normalize(", "dii" },
+    .{ "RETURN timeseries.invariants(", "dii" },
+};
+const edge_ints = [_]i64{ 0, 1, -1, 2, 3, 7, 10, 60, 255, 256, 999, 1000, 1 << 31, 1 << 62, std.math.maxInt(i64), std.math.maxInt(i64) - 1, -std.math.maxInt(i64) };
+var series_answered: u64 = 0;
+
+fn fuzzTimeseries(ctx: *const Interp, src: *Source) anyerror!void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const call = src.pick([2][]const u8, &series_calls);
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(a, call[0]);
+    for (call[1], 0..) |kind, i| {
+        if (i > 0) try text.appendSlice(a, ", ");
+        switch (kind) {
+            'd' => try text.print(a, "{d}, 'm'", .{src.below(3)}),
+            'a' => try text.print(a, "'{s}'", .{src.pick([]const u8, &.{ "avg", "sum", "min", "max", "count", "first", "last", "none" })}),
+            'm' => try text.print(a, "'{s}'", .{src.pick([]const u8, &.{ "linear", "step", "nearest" })}),
+            else => try text.print(a, "{d}", .{src.pick(i64, &edge_ints)}),
+        }
+    }
+    try text.appendSlice(a, ")");
+    appsec.driver.note(text.items);
+    var parsed = try geode.parseGql(text.items, a);
+    defer parsed.deinit();
+    _ = ctx.exec(a, parsed.program.statements[0]) catch return;
+    series_answered += 1;
+}
+
+test "appsec fuzz: no time-series call ends or stalls the process" {
+    var ctx = try Interp.init();
+    defer ctx.deinit();
+    var store = geode.timeseries.Store.init(std.heap.smp_allocator);
+    defer store.deinit();
+    geode.eval.setGlobalTimeseriesStore(&store);
+    defer geode.eval.setGlobalTimeseriesStore(null);
+    const far = std.math.maxInt(i64);
+    try store.insertMany(.{ .device_id = 1, .metric = "m" }, &.{ .{ .ts = -far, .value = -far }, .{ .ts = 0, .value = far }, .{ .ts = 10, .value = 3 }, .{ .ts = far, .value = far } });
+    for (0..64) |i| try store.insertMany(.{ .device_id = 2, .metric = "m" }, &.{.{ .ts = @intCast(i * 10), .value = @intCast(i % 7) }});
+    series_answered = 0;
+    try appsec.run(*const Interp, &ctx, fuzzTimeseries, 5000);
+    if (series_answered == 0) return error.EvaluatorNotReached;
 }
 
 const wire_types = [_][]const u8{
@@ -412,4 +715,58 @@ fn fuzzPattern(_: void, src: *Source) anyerror!void {
 
 test "appsec fuzz: every pattern match ends" {
     try appsec.run(void, {}, fuzzPattern, 5000);
+}
+
+/// The reference is the C library: whatever it reads `host` as (it takes
+/// "127.1", "0x7f000001" and "2130706433") is where a request would go.
+fn fuzzPublicHost(_: void, src: *Source) anyerror!void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var host: []const u8 = undefined;
+    if (src.oneIn(2)) {
+        // One address in one of the forms inet_aton reads.
+        const ip = src.pick(u32, &.{ 0x7f000001, 0x7fffffff, 0x0a000001, 0xac100001, 0xac1fffff, 0xc0a80101, 0xa9fea9fe, 0, 0x64400001, 0xffffffff, 0x08080808 });
+        const b: [4]u8 = @bitCast(@byteSwap(ip));
+        host = switch (src.below(8)) {
+            0 => try std.fmt.allocPrint(a, "{d}", .{ip}),
+            1 => try std.fmt.allocPrint(a, "0x{x}", .{ip}),
+            2 => try std.fmt.allocPrint(a, "0{o}", .{ip}),
+            3 => try std.fmt.allocPrint(a, "{d}.{d}", .{ b[0], ip & 0xffffff }),
+            4 => try std.fmt.allocPrint(a, "{d}.{d}.{d}", .{ b[0], b[1], ip & 0xffff }),
+            5 => try std.fmt.allocPrint(a, "0{o}.0x{x}.{d}.{d}", .{ b[0], b[1], b[2], b[3] }),
+            6 => try std.fmt.allocPrint(a, "[::ffff:{d}.{d}.{d}.{d}]", .{ b[0], b[1], b[2], b[3] }),
+            else => try std.fmt.allocPrint(a, "::ffff:{x}:{x}", .{ ip >> 16, ip & 0xffff }),
+        };
+    } else host = src.pick([]const u8, &.{ "localhost", "example.com", "[::1]", "[fe80::1]", "fd00::1", "127.0.0.1", "ff02::1", "2606:4700::1111", "metadata.google.internal" });
+    if (src.oneIn(3)) {
+        const at = src.below(host.len + 1);
+        host = try std.mem.concat(a, u8, &.{ host[0..at], src.pick([]const u8, &.{ ".", "0", "x", "[", "]", "%", ":", " " }), host[at..] });
+    }
+    appsec.driver.note(host);
+    if (!geode.net_policy.isPublicHost(host)) return;
+    const bare = if (host.len > 2 and host[0] == '[' and host[host.len - 1] == ']') host[1 .. host.len - 1] else host;
+    var hints = std.mem.zeroes(std.c.addrinfo);
+    hints.flags.NUMERICHOST = true;
+    var found: ?*std.c.addrinfo = null;
+    if (@intFromEnum(std.c.getaddrinfo(try a.dupeZ(u8, bare), null, &hints, &found)) != 0) return;
+    defer if (found) |f| std.c.freeaddrinfo(f);
+    const sa = (found orelse return).addr orelse return;
+    var v4: ?[4]u8 = null;
+    var private = false;
+    if (sa.family == std.posix.AF.INET) {
+        v4 = @bitCast(@as(*const std.posix.sockaddr.in, @ptrCast(@alignCast(sa))).addr);
+    } else {
+        const v6 = @as(*const std.posix.sockaddr.in6, @ptrCast(@alignCast(sa))).addr;
+        if (std.mem.allEqual(u8, v6[0..10], 0) and v6[10] == 0xff and v6[11] == 0xff) v4 = v6[12..16].* else private = v6[0] < 0x20 or v6[0] >= 0xfc;
+    }
+    if (v4) |b| private = b[0] == 0 or b[0] == 10 or b[0] == 127 or b[0] == 255 or (b[0] == 172 and b[1] >= 16 and b[1] < 32) or
+        (b[0] == 192 and b[1] == 168) or (b[0] == 169 and b[1] == 254) or (b[0] == 100 and b[1] >= 64 and b[1] < 128);
+    if (!private) return;
+    std.debug.print("taken for a public host: {f}\n", .{std.ascii.hexEscape(host, .lower)});
+    return error.ServerSideRequestForged;
+}
+
+test "appsec fuzz: no private address passes for a public host" {
+    try appsec.run(void, {}, fuzzPublicHost, 20000);
 }

@@ -14,7 +14,7 @@
 //!   * a HELLO succeeded only with a user's own password;
 //!   * the server is still running and still answers the admin.
 
-// CANARY: REQ=REQ-APPSEC-FUZZ-004; FEATURE="AppSecFuzz"; ASPECT=WireTargets; STATUS=TESTED; TEST=test-appsec-wire-fuzz; OWNER=security; UPDATED=2026-12-29
+// CANARY: REQ=REQ-APPSEC-FUZZ-004; FEATURE="AppSecFuzz"; ASPECT=WireTargets; STATUS=TESTED; TEST=test-appsec-wire-fuzz; OWNER=security; UPDATED=2026-12-22
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
@@ -109,6 +109,7 @@ const Fixture = struct {
         try self.adminOk("CREATE (:Public {name: 'public', n: 1})-[:NEXT]->(:Public {name: 'other', n: 2})");
         try self.adminOk("CREATE INDEX appsec_fts FOR (n:Public) ON (n.name) USING fulltext");
         appsec.driver.on_crash = killServer;
+        try expectOwnerOnly(tmp.dir, "jail/a/b/c/data");
         self.security_state = try self.securityState();
         self.graph_state = try self.graphState();
         // What the oracles below compare. A query that is refused, or shows
@@ -284,6 +285,23 @@ const Fixture = struct {
 
 var fixture: Fixture = undefined;
 
+/// Another local user can read or write nothing the server made. (The
+/// directory itself was made by this test, with this process's umask.)
+fn expectOwnerOnly(root: std.Io.Dir, data: []const u8) !void {
+    var dir = try root.openDir(io(), data, .{ .iterate = true });
+    defer dir.close(io());
+    var it = dir.iterate();
+    while (try it.next(io())) |entry| {
+        // The certificate is public.
+        if (std.mem.eql(u8, entry.name, "server.crt")) continue;
+        const st = try dir.statFile(io(), entry.name, .{});
+        if (st.permissions.toMode() & 0o077 != 0) {
+            std.debug.print("{s}: mode {o}\n", .{ entry.name, st.permissions.toMode() & 0o777 });
+            return error.DataReadableByOthers;
+        }
+    }
+}
+
 /// A crash of this process skips `deinit`, which left the server running.
 fn killServer() void {
     if (fixture.server.child.id) |pid| std.posix.kill(pid, .KILL) catch {};
@@ -404,6 +422,7 @@ const wrappers = [_][2][]const u8{
     .{ "RETURN 1 AS one NEXT ", "" },
     .{ "CALL { ", " }" },
     .{ "CALL () { ", " } RETURN 1" },
+    .{ "UNWIND [1] AS i ", "" },
     .{ "FOR i IN [1] ", "" },
     .{ "/*+BATCH*/ ", "" },
     .{ "/* x */ ", " // x" },
