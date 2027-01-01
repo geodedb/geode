@@ -159,6 +159,10 @@ jobs:
         apt-get update -qq
         apt-get install -y -qq --no-install-recommends git make shellcheck ripgrep >/dev/null
     - *checkout
+    - name: Trust the checkout
+      # The container's user does not own the workspace, and the script
+      # tests run git in it.
+      run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
     - name: governance-status-check
       if: ${{ !cancelled() && env.BRANCH == 'true' }}
       run: |
