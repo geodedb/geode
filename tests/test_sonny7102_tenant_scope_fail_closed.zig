@@ -78,7 +78,6 @@ test "SONNY-7102 / SONNY-7111 under strict tenancy CALL cdc.* is refused unscope
         "CALL cdc.disable()",
         "CALL cdc.export_diagnostics()",
         "CALL cdc.reset_guardrails()",
-        "CALL cdc.get_watermark()",
     };
     for (process_wide) |q| {
         try testing.expectError(error.CdcRefusedStrictTenancy, h.run(null, q));
@@ -91,10 +90,14 @@ test "SONNY-7102 / SONNY-7111 under strict tenancy CALL cdc.* is refused unscope
         "CALL cdc.status()",
         "CALL cdc.subscribe()",
         "CALL cdc.get_events()",
+        "CALL cdc.get_watermark()",
+        "CALL cdc.get_dlq(10)",
+        "CALL cdc.get_checkpoint('projector')",
+        "CALL cdc.checkpoint('projector', 1)",
     };
     for (tenant_bound) |q| try testing.expectError(error.CdcRefusedStrictTenancy, h.run(null, q));
     _ = try h.run(th.P, "CALL cdc.status()");
-    try testing.expectError(error.CdcNotEnabled, h.run(th.P, "CALL cdc.get_events()"));
+    for (tenant_bound[1..]) |q| try testing.expectError(error.CdcNotEnabled, h.run(th.P, q));
     // Naming another tenant's stream is refused.
     try testing.expectError(error.CdcCrossTenant, h.run(th.P, "CALL cdc.subscribe('" ++ th.U ++ "')"));
 }

@@ -384,6 +384,9 @@ const read_procedures = [_][]const u8{
     "CALL cdc.export_diagnostics()",
     "CALL cdc.get_guardrail_status()",
     "CALL cdc.get_watermark()",
+    "CALL cdc.get_events(0, 5)",
+    "CALL cdc.get_dlq(5)",
+    "CALL cdc.get_checkpoint('review')",
 };
 
 fn compareState(a: std.mem.Allocator, srv: *const Server, state: []const u8, tally: *Tally) !void {
@@ -446,6 +449,31 @@ test "SONNY-6561: the CDC surface answers the same over QUIC and gRPC, CDC off, 
     // call finds the engine running).
     tally.check(a, "enable  ", .admin, "CALL cdc.enable()", try quicCall(a, &srv, .admin, "CALL cdc.enable()"), try grpcCall(a, &srv, .admin, "CALL cdc.enable()"));
     try compareState(a, &srv, "on      ", &tally);
+    // Query both protocols against the same data. Two identical errors
+    // must never count as proof that a checkpoint was actually saved.
+    {
+        var writer = try quicConnect(a, &srv, .admin);
+        defer writer.deinit();
+        var write = try writer.executeAndCollect(a, "CREATE (:C807 {k: 1})", util.emptyParams(), 100);
+        defer write.deinit(a);
+        try std.testing.expect(write.error_code == null);
+        for ([_][]const u8{
+            "CALL cdc.get_events(1,1) YIELD sequence RETURN sequence",
+            "CALL cdc.checkpoint('review',1) YIELD seq RETURN seq",
+            "CALL cdc.get_checkpoint('review') YIELD seq RETURN seq",
+            "CALL cdc.get_watermark() YIELD current_watermark RETURN current_watermark",
+        }, [_][]const u8{ "sequence", "seq", "seq", "current_watermark" }) |q, col| {
+            const expected = try std.fmt.allocPrint(a, "rows cols={s} [1]", .{col});
+            defer a.free(expected);
+            const quic_response = try quicCall(a, &srv, .admin, q);
+            defer a.free(quic_response);
+            try std.testing.expectEqualStrings(expected, quic_response);
+            if (try grpcCall(a, &srv, .admin, q)) |answer| {
+                defer a.free(answer);
+                try std.testing.expectEqualStrings(expected, answer);
+            }
+        }
+    }
 
     tally.check(a, "disable ", .admin, "CALL cdc.disable()", try quicCall(a, &srv, .admin, "CALL cdc.disable()"), try grpcCall(a, &srv, .admin, "CALL cdc.disable()"));
     try compareState(a, &srv, "disabled", &tally);

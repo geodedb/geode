@@ -1932,9 +1932,13 @@ fn fleWriteRefused(err: anyerror) FleWriteError {
 }
 
 fn copyPropertyValue(self: *GraphStore, value: PropertyValue) !PropertyValue {
+    return copyPropertyValueWithAllocator(self.allocator, value);
+}
+
+fn copyPropertyValueWithAllocator(alloc: std.mem.Allocator, value: PropertyValue) !PropertyValue {
     return switch (value) {
-        .String => |s| PropertyValue{ .String = try self.allocator.dupe(u8, s) },
-        .ExtValue => |ext| PropertyValue{ .ExtValue = try copyExtValue(self, ext) },
+        .String => |s| PropertyValue{ .String = try alloc.dupe(u8, s) },
+        .ExtValue => |ext| PropertyValue{ .ExtValue = try copyExtValue(alloc, ext) },
         else => value,
     };
 }
@@ -1955,7 +1959,7 @@ pub fn freeDetachedPropertyValue(allocator: std.mem.Allocator, value: PropertyVa
     freePropertyValueWithAllocator(allocator, value);
 }
 
-fn copyExtValue(self: *GraphStore, value: @import("eval_extended.zig").ExtValue) !@import("eval_extended.zig").ExtValue {
+fn copyExtValue(alloc: std.mem.Allocator, value: @import("eval_extended.zig").ExtValue) !@import("eval_extended.zig").ExtValue {
     const ext_eval = @import("eval_extended.zig");
     const bitstring_mod = @import("types/bitstring.zig");
     const jsonb_mod = @import("types/jsonb.zig");
@@ -1983,79 +1987,79 @@ fn copyExtValue(self: *GraphStore, value: @import("eval_extended.zig").ExtValue)
         .UUID => |v| ext_eval.ExtValue{ .UUID = v },
         .Enum => |v| ext_eval.ExtValue{ .Enum = v },
         .IntRange => |v| ext_eval.ExtValue{ .IntRange = v },
-        .Str => |s| ext_eval.ExtValue{ .Str = try self.allocator.dupe(u8, s) },
-        .Bytea => |b| ext_eval.ExtValue{ .Bytea = try self.allocator.dupe(u8, b) },
-        .Json => |j| ext_eval.ExtValue{ .Json = try self.allocator.dupe(u8, j) },
-        .Geometry => |g| ext_eval.ExtValue{ .Geometry = .{ .wkb = try self.allocator.dupe(u8, g.wkb) } },
-        .LanguageTag => |lt| ext_eval.ExtValue{ .LanguageTag = .{ .tag = try self.allocator.dupe(u8, lt.tag) } },
+        .Str => |s| ext_eval.ExtValue{ .Str = try alloc.dupe(u8, s) },
+        .Bytea => |b| ext_eval.ExtValue{ .Bytea = try alloc.dupe(u8, b) },
+        .Json => |j| ext_eval.ExtValue{ .Json = try alloc.dupe(u8, j) },
+        .Geometry => |g| ext_eval.ExtValue{ .Geometry = .{ .wkb = try alloc.dupe(u8, g.wkb) } },
+        .LanguageTag => |lt| ext_eval.ExtValue{ .LanguageTag = .{ .tag = try alloc.dupe(u8, lt.tag) } },
         .VectorF32 => |vec| ext_eval.ExtValue{ .VectorF32 = .{
             .dim = vec.dim,
-            .data = try self.allocator.dupe(f32, vec.data),
+            .data = try alloc.dupe(f32, vec.data),
         } },
         .VectorI32 => |vec| ext_eval.ExtValue{ .VectorI32 = .{
             .dim = vec.dim,
-            .data = try self.allocator.dupe(i32, vec.data),
+            .data = try alloc.dupe(i32, vec.data),
         } },
         .SmallInt => |v| ext_eval.ExtValue{ .SmallInt = v },
         .BigInt => |v| ext_eval.ExtValue{ .BigInt = v },
         .Real => |v| ext_eval.ExtValue{ .Real = v },
         .Double => |v| ext_eval.ExtValue{ .Double = v },
-        .Text => |s| ext_eval.ExtValue{ .Text = try self.allocator.dupe(u8, s) },
+        .Text => |s| ext_eval.ExtValue{ .Text = try alloc.dupe(u8, s) },
         .Char => |c| ext_eval.ExtValue{ .Char = .{
-            .data = try self.allocator.dupe(u8, c.data),
+            .data = try alloc.dupe(u8, c.data),
             .n = c.n,
         } },
         .Varchar => |v| ext_eval.ExtValue{ .Varchar = .{
-            .data = try self.allocator.dupe(u8, v.data),
+            .data = try alloc.dupe(u8, v.data),
             .n = v.n,
         } },
         .Hash => |h| ext_eval.ExtValue{ .Hash = heap_mod.Hash{
             .alg = h.alg,
-            .digest = try self.allocator.dupe(u8, h.digest),
-            .salt = if (h.salt) |s| try self.allocator.dupe(u8, s) else null,
+            .digest = try alloc.dupe(u8, h.digest),
+            .salt = if (h.salt) |s| try alloc.dupe(u8, s) else null,
             .params = h.params,
         } },
         .TimeTZ => |v| ext_eval.ExtValue{ .TimeTZ = v },
         .Timestamp => |v| ext_eval.ExtValue{ .Timestamp = v },
         .Url => |u| ext_eval.ExtValue{ .Url = url_mod.Url{
-            .scheme = try self.allocator.dupe(u8, u.scheme),
-            .host = try self.allocator.dupe(u8, u.host),
+            .scheme = try alloc.dupe(u8, u.scheme),
+            .host = try alloc.dupe(u8, u.host),
             .port = u.port,
-            .path = try self.allocator.dupe(u8, u.path),
-            .query = if (u.query) |q| try self.allocator.dupe(u8, q) else null,
-            .fragment = if (u.fragment) |f| try self.allocator.dupe(u8, f) else null,
+            .path = try alloc.dupe(u8, u.path),
+            .query = if (u.query) |q| try alloc.dupe(u8, q) else null,
+            .fragment = if (u.fragment) |f| try alloc.dupe(u8, f) else null,
         } },
         .Domain => |d| blk: {
-            const labels_copy = try self.allocator.alloc([]const u8, d.labels.len);
+            const labels_copy = try alloc.alloc([]const u8, d.labels.len);
             for (d.labels, 0..) |label, i| {
-                labels_copy[i] = try self.allocator.dupe(u8, label);
+                labels_copy[i] = try alloc.dupe(u8, label);
             }
             break :blk ext_eval.ExtValue{ .Domain = url_mod.Domain{ .labels = labels_copy } };
         },
         .Jsonb => |doc| ext_eval.ExtValue{ .Jsonb = jsonb_mod.JsonbDocument{
-            .data = try self.allocator.dupe(u8, doc.data),
-            .allocator = self.allocator,
+            .data = try alloc.dupe(u8, doc.data),
+            .allocator = alloc,
         } },
         .Xml => |doc| ext_eval.ExtValue{ .Xml = xml_mod.XmlDocument{
-            .data = try self.allocator.dupe(u8, doc.data),
+            .data = try alloc.dupe(u8, doc.data),
         } },
         .BitString => |bs| ext_eval.ExtValue{ .BitString = bitstring_mod.BitString{
-            .bytes = try self.allocator.dupe(u8, bs.bytes),
+            .bytes = try alloc.dupe(u8, bs.bytes),
             .bit_length = bs.bit_length,
         } },
         .VarBit => |bs| ext_eval.ExtValue{ .VarBit = bitstring_mod.BitString{
-            .bytes = try self.allocator.dupe(u8, bs.bytes),
+            .bytes = try alloc.dupe(u8, bs.bytes),
             .bit_length = bs.bit_length,
         } },
         .Array => |arr| ext_eval.ExtValue{ .Array = .{
             .elem_type = arr.elem_type,
-            .data = try self.allocator.dupe(u8, arr.data),
-            .allocator = self.allocator,
+            .data = try alloc.dupe(u8, arr.data),
+            .allocator = alloc,
         } },
         .List => |list| blk: {
-            const copied = try self.allocator.alloc(ext_eval.ExtValue, list.len);
+            const copied = try alloc.alloc(ext_eval.ExtValue, list.len);
             for (list, 0..) |item, i| {
-                copied[i] = try copyExtValue(self, item);
+                copied[i] = try copyExtValue(alloc, item);
             }
             break :blk ext_eval.ExtValue{ .List = copied };
         },
@@ -4234,13 +4238,34 @@ pub const GraphStore = struct {
     /// into the cache map.
     fn hydrateNodeCb(ctx: *anyopaque, allocator: std.mem.Allocator, node_id: u64) anyerror!?Node {
         const self: *GraphStore = @ptrCast(@alignCast(ctx));
+        return self.hydrateProbeFields(allocator, node_id, .all);
+    }
+
+    // CANARY: REQ=REQ-SONNY-RETRIEVAL-READY-001; FEATURE="RetrievalReady"; ASPECT=ProbeFields; STATUS=TESTED; TEST=tests/test_retrieval_ready.zig; OWNER=storage; UPDATED=2026-12-31
+    /// Graph, labels and the stored tenant tag are part of every snapshot.
+    /// Use .all whenever a row predicate can inspect arbitrary properties.
+    pub const ProbeFields = union(enum) {
+        all,
+        metadata,
+        property: []const u8,
+
+        fn includes(self: ProbeFields, key: []const u8) bool {
+            return switch (self) {
+                .all => true,
+                .metadata => false,
+                .property => |name| std.mem.eql(u8, name, key),
+            };
+        }
+    };
+
+    fn hydrateProbeFields(self: *GraphStore, allocator: std.mem.Allocator, node_id: u64, fields: ProbeFields) anyerror!?Node {
         const adapter = global_adapter orelse return null;
         const gs = self.resolveNodeGraphSlot(node_id) orelse return null;
         defer self.unpinIdMap(gs.map);
         // SONNY-6621: a graph dropped under the read leaves the node absent
         // (as `hydrateEdgeCb` treats it), not unreadable; any other error is
         // the read's.
-        var node = (materializeNodeFromEngine(adapter, allocator, gs.graph_name, gs.slot_id, node_id) catch |err| switch (err) {
+        var node = (materializeProbeFields(adapter, allocator, gs.graph_name, gs.slot_id, node_id, fields) catch |err| switch (err) {
             error.GraphNotFound => return null,
             else => return err,
         }) orelse return null;
@@ -4265,6 +4290,17 @@ pub const GraphStore = struct {
         graph_name: []const u8,
         slot_id: u64,
         public_id: u64,
+    ) anyerror!?Node {
+        return materializeProbeFields(adapter, allocator, graph_name, slot_id, public_id, .all);
+    }
+
+    fn materializeProbeFields(
+        adapter: *graph_storage_adapter.StorageAdapter,
+        allocator: std.mem.Allocator,
+        graph_name: []const u8,
+        slot_id: u64,
+        public_id: u64,
+        fields: ProbeFields,
     ) anyerror!?Node {
         // CANARY: REQ=REQ-SONNY-3314-IDMAP-PINS; FEATURE="IdMap"; ASPECT=StoragePinOnNodeHydration; STATUS=TESTED; TEST=tests/test_sonny3314_idmap_holders.zig; OWNER=storage; UPDATED=2026-12-21
         // SONNY-3314: the IdMap owns the name, but only a storage pin
@@ -4310,45 +4346,49 @@ pub const GraphStore = struct {
         parts_owned_here = false;
         errdefer freeNodeValue(allocator, &node);
 
-        // Properties (all user-visible properties; internal keys are filtered by
-        // the adapter's shouldExposePropertyKey).
-        var props = graph_storage_adapter.StorageAdapter.getAllNodePropertiesPinned(mg, slot_id, allocator) catch |err| switch (err) {
-            error.NodeNotFound => {
-                // SONNY-3314: the node built so far is freed (it leaked).
-                freeNodeValue(allocator, &node);
-                return null;
-            },
-            else => return err,
-        };
-        defer {
+        // Skip unrelated payloads before decoding. Keep the usual property
+        // conversion and tombstone handling. The tenant read below is
+        // independent of the user-visible property selection.
+        if (fields != .metadata) {
+            const key = if (fields == .property) fields.property else null;
+            var props = graph_storage_adapter.StorageAdapter.getNodeFieldsPinned(mg, slot_id, allocator, key) catch |err| switch (err) {
+                error.NodeNotFound => {
+                    // SONNY-3314: the node built so far is freed (it leaked).
+                    freeNodeValue(allocator, &node);
+                    return null;
+                },
+                else => return err,
+            };
+            defer {
+                var pit = props.iterator();
+                while (pit.next()) |e| {
+                    allocator.free(e.key_ptr.*);
+                    // Engine storage PropertyValue: only `.string` owns heap.
+                    switch (e.value_ptr.*) {
+                        .string => |s| allocator.free(s),
+                        else => {},
+                    }
+                }
+                props.deinit();
+            }
             var pit = props.iterator();
             while (pit.next()) |e| {
-                allocator.free(e.key_ptr.*);
-                // Engine storage PropertyValue: only `.string` owns heap.
-                switch (e.value_ptr.*) {
-                    .string => |s| allocator.free(s),
-                    else => {},
-                }
+                // C3 (review-0023): skip `.null` — the adapter's removeNodeProperty
+                // writes a `.null` TOMBSTONE (putPropertyTxn(key, .null)), it never
+                // physically deletes the key. Materializing the tombstone as a
+                // present PropertyValue.Null made a durably-REMOVEd property
+                // resurface after reopen (live remove = fetchRemove = truly absent).
+                if (e.value_ptr.* == .null) continue;
+                const value = try graph_storage_adapter.fromStorageProperty(allocator, e.value_ptr.*);
+                // SONNY-6268: failure-atomic put (the value leaked when the slot
+                // could not be made). A duplicate key (shouldn't happen) keeps
+                // the last value and frees the one it replaces (that leaked too).
+                const replaced = node.properties.putValue(allocator, e.key_ptr.*, value) catch |err| {
+                    freePropertyValueWithAllocator(allocator, value);
+                    return err;
+                };
+                if (replaced) |old| freePropertyValueWithAllocator(allocator, old);
             }
-            props.deinit();
-        }
-        var pit = props.iterator();
-        while (pit.next()) |e| {
-            // C3 (review-0023): skip `.null` — the adapter's removeNodeProperty
-            // writes a `.null` TOMBSTONE (putPropertyTxn(key, .null)), it never
-            // physically deletes the key. Materializing the tombstone as a
-            // present PropertyValue.Null made a durably-REMOVEd property
-            // resurface after reopen (live remove = fetchRemove = truly absent).
-            if (e.value_ptr.* == .null) continue;
-            const value = try graph_storage_adapter.fromStorageProperty(allocator, e.value_ptr.*);
-            // SONNY-6268: failure-atomic put (the value leaked when the slot
-            // could not be made). A duplicate key (shouldn't happen) keeps
-            // the last value and frees the one it replaces (that leaked too).
-            const replaced = node.properties.putValue(allocator, e.key_ptr.*, value) catch |err| {
-                freePropertyValueWithAllocator(allocator, value);
-                return err;
-            };
-            if (replaced) |old| freePropertyValueWithAllocator(allocator, old);
         }
 
         // Tenant id: persisted as an internal property; absent ⇒ default.
@@ -4517,6 +4557,7 @@ pub const GraphStore = struct {
         // write-executor budget scope (thread-local; no-op for read queries /
         // other threads). COARSE accounting by design: struct + name/label
         // bytes + per-property entry overhead + string payloads.
+        if (@import("builtin").is_test) _ = test_scan_boxes.fetchAdd(1, .monotonic);
         write_budget.chargeStoreBytes(approxDetachedNodeBytes(box));
         return box;
     }
@@ -4538,11 +4579,17 @@ pub const GraphStore = struct {
         ctx: anytype,
         comptime decide: fn (@TypeOf(ctx), *const Node) bool,
     ) ?bool {
-        const mut: *GraphStore = @constCast(self);
-        var node: Node = mut.snapshotResidentNodeForScan(node_id) orelse
-            ((hydrateNodeCb(@ptrCast(mut), mut.allocator, node_id) catch return null) orelse return null);
-        defer freeNodeValue(mut.allocator, &node);
+        var node = (self.transientNodeChecked(node_id) catch return null) orelse return null;
+        defer freeNodeValue(self.allocator, &node);
         return decide(ctx, &node);
+    }
+
+    /// Owned snapshot for a read that needs to distinguish a missing row
+    /// from a storage failure. Release with freeNodeValue(self.allocator, &node).
+    pub fn transientNodeChecked(self: *const GraphStore, node_id: u64) !?Node {
+        const mut: *GraphStore = @constCast(self);
+        if (mut.snapshotResidentNodeForScan(node_id)) |node| return node;
+        return try hydrateNodeCb(@ptrCast(mut), mut.allocator, node_id);
     }
 
     /// SONNY-1979: deep-copy the RESIDENT node body for `node_id` into a caller-
@@ -4564,22 +4611,51 @@ pub const GraphStore = struct {
     /// cache or index — the copy is destined for a detached scan box freed at the
     /// per-graph grace boundary. Mirrors the copy half of `cloneOneNode`.
     fn cloneNodeOwned(self: *GraphStore, src: *const Node) !Node {
-        const labels_copy = try self.allocator.alloc([]const u8, src.labels.len);
-        for (src.labels, 0..) |label, i| {
-            labels_copy[i] = try self.allocator.dupe(u8, label);
+        return cloneNodeInto(self.allocator, src);
+    }
+
+    // CANARY: REQ=REQ-SONNY-3368-BOUNDED-JOIN; FEATURE="MultiChainRelationshipMatch"; ASPECT=TransientProbe; STATUS=TESTED; TEST=tests/test_sonny3368_repeated_start.zig; OWNER=engine; UPDATED=2026-12-30
+    /// A predicate-only reader consumes this independent copy before it
+    /// resets its scratch arena. No reference to a resident value escapes
+    /// the shard lock. On a miss, hydrate only after releasing that lock.
+    pub fn snapshotForProbe(self: *const GraphStore, scratch: *std.heap.ArenaAllocator, id: u64) !?Node {
+        return self.snapshotProbeFields(scratch, id, .all);
+    }
+
+    /// A partial snapshot belongs to this probe only. Never put it in the
+    /// resident cache or evaluate a general predicate on it.
+    pub fn snapshotProbeFields(self: *const GraphStore, scratch: *std.heap.ArenaAllocator, id: u64, fields: ProbeFields) !?Node {
+        const mut: *GraphStore = @constCast(self);
+        {
+            mut.nodes.lockShardShared(id);
+            defer mut.nodes.unlockShardShared(id);
+            if (mut.nodes.getPtrUnlocked(id)) |resident| return try cloneProbeFields(scratch.allocator(), resident, fields);
         }
-        var props = CompactPropertyMap.init(self.allocator);
+        return try mut.hydrateProbeFields(scratch.allocator(), id, fields);
+    }
+
+    fn cloneNodeInto(alloc: std.mem.Allocator, src: *const Node) !Node {
+        return cloneProbeFields(alloc, src, .all);
+    }
+
+    fn cloneProbeFields(alloc: std.mem.Allocator, src: *const Node, fields: ProbeFields) !Node {
+        const labels_copy = try alloc.alloc([]const u8, src.labels.len);
+        for (src.labels, 0..) |label, i| {
+            labels_copy[i] = try alloc.dupe(u8, label);
+        }
+        var props = CompactPropertyMap.init(alloc);
         var prop_it = src.properties.iterator();
         while (prop_it.next()) |prop| {
-            const key = try self.allocator.dupe(u8, prop.key_ptr.*);
-            try props.put(key, try copyPropertyValue(self, prop.value_ptr.*));
+            if (!fields.includes(prop.key_ptr.*)) continue;
+            const key = try alloc.dupe(u8, prop.key_ptr.*);
+            try props.put(key, try copyPropertyValueWithAllocator(alloc, prop.value_ptr.*));
         }
         return .{
             .id = src.id,
             .labels = labels_copy,
             .properties = props,
-            .graph_name = try self.allocator.dupe(u8, src.graph_name),
-            .tenant_id = try self.allocator.dupe(u8, src.tenant_id),
+            .graph_name = try alloc.dupe(u8, src.graph_name),
+            .tenant_id = try alloc.dupe(u8, src.tenant_id),
         };
     }
 
@@ -10871,7 +10947,10 @@ pub const GraphStore = struct {
     // new_len) tear is reachable. For the fits-in-capacity append (ptr unchanged,
     // len release-stored after the slot write) the same acquire load guarantees a
     // reader that sees the new len also sees the fully-written slot.
-    fn adjItemsSnapshot(list: *const std.ArrayList(u64)) []const u64 {
+    // Take this snapshot while the cache slot is stable. Preserve the
+    // acquire order for an append to the adjacency list itself.
+    fn adjItemsSnapshot(entry: *const AdjList) []const u64 {
+        const list = &entry.list;
         const len = @atomicLoad(usize, &list.items.len, .acquire);
         const ptr = list.items.ptr;
         return ptr[0..len];
@@ -10881,14 +10960,12 @@ pub const GraphStore = struct {
     // not "no edges".
     fn outAdjItems(self: *const GraphStore, node_id: u64) !?[]const u64 {
         const cache: *AdjCache = @constCast(&self.outgoing_edges);
-        const p = (try cache.getOrHydratePtr(node_id)) orelse return null;
-        return adjItemsSnapshot(&p.list);
+        return cache.getOrHydrateProjected(node_id, []const u64, adjItemsSnapshot);
     }
 
     fn inAdjItems(self: *const GraphStore, node_id: u64) !?[]const u64 {
         const cache: *AdjCache = @constCast(&self.incoming_edges);
-        const p = (try cache.getOrHydratePtr(node_id)) orelse return null;
-        return adjItemsSnapshot(&p.list);
+        return cache.getOrHydrateProjected(node_id, []const u64, adjItemsSnapshot);
     }
 
     // CANARY: REQ=REQ-SONNY-6607-ADJACENCY-PROPERTY-READ-FAILURE; FEATURE="StorageIntegrity"; ASPECT=ErrorReturningGetters; STATUS=TESTED; TEST=tests/test_sonny6607_adjacency_property_read_failure.zig; OWNER=storage; UPDATED=2026-11-15
@@ -10897,16 +10974,15 @@ pub const GraphStore = struct {
     /// unchecked getter returns null for both, so a traversal took a node
     /// whose evicted list could not be rebuilt for a dead end.
     pub fn getOutgoingEdgeIdsOrError(self: *const GraphStore, node_id: u64) !?[]const u64 {
+        if (@import("builtin").is_test) _ = test_outgoing_reads.fetchAdd(1, .monotonic);
         const cache: *AdjCache = @constCast(&self.outgoing_edges);
-        const p = (try cache.getOrHydratePtr(node_id)) orelse return null;
-        return adjItemsSnapshot(&p.list);
+        return cache.getOrHydrateProjected(node_id, []const u64, adjItemsSnapshot);
     }
 
     /// SONNY-6607 (1): `getIncomingEdgeIds`, as `getOutgoingEdgeIdsOrError`.
     pub fn getIncomingEdgeIdsOrError(self: *const GraphStore, node_id: u64) !?[]const u64 {
         const cache: *AdjCache = @constCast(&self.incoming_edges);
-        const p = (try cache.getOrHydratePtr(node_id)) orelse return null;
-        return adjItemsSnapshot(&p.list);
+        return cache.getOrHydrateProjected(node_id, []const u64, adjItemsSnapshot);
     }
 
     /// ENG-3983: FAIL-CLOSED adjacency reads. `getOutgoingEdgeIds` /
@@ -10920,14 +10996,12 @@ pub const GraphStore = struct {
     /// mutation path can refuse the write instead of silently corrupting.
     pub fn getOutgoingEdgeIdsChecked(self: *const GraphStore, node_id: u64) ![]const u64 {
         const cache: *AdjCache = @constCast(&self.outgoing_edges);
-        const p = (try cache.getOrHydratePtr(node_id)) orelse return &[_]u64{};
-        return adjItemsSnapshot(&p.list);
+        return (try cache.getOrHydrateProjected(node_id, []const u64, adjItemsSnapshot)) orelse &[_]u64{};
     }
 
     pub fn getIncomingEdgeIdsChecked(self: *const GraphStore, node_id: u64) ![]const u64 {
         const cache: *AdjCache = @constCast(&self.incoming_edges);
-        const p = (try cache.getOrHydratePtr(node_id)) orelse return &[_]u64{};
-        return adjItemsSnapshot(&p.list);
+        return (try cache.getOrHydrateProjected(node_id, []const u64, adjItemsSnapshot)) orelse &[_]u64{};
     }
 
     pub fn getOutgoingEdges(self: *const GraphStore, allocator: std.mem.Allocator, node_id: u64) ![]Edge {
@@ -18326,6 +18400,17 @@ pub fn getCloneNodesTotal() u64 {
     return g_clone_nodes_total.load(.acquire);
 }
 
+var test_scan_boxes: std.atomic.Value(u64) = .init(0);
+pub fn testScanBoxes() u64 {
+    return test_scan_boxes.load(.monotonic);
+}
+var test_outgoing_reads: std.atomic.Value(u64) = .init(0);
+pub fn resetTestOutgoingReads() void {
+    test_outgoing_reads.store(0, .monotonic);
+}
+pub fn testOutgoingReads() u64 {
+    return test_outgoing_reads.load(.monotonic);
+}
 pub fn resetGetNodesByLabelsCount() void {
     g_get_nodes_by_labels_count.store(0, .release);
 }

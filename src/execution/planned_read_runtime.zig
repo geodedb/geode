@@ -252,6 +252,16 @@ fn sessionIsRestricted(context: ExecutionContext) bool {
     return sessionTenantConcrete(context) or execution.wouldEvaluateRLS();
 }
 
+/// A shape eligible for storage execution can still fall back to the live
+/// graph when a tenant filter or row policy applies. Keep that graph's
+/// shared hold until the transport finishes materializing the rows. A
+/// checkpoint may reclaim detached scan records between any two reads of
+/// an unguarded traversal. An unrestricted storage scan takes its own locks.
+pub fn lockLiveReadFallback(graph_name: []const u8, context: ExecutionContext, has_row_policy: bool) ?graph_store.GraphLockHandle {
+    if (!has_row_policy and !sessionIsRestricted(context)) return null;
+    return graph_store.acquireGraphReadLockTagged(graph_name, .fallback);
+}
+
 pub fn buildPlanIfSupported(allocator: std.mem.Allocator, q: *const ast.Query, context: ExecutionContext) !?Plan {
     var binding_names = std.ArrayList([]const u8).empty;
     errdefer {
@@ -1014,8 +1024,8 @@ fn executePatternQuery(
 
     if (chain.hops.len == 0) {
         var id_buf: [100]u64 = undefined;
-        const selected = if (q.where_clause != null and plan.root_index != null)
-            candidateIdSlots(allocator, plan.graph_name, q, param_names, param_values, &id_buf)
+        const selected = if (q.where_clause != null and plan.root_index != null and start_slots.len > 0)
+            try candidateIdSlots(allocator, plan.graph_name, q, context, param_names, param_values, &id_buf)
         else
             null;
         for (start_slots, 0..) |slot_id, idx| {
@@ -1174,15 +1184,69 @@ pub fn candidateIds(
     return buf[0..values.len];
 }
 
+// CANARY: REQ=REQ-SONNY-779-BOUND-KNN; FEATURE="VectorKnn"; ASPECT=ScopedCandidates; STATUS=TESTED; TEST=tests/test_sonny779_search_ids.zig; OWNER=execution; UPDATED=2026-12-31
+/// Only the whole predicate id(bound) IN knn(...) with a constant vector
+/// or vector parameter. A conjunction, an outer binding or a computed
+/// expression could change which rows first evaluate the call.
+pub fn knnSearch(q: *const ast.Query) ?ast.Expr {
+    const term = q.where_clause orelse return null;
+    if (term != .InListExpr or q.with_clause != null or q.match.chains.len != 1 or !isStorageNativeQuery(q)) return null;
+    const chain = q.match.chains[0];
+    if (chain.hops.len != 0 or chain.is_optional or chain.name != null) return null;
+    const head = chain.head orelse return null;
+    if (head.labels.len != 1 or head.props != null) return null;
+    const name = head.name orelse return null;
+    const lhs = term.InListExpr.value.*;
+    if (lhs != .Call) return null;
+    const id = lhs.Call;
+    if (id.callee.* != .Ident or !std.ascii.eqlIgnoreCase(id.callee.Ident.orig, "id") or
+        id.distinct or id.args.len != 1 or id.args[0].* != .Ident or
+        !std.mem.eql(u8, id.args[0].Ident.orig, name)) return null;
+    const rhs = term.InListExpr.list_expr.*;
+    if (rhs != .Call or rhs.Call.distinct or rhs.Call.callee.* != .Ident or
+        !std.ascii.eqlIgnoreCase(rhs.Call.callee.Ident.orig, "knn")) return null;
+    const args = rhs.Call.args;
+    if (args.len != 4 or args[0].* != .String or args[3].* != .String or
+        args[2].* != .Int or args[2].Int < 1 or args[2].Int > 100) return null;
+    const input = args[1].*;
+    if (input != .Call or input.Call.distinct or input.Call.callee.* != .Ident or
+        !std.ascii.eqlIgnoreCase(input.Call.callee.Ident.orig, "vectorf32") or input.Call.args.len != 1) return null;
+    switch (input.Call.args[0].*) {
+        .Param => {},
+        .List, .ArrayLit => |values| for (values) |v| {
+            if (!exprIsLiteralOrParam(v.*)) return null;
+        },
+        else => return null,
+    }
+    return rhs;
+}
+
 fn candidateIdSlots(
     allocator: std.mem.Allocator,
     graph_name: []const u8,
     q: *const ast.Query,
+    context: ExecutionContext,
     param_names: []const []const u8,
     param_values: []const Value,
     buf: []u64,
-) ?[]const u64 {
-    const ids = candidateIds(q, param_names, param_values, buf) orelse return null;
+) !?[]const u64 {
+    const ids = candidateIds(q, param_names, param_values, buf) orelse blk: {
+        // The storage plan has at least one matched row. Run the same
+        // evaluator as WHERE, in the same statement and visibility scope;
+        // only a memoized answer can narrow this materialization.
+        const call = knnSearch(q) orelse return null;
+        const env = Env{
+            .names = &.{},
+            .values = &.{},
+            .param_names = param_names,
+            .param_values = param_values,
+            .allocator = allocator,
+            .exec_context = @constCast(&context),
+        };
+        try read_budget.check();
+        _ = try eval.evalExpr(value_utilities.lentAllocator(allocator), call, env);
+        break :blk eval.cachedKnnIds(call.Call.args, buf) orelse return null;
+    };
     const store = graph_store.getGlobalStore(allocator);
     for (ids, 0..) |id, i| {
         // A cold or incomplete public-id map does not establish absence.

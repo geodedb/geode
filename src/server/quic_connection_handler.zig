@@ -2107,7 +2107,8 @@ pub const BufferedProtoReader = struct {
     /// `max_client_message_bytes` (for the 54000 answer).
     oversize_declared_len: u32 = 0,
     /// #864 §10 per-stream stall observability.  Monotonic-clock
-    /// timestamp of the most recent `nextMessage` iteration (either a
+    /// timestamp of a completed retrieval batch or the most recent
+    /// `nextMessage` iteration (either a
     /// successful message delivery, an EOF, a WouldBlock tick, or a
     /// raw read returning bytes).  Read by the process-wide watchdog
     /// via the registry to compute per-stream idle time — distinguishes
@@ -2194,8 +2195,36 @@ pub const BufferedProtoReader = struct {
         return self.conn_id;
     }
 
+    // SONNY-668: dedicated stream loops and cooperative owners must use
+    // the same cancellation lifetime, including on dispatch errors.
+    pub fn beginStatement(self: *BufferedProtoReader) void {
+        // A watchdog or CANCEL belongs to the statement being executed.
+        // A packet can already be buffered while the previous one runs.
+        // The dispatcher is serial per reader and joins that statement's
+        // workers before this boundary. Keep transport shutdown sticky.
+        self.cancel_requested.store(false, .release);
+        self.recordActivity();
+        read_budget.setStreamCancelSource(self.stream.shutdown_requested);
+        read_budget.setWatchdogCancelSource(&self.cancel_requested);
+        read_budget.setProgressSink(.{ .reader = self, .notify = recordBatch });
+    }
+
+    // Only completed batches count. Never clear an actual cancel, even
+    // if the batch finished just as the request was cancelled.
+    fn recordBatch(ptr: *anyopaque) void {
+        const self: *BufferedProtoReader = @ptrCast(@alignCast(ptr));
+        proto_reader_metrics.recordActivity();
+        self.recordActivity();
+    }
+
+    pub fn endStatement() void {
+        read_budget.setProgressSink(null);
+        read_budget.setStreamCancelSource(null);
+        read_budget.setWatchdogCancelSource(null);
+    }
+
     /// GAP-ENT-0045 registry callback: the stall watchdog requests abort of
-    /// this reader's in-flight executor (set-once; polled by read_budget).
+    /// this reader's in-flight executor (latched per statement and polled by read_budget).
     fn registryRequestCancel(ptr: *anyopaque) void {
         const self: *BufferedProtoReader = @ptrCast(@alignCast(ptr));
         self.cancel_requested.store(true, .release);
@@ -4041,16 +4070,6 @@ fn runStreamQueryLoopWithReader(
     peer_ip: []const u8,
 ) void {
     _ = transport;
-    // GAP-ENT-0045: wire the executor cancel sources for every query this
-    // stream handler dispatches — the transport's connection-close flag
-    // (set the instant the client disconnects / resets / is idle-reaped;
-    // the same source the node-scan streaming cancel binds) plus this
-    // reader's watchdog abort flag. Cleared on handler exit (threads are
-    // pooled; a stale thread-local would cancel an unrelated stream).
-    read_budget.setStreamCancelSource(stream.shutdown_requested);
-    read_budget.setWatchdogCancelSource(&line_reader.cancel_requested);
-    defer read_budget.setStreamCancelSource(null);
-    defer read_budget.setWatchdogCancelSource(null);
     while (true) {
         const packet_opt = line_reader.nextMessage() catch |err| {
             if (isIdleStreamReadError(err)) return;
@@ -4080,6 +4099,8 @@ fn runStreamQueryLoopWithReader(
             continue;
         };
 
+        line_reader.beginStatement();
+        defer BufferedProtoReader.endStatement();
         {
             // OTel transport request instrumentation. op_name is "QUERY" for
             // all requests at this layer; Task 10 will refine per parsed type.
@@ -4751,14 +4772,8 @@ fn processFirstStreamPacket(
         return true;
     };
 
-    // GAP-ENT-0045: cooperative first-stream owners service MANY streams on
-    // one thread — install this packet's cancel sources for the duration of
-    // its dispatch only, and clear them before the owner moves to the next
-    // stream (a stale thread-local would cancel an unrelated stream's query).
-    read_budget.setStreamCancelSource(stream.shutdown_requested);
-    read_budget.setWatchdogCancelSource(&line_reader.cancel_requested);
-    defer read_budget.setStreamCancelSource(null);
-    defer read_budget.setWatchdogCancelSource(null);
+    line_reader.beginStatement();
+    defer BufferedProtoReader.endStatement();
 
     {
         const om = @import("otel_metrics");
@@ -7908,6 +7923,7 @@ fn handleClientMessage(
             const request_principal = execution.session_graph.requestPrincipal(&principal_for_request);
 
             var exec_context = execution.ExecutionContext{
+                .batch_requested = std.mem.startsWith(u8, query_text, "/*+BATCH*/"),
                 .catalog = catalog,
                 .user = state.authenticated_user,
                 .role = role,
@@ -8186,9 +8202,7 @@ fn handleClientMessage(
             // returns false (no response sent, no side effects) when it cannot
             // batch — group-commit disabled or any statement is not a simple
             // node MERGE — and we fall through to the normal dispatch.
-            const BATCH_SENTINEL = "/*+BATCH*/";
-            const batch_requested = std.mem.startsWith(u8, query_text, BATCH_SENTINEL);
-            if (batch_requested and
+            if (exec_context.batch_requested and
                 is_mutation and
                 node_merge_writes_ok and
                 node_fast_paths_ok and
@@ -8526,6 +8540,7 @@ fn handleClientMessage(
             var read_session: ?graph_store.QueryReadSession = null;
             var point_read_view: ?graph_store.PointReadView = null;
             var prev_active_read_store: ?*graph_store.GraphStore = null;
+            var path_read_active = false;
             // Task 1 (throughput plan): start per-mutation timing sample.
             // Scope note: only mutations go through the write-lock branch and
             // then the executeProgramWithContext path in `.rows`; read queries
@@ -8591,11 +8606,27 @@ fn handleClientMessage(
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
                     }
-                } else if (stmt_plan.point_read and !execution.wouldEvaluateRLS()) {
+                } else if (query_traits.singleBudgetedPath(stmt_plan, &parse_result.program) and
+                    !execution.wouldEvaluateRLS())
+                {
+                    // Hydrate before locking as in snapshotUnderReadLock.
+                    // Long or unbounded traversals retain the snapshot path.
+                    const live = graph_store.getWritableGlobalStore(gpa);
+                    live.requireGraphHydrated(lock_graph) catch |err| {
+                        const info = proto_util.mapError(err);
+                        try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
+                        return;
+                    };
+                    graph_lock_handle = graph_store.acquireGraphReadLockTagged(lock_graph, .fallback);
+                    prev_active_read_store = graph_store.pushActiveQueryReadStore(live);
+                    path_read_active = true;
+                } else if (query_traits.pointReadWithBindings(stmt_plan, &parse_result.program, exec_context) and
+                    !execution.wouldEvaluateRLS())
+                {
                     // GAP-0805: hold the shared read lock across the brief
                     // point-read execute window, backed by a zero-copy view.
                     // SONNY-2743: only when the rest of the program does
-                    // nothing (`stmt_plan.point_read`).
+                    // nothing (`pointReadWithBindings`).
                     // `graph_lock_handle` keeps the lock alive until the
                     // defer block releases it.
                     // NOTE: RLS-evaluating reads bypass this path (wouldEvaluateRLS()
@@ -8623,39 +8654,10 @@ fn handleClientMessage(
                         }
                     }
                 } else if (readServedEngineDirect(state, &analysis, query_graph_name)) {
-                    // GAP-0900 / GAP-0902 (scan/analytical no-clone): the read is
-                    // served ENGINE-DIRECT in the `.rows` arm below — either by
-                    // the `node_scan_stream` fast path (bounded `MATCH (n:Label)
-                    // RETURN n [LIMIT k]`, projection, simple WHERE, count) OR,
-                    // for the analytical shapes (single-chain ORDER BY / DISTINCT
-                    // / multi-aggregate / WHERE-count), by the storage-native
-                    // planned-read + fast paths (top-K, property-aggregate). All
-                    // read slot ids + the needed properties straight from the
-                    // storage adapter (O(result)/O(scanned) cheap-property reads,
-                    // never the cache map) and never consume the active read
-                    // store, so the O(all-nodes) `QueryReadSession` deep-clone
-                    // here was pure wasted work AND — under the bounded node cache
-                    // — materialized EVERY evicted node into an O(N)-resident
-                    // snapshot (81 GB at 14.27M, the RSS balloon).
-                    //
-                    // Skip the snapshot entirely: leave the active read store
-                    // unpushed so the executor's `getGlobalStore` resolves to the
-                    // live store (whose IdMap + label index are the authoritative
-                    // source the clone copied anyway). The engine-direct paths
-                    // take their own brief per-graph/per-shard read locks while
-                    // reading, so isolation against concurrent ingest is the same
-                    // fuzzy-live semantics they already have for the scan shape.
-                    // FLE decrypt-on-read and tenant filtering are unaffected;
-                    // P3a: RLS-evaluating reads are NO LONGER excluded by
-                    // `readServedEngineDirect` — the secondary gate at QCH:7040
-                    // (!rls_active) keeps them off node_scan_stream, routing them
-                    // to executeProgramWithContext (legacy executor, live store)
-                    // which applies passesRLSFilter per candidate.  The snapshot
-                    // clone is therefore NOT needed for isolation.
-                    // `isStorageNativeReadShape` guarantees these analytical reads
-                    // run engine-direct (never the legacy resident-only executor),
-                    // so a skipped snapshot can never strand them on a partial
-                    // (resident-only) view.
+                    // GAP-0900 / GAP-0902: avoid a graph-sized snapshot. The
+                    // live executor still needs a shared hold when the session
+                    // cannot use the storage-native plan (SONNY-668).
+                    graph_lock_handle = planned_read_runtime.lockLiveReadFallback(lock_graph, exec_context, authenticatedReadNeedsRlsSnapshot(state));
                 } else {
                     // Reads: snapshot under the shared reader lock, then
                     // release immediately. Executor reads from the thread-
@@ -8726,6 +8728,7 @@ fn handleClientMessage(
                 // session on every exit path (including early returns on
                 // error).  `pushActiveQueryReadStore` returned the previous
                 // value so nested read scopes restore correctly.
+                if (path_read_active) graph_store.popActiveQueryReadStore(prev_active_read_store);
                 if (read_session) |*session| {
                     graph_store.popActiveQueryReadStore(prev_active_read_store);
                     session.deinit();

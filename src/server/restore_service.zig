@@ -36,8 +36,11 @@ fn response(allocator: std.mem.Allocator, status: jobs.Snapshot) !schema.Restore
     errdefer allocator.free(phase);
     const message = switch (status.state) {
         .queued, .running => try allocator.dupe(u8, "Restore pending; poll job_id for progress. The server still serves its current data."),
-        .completed => try std.fmt.allocPrint(allocator, "Restore verified and staged. The server still serves its current data; restart with --data-dir {s} to use the restored copy.", .{status.restore_dir}),
-        .failed => try std.fmt.allocPrint(allocator, "Restore failed: {s}", .{status.error_name}),
+        .completed => if (status.completion_message.len > 0)
+            status.completion_message
+        else
+            try std.fmt.allocPrint(allocator, "Restore verified and staged. The server still serves its current data; restart with --data-dir {s} to use the restored copy.", .{status.restore_dir}),
+        .failed => try std.fmt.allocPrint(allocator, "Restore failed: {s}. The live data directory was not changed.", .{status.error_name}),
     };
     // Transfer owned snapshot strings into the response. All other fields are
     // owned copies too, so normal protobuf deinitialization is sufficient.

@@ -58,10 +58,12 @@ test "SONNY-6300 job acceptance is pending, status progresses and source request
     defer accepted.deinit(testing.allocator);
     request.deinit();
     try testing.expectEqual(jobs.State.queued, accepted.state);
+    try testing.expectEqual(@as(usize, 0), accepted.completion_message.len);
     try gate.wait();
     const status = try manager.get(testing.allocator, accepted.job_id);
     defer status.deinit(testing.allocator);
     try testing.expectEqual(jobs.State.running, status.state);
+    try testing.expectEqual(@as(usize, 0), status.completion_message.len);
     try testing.expectEqual(backup.RestorePhase.syncing, status.progress.phase);
     try testing.expect(status.progress.total_files > 0);
     try testing.expectEqual(status.progress.total_files, status.progress.completed_files);
@@ -108,6 +110,7 @@ test "SONNY-6300 failed jobs remain errors and bounded history preserves owned r
         defer failed.deinit(testing.allocator);
         try testing.expectEqual(jobs.State.failed, failed.state);
         try testing.expectEqualStrings("BackupChecksumMismatch", failed.error_name);
+        try testing.expectEqual(@as(usize, 0), failed.completion_message.len);
         try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, failed.restore_dir, .{}));
     }
     try testing.expectError(error.RestoreJobNotFound, manager.get(testing.allocator, first.?.job_id));
@@ -173,6 +176,9 @@ test "SONNY-6300 synchronous compatibility waits for completion and a stable tim
     const polled = try manager.get(testing.allocator, finished.job_id);
     defer polled.deinit(testing.allocator);
     try testing.expectEqual(finished.finished_at_ms, polled.finished_at_ms);
+    try testing.expect(std.mem.indexOf(u8, finished.completion_message, "graph 'default': 1 nodes") != null);
+    try testing.expectEqualStrings(finished.completion_message, polled.completion_message);
+    try testing.expect(finished.completion_message.ptr != polled.completion_message.ptr);
 }
 
 test "SONNY-6300 restore job request and response fields survive actual protobuf encoding" {

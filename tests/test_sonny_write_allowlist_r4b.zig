@@ -106,6 +106,9 @@ fn expectRun(s: *h.Session, f: *h.Failures, stage: []const u8, c: Case, want: ?[
 fn runCase(mode: h.Mode, c: Case, f: *h.Failures) !void {
     var s = try openSession(mode);
     defer s.deinit();
+    // Each independent case owns a fresh catalog. Release its HNSW workers
+    // as well, or many idle thread pools can remain until this suite exits.
+    defer geode.index_manager.cleanupGlobalIndexManager();
     const aa = s.arena.allocator();
     for (c.setup) |q| {
         var r = runProgram(&s, stmt_alloc, q) catch |err| {

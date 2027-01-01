@@ -14,10 +14,12 @@ pub const Snapshot = struct {
     // Error names are static compiler-owned strings, never borrowed job storage.
     error_name: []const u8,
     finished_at_ms: u64,
+    completion_message: []const u8 = "",
 
     pub fn deinit(self: Snapshot, allocator: std.mem.Allocator) void {
         allocator.free(self.job_id);
         allocator.free(self.restore_dir);
+        allocator.free(self.completion_message);
     }
 };
 
@@ -184,11 +186,22 @@ const Job = struct {
     progress: backup.RestoreProgress = .{ .phase = .reading },
     error_name: []const u8 = "",
     finished_at_ms: u64 = 0,
+    completion_message: []const u8 = "",
 
     fn snapshot(self: *const Job, allocator: std.mem.Allocator) !Snapshot {
         const id = try allocator.dupe(u8, &self.id);
         errdefer allocator.free(id);
-        return .{ .job_id = id, .restore_dir = try allocator.dupe(u8, self.target), .state = self.state, .progress = self.progress, .error_name = self.error_name, .finished_at_ms = self.finished_at_ms };
+        const dir = try allocator.dupe(u8, self.target);
+        errdefer allocator.free(dir);
+        return .{
+            .job_id = id,
+            .restore_dir = dir,
+            .state = self.state,
+            .progress = self.progress,
+            .error_name = self.error_name,
+            .finished_at_ms = self.finished_at_ms,
+            .completion_message = try allocator.dupe(u8, self.completion_message),
+        };
     }
 
     fn update(raw: *anyopaque, progress: backup.RestoreProgress) void {
@@ -200,7 +213,7 @@ const Job = struct {
         if (self.manager.progress_observer) |observer| observer.update(observer.context, progress);
     }
 
-    fn restore(self: *Job) !void {
+    fn restore(self: *Job) ![]const u8 {
         const allocator = self.manager.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         const dirs = [_][]const u8{ self.backup_dir, server.legacy_backup_dir };
@@ -218,6 +231,9 @@ const Job = struct {
             .verify_auth = server.verifyStagedAuthChain,
         });
         defer result.deinit();
+        // The copy has already been published. If formatting fails, preserve
+        // that fact and let the transport fall back to its brief receipt.
+        return server.restoreReceipt(allocator, &result, self.live, self.backup_dir) catch "";
     }
 
     fn worker(self: *Job) void {
@@ -225,12 +241,17 @@ const Job = struct {
         self.manager.mutex.lockUncancelable(io);
         self.state = .running;
         self.manager.mutex.unlock(io);
-        const failure: ?anyerror = if (self.restore()) |_| null else |err| err;
+        const outcome = self.restore();
         // restore's defers (including adapter teardown) have all completed.
         self.manager.mutex.lockUncancelable(io);
         self.finished_at_ms = @intCast(@max(std.Io.Clock.real.now(io).toMilliseconds(), 0));
-        self.state = if (failure == null) .completed else .failed;
-        self.error_name = if (failure) |err| @errorName(err) else "";
+        if (outcome) |receipt| {
+            self.completion_message = receipt;
+            self.state = .completed;
+        } else |err| {
+            self.error_name = @errorName(err);
+            self.state = .failed;
+        }
         self.manager.mutex.unlock(io);
         // No manager access or callback after this terminal-state publication.
     }
@@ -240,6 +261,7 @@ const Job = struct {
         allocator.free(self.backup_dir);
         allocator.free(self.target);
         allocator.free(self.live);
+        allocator.free(self.completion_message);
         allocator.destroy(self);
     }
 };

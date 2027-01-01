@@ -408,6 +408,14 @@ pub const AdvancedIndexManager = struct {
 
 /// Wrapper for HNSW vector index with our VectorF32 types
 pub const VectorIndexWrapper = struct {
+    const Version = @import("vector_generation.zig").Generation;
+    generation: Version = .{},
+    previous: ?*VectorIndexWrapper = null,
+    rejected: ?Version = null,
+
+    // Optional forwarding allocator owned by a shadow-built index. It is
+    // detached from all transient state before this wrapper becomes live.
+    build_port: ?*@import("vector_build.zig").Port = null,
     allocator: std.mem.Allocator,
     hnsw_index: ?hnsw.Hnsw,
     metric: DistanceMetric,
@@ -468,6 +476,11 @@ pub const VectorIndexWrapper = struct {
             self.hnsw_index = null;
         }
         self.ids.deinit(self.allocator);
+        if (self.build_port) |p| {
+            const child = p.child;
+            self.build_port = null;
+            child.destroy(p);
+        }
     }
 
     /// geode#875 RC-1: is `node_id` already present in the HNSW graph?
@@ -480,6 +493,8 @@ pub const VectorIndexWrapper = struct {
         if (self.dimension != vec.dim) return error.DimensionMismatch;
         try self.hnsw_index.?.insert(node_id, vec.data);
         try self.ids.put(self.allocator, node_id, {});
+        self.generation.add(node_id, vec.data[0..vec.dim]);
+        self.generation.expected_count += 1;
     }
 
     /// geode#875 RC-2b: bulk-load `ids`/`vectors` with the HNSW write lock
@@ -496,7 +511,10 @@ pub const VectorIndexWrapper = struct {
         if (self.dimension != dim) return error.DimensionMismatch;
         try self.ids.ensureUnusedCapacity(self.allocator, @intCast(ids.len));
         try self.hnsw_index.?.batchInsert(ids, vectors);
-        for (ids) |id| self.ids.putAssumeCapacity(id, {});
+        for (ids, vectors) |id, vector_bytes| {
+            self.ids.putAssumeCapacity(id, {});
+            self.generation.add(id, vector_bytes);
+        }
     }
 
     pub fn search(self: *VectorIndexWrapper, query: vector.VectorF32, k: u32, allocator: std.mem.Allocator) ![]VectorSearchResult {

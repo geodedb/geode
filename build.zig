@@ -3072,7 +3072,7 @@ pub fn build(b: *std.Build) void {
     capability_gate_startup_tests.root_module.addImport("build_options", build_options_mod);
     const run_capability_gate_startup_tests = b.addRunArtifact(capability_gate_startup_tests);
     spawnsBuiltGeode(capability_gate_startup_tests);
-    b.step("test-capability-gate-startup", "Run native observed capability startup refusal and ordinary controls").dependOn(&run_capability_gate_startup_tests.step);
+    b.step("test-capability-gate-startup", "Check native startup with ordinary, supported and invalid profiles").dependOn(&run_capability_gate_startup_tests.step);
 
     // drainReady-and-bridge dispatch test (Task A5b of the 2026-05-25
     // distributed cluster testing plan).  Confirms that
@@ -3628,7 +3628,7 @@ pub fn build(b: *std.Build) void {
     // Recover graph_store unit tests that were previously included transitively via
     // test_graph_algorithms.zig (old relative @import("graph_store.zig") pulled in graph_store
     // and its transitive deps: fle_integration, uuid, tde_file_encryption, schema/*)
-    const graph_store_unit_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/graph_store.zig"), .target = target, .optimize = optimize }) });
+    const graph_store_unit_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/graph_store_tests.zig"), .target = target, .optimize = optimize }) });
     graph_store_unit_tests.root_module.addImport("logging", logging_mod);
     graph_store_unit_tests.root_module.addImport("json", json_mod);
     graph_store_unit_tests.root_module.addImport("graph_storage", graph_storage_mod);
@@ -3714,13 +3714,13 @@ pub fn build(b: *std.Build) void {
     // src/eval/quantifier_call_handlers.zig are not discovered by any other
     // named step (Zig 0.16 only collects tests reachable from the test ROOT
     // file, and the handler files cannot themselves be module roots — their
-    // `../` imports escape src/eval/). Root src/eval.zig, whose trailing
+    // `../` imports escape src/eval/). Load src/eval.zig via eval_tests.zig. Its trailing
     // `test { _ = ts_call_handlers; ... }` block pulls both handler files
     // (plus eval.zig's own inline tests) into the reference graph, and hang
     // it off `test-gap0866` alongside the scalar timeseries.* eval
     // integration tests.
     const eval_handler_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/eval.zig"),
+        .root_source_file = b.path("src/eval_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -6588,7 +6588,7 @@ pub fn build(b: *std.Build) void {
     root_mod.addImport("feature_flags", runtime_flags_mod);
     root_mod.addImport("mfa_policy", mfa_policy_mod);
     // GAP-0860: the `graph_store_unit_tests` artifact (declared earlier, rooted
-    // directly at src/graph_store.zig) pulls in execution.zig → raft_consensus.zig
+    // at src/graph_store_tests.zig) pulls in execution.zig → raft_consensus.zig
     // (`@import("raft")`) and user_management.zig (`@import("geode_auth")`). Those
     // named modules (`raft_ext_mod`, `auth_mod`) only become available here, so
     // wire them onto that test root now or `zig build test` fails to compile the
@@ -6604,7 +6604,7 @@ pub fn build(b: *std.Build) void {
     graph_store_unit_tests.root_module.addImport("protobuf", protobuf_mod);
     graph_store_unit_tests.root_module.addImport("parallel/thread_pool_parallel", parallel_wrapper_mod);
     // GAP-0888 review follow-up: the eval call-handler test root (rooted at
-    // src/eval.zig, declared near graph_store_unit_tests) reaches the same
+    // src/eval_tests.zig, declared near graph_store_unit_tests) reaches the same
     // execution.zig → raft_consensus.zig / user_management.zig closure, so it
     // needs the identical late-wired module set.
     eval_handler_mod.addImport("raft", raft_ext_mod);
@@ -6666,8 +6666,16 @@ pub fn build(b: *std.Build) void {
     // declared after them, so the imports are wired here.
     graph_store_mod.addImport("rls", rls_mod);
     merge_bench_gs_mod.addImport("rls", rls_mod);
-    graph_store_unit_tests.root_module.addImport("rls", rls_mod);
-    eval_handler_mod.addImport("rls", rls_mod);
+    // The embedded store and evaluator suites both reach the complete
+    // query dispatch path. Keep their named execution imports in sync.
+    for ([_]*std.Build.Module{ graph_store_unit_tests.root_module, eval_handler_mod }) |unit| {
+        unit.addImport("rls", rls_mod);
+        unit.addImport("rls_types", rls_types_mod);
+        unit.addImport("user_attr_store", user_attr_store_mod);
+        unit.addImport("mfa", mfa_mod);
+        unit.addImport("auth_lib", auth_ext_mod);
+        unit.addImport("gql_lib", gql_ext_mod);
+    }
 
     // SONNY-6459 item 7: the inline tests of src/distributed/raft_consensus.zig,
     // cluster.zig and cluster_auth.zig, through a src/-rooted module wired
@@ -6774,6 +6782,19 @@ pub fn build(b: *std.Build) void {
     rls_value_bridge_mod.addImport("geode", root_mod);
     rls_value_bridge_mod.addImport("logging", logging_mod);
     root_mod.addImport("rls_value_bridge", rls_value_bridge_mod);
+    // Compile the bridge against the same graph/value types as the inline
+    // tests. Reusing the library bridge imports these files a second time.
+    for ([_]*std.Build.Module{ graph_store_unit_tests.root_module, eval_handler_mod }) |unit| {
+        const test_bridge = b.createModule(.{
+            .root_source_file = b.path("src/security/rls_value_bridge.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        test_bridge.addImport("rls", rls_mod);
+        test_bridge.addImport("geode", unit);
+        test_bridge.addImport("logging", logging_mod);
+        unit.addImport("rls_value_bridge", test_bridge);
+    }
 
     const rls_value_bridge_tests = b.addTest(.{ .root_module = rls_value_bridge_mod });
     const run_rls_value_bridge_tests = b.addRunArtifact(rls_value_bridge_tests);
@@ -9812,6 +9833,18 @@ pub fn build(b: *std.Build) void {
         proto_reap_mod.linkSystemLibrary("dl", .{});
     }
     proto_reap_mod.addOptions("openssl_config", openssl_options);
+    const sonny668_mod = b.createModule(.{
+        .root_source_file = b.path("tests/test_sonny668_statement_cancel.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    sonny668_mod.addImport("reader_root", proto_reap_mod);
+    sonny668_mod.addImport("geode", root_mod);
+    sonny668_mod.addImport("transport/quic", proto_reap_mod.import_table.get("transport/quic").?);
+    const run_sonny668 = b.addRunArtifact(b.addTest(.{ .root_module = sonny668_mod }));
+    b.step("test-sonny668-statement-cancel", "SONNY-668: cancellation across successive QUIC statements").dependOn(&run_sonny668.step);
+    shardDep(test_step, &run_sonny668.step, 1, test_shard_loads, test_shard_index);
+
     const proto_reap_tests = b.addTest(.{
         .root_module = proto_reap_mod,
         .filters = &.{"proto_reader_idle_connection_reap_deadline_regression"},
@@ -10052,6 +10085,19 @@ pub fn build(b: *std.Build) void {
         const run_sonny7111_cdc = b.addRunArtifact(sonny7111_cdc_tests);
         shardDep(test_step, &run_sonny7111_cdc.step, 1, test_shard_loads, test_shard_index);
         b.step("test-sonny7111-cdc-tenant-binding", "Run SONNY-7111 regression (CDC is tenant-bound: against a real geode serve --strict-tenancy with GEODE_CDC_ENABLE=1, CALL cdc.subscribe() / cdc.get_events() are bound to the session's verified tenant, each tenant's consumer reads only its own tenant's committed change events and every event names its tenant; naming another tenant's stream or having no bound tenant is refused 42501; the process-wide CDC control and diagnostics stay refused under strict tenancy)").dependOn(&run_sonny7111_cdc.step);
+
+        const cdc_recovery_mod = b.createModule(.{ .root_source_file = b.path("tests/test_cdc_ordered_resumable.zig"), .target = target, .optimize = optimize });
+        cdc_recovery_mod.link_libc = true;
+        cdc_recovery_mod.addImport("geode", root_mod);
+        cdc_recovery_mod.addImport("graph_storage", graph_storage_mod);
+        cdc_recovery_mod.addImport("schema", schema_mod);
+        cdc_recovery_mod.addImport("protobuf", protobuf_mod);
+        cdc_recovery_mod.addImport("transport/quic", transport_quic_mod);
+        const cdc_recovery_tests = b.addTest(.{ .root_module = cdc_recovery_mod });
+        spawnsBuiltGeode(cdc_recovery_tests);
+        const run_cdc_recovery = b.addRunArtifact(cdc_recovery_tests);
+        shardDep(test_step, &run_cdc_recovery.step, 2, test_shard_loads, test_shard_index);
+        b.step("test-cdc-ordered-resumable", "Run committed CDC retention, scoped cursor and recovery checks (SONNY-807)").dependOn(&run_cdc_recovery.step);
     }
 
     // SONNY-1330: parallel UNION arm thread safety. `tryParallelUnion` runs a
@@ -11122,6 +11168,18 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_sonny2822_tests.step, 1, test_shard_loads, test_shard_index);
     const sonny2822_step = b.step("test-sonny2822-update-counts", "Run SONNY-2822 regression against a real server with QUIC and plaintext gRPC listeners: every write path (executor and fast-path CREATE, MATCH ... SET over N rows and over none, the point-write fast path, SET and REMOVE of labels and properties, DETACH DELETE, executor, bulk and /*+BATCH*/ MERGE created and matched, the key-resolved edge CREATE and MERGE) reports its update counts on the final DataPage, a pure read and a failed or rolled-back statement report nothing, and MATCH ... CREATE keeps its summary row");
     sonny2822_step.dependOn(&run_sonny2822_tests.step);
+    const sonny779_batch_delete_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny779_batch_delete.zig"), .target = target, .optimize = optimize });
+    sonny779_batch_delete_test_mod.link_libc = true;
+    sonny779_batch_delete_test_mod.addImport("geode", root_mod);
+    sonny779_batch_delete_test_mod.addImport("protobuf", protobuf_mod);
+    sonny779_batch_delete_test_mod.addImport("schema", schema_mod);
+    sonny779_batch_delete_test_mod.addImport("transport/quic", transport_quic_mod);
+    const sonny779_batch_delete_tests = b.addTest(.{ .root_module = sonny779_batch_delete_test_mod });
+    const run_sonny779_batch_delete_tests = b.addRunArtifact(sonny779_batch_delete_tests);
+    spawnsBuiltGeode(sonny779_batch_delete_tests);
+    shardDep(test_step, &run_sonny779_batch_delete_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny779_batch_delete_step = b.step("test-sonny779-batch-delete", "Test parameterized delete, retries and failure on QUIC and gRPC");
+    sonny779_batch_delete_step.dependOn(&run_sonny779_batch_delete_tests.step);
 
     // SONNY-6595 item 3: a DELETE with no MATCH is refused, and so is one in a
     // CALL subquery (the context.bindings branch of executeDelete was unreachable).
@@ -15780,6 +15838,12 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test-sonny6728-delete-node-and-edges", .path = "tests/test_sonny6728_delete_node_and_edges.zig", .desc = "Run SONNY-6728 regression (a node is deleted without DETACH when every edge it has is deleted by the same statement, ISO/IEC 39075 13.5 GR 5)" },
         .{ .name = "test-sonny6738-edges-still-exist-status", .path = "tests/test_sonny6738_edges_still_exist_status.zig", .desc = "Run SONNY-6738 regression (a DELETE of a node that still has edges answers GQLSTATUS G1001, ISO/IEC 39075 13.5 GR 5, not 58000)" },
         .{ .name = "test-sonny6734-6735-write-shape-subquery-names", .path = "tests/test_sonny6734_6735_write_shape_subquery_names.zig", .desc = "Run SONNY-6734 / SONNY-6735 regression (a COUNT { } or EXISTS { } that only reads is accepted in a SET value, a CREATE property value and a WITH item of a statement that writes, correlated, with its own WHERE and a parameter; in a WHERE, a MERGE key, with a write inside it or an unbound name it stays refused with nothing written; a CREATE naming 100 or 1000 variables writes them all, and one past 4096 distinct variables is refused with 54000 naming the limit; in-memory, plain persisted, tenant-scoped and RLS-policy sessions)" },
+        .{ .name = "test-retrieval-ready", .path = "tests/test_retrieval_ready.zig", .desc = "Check tenant scoped retrieval coverage, digests and plans" },
+        .{ .name = "test-index-build-telemetry", .path = "tests/test_index_build_telemetry.zig", .desc = "Verify graph index build progress and recovery" },
+        .{ .name = "test-vector-generation-promotion", .path = "tests/test_vector_generation_promotion.zig", .desc = "Prove vector generation validation, promotion and rollback" },
+        .{ .name = "test-sonny779-vector-budget", .path = "tests/test_sonny779_vector_budget.zig", .desc = "Bound vector shadow builds and retry a cancelled or refused build" },
+        .{ .name = "test-sonny3368-repeated-start", .path = "tests/test_sonny3368_repeated_start.zig", .desc = "Verify repeated MATCH starts scan one candidate set per label" },
+        .{ .name = "test-sonny779-delete-controls", .path = "tests/test_sonny779_delete_controls.zig", .desc = "Verify grouped deletion scope, cancellation and write budget with real stores" },
         .{ .name = "test-sonny-write-allowlist", .path = "tests/test_sonny_write_allowlist.zig", .desc = "Run the Task W round 3 write-shape allowlist regression (SONNY-3139, 3146, 3166, 3182, 3183, 3184, 3190): every allowlisted write shape writes and returns what it names in the in-memory, plain persisted, tenant-scoped and RLS-policy sessions; every other shape, and every refused case of the round-2 review, is refused with nothing written; a statement boundary needs a ';'; a write inside an expression is refused and classified as a write; a 50,000-clause statement is refused quickly" },
     };
     for (sonny738_steps) |spec| {

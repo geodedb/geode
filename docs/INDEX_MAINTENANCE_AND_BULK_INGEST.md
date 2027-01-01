@@ -144,11 +144,10 @@ mirroring the `fts-storage` rebuild window):
 
 1. arm a rebuild window for the index (a second concurrent rebuild of the same
    index is refused with `error.RebuildInProgress`),
-2. take the shared graph lock only long enough to **copy out** every
-   `(entity id, vector)` pair — a hydrating scan plus an `N x dim` memcpy — and
-   release it,
-3. build a **shadow** `VectorIndexWrapper` from the copies with **no graph lock
-   held** (`Hnsw.batchInsert` takes the HNSW write lock once for the batch),
+2. copy identifiers under the graph read lock, then hold it only while
+   loading each chunk of matching nodes or edges,
+3. insert that chunk into a private index with the graph lock released,
+   checking for cancellation between groups of at most 32 inserts,
 4. swap the shadow in under `rebuild_mutex`, and
 5. disarm the window and re-apply the writes it captured, skipping ids the
    shadow already carries.
@@ -166,22 +165,140 @@ being lost against the pre-write snapshot.
   (spatial, network, interval, jsonb, domain) keep the in-place rebuild under
   the shared graph lock — they are cheap to build, but a very large one will
   still hold that lock for its scan.
-* The snapshot pass itself still takes the shared graph lock, so a writer on the
-  **same graph** can be delayed by that pass. It is a scan plus a memcpy, not an
-  HNSW build.
-* The backfill is not restartable or cancellable. A client disconnect does not
-  stop it.
-* Swapping the shadow in deinits the old wrapper while a concurrent `knn` reader
-  may still hold a pointer to it. This hazard is **unchanged** from the previous
-  drop-and-recreate shape (readers and the rebuild both hold the graph lock
-  SHARED, which does not exclude them from each other); closing it needs
-  refcounted index handles, as `fts_storage_adapter` has.
-* There is no progress reporting. `SHOW INDEXES` lists the index as soon as the
-  catalog row exists, which is **before** the backfill completes — presence in
-  `SHOW INDEXES` is not a statement about the index being populated.
+* A writer can wait for the identifier scan or the current chunk. A
+  synchronous repair or converging rebuild already holds its caller's
+  lock and keeps it for the operation.
+* The old wrapper stays alive until the last pinned reader releases it.
+  A restart starts a new build from the catalog and stored rows.
+* A listing in `SHOW INDEXES` confirms that a catalog entry exists.
+  Check build progress and coverage before using a new index.
 
 Operational advice: run `CREATE INDEX` on large labels during a maintenance
 window, or on a graph that is not taking concurrent writes.
+
+### Checking progress
+
+Use a schema administrator on the graph where the build runs. For a large
+index, use a separate session. Poll every few seconds while the build runs.
+
+```gql
+CALL geode.index.build_status()
+  YIELD index, kind, state, entities_done, entities_expected, elapsed_ms, peak_bytes
+```
+
+| State | What to do |
+| --- | --- |
+| `snapshotting` | Geode is reading the source. More rows may still be discovered. |
+| `building` | Entries are being added. A vector build alternates between reading and building by chunk. |
+| `swapping` | Wait for publication and any writes queued during construction. |
+| `idle` | The most recent observed build finished. Check current retrieval coverage before using it. |
+| `failed` | Check the build error and memory limits. Repair the cause before retrying. |
+| `unobserved` | This process has no progress record. Counts and timings are unknown. |
+
+Counts describe a build pass, so an in-progress total can grow. A successful
+build of zero eligible rows has zero counts. Elapsed time uses a monotonic
+clock. Peak memory includes the replacement vector index and construction
+scratch for vectors, or the temporary ID list and tokenization buffers for
+full text. Resident graph storage and the full-text engine's own allocations
+are separate. A foreground operation that holds the graph write lock can also
+delay a status request. Use the build metrics for background monitoring.
+
+The server keeps at most 4,096 progress records per registry, evicting finished
+builds first. A restart clears the observations. If diagnostics cannot be
+allocated, the build still runs and the operator must check coverage. These
+observations never authorize promotion. Index names appear only in the
+authorized local view.
+
+### Vector index versions
+
+A schema administrator can inspect and refresh a vector index by name in
+the selected graph. Use a standalone request on a single server for
+changes. A transaction cannot undo these operations and a replicated
+cluster refuses them.
+
+```gql
+CALL geode.vector.generations('docs')
+  YIELD generation, state, entity_count, expected_count, digest, built_at
+```
+
+The first row describes the live index. Its
+counts include nodes and edges with an eligible vector. The previous
+generation, if retained, follows as `retired`. A rejected administrative
+build can add a `rejected` row with actual and expected counts. Its
+placeholder digest has no data meaning. Build times are Unix milliseconds.
+The hexadecimal digest helps compare sets of identifiers and vectors
+across insertion orders. It is diagnostic and may change on a new write.
+
+To refresh the current index, run this command on its own.
+
+```gql
+CALL geode.vector.rebuild('docs')
+```
+
+A refresh builds privately under the foreground statement's graph lock.
+A dimension mismatch, incomplete coverage, cancellation or a memory limit
+leaves the working version available. Recovery after a data mutation has
+different requirements. If the old version may already be stale, the
+runtime discards it and the next lookup can recover from the catalog.
+
+To return to the previous version, check that it appears as `retired`
+and then send a separate request.
+
+```gql
+CALL geode.vector.rollback('docs')
+```
+
+Before changing versions, read the desired generation from the listing.
+For example, if the previous row is 123, run
+`CALL geode.vector.promote('docs', 123)`. Repeating that exact request is
+safe. Rollback exchanges the two versions, so repeating rollback would
+switch back. After a lost reply, list the versions first. Both commands
+verify identifiers and the actual bytes of each vector. They refuse a
+different data set, even if counts are unchanged. Neither restores graph
+data. A new build keeps only the previous version. Drop and restart
+discard version history. On first use after restart, the index is rebuilt
+from the catalog and durable graph under a new generation ID.
+
+If the server reports 55P03, wait for the outstanding build and its
+queued writes to finish. For 55000, check the vectors and refresh the
+index before choosing a new version. For 42002, check the graph, index
+name and available versions.
+
+Plan space for the current and retained indexes plus a private build and
+readers of an older version. Each replacement waits for any remaining
+readers before freeing a version that leaves retention. A promotion that
+requires joining vectors in different orders uses bounded scratch space.
+
+Run `zig build test-vector-generation-promotion test-sonny6595-vector-write-paths`
+for validation, rollback, interruption and both transports.
+
+### Vector build limits
+
+Each vector index build has a separate memory allowance.
+`GEODE_VECTOR_BUILD_BUDGET_MB` defaults to 2048 MiB. Zero disables the
+limit. `GEODE_VECTOR_BUILD_CHUNK` defaults to 65,536 identifiers, with
+values limited to 1 through 65,536. Smaller chunks reduce temporary copies
+and the time writers can wait for each snapshot.
+
+The meter counts live allocations for identifier arrays, vector copies,
+the replacement HNSW index, its worker pool allocations and construction
+scratch. It does not reserve process memory or include the original or retained index,
+thread stacks, resident graph or concurrent builds. Leave space for all
+of them. A limit below the size of the replacement index cannot be fixed
+by reducing chunk size alone.
+
+A refused build (`VectorBuildBudgetExceeded`, SQLSTATE 53200) or a canceled
+build (`VectorBuildCancelled`, 57014) discards private work. During repair
+it also removes a potentially stale runtime index. If the creation statement has already
+committed, its result includes an `IndexBackfillFailed` warning. Check
+the server log for the specific reason. The catalog entry still exists.
+A later search can retry from the durable rows. Under continued memory
+pressure a search may use a slower scan subject to normal read limits.
+A disconnected caller does not trigger a replacement scan.
+
+Run `zig build test-sonny779-vector-budget test-sonny6607-index-backfill-warning`
+to check cancellation during insertion, exact refusal and recovery, a
+committed creation with insufficient memory, and the next search.
 
 ---
 
@@ -258,6 +375,52 @@ partial implementation that leaves the index inconsistent with the store is
 worse than the honest full rebuild.
 
 ---
+
+## Checking bulk ingestion
+
+| Write | Immediate checks | Repeat after restart |
+| --- | --- | --- |
+| Bulk CREATE, MERGE and `/*+BATCH*/` MERGE | Search for the new text and ask for the nearest neighbor of the written vector | Repeat both queries against the same graph |
+
+`zig build test-sonny6591-fts-write-paths test-sonny6595-vector-write-paths`
+runs these checks over QUIC and gRPC. `test-sonny779-fts-ingest` also
+checks multi-node CREATE with a shared text parameter across graphs and
+after an explicit rebuild. A passing result establishes index maintenance.
+It makes no guarantee about how long a rebuild can take.
+
+## Deleting a batch
+
+On a standalone server, submit an autocommit batch over QUIC or gRPC with
+the marker at the start of the statement text. Supply each reference as a
+query parameter.
+
+```sql
+/*+BATCH*/ MATCH (a:Doc {ref: $one}) DELETE a;
+MATCH (b:Doc {ref: $two}) DELETE b
+```
+
+Use one label and the same key throughout. Each statement matches one
+node pattern, tests one property and deletes the named variable. Keys may
+also be integer or string literals. All matches count, even if a key has
+multiple rows. The executor checks the entire program and looks up each
+match under the caller's normal graph and row rules. It keeps one set of
+matched node IDs, checks for attached edges and deletes the group in one
+statement undo scope. A linked target refuses the whole group.
+
+Read `update_counts.nodes_deleted`. Duplicates count once and absent keys
+count zero. Replaying a successful deletion returns zero if no matching
+nodes were created in the meantime. Use immutable generation keys if a
+later writer could reuse a reference. Memory for the staged union grows
+with the number of distinct matches. `GEODE_WRITE_EXECUTOR_BUDGET_MB`
+covers the retained ID set and the per-statement query memory. A budget
+refusal leaves the group unapplied. Run `zig build test-sonny779-batch-delete
+test-sonny779-delete-controls` to check both transports, tenant isolation,
+cancellation, budget refusal and restart.
+
+Other statements, including `DETACH`, relationships, additional predicates
+and return projections, follow their original execution paths. Use an
+explicit transaction for mixed statements that need to succeed together.
+The marker does not change the rules of an open transaction or a cluster.
 
 ## Choosing an index type
 

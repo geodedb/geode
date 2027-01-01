@@ -6,28 +6,26 @@ const std = @import("std");
 const build_options = @import("build_options");
 const geode_test_bin = @import("geode_test_bin");
 
-// The live refusal reason for a canonical profile is version-relative: below the
-// engine floor the gate stops at the version check, at or above it the still-false
-// mandatory capability rows decide. The harness never guesses it; Zig computes it
-// from the build version and hands it over as argv[1].
-fn expectedCanonicalReason() ![]const u8 {
+// An empty reason requires all expected listeners on the canonical profile.
+// Unversioned builds and releases below the minimum must refuse it.
+fn expectedCanonicalReason() []const u8 {
     const label = build_options.version;
     // SONNY-6841: a shallow clone with no tag builds a bare commit hash as the
     // label; the gate refuses an engine version it cannot read.
     const running = std.SemanticVersion.parse(if (std.mem.startsWith(u8, label, "v")) label[1..] else label) catch
         return "InvalidEngineVersion";
     const floor: std.SemanticVersion = .{ .major = 0, .minor = 8, .patch = 14 };
-    return if (running.order(floor) == .lt) "IncompatibleEngineVersion" else "MandatoryCapabilityUnsupported";
+    return if (running.order(floor) == .lt) "IncompatibleEngineVersion" else "";
 }
 
-test "real startup gate refuses before every listener and releases its lock" {
+test "real startup requires supported profiles before serving and releases its lock" {
     // The native observation (process-tree and listener scan) is Linux-only.
     // SONNY-6770: the step runs in the aggregate on every OS (SONNY-2772),
     // so off Linux it skips; failing there broke test-macos-unit.
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
-    const expected_reason = try expectedCanonicalReason();
+    const expected_reason = expectedCanonicalReason();
     const result = try std.process.run(std.testing.allocator, threaded.io(), .{
         .argv = &.{ "/usr/bin/python3", "-c", process_test ++ "\n" ++ growth_test, expected_reason, geode_test_bin.geode_exe },
         .stdout_limit = .limited(1 << 20),
@@ -76,7 +74,7 @@ const process_test =
     \\    if mode == 'cluster':
     \\        env.update(GEODE_NODE_ID='1', GEODE_CLUSTER_TOKEN='task2-owned-local-cluster-token', GEODE_CLUSTER_LISTEN_ADDRESS='127.0.0.1', GEODE_CLUSTER_PORT=str(c))
     \\        expected += [c]
-    \\    reason = canonical_reason
+    \\    reason = canonical_reason if profile_kind else ''
     \\    if profile_kind:
     \\        path = d/'profile.json'
     \\        data = manifest.read_bytes()
@@ -161,13 +159,13 @@ const process_test =
     \\    binds = [line for line in text.splitlines() if 'bind(' in line]
     \\    receipt.update(ended=datetime.datetime.now(datetime.timezone.utc).isoformat(), natural_rc=natural_rc, reaped_rc=p.returncode, reached=reached, binds=binds, lock_released=True)
     \\    (d/'receipt.json').write_text(json.dumps(receipt,indent=2))
-    \\    if profile_kind:
+    \\    if reason:
     \\        assert natural_rc is not None and natural_rc != 0, 'gate did not refuse: '+str(d)
     \\        assert not binds, 'transient bind before refusal: '+str(d)
     \\        assert reason in output, 'wrong refusal: '+str(d)
     \\        if profile_kind not in ('bad-config','empty-path'): assert 'capability profile' in output and 'refusing to start' in output, 'missing refusal diagnostic'
     \\        assert '[startup] server ready' not in output and 'status":"listening' not in output, 'premature readiness'
-    \\    else: assert reached, 'ordinary listener prerequisite failed: '+str(d)
+    \\    else: assert reached and natural_rc is None, 'expected listeners not serving: '+str(d)
     \\    if profile_kind == 'fifo' and path.is_fifo(): path.unlink()
     \\    print('PASS '+d.name,flush=True)
     \\def sweep_fifos():
@@ -179,8 +177,9 @@ const process_test =
     \\    for mode in ('quic','grpc','combined','metrics','lsp','cluster','env','file','discovery'):
     \\        case(mode)
     \\        case(mode,'canonical')
+    \\        case(mode,'malformed')
     \\    # SONNY-6853: root reads a mode-000 file, so 'unreadable' exists only for a non-root uid (CI runs as root).
-    \\    for kind in ('missing','directory','fifo','oversize','exact-size','symlink','unreadable','malformed'):
+    \\    for kind in ('missing','directory','fifo','oversize','exact-size','symlink','unreadable'):
     \\        if kind == 'unreadable' and os.geteuid() == 0: continue
     \\        case('quic',kind)
     \\    case('file','bad-config')

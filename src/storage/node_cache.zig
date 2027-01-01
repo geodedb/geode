@@ -444,11 +444,24 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
         /// the caller's read span.) Use this — not `getOrHydratePtr` — on any read
         /// path that runs concurrently with shard-locked writers.
         pub fn getOrHydrate(self: *Self, key: K) !?V {
+            return self.getOrHydrateProjected(key, V, copyValue);
+        }
+
+        fn copyValue(v: *const V) V {
+            return v.*;
+        }
+
+        /// Capture the reader's view before releasing the map lock. A sibling
+        /// reader can grow the same shard on a cache miss, even under a graph
+        /// read lock. The projection is a leaf: it must never reenter the cache
+        /// or retain the address of the resident slot. A borrowed payload still
+        /// needs the caller's normal graph read span until its last use.
+        pub fn getOrHydrateProjected(self: *Self, key: K, comptime Result: type, comptime project: fn (*const V) Result) !?Result {
             const idx = sharded_store.shardIndex(@as(u64, key));
             {
                 self.shards[idx].map_lock.lockSharedUncancelable(io());
                 defer self.shards[idx].map_lock.unlockShared(io());
-                if (self.store.getPtr(key)) |p| return p.*; // copy under SHARED
+                if (self.store.getPtr(key)) |p| return project(p); // copy under SHARED
             }
             // SONNY-1330: same rule for the by-value variant — its miss path
             // inserts into the shard map exactly like `getOrHydratePtr`.
@@ -463,14 +476,14 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
             defer self.shards[idx].map_lock.unlock(io());
             if (self.store.getPtr(key)) |p| {
                 self.free_fn(self.allocator, &value);
-                return p.*;
+                return project(p);
             }
             self.insertEvicting(key, value) catch |err| {
                 self.free_fn(self.allocator, &value);
                 return err;
             };
             self.hydrations_total += 1;
-            return self.store.getPtr(key).?.*;
+            return project(self.store.getPtr(key).?);
         }
 
         // ---- Write API ------------------------------------------------------

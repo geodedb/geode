@@ -2,15 +2,10 @@
 //! audits every change, and is reachable under the names the .proto
 //! publishes.
 //!
-//! Change capture is not implemented (SONNY-6572): no write path feeds the
-//! CDC engine, so no change is ever captured. The `CALL cdc.*` procedures
-//! (src/execution/storage_dispatch.zig `cdc_table`) answered as if it were:
-//! `cdc.get_events` returned one invented event, other readers fixed rows or
-//! fixed numbers, and `pause`, `resume`, `set_guardrail`, `configure_*`,
-//! `set_retention_policy` and `cleanup_expired_events` changed nothing and
-//! reported success. Every procedure now either answers from the running
-//! engine (compared here with the engine's own CDC_DIAGNOSTICS answer) or
-//! is refused with SQLSTATE 0A000 and a message naming it and SONNY-6572;
+//! Statement changes feed a tenant and graph scoped stream. Before
+//! SONNY-6570 some `CALL cdc.*` procedures fabricated rows and confirmed
+//! operations the engine could not perform. Unsupported operations remain
+//! unavailable with SQLSTATE 0A000, a procedure name and SONNY-6572.
 //! `start`, `stop` and `reset_guardrails` with no engine are refused 55000
 //! instead of reporting a reset or a start that did not happen.
 //!
@@ -96,6 +91,7 @@ const all_procedures = [_][]const u8{
     "cdc.stop",                     "cdc.start",
     // SONNY-7111: the tenant-bound consumer's resume token.
                       "cdc.subscribe",
+    "cdc.checkpoint",               "cdc.get_checkpoint",          "cdc.get_dlq",
 };
 
 /// The procedures that cannot answer truthfully while change capture is not
@@ -104,20 +100,21 @@ const all_procedures = [_][]const u8{
 /// SONNY-7111: `cdc.get_events` reads the tenant-bound change stream now
 /// (tests/test_sonny7111_cdc_tenant_binding.zig).
 const refused_procedures = [_][]const u8{
-    "cdc.pause",                   "cdc.resume",
-    "cdc.set_guardrail",           "cdc.get_watermark",
-    "cdc.get_pending_events",      "cdc.configure_adaptive_flush",
-    "cdc.get_flush_metrics",       "cdc.get_malformed_records",
-    "cdc.get_corruption_analysis", "cdc.get_ordered_events",
-    "cdc.check_duplicates",        "cdc.get_change_status",
-    "cdc.configure_change_stream", "cdc.set_retention_policy",
-    "cdc.cleanup_expired_events",  "cdc.get_telemetry_metrics",
-    "cdc.get_performance_alerts",
+    "cdc.pause",                    "cdc.resume",
+    "cdc.set_guardrail",            "cdc.get_pending_events",
+    "cdc.configure_adaptive_flush", "cdc.get_flush_metrics",
+    "cdc.get_malformed_records",    "cdc.get_corruption_analysis",
+    "cdc.get_ordered_events",       "cdc.check_duplicates",
+    "cdc.get_change_status",        "cdc.configure_change_stream",
+    "cdc.set_retention_policy",     "cdc.cleanup_expired_events",
+    "cdc.get_telemetry_metrics",    "cdc.get_performance_alerts",
 };
 
 /// A call with arguments the procedure accepts (set_guardrail validated
 /// two; the others take none).
 fn callText(buf: []u8, proc: []const u8) ![]const u8 {
+    if (std.mem.eql(u8, proc, "cdc.checkpoint")) return "CALL cdc.checkpoint('audit-test',1)";
+    if (std.mem.eql(u8, proc, "cdc.get_checkpoint")) return "CALL cdc.get_checkpoint('audit-test')";
     if (std.mem.eql(u8, proc, "cdc.set_guardrail")) return std.fmt.bufPrint(buf, "CALL {s}('warn_threshold', 10)", .{proc});
     return std.fmt.bufPrint(buf, "CALL {s}()", .{proc});
 }
@@ -464,7 +461,7 @@ fn expectAnswer(a: std.mem.Allocator, t: Transport, query: []const u8, r: *const
 fn expectRefusedNotImplemented(a: std.mem.Allocator, t: Transport, proc: []const u8, r: *const util.ExecResult) !void {
     const code = r.error_code orelse "";
     const msg = r.error_message orelse "";
-    if (!std.mem.eql(u8, code, "0A000") or std.mem.indexOf(u8, msg, proc) == null or std.mem.indexOf(u8, msg, "SONNY-6572") == null) {
+    if (!std.mem.eql(u8, code, "0A000") or std.mem.indexOf(u8, msg, proc) == null or std.mem.indexOf(u8, msg, "SONNY-6572") == null or std.mem.indexOf(u8, msg, "change capture is not implemented") != null) {
         const got = try describe(a, r);
         defer a.free(got);
         std.debug.print("{s} CALL {s}: want 0A000 naming the procedure and SONNY-6572; got {s}\n", .{ @tagName(t), proc, got });
@@ -602,11 +599,48 @@ fn checkTruthful(a: std.mem.Allocator, srv: *const Server, t: Transport) !void {
     }
 }
 
+test "SONNY-807: diagnostics and pause acknowledgements report the retained change stream on QUIC and gRPC" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const a = testing.allocator;
+    for (transports) |t| {
+        var storage = try test_scratch.ScratchDir.create("sonny6570-server");
+        defer storage.remove();
+        var srv = try Server.start(a, &.{ "--data-dir", storage.path() }, &.{});
+        defer srv.deinit();
+        const Step = struct { []const u8, ?[]const u8 };
+        const steps = [_]Step{
+            .{ "CALL cdc.enable()", "cols=status ['enabled']" },
+            .{ "CREATE (:CountCheck {n: 1})", null },
+            .{ "CREATE (:CountCheck {n: 2})", null },
+            .{ "CALL cdc.status()", "cols=enabled,streaming,event_count [true,true,2]" },
+            .{ "CALL cdc.export_diagnostics()", "cols=event_count,malformed_count,last_seq_id [2,0,2]" },
+            .{ "CALL cdc.stop()", "cols=status,final_event_count ['stopped',2]" },
+            .{ "CREATE (:CountCheck {n: 3})", null },
+            .{ "CALL cdc.export_diagnostics()", "cols=event_count,malformed_count,last_seq_id [2,0,2]" },
+            .{ "CALL cdc.start()", "cols=status,event_count ['started',2]" },
+            .{ "CREATE (:CountCheck {n: 4})", null },
+            .{ "CALL cdc.export_diagnostics()", "cols=event_count,malformed_count,last_seq_id [3,0,3]" },
+            .{ "CALL cdc.disable()", null },
+        };
+        for (steps) |step| {
+            var result = try run(a, &srv, t, .admin, step[0]);
+            defer result.deinit(a);
+            if (step[1]) |answer| {
+                try expectAnswer(a, t, step[0], &result, answer);
+            } else {
+                try testing.expect(result.error_code == null);
+            }
+        }
+    }
+}
+
 test "SONNY-6570: every CALL cdc.* answers from the CDC engine or is refused 0A000, over QUIC and gRPC" {
     // SONNY-6770: raw Linux syscalls (SIGSYS on macOS).
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const a = testing.allocator;
-    var srv = try Server.start(a, &.{}, &.{});
+    var storage = try test_scratch.ScratchDir.create("sonny6570-server");
+    defer storage.remove();
+    var srv = try Server.start(a, &.{ "--data-dir", storage.path() }, &.{});
     defer srv.deinit();
     for (transports) |t| try checkTruthful(a, &srv, t);
 }
@@ -619,7 +653,9 @@ test "SONNY-6570: every CDC procedure and frame is Admin only on QUIC and gRPC (
     // SONNY-6770: raw Linux syscalls (SIGSYS on macOS).
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const a = testing.allocator;
-    var srv = try Server.start(a, &.{}, &.{});
+    var storage = try test_scratch.ScratchDir.create("sonny6570-server");
+    defer storage.remove();
+    var srv = try Server.start(a, &.{ "--data-dir", storage.path() }, &.{});
     defer srv.deinit();
     try createUsers(a, &srv);
 
@@ -673,7 +709,19 @@ test "SONNY-6570: every CDC procedure and frame is Admin only on QUIC and gRPC (
             if (who == .anonymous) continue; // a CALL needs a session on both transports
             for (all_procedures) |proc| {
                 var buf: [128]u8 = undefined;
-                const q = try callText(&buf, proc);
+                // A checkpoint must name a real event. Prior disable calls
+                // clear retention without reusing former sequence numbers.
+                const q = if (who == .admin and std.mem.eql(u8, proc, "cdc.checkpoint")) blk: {
+                    var sub = try run(a, &srv, t, who, "CALL cdc.subscribe() YIELD resume_token RETURN resume_token");
+                    defer sub.deinit(a);
+                    try testing.expect(sub.error_code == null);
+                    try testing.expectEqual(@as(usize, 1), sub.rows.len);
+                    const pos = sub.rows[0][0].int;
+                    var event = try run(a, &srv, t, who, "CREATE (:C6570 {n: 1})");
+                    defer event.deinit(a);
+                    try testing.expect(event.error_code == null);
+                    break :blk try std.fmt.bufPrint(&buf, "CALL cdc.checkpoint('audit-test',{d})", .{pos});
+                } else try callText(&buf, proc);
                 var r = try run(a, &srv, t, who, q);
                 defer r.deinit(a);
                 const code = r.error_code orelse "allowed";
@@ -890,7 +938,9 @@ test "SONNY-6570: the server serves the CDC RPCs src/proto/geode.proto declares 
     // SONNY-6782: plaintext gRPC is served in Debug only.
     if (!util.grpc_plaintext_served) return error.SkipZigTest;
     const a = testing.allocator;
-    var srv = try Server.start(a, &.{}, &.{});
+    var storage = try test_scratch.ScratchDir.create("sonny6570-server");
+    defer storage.remove();
+    var srv = try Server.start(a, &.{ "--data-dir", storage.path() }, &.{});
     defer srv.deinit();
     {
         var r = try run(a, &srv, .quic, .admin, "CALL cdc.enable()");

@@ -3290,6 +3290,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             const request_principal = execution.session_graph.requestPrincipal(&principal_for_request);
 
             var exec_context = execution.ExecutionContext{
+                .batch_requested = std.mem.startsWith(u8, query_text, "/*+BATCH*/"),
                 .catalog = catalog,
                 .user = state.authenticated_user,
                 .role = role,
@@ -3542,6 +3543,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             var read_session: ?graph_store.QueryReadSession = null;
             var point_read_view: ?graph_store.PointReadView = null;
             var prev_active_read_store: ?*graph_store.GraphStore = null;
+            var path_read_active = false;
             if (needs_store_lock) {
                 if (write_locked) {
                     // Mutations: exclusive writer lock held across execute to
@@ -3577,7 +3579,24 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
                     }
-                } else if (stmt_plan.point_read and !execution.wouldEvaluateRLS()) {
+                } else if (query_traits.singleBudgetedPath(stmt_plan, &parse_result.program) and
+                    !execution.wouldEvaluateRLS())
+                {
+                    // Hydrate before locking as in snapshotUnderReadLock.
+                    // Long or unbounded traversals retain the snapshot path.
+                    const live = graph_store.getWritableGlobalStore(allocator);
+                    live.requireGraphHydrated(lock_graph) catch |err| {
+                        const info = proto_util.mapError(err);
+                        var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+                        defer resp.deinit(allocator);
+                        return encodeMessage(allocator, resp);
+                    };
+                    graph_lock_handle = graph_store.acquireGraphReadLockTagged(lock_graph, .fallback);
+                    prev_active_read_store = graph_store.pushActiveQueryReadStore(live);
+                    path_read_active = true;
+                } else if (query_traits.pointReadWithBindings(stmt_plan, &parse_result.program, exec_context) and
+                    !execution.wouldEvaluateRLS())
+                {
                     // GAP-0805: zero-copy point-read view scoped by the
                     // shared read lock (handle kept alive until defer).
                     // NOTE: RLS-evaluating reads bypass this path (wouldEvaluateRLS()
@@ -3603,20 +3622,10 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         }
                     }
                 } else if (readServedEngineDirect(state, &analysis)) {
-                    // GAP-0900 / GAP-0902 (scan/analytical no-clone): the read is
-                    // served ENGINE-DIRECT in the `.rows` arm below — by
-                    // `node_scan_stream` (bounded scan / projection / WHERE /
-                    // count) OR, for single-chain ORDER BY / DISTINCT / aggregate
-                    // / WHERE-count, by the storage-native planned-read + fast
-                    // paths. All read only the needed properties straight from the
-                    // storage adapter (never the cache map) and never consume the
-                    // active read store. Skip the O(all-nodes) QueryReadSession
-                    // deep-clone — under the bounded node cache it materialized
-                    // every evicted node into an O(N)-resident snapshot (the RSS
-                    // balloon). See the same fix + rationale in
-                    // src/server/quic_connection_handler.zig. Snapshot isolation,
-                    // FLE decrypt-on-read, and tenant filtering are preserved; RLS
-                    // reads stay on the snapshot path (excluded by the predicate).
+                    // GAP-0900 / GAP-0902: avoid a graph-sized snapshot. The
+                    // live executor still needs a shared hold when the session
+                    // cannot use the storage-native plan (SONNY-668).
+                    graph_lock_handle = planned_read_runtime.lockLiveReadFallback(lock_graph, exec_context, false);
                 } else {
                     // Reads: snapshot under the shared reader lock, then
                     // release immediately. Executor reads from the thread-
@@ -3679,6 +3688,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                 // GAP-0753: Always pop the active-store thread-local and
                 // deinit the session on every exit path, including early
                 // returns on error.
+                if (path_read_active) graph_store.popActiveQueryReadStore(prev_active_read_store);
                 if (read_session) |*session| {
                     graph_store.popActiveQueryReadStore(prev_active_read_store);
                     session.deinit();

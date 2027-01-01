@@ -251,6 +251,17 @@ pub fn executeCallProcedure(allocator: std.mem.Allocator, call_stmt: ast.CallPro
         }
     }
 
+    if (std.mem.startsWith(u8, proc_name, "geode.retrieval.")) {
+        return @import("retrieval_dispatch.zig").execute(allocator, proc_name, call_stmt, context);
+    }
+    if (std.mem.eql(u8, proc_name, "geode.index.build_status")) {
+        return @import("index_status.zig").execute(allocator, call_stmt, context);
+    }
+
+    if (std.mem.startsWith(u8, proc_name, "geode.vector.")) {
+        return @import("vector_dispatch.zig").execute(allocator, proc_name, call_stmt, context);
+    }
+
     // ---- geode.fts.* procedures (full-text search) ----
     // CANARY: REQ=REQ-GQL-FTS-PROC-001; FEATURE="CALL geode.fts.search YIELD node,score"; ASPECT=Dispatch; STATUS=TESTED; TEST=tests/test_fts_e2e.zig; OWNER=index; UPDATED=2026-05-31
     if (std.mem.startsWith(u8, proc_name, "geode.fts.")) {

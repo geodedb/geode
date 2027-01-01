@@ -384,9 +384,16 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         // Evidence: `zig build test-sonny7103-embedding-space-pinning` +
         // `test-sonny7103-embedding-pin-wire` + `test-eng3912`.
         .{ .name = "embedding_space_pinning", .value = .{ .boolean = true } },
-        .{ .name = "vector_index_generations", .value = .{ .boolean = false } },
-        .{ .name = "vector_generation_rollback", .value = .{ .boolean = false } },
-        .{ .name = "vector_build_bounded", .value = .{ .boolean = false } },
+        // SONNY-779: validated publication with one process-local prior
+        // generation. Require identical vectors for rollback, including
+        // after a write. See test-vector-generation-promotion and the
+        // two real transports in test-sonny6595-vector-write-paths.
+        .{ .name = "vector_index_generations", .value = .{ .boolean = true } },
+        .{ .name = "vector_generation_rollback", .value = .{ .boolean = true } },
+        // SONNY-779: the same chunk and byte limits cover private builds,
+        // synchronous repairs and lazy reloads. Poll stream cancellation in
+        // both the snapshot and insertion loops (test-sonny779-vector-budget).
+        .{ .name = "vector_build_bounded", .value = .{ .boolean = true } },
         // ENG-4649: an HNSW index comes back after a restart (SIGKILL or
         // checkpointed SIGTERM) from its persisted catalog row, with its
         // persisted metric, repopulated from the durable engine rather than the
@@ -396,11 +403,19 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         // Evidence: `zig build test-advanced-index-restart` +
         // `test-sonny6595-vector-write-paths`.
         .{ .name = "vector_index_restart_rebuild", .value = .{ .boolean = true } },
-        .{ .name = "bulk_vector_index_maintenance", .value = .{ .boolean = false } },
-        .{ .name = "bulk_create_fts_maintenance", .value = .{ .boolean = false } },
-        .{ .name = "bulk_delete_batch", .value = .{ .boolean = false } },
-        .{ .name = "index_build_telemetry", .value = .{ .boolean = false } },
-        .{ .name = "retrieval_ready", .value = .{ .boolean = false } },
+        // SONNY-779, SONNY-6591, SONNY-6595. Verify fast and regular
+        // CREATE and MERGE, parameterized batches, live queries and restart:
+        // test-sonny6595-vector-write-paths, test-sonny6591-fts-write-paths,
+        // test-sonny779-fts-ingest and test-fts-bulk-merge-maintenance.
+        .{ .name = "bulk_vector_index_maintenance", .value = .{ .boolean = true } },
+        .{ .name = "bulk_create_fts_maintenance", .value = .{ .boolean = true } },
+        // SONNY-779: homogeneous standalone DELETE groups, including
+        // replay, refused targets, FTS and KNN. See test-sonny779-batch-delete.
+        .{ .name = "bulk_delete_batch", .value = .{ .boolean = true } },
+        // SONNY-779: test-index-build-telemetry and test-otel-facade-smoke
+        // cover graph-scoped build state and bounded metric attributes.
+        .{ .name = "index_build_telemetry", .value = .{ .boolean = true } },
+        .{ .name = "retrieval_ready", .value = .{ .boolean = true } },
         // SONNY-635 / ENG-4655. See test-gap0883 for limits, cancellation,
         // ties and weighted provenance and test-sonny635-traversal-wire for
         // a parameterized QUIC call, refusal and retry. The same predicates
@@ -414,7 +429,7 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         .{ .name = "traversal_path_provenance", .value = .{ .boolean = true } },
         .{ .name = "weighted_path_raw_property", .value = .{ .boolean = true } },
         .{ .name = "temporal_traversal_predicates", .value = .{ .boolean = true } },
-        .{ .name = "cdc_ordered_resumable", .value = .{ .boolean = false } },
+        .{ .name = "cdc_ordered_resumable", .value = .{ .boolean = true } },
         // SONNY-7111: flipped to `true` once CDC became tenant-bound:
         // committed changes are captured from the statement / transaction
         // undo record with the tenant tag of the node or edge they changed
@@ -426,7 +441,7 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         // tenant and the process-wide CDC control / diagnostics.
         // Evidence: `zig build test-sonny7111-cdc-tenant-binding`.
         .{ .name = "cdc_tenant_bound", .value = .{ .boolean = true } },
-        .{ .name = "cdc_backpressure_dlq_observable", .value = .{ .boolean = false } },
+        .{ .name = "cdc_backpressure_dlq_observable", .value = .{ .boolean = true } },
         .{ .name = "federation_authorization_preserved", .value = .{ .boolean = false } },
         .{ .name = "federation_deterministic_topk", .value = .{ .boolean = false } },
         .{ .name = "federation_partial_shard_errors", .value = .{ .boolean = false } },

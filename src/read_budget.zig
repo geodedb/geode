@@ -65,6 +65,23 @@ threadlocal var t_stream_cancel: ?*const std.atomic.Value(bool) = null;
 /// never tears down healthy sibling streams.
 threadlocal var t_watchdog_cancel: ?*const std.atomic.Value(bool) = null;
 
+/// Bounded, synchronous executor work can report a completed batch to its
+/// reader. Never signal from a timer, a wait loop or a cancellation poll.
+/// The transport owns the sink until the end of the current statement.
+pub const ProgressSink = struct {
+    reader: *anyopaque,
+    notify: *const fn (*anyopaque) void,
+};
+threadlocal var t_progress: ?ProgressSink = null;
+
+pub fn setProgressSink(sink: ?ProgressSink) void {
+    t_progress = sink;
+}
+
+pub fn completedBatch() void {
+    if (t_progress) |sink| sink.notify(sink.reader);
+}
+
 /// Resolve the configured budget in BYTES. Env parsed once and cached.
 pub fn budgetBytes() u64 {
     const override = g_test_override_bytes.load(.acquire);

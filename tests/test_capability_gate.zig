@@ -319,7 +319,7 @@ test "pure gate rejects every missing required row and every false required bool
     }
 }
 
-test "real discovery refuses the actual engine floor" {
+test "real discovery satisfies the canonical profile at the engine floor" {
     const bytes = try manifestBytes();
     defer testing.allocator.free(bytes);
     var caps = try geode.execution.admin_ddl.executeShowCapabilities(testing.allocator);
@@ -328,23 +328,33 @@ test "real discovery refuses the actual engine floor" {
     try testing.expectEqual(rows.len, caps.rows.len);
     for (caps.rows, 0..) |row, i| rows[i] = .{ .name = row[0].Str, .value = row[1].Str };
     try testing.expectError(error.InvalidEngineVersion, gate.validateProfile(testing.allocator, bytes, &rows, @import("build_options").version));
-    // The running build's refusal reason is version-relative: below the engine
-    // floor the gate stops at the version check, at or above it the still-false
-    // mandatory rows decide. Both are refusals; only the reason moves.
-    // A checkout without reachable tags (a shallow CI clone) labels the build
-    // with `git describe --always`'s bare commit, or "unknown"; that label has
-    // no engine version, so the gate refuses it before any other check.
+    // A compatible build must satisfy the real profile with its actual rows.
+    // Shallow clones can have a bare commit in place of a release identity.
     const running_label = gate.engineVersionFromBuildLabel(@import("build_options").version);
     const floor: std.SemanticVersion = .{ .major = 0, .minor = 8, .patch = 14 };
-    const expected_running: anyerror = if (std.SemanticVersion.parse(running_label)) |running|
-        (if (running.order(floor) == .lt) error.IncompatibleEngineVersion else error.MandatoryCapabilityUnsupported)
-    else |_|
-        error.InvalidEngineVersion;
-    try testing.expectError(expected_running, gate.validateProfile(testing.allocator, bytes, &rows, running_label));
+    if (std.SemanticVersion.parse(running_label)) |running| {
+        if (running.order(floor) == .lt) {
+            try testing.expectError(error.IncompatibleEngineVersion, gate.validateProfile(testing.allocator, bytes, &rows, running_label));
+        } else {
+            try gate.validateProfile(testing.allocator, bytes, &rows, running_label);
+        }
+    } else |_| {
+        try testing.expectError(error.InvalidEngineVersion, gate.validateProfile(testing.allocator, bytes, &rows, running_label));
+    }
     // Floor refusal stays covered deterministically, independent of the build.
     try testing.expectError(error.IncompatibleEngineVersion, gate.validateProfile(testing.allocator, bytes, &rows, "0.8.13"));
     try testing.expectError(error.IncompatibleEngineVersion, gate.validateProfile(testing.allocator, bytes, &rows, "0.8.14-2-g080f1737"));
-    try testing.expectError(error.MandatoryCapabilityUnsupported, gate.validateProfile(testing.allocator, bytes, &rows, "0.8.14"));
+    try gate.validateProfile(testing.allocator, bytes, &rows, "0.8.14");
+    // A regression in any mandatory row must still refuse startup. Keep
+    // this check on the live row set as well as the exhaustive pure test.
+    for (&rows) |*row| {
+        if (!std.mem.eql(u8, row.name, "cdc_ordered_resumable")) continue;
+        try testing.expectEqualStrings("true", row.value);
+        row.value = "false";
+        try testing.expectError(error.MandatoryCapabilityUnsupported, gate.validateProfile(testing.allocator, bytes, &rows, "0.8.14"));
+        return;
+    }
+    return error.MissingLiveCDCRow;
 }
 
 test "producer adapter borrows exact remainder after at most one lowercase v" {

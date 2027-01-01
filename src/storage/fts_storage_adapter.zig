@@ -103,6 +103,7 @@ pub const Error = error{
 };
 
 pub const FtsStorageAdapter = struct {
+    build_progress: @import("index_build_progress.zig").Table = .{},
     allocator: std.mem.Allocator,
     io: std.Io,
     /// `{graph_dir}/fts`. Owned by the caller — do NOT close in `deinit`.
@@ -112,6 +113,8 @@ pub const FtsStorageAdapter = struct {
     base_path: []const u8,
     /// Registry of name -> engine wrapper. Guarded by `mu`.
     indexes: std.StringHashMapUnmanaged(*IndexEngine) = .{},
+    last_publication: u64 = 0,
+
     /// Registry-lookup mutex (brief; never held across I/O). This Zig 0.16
     /// toolchain exposes the Io-integrated `std.Io.Mutex` (lock/unlock take the
     /// `io`) rather than `std.Thread.Mutex`; we use it so the scheduler can see
@@ -189,7 +192,11 @@ pub const FtsStorageAdapter = struct {
     /// starts over from the store. Guarded by `mu`; keys owned.
     rebuild_again: std.StringHashMapUnmanaged(void) = .{},
 
+    pub const CoverageStamp = struct { publication: u64, revision: u64 };
+
     pub const IndexEngine = struct {
+        publication: u64,
+        revision: u64 = 0,
         engine: *fts.Engine,
         analyzer_version: u8 = 1,
         /// `{base_dir}/<name>`. Opened by the adapter; closed in `deinit`.
@@ -269,6 +276,7 @@ pub const FtsStorageAdapter = struct {
     /// quiescence is the CALLER's contract (no in-flight adapter operations may
     /// exist when this runs) — `refs` is not consulted here.
     pub fn deinit(self: *FtsStorageAdapter) void {
+        self.build_progress.deinit(self.allocator);
         var it = self.indexes.iterator();
         while (it.next()) |entry| {
             const ie = entry.value_ptr.*;
@@ -414,7 +422,11 @@ pub const FtsStorageAdapter = struct {
 
         const ie = try self.allocator.create(IndexEngine);
         errdefer self.allocator.destroy(ie);
+        // The registry mutex serializes publication even when a dropped
+        // index is reopened under exactly the same name.
+        self.last_publication +%= 1;
         ie.* = .{
+            .publication = self.last_publication,
             .engine = engine,
             .analyzer_version = analyzer_version,
             .dir = child,
@@ -756,6 +768,7 @@ pub const FtsStorageAdapter = struct {
         if (if_absent and (ie.engine.memtable.seen_docs.contains(node_id) or
             ie.engine.all_norms.contains(node_id) or ie.engine.all_tombstones.contains(node_id))) return false;
         try guardPostingOrder(ie, node_id);
+        ie.revision +%= 1;
         try ie.engine.indexDocument(node_id, terms);
         if (node_id > ie.max_doc_id_since_flush) ie.max_doc_id_since_flush = node_id;
         return true;
@@ -793,6 +806,7 @@ pub const FtsStorageAdapter = struct {
             if (d.doc_id > batch_max) batch_max = d.doc_id;
         }
         if (docs.len > 0) try guardPostingOrder(ie, batch_min);
+        ie.revision +%= 1;
         try ie.engine.indexDocumentBatch(docs);
         if (batch_max > ie.max_doc_id_since_flush) ie.max_doc_id_since_flush = batch_max;
     }
@@ -806,6 +820,7 @@ pub const FtsStorageAdapter = struct {
         // Tail of the dropIndex/writer race (REQ-FTS-DROP-WRITER-RACE-001) —
         // see the identical check in `indexNode`.
         if (ie.dropped.load(.acquire)) return Error.IndexNotFound;
+        ie.revision +%= 1;
         try ie.engine.deleteDocument(node_id);
     }
 
@@ -882,6 +897,31 @@ pub const FtsStorageAdapter = struct {
 
         pub fn deinit(self: ReadLease) void {
             self.adapter.releaseIndex(self.index);
+        }
+
+        /// Confirm this lease still names the published index. A pending
+        /// rebuild may have removed the old entry before we took its pin.
+        pub fn isCurrent(self: ReadLease, name: []const u8) bool {
+            const fa = self.adapter;
+            fa.mu.lockUncancelable(fa.io);
+            defer fa.mu.unlock(fa.io);
+            return !self.index.dropped.load(.acquire) and !fa.rebuilds.contains(name) and fa.indexes.get(name) == self.index;
+        }
+
+        // CANARY: REQ=REQ-SONNY-RETRIEVAL-READY-001; FEATURE="RetrievalReady"; ASPECT=MembershipChanges; STATUS=TESTED; TEST=tests/test_fts_storage_adapter.zig; OWNER=storage; UPDATED=2026-12-30
+        pub fn coverageStamp(self: ReadLease) CoverageStamp {
+            self.index.write_mu.lockUncancelable(self.adapter.io);
+            defer self.index.write_mu.unlock(self.adapter.io);
+            return .{ .publication = self.index.publication, .revision = self.index.revision };
+        }
+
+        pub fn containsDocument(self: ReadLease, id: u64) !bool {
+            const ie = self.index;
+            ie.write_mu.lockUncancelable(self.adapter.io);
+            defer ie.write_mu.unlock(self.adapter.io);
+            if (ie.dropped.load(.acquire)) return Error.IndexNotFound;
+            return !ie.engine.all_tombstones.contains(id) and
+                (ie.engine.memtable.seen_docs.contains(id) or ie.engine.all_norms.contains(id));
         }
 
         pub fn analyzerVersion(self: ReadLease) u8 {

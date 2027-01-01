@@ -86,15 +86,15 @@ the 36 profile additions are appended.
 | 33 | `knn_filtered_ann_pushdown` | `false` | vector/security |
 | 34 | `graph_procedure_tenancy` | `true` | graph/security |
 | 35 | `embedding_space_pinning` | `true` | vector/index |
-| 36 | `vector_index_generations` | `false` | vector/index |
-| 37 | `vector_generation_rollback` | `false` | vector/index |
-| 38 | `vector_build_bounded` | `false` | vector/index |
+| 36 | `vector_index_generations` | `true` | vector/index |
+| 37 | `vector_generation_rollback` | `true` | vector/index |
+| 38 | `vector_build_bounded` | `true` | vector/index |
 | 39 | `vector_index_restart_rebuild` | `true` | vector/index |
-| 40 | `bulk_vector_index_maintenance` | `false` | vector/index |
-| 41 | `bulk_create_fts_maintenance` | `false` | retrieval/FTS |
-| 42 | `bulk_delete_batch` | `false` | execution/storage |
-| 43 | `index_build_telemetry` | `false` | monitoring/index |
-| 44 | `retrieval_ready` | `false` | retrieval |
+| 40 | `bulk_vector_index_maintenance` | `true` | vector/index |
+| 41 | `bulk_create_fts_maintenance` | `true` | retrieval/FTS |
+| 42 | `bulk_delete_batch` | `true` | execution/storage |
+| 43 | `index_build_telemetry` | `true` | monitoring/index |
+| 44 | `retrieval_ready` | `true` | retrieval |
 | 45 | `traversal_multi_edge_type` | `true` | graph/traversal |
 | 46 | `traversal_bounded_nodes_cost_time` | `true` | graph/traversal |
 | 47 | `traversal_cycle_hub_control` | `true` | graph/traversal |
@@ -103,9 +103,9 @@ the 36 profile additions are appended.
 | 50 | `traversal_path_provenance` | `true` | graph/traversal |
 | 51 | `weighted_path_raw_property` | `true` | graph/traversal |
 | 52 | `temporal_traversal_predicates` | `true` | graph/traversal |
-| 53 | `cdc_ordered_resumable` | `false` | streaming/CDC |
+| 53 | `cdc_ordered_resumable` | `true` | streaming/CDC |
 | 54 | `cdc_tenant_bound` | `true` | streaming/CDC |
-| 55 | `cdc_backpressure_dlq_observable` | `false` | streaming/CDC |
+| 55 | `cdc_backpressure_dlq_observable` | `true` | streaming/CDC |
 | 56 | `federation_authorization_preserved` | `false` | distributed/federation |
 | 57 | `federation_deterministic_topk` | `false` | distributed/federation |
 | 58 | `federation_partial_shard_errors` | `false` | distributed/federation |
@@ -127,8 +127,10 @@ The profile's query-planning requirements are represented by `explain`,
 `fts_search`, `fts_row_visibility`, `fts_rebuild`, `fts_strict_tenancy`,
 `fts_multi_graph`, and `bulk_create_fts_maintenance` jointly own the BM25
 surface, row authorization, graph isolation, rebuild, and ingest-maintenance
-contract. A true search row alone does not satisfy the profile while the new
-isolation and maintenance rows remain false.
+contract. `bulk_create_fts_maintenance` covers parameterized multi-node
+CREATE and the connection's CREATE and MERGE paths. Tests check visibility
+before a rebuild, across graphs and after restart. Run
+`zig build test-sonny779-fts-ingest test-sonny6591-fts-write-paths test-fts-bulk-merge-maintenance`.
 
 `fts_multi_graph` is true since SONNY-7103: a fulltext index is its graph's
 own (created, searched, rebuilt and dropped in the session's graph), two
@@ -142,12 +144,20 @@ graph's node (`zig build test-sonny7103-fts-multi-graph`).
 `vector_generation_rollback`, `vector_build_bounded`,
 `vector_index_restart_rebuild`, and `bulk_vector_index_maintenance` cover
 selection, authorization, deletion, lifecycle, bounded construction, restart,
-and ingest maintenance. `vector_index_restart_rebuild` is true (ENG-4649): an
+and ingest maintenance. `bulk_vector_index_maintenance` covers CREATE,
+MERGE and `/*+BATCH*/` MERGE. `test-sonny6595-vector-write-paths` queries
+the index immediately after each write and checks dimension rejection and
+restart on both transports. Generation management and build bounds have
+their own rows. `vector_index_restart_rebuild` is true (ENG-4649): an
 HNSW index is rebuilt after a restart from its catalog row with its persisted
 metric and the durable engine's nodes, and answers `knn()` for every stored node
 over QUIC and gRPC (`zig build test-advanced-index-restart`,
-`test-sonny6595-vector-write-paths`). The rebuild is lazy and unbounded, which
-`vector_build_bounded` (false) covers. `knn_filtered_ann_pushdown` is optional and gated, but
+`test-sonny6595-vector-write-paths`). Lazy, synchronous and non-blocking
+builds share the same memory and cancellation controls. See
+[vector build limits](INDEX_MAINTENANCE_AND_BULK_INGEST.md#vector-build-limits),
+`test-sonny779-vector-budget` and `test-sonny6607-index-backfill-warning`.
+This capability does not promise that a particular corpus fits in memory.
+`knn_filtered_ann_pushdown` is optional and gated, but
 its false value still requires a security-safe, recall-budgeted alternative;
 an arbitrary scan fallback is not automatically acceptable.
 
@@ -156,6 +166,15 @@ against the node as the store holds it now (it exists, is visible, carries the
 index's label and a vector, ranked by its live value), so a deleted,
 unlabelled or devectored node is never answered, on the index and scan paths,
 before and after a restart (`zig build test-sonny7103-knn-delete-liveness`).
+
+### Grouped deletion
+
+`bulk_delete_batch` covers the standalone autocommit shape in
+[the bulk ingest guide](INDEX_MAINTENANCE_AND_BULK_INGEST.md#deleting-a-batch).
+`zig build test-sonny779-batch-delete` covers both transports, duplicate
+targets, a missing parameter, refusal of a connected node, explicit
+transaction rollback, search results and replay after restart. A cluster
+continues to route writes through its proposal and replication path.
 
 ### Graph procedures and traversal
 
@@ -257,44 +276,30 @@ changes.
 
 ### CDC
 
-`cdc_ordered_resumable`, `cdc_tenant_bound`, and
-`cdc_backpressure_dlq_observable` require an ordered tenant/graph-bound stream,
-resumable checkpoints, and observable bounded backpressure/dead-letter
-behavior.
+All three CDC rows are true for the scoped statement stream. See
+[Reading graph changes](CDC.md) for enabling capture, acknowledging
+a page, sizing the retention window and recovering from an expired
+cursor. These capabilities cover one server's statement changes and
+its persistent data directory. They do not imply replicated apply,
+external sinks or atomic recovery of graph data and an external projection.
 
-`cdc_tenant_bound` is true since SONNY-7111:
+- `cdc_tenant_bound` (SONNY-7111) binds committed changes to their
+  original tenant and graph. The session's verified tenant and current
+  graph select reads, checkpoints and dead letters. Cross-tenant reads
+  and unbound strict sessions are refused (42501). An unscoped permissive
+  session can read all tenants in its graph. All CDC procedures require
+  administration. Strict tenancy still refuses global controls.
+- `cdc_ordered_resumable` (SONNY-807) assigns ordered sequence positions
+  and saves consumer acknowledgements with retained changes. A positive
+  starting position below retention fails with 72000. Zero deliberately
+  starts at the oldest retained change.
+- `cdc_backpressure_dlq_observable` (SONNY-807) exposes scoped pressure,
+  pending work and bounded dead letters. The process publishes queue
+  depth, lag and drop counts without customer labels.
 
-- Capture: while the CDC engine runs (`GEODE_CDC_ENABLE=1`, which now starts
-  it under strict tenancy too, or `CALL cdc.enable()` in permissive mode), a
-  statement's committed changes are taken from its undo record (every
-  graph-store write records itself there, on every executor) and turned into
-  change events: one `insert` per node or edge created, one `update` per
-  node or edge otherwise changed, one `delete` per node or edge deleted. Each
-  event carries its tenant (the tenant tag of the node or edge, never the
-  session's claim) and its graph. Inside an explicit transaction the events
-  wait for COMMIT; ROLLBACK drops them and ROLLBACK TO SAVEPOINT drops those
-  it undid. The newest `GEODE_CDC_STREAM_RETAIN` events (100000) are kept.
-- Consumers are bound to the session's verified tenant (the tenant
-  `tenant_binding_server_verified` bound at HELLO):
-  `CALL cdc.subscribe()` yields the session's `tenant` and a `resume_token`;
-  `CALL cdc.get_events([since [, tenant]])` yields `sequence`, `tenant`,
-  `graph`, `change_type`, `entity_type`, `entity_id`, `timestamp` for the
-  session's tenant only; `CALL cdc.status()` counts the session's tenant's
-  events. Naming another tenant's stream is refused 42501
-  (`CdcCrossTenant`). Under strict tenancy a session with no tenant is
-  refused 42501 (fail closed), and so are the process-wide CDC control and
-  diagnostics (`cdc.enable` / `disable` / `start` / `stop` /
-  `reset_guardrails`, `cdc.export_diagnostics`, `cdc.get_guardrail_status`,
-  the CDC_DIAGNOSTICS / CDC_CONTROL frames) and the `cdc.*` procedures that
-  are not implemented. CDC stays Admin only (SONNY-6570). In permissive mode
-  an unscoped session reads every tenant's events, as an unscoped MATCH
-  reads every tenant's rows.
-- Not covered: the engine's sinks do not receive the tenant events (none
-  can be configured from a session), and changes not made by a statement
-  (a backup restore, a replica applying the leader's log) are not captured.
-- Evidence: `zig build test-sonny7111-cdc-tenant-binding`.
-
-`cdc_ordered_resumable` and `cdc_backpressure_dlq_observable` remain false.
+Run `zig build test-cdc-ordered-resumable test-sonny7111-cdc-tenant-binding
+test-sonny6561-cdc-transport-parity test-sonny6570-cdc-honesty`. These checks
+include server restart, QUIC, gRPC, audit and transactional rollback.
 
 ### Federation
 
@@ -309,6 +314,20 @@ retrieval remains disabled while any of these gates is false.
 They are node-local surfaces; distributed execution does not imply distributed
 EXPLAIN/PROFILE support (`docs/DISTRIBUTED_QUERY_COORDINATION.md:10`).
 
+### Index build progress
+
+`index_build_telemetry` reports graph-local progress to schema administrators.
+It also records the duration, peak metered memory, processed entries, active
+builds and time spent under the graph lock. The [operator guide](INDEX_MAINTENANCE_AND_BULK_INGEST.md#checking-progress)
+explains the states. See `test-index-build-telemetry` and `test-otel-facade-smoke`.
+
+### Retrieval readiness
+
+`retrieval_ready` covers scoped counts, identity digests, full-text and
+vector membership, generation pins and literal indexed probes. See
+[checking a collection](RETRIEVAL_READY.md), `test-retrieval-ready` and
+`test-sonny6595-vector-write-paths`.
+
 ### Metric and dimension pinning
 
 `knn_metric_validation` and `embedding_space_pinning` are true. Since
@@ -320,7 +339,11 @@ QUIC fast paths and `/*+BATCH*/` bulk MERGE) and knn()'s query vector refuse
 another dimension (22000), even with every vector deleted. A row from a catalog
 written before SONNY-7103 records no dimension; it is pinned from the index's
 existing vectors on first use (a write or a knn()) and the pin is recorded.
-Index generations are a separate, still-false row (`vector_index_generations`).
+`vector_index_generations` and `vector_generation_rollback` cover validated
+publication and an equivalent, retained predecessor on one server. The graph
+is durable. The in-memory versions are discarded on restart. See
+[vector index versions](INDEX_MAINTENANCE_AND_BULK_INGEST.md#vector-index-versions)
+and `test-vector-generation-promotion`.
 Evidence: `zig build test-sonny7103-embedding-space-pinning`,
 `test-sonny7103-embedding-pin-wire`.
 
@@ -434,14 +457,16 @@ Refusal returns an error with a bounded diagnostic so registered cleanup runs.
 Storage, authentication, tenant, certificate, audit, and lock initialization may
 already have created protected files; refusal is before serving, not rollback
 of those files. The gate does not certify broader registry fallback or startup
-allocation ownership. Positive live canonical-profile startup still requires
-the owning capability behaviors and a compatible release identity. On a
-release at or above the floor the live refusal reason is
-`MandatoryCapabilityUnsupported` until every required row reports `true`.
+allocation ownership. The canonical profile requires a release identity at
+or above its minimum version and all 40 required rows. A compatible build
+must start with that profile. Regressing a required boolean to `false`
+returns `MandatoryCapabilityUnsupported`. An unversioned build remains
+ineligible. Optional federation and search features must still be checked
+separately before use.
 
 `zig build test-capability-gate` runs pure/schema/bounds/config tests, including
 allocation-failure checks. `zig build test-capability-gate-startup` runs the
-installed real binary, paired ordinary listener controls, native Linux syscall
+installed real binary with ordinary, canonical and malformed profiles for each listener mode, native Linux syscall
 observation, file refusal cases, and lock-release checks. Native prerequisites
 (Python 3, strace, OpenSSL, ptrace, non-root permission checks, and x86_64 for
 the deterministic file-growth observer) are required; missing prerequisites

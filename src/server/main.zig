@@ -2421,6 +2421,12 @@ pub fn main() !void {
             Attr.string("error", @errorName(err)),
         });
     };
+    otel_metrics_facade.registerCdcQueueDepthGauge(&geode.cdc_capture.queueDepth) catch |err| {
+        log.warn("CDC queue gauge unavailable", &.{Attr.string("error", @errorName(err))});
+    };
+    otel_metrics_facade.registerCdcLagGauge(&geode.cdc_capture.lagSeconds) catch |err| {
+        log.warn("CDC lag gauge unavailable", &.{Attr.string("error", @errorName(err))});
+    };
     otel_metrics_facade.recordServerHealth("server", true);
 
     // CANARY: REQ=REQ-PROMETHEUS-WIRE-004; FEATURE="Prometheus Metrics Endpoint"; ASPECT=ServerInit; STATUS=TESTED; TEST=geodetestlab/specs/gap_0166_prometheus_metrics.yml; OWNER=monitoring; UPDATED=2026-01-14
@@ -3711,16 +3717,10 @@ pub fn main() !void {
                         std.log.info("metrics-full: {s}", .{buf.items});
                     }
 
-                    // #864 stall watchdog: detect "all proto_reader
-                    // counters frozen despite active stream handlers"
-                    // (handlers wedged downstream of nextMessage) and
-                    // log a critical line so operators get a
-                    // deterministic alert.  Read-only — never aborts
-                    // streams (a stuck handler may be mid-transaction
-                    // and force-killing it risks corruption).  Recovery
-                    // remains operator-driven (pod restart); this just
-                    // shortens detection from "user notices UI is dead"
-                    // to seconds.
+                    // #864: cancel stalled read executors cooperatively.
+                    // Activity includes completed executor batches between
+                    // messages. A lock wait does not count as progress.
+                    // Each connection is also checked independently below.
                     const idle_ns = proto_reader_metrics.getIdleNs();
                     const pending = quic_connection_handler.getGlobalStreamThreadCount();
                     if (idle_ns >= stall_threshold_ns and pending > 0) {
@@ -3731,8 +3731,8 @@ pub fn main() !void {
                         const fresh_stall = last_stall_log_idle_ns < stall_threshold_ns;
                         if (fresh_stall or since_last_log >= stall_relog_interval_ns) {
                             // GAP-ENT-0045: ABORT the wedged executors, don't
-                            // just log. Every registered reader's counters are
-                            // frozen with handlers pending — each in-flight
+                            // just log. Every reader is idle with handlers
+                            // pending, so each in-flight
                             // executor gets its cancel flag set; the read
                             // budget/cancel polls abort it at the next
                             // row/batch boundary with SQLSTATE 57014 and the

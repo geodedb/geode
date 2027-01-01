@@ -582,3 +582,26 @@ test "duration timer uses the native monotonic clock" {
     const duration = otel_metrics.DurationTimer.start();
     try std.testing.expect(duration.seconds() >= 0);
 }
+
+test "SONNY-779 build metrics use a fixed set of index kinds and phases" {
+    const a = std.testing.allocator;
+    try otel_metrics.initForTesting(a);
+    defer otel_metrics.shutdown();
+    for ([_]otel_metrics.IndexType{ .vector_hnsw, .full_text }) |kind| {
+        otel_metrics.recordIndexBuild(kind, .start);
+        for ([_]otel_metrics.IndexBuildPhase{ .snapshot, .build, .swap }) |phase| {
+            otel_metrics.recordIndexBuild(kind, .{ .phase = .{ .phase = phase, .seconds = 0.05 } });
+        }
+        otel_metrics.recordIndexBuild(kind, .{ .blocked_ms = 2.5 });
+        otel_metrics.recordIndexBuild(kind, .{ .processed = 3 });
+        otel_metrics.recordIndexBuild(kind, .{ .finish = 512 });
+    }
+    var prom = otel.exporters.prometheus.Prometheus.init(a, otel_metrics.getProvider().?);
+    const body = try prom.render();
+    defer a.free(body);
+    inline for (.{ "active", "duration", "entities", "blocked_ms", "bytes_peak" }) |name| {
+        try std.testing.expect(std.mem.indexOf(u8, body, "geode_index_build_" ++ name) != null);
+    }
+    for ([_][]const u8{ "vector_hnsw", "full_text", "snapshot", "swap" }) |name| try std.testing.expect(std.mem.indexOf(u8, body, name) != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "index_name=") == null);
+}

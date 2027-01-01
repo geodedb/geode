@@ -223,6 +223,14 @@ fn restoreForServerInner(allocator: std.mem.Allocator, backup_dirs: []const []co
     };
     defer restored.deinit();
 
+    const dir = try allocator.dupe(u8, restored.target_dir);
+    errdefer allocator.free(dir);
+    return .{ .success = true, .message = try restoreReceipt(allocator, &restored, live_dir, backup_dirs[0]), .restore_dir = dir };
+}
+
+/// Use the verified copy's counts for both blocking and background restores.
+/// The active store can change between publication and the next poll.
+pub fn restoreReceipt(allocator: std.mem.Allocator, restored: *const backup.SideRestore, live_dir: []const u8, backup_dir: []const u8) ![]u8 {
     var msg: std.ArrayList(u8) = .empty;
     errdefer msg.deinit(allocator);
     try msg.print(allocator, "Backup {s} restored and verified into {s} ({d} files, {d} bytes;", .{
@@ -231,9 +239,9 @@ fn restoreForServerInner(allocator: std.mem.Allocator, backup_dirs: []const []co
     for (restored.graphs, 0..) |g, i| {
         try msg.print(allocator, "{s} graph '{s}': {d} nodes, {d} edges", .{ if (i == 0) "" else ";", g.name, g.nodes, g.edges });
     }
-    try msg.print(allocator, "). This server still serves {s}; to serve the restored data, stop it and start it with --data-dir {s}", .{ live_dir, restored.target_dir });
+    try msg.print(allocator, "). This server still serves {s}; to serve the restored data, stop it and restart with --data-dir {s}", .{ live_dir, restored.target_dir });
     if (std.mem.startsWith(u8, restored.backup_path, legacy_backup_dir)) {
-        try msg.print(allocator, ". The backup came from the legacy {s} directory; new backups are written to {s}", .{ legacy_backup_dir, backup_dirs[0] });
+        try msg.print(allocator, ". The backup came from the legacy {s} directory; new backups are written to {s}", .{ legacy_backup_dir, backup_dir });
     }
     if (restored.copied_hmac_key) {
         try msg.appendSlice(allocator, ". This server's HMAC key file was copied in; the restored auth chain, if any, was verified with this server's key before the restore was kept");
@@ -243,9 +251,7 @@ fn restoreForServerInner(allocator: std.mem.Allocator, backup_dirs: []const []co
         try msg.print(allocator, ". WARNING: the backup was made by an older geode and holds key material ({s}), restored mode 0600; treat that backup as secret", .{restored.key_material.names(&names_buf)});
     }
 
-    const dir = try allocator.dupe(u8, restored.target_dir);
-    errdefer allocator.free(dir);
-    return .{ .success = true, .message = try msg.toOwnedSlice(allocator), .restore_dir = dir };
+    return msg.toOwnedSlice(allocator);
 }
 
 // CANARY: REQ=REQ-SONNY-6322-SERVER-RESTORE-CHAIN; FEATURE="Backup Restore"; ASPECT=ChildVerifier; STATUS=TESTED; TEST=tests/test_sonny6322_audit_seed_and_hmac_startup.zig; OWNER=storage; UPDATED=2026-11-11

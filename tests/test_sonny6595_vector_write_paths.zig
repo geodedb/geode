@@ -402,6 +402,8 @@ fn runTransport(allocator: std.mem.Allocator, transport: Transport) !usize {
         try client.ok(allocator, "CREATE INDEX v_emb ON V (emb) USING vector WITH (metric = 'l2')", &.{});
         try run.expect("backfill (fast-path CREATE)", "backfillfast", "[3.0, 7.0, 1.0]", 1);
         try run.expect("backfill (executor CREATE)", "backfillexec", "[7.0, 3.0, 1.0]", 1);
+        try exerciseVectorVersions(&client, allocator);
+        try checkRetrieval(&client, allocator, true);
         try run.checkAll(&client, "after CREATE INDEX");
         try run.dims(&client, "round a", 0);
         try run.round(&client, 0);
@@ -417,6 +419,7 @@ fn runTransport(allocator: std.mem.Allocator, transport: Transport) !usize {
         try client.ok(allocator, "CREATE (:V {key: 'firstafterkill', emb: $q})", &.{.{ .name = "q", .text = "[5.0, 5.0, 9.0]" }});
         try run.expect("fast-path CREATE, first after a restart", "firstafterkill", "[5.0, 5.0, 9.0]", 1);
         try run.checkAll(&client, "SIGKILL, restart");
+        try checkRetrieval(&client, allocator, false);
         try run.round(&client, 1);
         try server.stop();
     }
@@ -426,7 +429,9 @@ fn runTransport(allocator: std.mem.Allocator, transport: Transport) !usize {
         defer server.kill(allocator);
         var client = try Client.connect(allocator, &server, transport);
         defer client.deinit();
+        _ = try checkPublishedGeneration(&client, allocator, 1);
         try run.checkAll(&client, "SIGTERM, restart");
+        try checkRetrieval(&client, allocator, false);
         try run.dims(&client, "SIGTERM, restart", 2);
         try run.round(&client, 2);
     }
@@ -437,6 +442,7 @@ fn runTransport(allocator: std.mem.Allocator, transport: Transport) !usize {
         var client = try Client.connect(allocator, &server, transport);
         defer client.deinit();
         try run.checkAll(&client, "SIGKILL, restart (final)");
+        try checkRetrieval(&client, allocator, false);
     }
     if (run.failed > 0) {
         keep_log = true;
@@ -451,4 +457,74 @@ test "SONNY-6595: every node write path keeps a vector index current and refuses
     var failed: usize = 0;
     for (transports) |t| failed += try runTransport(testing.allocator, t);
     try testing.expectEqual(@as(usize, 0), failed);
+}
+
+// CANARY: REQ=REQ-SONNY-VECTOR-GENERATION-001; FEATURE="VectorIndex"; ASPECT=WirePromotion; STATUS=TESTED; TEST=tests/test_sonny6595_vector_write_paths.zig; OWNER=index; UPDATED=2026-12-30
+fn checkPublishedGeneration(client: *Client, allocator: std.mem.Allocator, expected_rows: usize) !i64 {
+    var generations = try client.exec(allocator, "CALL geode.vector.generations('v_emb') YIELD generation, state, entity_count, expected_count", &.{});
+    defer generations.deinit(allocator);
+    if (generations.error_code) |code| {
+        std.debug.print("generation listing failed: {s}\n", .{code});
+        return error.QueryFailed;
+    }
+    try testing.expectEqual(expected_rows, generations.rows.len);
+    try testing.expectEqual(@as(usize, 4), generations.columns.len);
+    const live = generations.rows[0];
+    try testing.expectEqualStrings("live", live[1].string);
+    try testing.expect(live[2].int >= 2);
+    try testing.expectEqual(live[3].int, live[2].int);
+    if (expected_rows == 2) try testing.expectEqualStrings("retired", generations.rows[1][1].string);
+    return live[0].int;
+}
+
+fn exerciseVectorVersions(client: *Client, allocator: std.mem.Allocator) !void {
+    const a = try checkPublishedGeneration(client, allocator, 1);
+    var refused = try client.exec(allocator, "CALL geode.vector.rollback('v_emb')", &.{});
+    defer refused.deinit(allocator);
+    try testing.expectEqualStrings("42002", refused.error_code orelse "accepted");
+    try client.ok(allocator, "CALL geode.vector.rebuild('v_emb')", &.{});
+    const b = try checkPublishedGeneration(client, allocator, 2);
+    try testing.expect(b > a);
+    try client.ok(allocator, "CALL geode.vector.rollback('v_emb')", &.{});
+    try testing.expectEqual(a, try checkPublishedGeneration(client, allocator, 2));
+    var buf: [120]u8 = undefined;
+    const promote = try std.fmt.bufPrint(&buf, "CALL geode.vector.promote('v_emb', {d})", .{b});
+    try client.ok(allocator, promote, &.{});
+    try client.ok(allocator, promote, &.{});
+    try testing.expectEqual(b, try checkPublishedGeneration(client, allocator, 2));
+}
+
+// CANARY: REQ=REQ-SONNY-RETRIEVAL-READY-001; FEATURE="RetrievalReady"; ASPECT=ProtocolRestart; STATUS=TESTED; TEST=tests/test_sonny6595_vector_write_paths.zig; OWNER=execution; UPDATED=2026-12-30
+fn checkRetrieval(client: *Client, allocator: std.mem.Allocator, initialize: bool) !void {
+    if (initialize) {
+        try client.ok(allocator, "CREATE (:Rdy {body:'kestrel nest', feat:vectorf32([0.0,2.0])})-[:CITES]->(:Rdy {body:'kestrel sky', feat:vectorf32([1.0,2.0])})", &.{});
+        try client.ok(allocator, "CREATE INDEX rdy_text FOR (n:Rdy) ON (n.body) USING fulltext", &.{});
+        try client.ok(allocator, "CREATE INDEX rdy_vec ON Rdy (feat) USING vector WITH (metric = 'l2')", &.{});
+    }
+    // The existing lifecycle endpoint builds a cold HNSW index after a
+    // restart. The readiness call itself never builds or promotes an index.
+    try client.ok(allocator, "CALL geode.vector.generations('rdy_vec')", &.{});
+    const q =
+        \\CALL geode.retrieval.ready('{"graph":"default","labels":["Rdy"],"fts_index":"rdy_text","vector_index":"rdy_vec","min_node_count":2,"min_edge_count":1,"plan_probes":["CALL geode.fts.search(''rdy_text'',''kestrel'',1)","MATCH (v:Rdy) WHERE id(v) IN knn(''feat'', vectorf32([0.0,1.0]), 1, ''l2'') RETURN v"]}') YIELD ready, reason, node_count, edge_count, plan_probe_ok
+    ;
+    var result = try client.exec(allocator, q, &.{});
+    defer result.deinit(allocator);
+    if (result.error_code) |code| {
+        std.debug.print("retrieval readiness failed: {s}\n", .{code});
+        return error.QueryFailed;
+    }
+    try testing.expectEqual(@as(usize, 1), result.rows.len);
+    const row = result.rows[0];
+    try testing.expectEqual(@as(usize, 5), row.len);
+    if (!row[0].bool) std.debug.print("retrieval not ready: {s}\n", .{row[1].string});
+    try testing.expect(row[0].bool and row[4].bool);
+    try testing.expectEqual(@as(i64, 2), row[2].int);
+    try testing.expectEqual(@as(i64, 1), row[3].int);
+    var coverage = try client.exec(allocator, "CALL geode.retrieval.coverage('Rdy','feat') YIELD indexed, total, state", &.{});
+    defer coverage.deinit(allocator);
+    try testing.expect(coverage.error_code == null);
+    try testing.expectEqual(@as(usize, 1), coverage.rows.len);
+    try testing.expectEqual(@as(i64, 2), coverage.rows[0][0].int);
+    try testing.expectEqual(@as(i64, 2), coverage.rows[0][1].int);
+    try testing.expectEqualStrings("live", coverage.rows[0][2].string);
 }

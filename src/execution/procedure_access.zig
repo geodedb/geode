@@ -88,6 +88,10 @@ pub const read_only_procedure_names = [_][]const u8{
     "geode.rls.policy_count",
     // CANARY: REQ=REQ-GQL-FTS-PROC-001; FEATURE="CALL geode.fts.search YIELD node,score"; ASPECT=ReadOnlyClassification; STATUS=TESTED; TEST=tests/test_fts_e2e.zig; OWNER=index; UPDATED=2026-05-31
     "geode.fts.search",
+    "geode.retrieval.ready",
+    "geode.retrieval.coverage",
+    "geode.index.build_status",
+    "geode.vector.generations",
     // CANARY: REQ=REQ-GQL-FTS-ADV-001; FEATURE="Advanced FTS"; ASPECT=ReadOnlyClassification; STATUS=TESTED; TEST=tests/test_gap0869_fts_advanced.zig; OWNER=index; UPDATED=2026-06-10
     "geode.fts.phrase",
     "geode.fts.proximity",
@@ -107,6 +111,8 @@ pub const read_only_procedure_names = [_][]const u8{
     "cdc.get_events",
     // SONNY-7111: a tenant-bound consumer's resume token; reads the stream.
     "cdc.subscribe",
+    "cdc.get_checkpoint",
+    "cdc.get_dlq",
     "cdc.get_guardrail_status",
     "cdc.get_watermark",
     "cdc.get_pending_events",
@@ -147,19 +153,63 @@ pub fn resolveProcedureName(allocator: std.mem.Allocator, call_stmt: ast.CallPro
     };
 }
 
+fn bareProcedure(proc: ast.CallProcedure) bool {
+    return proc.yield_items == null and proc.filter == null and proc.return_clause == null and
+        proc.group_by == null and proc.having == null and proc.order_by == null and
+        proc.limit == null and proc.offset == null and proc.limit_param == null and proc.offset_param == null;
+}
+
+/// Only a bounded source-to-target lookup can hold the graph read lock
+/// through traversal. These are eligibility ceilings, not query limits.
+/// The executor still parses every option, checks visibility and enforces
+/// all four budgets (including the deadline inside the adjacency loop).
+pub fn isBudgetedPath(proc: ast.CallProcedure) bool {
+    if (!bareProcedure(proc) or !callProcedureMatchesName(proc, "algo.dijkstra.stream")) return false;
+    const args = proc.procedure.Call.args;
+    if (args.len != 3) return false;
+    for (args[0..2]) |endpoint| {
+        if (endpoint.* != .Param and endpoint.* != .Int) return false;
+    }
+    const options = @import("execution_helpers.zig").extractMapParameter(args, 2) orelse return false;
+    if (options.len > 16) return false;
+    const limits = [_]struct { key: []const u8, ceiling: i64 }{
+        .{ .key = "maxDepth", .ceiling = 8 },
+        .{ .key = "maxNeighbors", .ceiling = 32 },
+        .{ .key = "maxNodes", .ceiling = 256 },
+        .{ .key = "maxTimeMs", .ceiling = 5000 },
+    };
+    for (limits) |limit| {
+        var found = false;
+        for (options) |option| {
+            if (!std.mem.eql(u8, option.key, limit.key)) continue;
+            if (found or option.value.* != .Int or
+                option.value.Int < 1 or option.value.Int > limit.ceiling) return false;
+            found = true;
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
 /// Only a direct, short keyword lookup with an explicit cap. A zero cap
 /// means unlimited results. A projection, filter or companion clause may
 /// read other data and must retain the general snapshot path.
-pub fn isBoundedFulltextLookup(proc: ast.CallProcedure) bool {
-    if (proc.yield_items != null or proc.filter != null or proc.return_clause != null or
-        proc.group_by != null or proc.having != null or proc.order_by != null or
-        proc.limit != null or proc.offset != null or proc.limit_param != null or
-        proc.offset_param != null) return false;
+/// Resolve a parameter only when the current request's bindings are
+/// available. Use the same resolver as the search itself. Index and cap
+/// must remain literals and a missing or invalid value stays on the
+/// general path, where the executor reports the usual query error.
+pub fn isBoundedFulltextLookup(proc: ast.CallProcedure, context: ?@import("../execution.zig").ExecutionContext) bool {
+    if (!bareProcedure(proc)) return false;
     if (!callProcedureMatchesName(proc, "geode.fts.search")) return false;
     const args = proc.procedure.Call.args;
-    return args.len == 3 and args[0].* == .String and args[1].* == .String and
-        args[1].String.len <= 256 and args[2].* == .Int and
-        args[2].Int > 0 and args[2].Int <= 100;
+    if (args.len != 3 or args[0].* != .String or args[2].* != .Int or
+        args[2].Int <= 0 or args[2].Int > 100) return false;
+    const words = switch (args[1].*) {
+        .String => |literal| literal,
+        .Param => @import("execution_helpers.zig").extractTraversalString(args[1], context orelse return false) catch return false,
+        else => return false,
+    };
+    return words.len <= 256;
 }
 
 pub fn classifyCallProcedure(call_stmt: ast.CallProcedure) ProcedureAccess {

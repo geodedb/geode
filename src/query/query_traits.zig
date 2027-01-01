@@ -623,11 +623,28 @@ pub const txn_end_graph_message = "A request that commits or rolls back a transa
 /// the requested hits from the graph. Let the regular executor perform
 /// graph, tenant and row checks under the graph read lock. Both transports
 /// still take a snapshot when the session needs RLS evaluation.
-fn singleFulltextLookup(program: *const ast.Program) bool {
+fn singleFulltextLookup(program: *const ast.Program, context: ?@import("../execution.zig").ExecutionContext) bool {
     if (program.statements.len != 1) return false;
     const stmt = program.statements[0];
     return stmt == .Call and stmt.Call == .Procedure and
-        procedure_access.isBoundedFulltextLookup(stmt.Call.Procedure);
+        procedure_access.isBoundedFulltextLookup(stmt.Call.Procedure, context);
+}
+
+/// A bounded single path reads only the session graph. A companion
+/// statement, multi-graph read or write keeps the ordinary plan.
+pub fn singleBudgetedPath(plan: StatementPlan, program: *const ast.Program) bool {
+    if (!plan.needs_store_lock or plan.is_mutation or plan.reads_several_graphs or program.statements.len != 1) return false;
+    const stmt = program.statements[0];
+    return stmt == .Call and stmt.Call == .Procedure and
+        procedure_access.isBudgetedPath(stmt.Call.Procedure);
+}
+
+/// Make this decision on every request. Bound word lengths cannot be
+/// inferred from the query text or shared between prepared executions.
+/// The caller still checks RLS before acquiring a point-read view.
+pub fn pointReadWithBindings(plan: StatementPlan, program: *const ast.Program, context: @import("../execution.zig").ExecutionContext) bool {
+    return plan.point_read or
+        (plan.needs_store_lock and !plan.is_mutation and singleFulltextLookup(program, context));
 }
 
 /// SONNY-2743: decide the `StatementPlan` for `program` (analysed as
@@ -672,7 +689,7 @@ pub fn statementPlan(
         .needs_store_lock = needs_store_lock,
         .self_locking = self_locking,
         .point_read = needs_store_lock and !is_mutation and
-            ((analysis.is_point_read and rest_is_noop) or singleFulltextLookup(program)),
+            ((analysis.is_point_read and rest_is_noop) or singleFulltextLookup(program, null)),
         .lock_graph = program_graph orelse session_graph,
         .spans_graphs = is_mutation and needs_store_lock and program_graph == null,
         .lock_graph_may_be_missing = programOnlyGraphDdl(program, session_graph, home_graph),

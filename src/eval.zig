@@ -3177,6 +3177,20 @@ pub fn popKnnMemo(prev: ?*KnnMemo) void {
     active_knn_memo = prev;
 }
 
+/// Read only this statement's actual, row-invariant knn result. No
+/// recalculation or access to another query's scope is allowed. If the
+/// memo wasn't installed, or storing its entry failed, keep scanning.
+pub fn cachedKnnIds(args: []*ast.Expr, buf: []u64) ?[]const u64 {
+    const memo = active_knn_memo orelse return null;
+    const value = memo.map.get(@intFromPtr(args.ptr)) orelse return null;
+    if (value != .List or value.List.len > buf.len) return null;
+    for (value.List, 0..) |item, i| {
+        if (item != .Int) return null;
+        buf[i] = std.math.cast(u64, item.Int) orelse return null;
+    }
+    return buf[0..value.List.len];
+}
+
 /// True when NONE of `args` references a bound variable — i.e. the knn() call is
 /// constant across candidate rows and safe to evaluate once + memoize.
 fn knnArgsRowInvariant(args: []const *ast.Expr) bool {
@@ -3392,6 +3406,24 @@ fn vectorCosineSimilarity(allocator: std.mem.Allocator, lhs_value: Value, rhs_va
     return decimalFromF64(similarity);
 }
 
+// CANARY: REQ=REQ-SONNY-RETRIEVAL-READY-001; FEATURE="RetrievalReady"; ASPECT=KnnIndexOnly; STATUS=TESTED; TEST=tests/test_retrieval_ready.zig; OWNER=execution; UPDATED=2026-12-30
+/// Qualify one named index with the normal live-hit and row visibility
+/// checks. Unlike general KNN evaluation, an empty or missing index must
+/// never be replaced with an exhaustive scan. The caller owns the arena.
+pub fn probeKnnIndex(
+    arena: std.mem.Allocator,
+    index_name: []const u8,
+    property: []const u8,
+    query: vector_types.VectorF32,
+    k: usize,
+    metric_text: []const u8,
+) EvalError!bool {
+    const manager = index_manager.getGlobalIndexManager() orelse return false;
+    const metric = try parseVectorMetric(.{ .Str = metric_text });
+    const value = (try knnFromVectorIndex(arena, manager, index_name, property, query, k, metric)) orelse return false;
+    return value == .List and value.List.len != 0;
+}
+
 fn evalVectorKnn(allocator: std.mem.Allocator, args: []*ast.Expr, env: Env) EvalError!Value {
     if (args.len != 4) return error.WrongArgumentCount;
 
@@ -3442,6 +3474,9 @@ fn evalVectorKnn(allocator: std.mem.Allocator, args: []*ast.Expr, env: Env) Eval
     const knn_graph = (try currentKnnScanScope()).graph;
     @import("execution/statement_dispatcher.zig")
         .ensureAdvancedVectorIndexForPropertyInGraph(allocator, knn_graph, property_name) catch |err| {
+        // A memory refusal can fall back to a bounded scan. A canceled
+        // request must stop, including on the first search after restart.
+        if (err == error.VectorBuildCancelled) return EvalError.ReadQueryCancelled;
         const logging = @import("logging");
         logging.scoped("eval").warn("knn: the vector index for the property could not be rebuilt; answering by a scan", &.{
             logging.Attr.string("property", property_name),
@@ -3573,6 +3608,7 @@ fn knnFromVectorIndex(
     const max_fetch = std.math.maxInt(u32);
     var fetch: u32 = std.math.cast(u32, k) orelse max_fetch;
     while (true) {
+        try read_budget.check();
         const no_results: []advanced_types_index.VectorSearchResult = &.{};
         const results = manager.queryAdvancedVectorIndexWithMetric(index_name, query_vec, fetch, metric) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

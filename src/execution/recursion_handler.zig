@@ -201,17 +201,20 @@ const Search = struct {
                 }
                 const id = it.edges[0];
                 it.edges = it.edges[1..];
-                const edge = (try search.store.getEdgePtrHydratedChecked(id)) orelse continue;
+                // A different path may hydrate an edge and resize this
+                // shard while we check the endpoints and read the weight.
+                // Keep the value, never an address into the shard.
+                const edge = (try search.store.getEdgeHydratedChecked(id)) orelse continue;
                 const target = if (it.phase == .outgoing) edge.to_id else edge.from_id;
                 // A loop appears in both adjacency lists. Count its id once.
                 if (it.phase == .incoming and search.direction == .Both and target == current.node) continue;
-                if (!search.scope.edgeTraversable(search.store, edge.*)) continue;
+                if (!search.scope.edgeTraversable(search.store, edge)) continue;
                 if (it.simple and try search.contains(it.at, target)) continue;
                 if (search.max_neighbors) |limit| {
                     if (it.accepted >= limit) return error.TraversalHubLimitExceeded;
                 }
                 it.accepted += 1;
-                const weight = if (search.weight_property) |prop| try rawWeight(edge.*, prop) else 1.0;
+                const weight = if (search.weight_property) |prop| try rawWeight(edge, prop) else 1.0;
                 return .{ .node = target, .edge = id, .weight = weight };
             }
         }
@@ -447,10 +450,10 @@ pub fn getEdgeWeight(store: *graph_store.GraphStore, from_id: u64, to_id: u64, w
         const ids = if (outgoing) try store.getOutgoingEdgeIdsOrError(from_id) else try store.getIncomingEdgeIdsOrError(from_id);
         if (ids) |edges| for (edges) |id| {
             try checkTraversalCancelled();
-            const edge = (try store.getEdgePtrHydratedChecked(id)) orelse continue;
+            const edge = (try store.getEdgeHydratedChecked(id)) orelse continue;
             const next = if (outgoing) edge.to_id else edge.from_id;
-            if (next != to_id or !scope.edgeTraversable(store, edge.*)) continue;
-            const weight = try rawWeight(edge.*, weight_prop);
+            if (next != to_id or !scope.edgeTraversable(store, edge)) continue;
+            const weight = try rawWeight(edge, weight_prop);
             if (best == null or weight < best.?) best = weight;
         };
     }

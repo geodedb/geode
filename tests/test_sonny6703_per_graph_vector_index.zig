@@ -277,3 +277,56 @@ test "SONNY-6703: each graph's index is rebuilt from the catalog after a restart
     try testing.expectEqualStrings("VectorMetricMismatch", h.outcome(k_l2_3));
     try testing.expectEqual(@as(usize, 2), try h.listLen(k_cos_3));
 }
+
+// A checked search publication pins both version numbers. A write in a
+// different graph with the same label and property cannot retire either.
+const PublishedVersions = struct {
+    current: i64,
+    previous: ?i64,
+
+    fn read(h: *Harness) !PublishedVersions {
+        const result = try h.exec("CALL geode.vector.generations('vectors')");
+        try testing.expect(result.rows.len == 1 or result.rows.len == 2);
+        return .{
+            .current = result.rows[0][0].Int,
+            .previous = if (result.rows.len == 2) result.rows[1][0].Int else null,
+        };
+    }
+};
+
+test "SONNY-779: building and editing another graph keeps both published vector generations" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try h.run("CREATE GRAPH g1");
+    try h.run("CREATE GRAPH g2");
+    try h.run("USE GRAPH g1");
+    const create = "CREATE (:V {id: 1, emb: vectorf32([1.0, 0.0])})";
+    const index = "CREATE INDEX vectors ON V (emb) USING vector WITH (metric = 'l2')";
+    try h.run(create);
+    try h.run(index);
+    try h.run("CALL geode.vector.rebuild('vectors')");
+    const approved = try PublishedVersions.read(&h);
+    try testing.expect(approved.previous != null);
+
+    try h.run("USE GRAPH g2");
+    try h.run(create);
+    try h.run(index);
+    try h.run("MATCH (n:V) WHERE n.id = 1 SET n.emb = vectorf32([0.0, 1.0])");
+    try h.run("USE GRAPH g1");
+    try testing.expectEqualDeep(approved, try PublishedVersions.read(&h));
+
+    try h.run("USE GRAPH g2");
+    try h.run("CREATE (:V {id: 2, emb: vectorf32([1.0, 0.0])}), (:V {id: 3, emb: vectorf32([0.0, 1.0])})");
+    try h.run("MATCH (n:V) WHERE n.id = 2 REMOVE n.emb");
+    try h.run("MATCH (n:V) WHERE n.id = 3 REMOVE n:V");
+    try h.run("USE GRAPH g1");
+    try testing.expectEqualDeep(approved, try PublishedVersions.read(&h));
+
+    // A failed statement repairs the affected graph alone.
+    try h.run("USE GRAPH g2");
+    const replays = geode.statement_undo.replayed_statements_total.load(.monotonic);
+    _ = try h.refusal("MATCH (n:V) WHERE n.id = 1 SET n.emb = vectorf32([1.0, 0.0]) RETURN 10 / (n.id - 1) AS x");
+    try testing.expect(geode.statement_undo.replayed_statements_total.load(.monotonic) > replays);
+    try h.run("USE GRAPH g1");
+    try testing.expectEqualDeep(approved, try PublishedVersions.read(&h));
+}

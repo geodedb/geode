@@ -89,23 +89,11 @@ pub fn execute(
     return null;
 }
 
-/// `geode.fts.search(index_name, query [, max])` → rows of `(node, score)`.
-///
-///   - arg[0] index_name : string literal (the named fulltext index)
-///   - arg[1] query      : string literal (the search text)
-///   - arg[2] max        : optional non-negative integer literal (default 100)
-///
-/// Errors:
-///   - `error.InvalidArgs`  — wrong arity, missing args, or negative max.
-///   - `error.TypeMismatch` — an argument was not the expected literal type.
-///   - `error.Unsupported`  — the adapter/graph/index does not exist (a clear
-///                            failure rather than a silent empty result, matching
-///                            the prior scalar surface's contract).
 // CANARY: REQ=REQ-SONNY-6335-NO-INDEX-ON-ENCRYPTED-FIELD; FEATURE="FieldLevelEncryption"; ASPECT=FulltextSearchRefused; STATUS=TESTED; TEST=tests/test_sonny6335_fle_identity_and_indexes.zig; OWNER=security; UPDATED=2026-11-12
 /// SONNY-6335: a fulltext index over an FLE-encrypted field (one made before
 /// CREATE INDEX refused them) holds ciphertext tokens: a search over it is
 /// refused (0A000) instead of silently matching nothing.
-fn refuseEncryptedFulltext(allocator: std.mem.Allocator, context: ExecutionContext, graph: []const u8, index_name: []const u8) !void {
+pub fn refuseEncryptedFulltext(allocator: std.mem.Allocator, context: ExecutionContext, graph: []const u8, index_name: []const u8) !void {
     const fle_integration = @import("../fle_integration.zig");
     if (!fle_integration.hasEncryptedFields()) return;
     const rows = try context.catalog.listIndexesForGraph(allocator, graph);
@@ -118,6 +106,29 @@ fn refuseEncryptedFulltext(allocator: std.mem.Allocator, context: ExecutionConte
     }
 }
 
+// The driver binds text and limits separately from the statement. Borrow
+// values from this call only. Computed expressions stay unsupported, and
+// only literal statements can use the bounded snapshot optimization.
+fn searchText(expr: *const ast.Expr, context: ExecutionContext) ![]const u8 {
+    return execution_helpers.extractTraversalString(expr, context) catch |err| switch (err) {
+        error.InvalidArgument => error.TypeMismatch,
+        else => err,
+    };
+}
+
+/// `geode.fts.search(index_name, query [, max])` → rows of `(node, score)`.
+///
+///   - arg[0] index_name : string literal or parameter (the named fulltext index)
+///   - arg[1] query      : string literal or parameter (the search text)
+///   - arg[2] max        : optional non-negative integer literal or parameter (default 100)
+///
+/// Errors:
+///   - `error.InvalidArgs`  — wrong arity, missing args, or negative max.
+///   - `error.TypeMismatch` — an argument was not the expected type.
+///   - `error.MissingParameter` — a named value was not supplied.
+///   - `error.Unsupported`  — the adapter/graph/index does not exist (a clear
+///                            failure rather than a silent empty result, matching
+///                            the prior scalar surface's contract).
 fn handleFtsSearch(
     allocator: std.mem.Allocator,
     call_stmt: ast.CallProcedure,
@@ -129,17 +140,18 @@ fn handleFtsSearch(
     };
     if (args.len < 2 or args.len > 3) return error.InvalidArgs;
 
-    const index_name = try literalString(args[0]);
+    const index_name = try searchText(args[0], context);
     const graph = ftsGraph(context); // SONNY-7103
     try refuseEncryptedFulltext(allocator, context, graph, index_name); // SONNY-6335
-    const query_text = try literalString(args[1]);
+    const query_text = try searchText(args[1], context);
 
     var max_results: usize = DEFAULT_MAX_RESULTS;
     if (args.len == 3) {
-        if (args[2].* != .Int) return error.TypeMismatch;
-        const n = args[2].Int;
-        if (n < 0) return error.InvalidArgs;
-        max_results = @intCast(n);
+        const n = execution_helpers.extractTraversalInteger(args[2], context) catch |err| switch (err) {
+            error.InvalidArgument => return error.TypeMismatch,
+            else => return err,
+        };
+        max_results = std.math.cast(usize, n) orelse return error.InvalidArgs;
     }
 
     // SONNY-1318 review m-3: resolve the session scope ONCE, at handler entry,

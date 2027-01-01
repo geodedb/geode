@@ -19,6 +19,7 @@
 //! this file only handles DDL + one-shot backfill of pre-existing nodes.
 
 const std = @import("std");
+const builds = @import("../index/build_tracker.zig");
 const graph_store = @import("../graph_store.zig");
 const tokenizer = @import("../index/fts_tokenizer.zig");
 const adapter_mod = @import("../storage/fts_storage_adapter.zig");
@@ -112,7 +113,12 @@ pub fn createFulltextIndex(
 
     // Register the live writer only after the complete initial backfill
     // is durable. Any failure drops the partial engine so CREATE can retry.
-    _ = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa);
+    var build = builds.Job.begin(&fa.build_progress, fa.allocator, index_name, .full_text);
+    var published = false;
+    defer build.finish(published, build.sample.peak);
+    defer build.blocked(build.started);
+    _ = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa, &build);
+    build.enter(.swap);
     try fa.flush(index_name);
 
     // A4b: record (label → this index) so the node write-maintenance hook can
@@ -123,6 +129,7 @@ pub fn createFulltextIndex(
     // clear). Uses the adapter allocator so the registry's owned strings share
     // the ManagedGraph lifetime, mirroring `dropFulltextFacade`.
     try mg.addFtsLabelIndex(adapter.allocator, label, index_name, properties);
+    published = true;
 }
 
 /// Copies of an index's label and properties into `label_out` / `props_out`,
@@ -237,6 +244,10 @@ pub fn rebuildFulltextIndex(
     // refused rather than letting two drop→create sequences race the same
     // on-disk tree.
     try fa.beginRebuild(index_name);
+    var build = builds.Job.begin(&fa.build_progress, fa.allocator, index_name, .full_text);
+    var published = false;
+    defer build.finish(published, build.sample.peak);
+    defer build.blocked(build.started);
     var drained = false;
     // Error-path cleanup: if anything below fails before we reach the
     // successful `endRebuild` call, clear the flag so writers resume normal
@@ -280,7 +291,8 @@ pub fn rebuildFulltextIndex(
         try fa.createIndexV2(index_name);
         created = true;
 
-        const count = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa);
+        const count = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa, &build);
+        build.enter(.swap);
         if (rebuild_backfilled_hook) |hook| hook(index_name);
 
         // Clearing the rebuild flag (on the last pass) allows live writes to
@@ -310,7 +322,10 @@ pub fn rebuildFulltextIndex(
     try fa.flush(index_name);
     try mg.addFtsLabelIndex(adapter.allocator, label, index_name, properties); // idempotent re-arm
 
-    return @intCast(backfill_count + drain_count);
+    const total = backfill_count + drain_count;
+    build.progress(total, total, build.sample.peak);
+    published = true;
+    return @intCast(total);
 }
 
 // CANARY: REQ=REQ-SONNY-6368-REBUILD-AGAIN; FEATURE="FullText"; ASPECT=RebuildOrRequestAgain; STATUS=TESTED; TEST=tests/test_sonny6368_index_maintenance.zig; OWNER=fts; UPDATED=2026-11-12
@@ -456,7 +471,7 @@ pub fn flushQueuedRebuilds(catalog: *catalog_mod.Catalog) void {
         rebuildOrRequestAgain(arena.allocator(), catalog, q.graph, q.index) catch |err| switch (err) {
             // Dropped since it was queued: nothing left to answer for.
             Error.IndexNotFound => {},
-            else => log.err("fulltext index '{s}' could not be rebuilt after a REMOVE: {}; it answers for the removed text until rebuilt", .{ q.index, err }),
+            else => log.err("fulltext index '{s}' could not be repaired after a write: {}; search results may be stale until rebuilt", .{ q.index, err }),
         };
     }
 }
@@ -500,13 +515,23 @@ pub fn validateTextProperty(
 /// stopword-only properties contribute no terms. A read, tokenization or
 /// index failure aborts the operation so no partial count signals success.
 fn backfillExistingNodes(
-    allocator: std.mem.Allocator,
+    parent: std.mem.Allocator,
     graph_name: []const u8,
     index_name: []const u8,
     label: []const u8,
     properties: []const []const u8,
     fa: *adapter_mod.FtsStorageAdapter,
+    build: *builds.Job,
 ) !usize {
+    // The adapter owns its persistent engine. Measure only this pass's
+    // temporary node IDs, terms, positions and tokenization buffers.
+    const metering = @import("../index/vector_build.zig");
+    var meter = metering.Budget{ .limit = std.math.maxInt(usize) };
+    var port = metering.Port{ .child = parent, .budget = &meter };
+    const allocator = port.allocator();
+    defer build.progress(build.sample.done, build.sample.expected, meter.peak);
+    build.enter(.snapshot);
+    build.progress(0, 0, 0);
     const store = graph_store.getGlobalStore(graph_store.global_allocator());
 
     // Borrowed posting list of node ids for this (graph, label); null = no nodes.
@@ -527,6 +552,7 @@ fn backfillExistingNodes(
     defer lease.deinit();
 
     var indexed_count: usize = 0;
+    build.enter(.build);
     for (node_ids) |node_id| {
         // Build ONE document per node from the field-tagged postings of every
         // indexed property. Accumulate into a single buffer so we issue a single
@@ -578,8 +604,10 @@ fn backfillExistingNodes(
         if (doc_terms.items.len == 0) continue; // nothing indexable on this node
 
         if (try lease.indexNodeIfAbsent(node_id, doc_terms.items)) indexed_count += 1;
+        if (indexed_count % 128 == 0) build.progress(indexed_count, indexed_count, meter.peak);
     }
 
+    build.progress(indexed_count, indexed_count, meter.peak);
     return indexed_count;
 }
 
@@ -610,6 +638,7 @@ pub fn dropFulltextIndex(
 
     // Free the cached facade first (it borrows the engine we are about to drop).
     mg.dropFulltextFacade(adapter.allocator, index_name);
+    fa.build_progress.forget(fa.allocator, index_name);
 
     // A4b: drop the label→index registry entries for this index so the write
     // hook stops maintaining it. Scans all label lists by name (drop is keyed by
@@ -716,16 +745,9 @@ fn armLabelRegistry(
 ///     the store (`.String` only), tokenize with the property name as the field
 ///     tag, concatenate into ONE document, and `indexNode(name, node_id, doc)`.
 ///
-/// Errors: a missing index (`IndexNotFound`) on EITHER leg — delete or
-/// create/update — is tolerated (logged at debug). The create/update leg's
-/// tolerance closes review Finding 1 (2026-08-29 rebuild-race hardening
-/// round): `noteWriteDuringRebuild`'s pre-check has a documented TOCTOU
-/// window against `beginRebuild`+`dropIndex` (see fts_storage_adapter.zig's
-/// `rebuilds` field doc), so a write can pass the pre-check and still find
-/// the engine gone by the time `indexNode` runs — an expected under-rebuild
-/// condition the feature absorbs via the rebuild's post-backfill drain, not a
-/// real failure. Other engine errors are SURFACED so a failing index on a
-/// committed user write is visible rather than silently dropped.
+/// A missing document is harmless on delete. If the engine disappears
+/// during indexing, re-check the rebuild window and schedule repair if
+/// the drain has already closed. Propagate other engine errors.
 pub fn maintainFulltextOnWrite(
     scratch: std.mem.Allocator,
     graph_name: ?[]const u8,
@@ -785,28 +807,44 @@ pub fn maintainFulltextOnWrite(
             }
 
             if (op == .create or op == .upsert or op == .update) {
-                // Tolerate a missing engine (IndexNotFound) here too: the
-                // `noteWriteDuringRebuild` pre-check above has a documented
-                // TOCTOU window against `beginRebuild`+`dropIndex` (see
-                // fts_storage_adapter.zig's `rebuilds` field doc) — this
-                // write can pass the pre-check and then find the engine gone
-                // by the time `indexNode` runs. That is the expected
-                // under-rebuild condition the feature absorbs (the node was
-                // already queued or will be picked up by the rebuild's
-                // post-backfill drain), not a real failure. Mirror the
-                // delete leg above; only IndexNotFound is swallowed, every
-                // other error still propagates. The returned bool (whether it
-                // actually indexed) is not needed here — this is a per-write
-                // maintenance hook, not a bulk count — so discard it.
                 _ = indexNodeDocument(scratch, store, fa, spec.name, node_id, spec.properties, op == .create) catch |err| switch (err) {
                     adapter_mod.Error.IndexNotFound => blk: {
-                        log.debug("fulltext maintain create/update: index '{s}' not found for node {d} (rebuild race) — skipping, drain will reindex", .{ spec.name, node_id });
+                        // A rebuild may have started since the pre-check. Its
+                        // drain only knows about ids actually queued.
+                        if (!fa.noteWriteDuringRebuild(spec.name, node_id)) {
+                            try queueRebuild(gname, spec.name);
+                        }
                         break :blk false;
                     },
                     else => return err,
                 };
             }
         }
+    }
+}
+
+/// Batch CREATE writes all nodes before indexing any of them. A failed
+/// insert can leave a prefix indexed and a suffix untouched. Reconcile
+/// every covering index from store state after statement undo, including
+/// indexes we did not reach. Queue entries own their names and coalesce
+/// per graph/index, independently of the statement scratch allocator.
+// CANARY: REQ=REQ-SONNY-779-FTS-BATCH; FEATURE="Batch CREATE fulltext maintenance"; ASPECT=FailureRepair; STATUS=TESTED; TEST=tests/test_fts_bulk_merge_maintenance.zig; OWNER=fts; UPDATED=2026-12-30
+pub fn maintainFulltextBatch(
+    scratch: std.mem.Allocator,
+    graph_name: []const u8,
+    node_ids: []const u64,
+    labels: []const []const u8,
+) !void {
+    for (node_ids) |node_id| {
+        maintainFulltextOnWrite(scratch, graph_name, node_id, labels, .create) catch |err| {
+            const adapter = graph_store.getGlobalAdapter() orelse return err;
+            const mg = adapter.lookupManagedGraph(graph_name) catch return err;
+            for (labels) |label| {
+                const specs = mg.coveringFtsIndexes(label) orelse continue;
+                for (specs) |spec| try queueRebuild(graph_name, spec.name);
+            }
+            return err;
+        };
     }
 }
 

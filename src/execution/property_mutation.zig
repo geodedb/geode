@@ -136,45 +136,28 @@ fn valueMapToJson(allocator: std.mem.Allocator, map: std.StringHashMap(Value)) !
     return try allocator.dupe(u8, aw.written());
 }
 
-/// Update advanced indexes for a single property mutation.
-/// Only triggers a rebuild when an advanced index (vector, spatial, CIDR, etc.)
-/// is actually registered for this label+property combination.
-/// GAP-0511: Previously called on every setNodeProperty, causing a full O(N)
-/// index drop+rebuild under the graph write lock per property set. Now checks
-/// hasAdvancedIndexForProperty first — O(1) hash map probe that short-circuits
-/// for the common case (no advanced index on the mutated property).
-fn rebuildAdvancedIndexesForProperty(
+/// A graph-local write must leave other collections' current and
+/// rollback generations intact, even when their schemas match. A label
+/// change passes null for the property. Engine-wide indexes always match.
+pub fn rebuildAdvancedIndexes(
     store: *graph_store.GraphStore,
+    graph: ?[]const u8,
     label: []const u8,
-    property: []const u8,
+    property: ?[]const u8,
 ) void {
     const manager = index_manager.getGlobalIndexManager() orelse return;
-    if (!manager.hasAdvancedIndexForProperty(label, property)) return;
-
-    var names = std.ArrayList([]const u8).empty;
-    defer names.deinit(store.allocator);
-
-    var iter = manager.advanced_property_indexes.iterator();
-    while (iter.next()) |entry| {
-        const meta = entry.value_ptr.*;
-        if (std.mem.eql(u8, meta.label, label) and std.mem.eql(u8, meta.property, property)) {
-            names.append(store.allocator, meta.name) catch continue;
-        }
+    // SONNY-3319: a failed rebuild can drop its registry entry. Keep
+    // independent names through the rebuild and any error reporting.
+    const names = manager.advancedIndexNamesInGraphAlloc(store.allocator, graph, label, property) catch |err| {
+        // error-policy: B — the mutation has already happened.
+        log.warn("failed to collect advanced index rebuilds for '{s}': {s}", .{ label, @errorName(err) });
+        return;
+    };
+    defer {
+        for (names) |name| store.allocator.free(name);
+        store.allocator.free(names);
     }
-
-    queueAdvancedIndexRebuild(store, manager, &names);
-}
-
-// GAP-0815: Public wrapper so the batch-CREATE fast path in
-// `crud_operations.zig` can trigger the same once-per-(label,key)
-// advanced-index rebuild logic as the serial `setNodePropertyFromValue`
-// path, without duplicating the short-circuit check.
-pub fn rebuildAdvancedIndexesForPropertyPublic(
-    store: *graph_store.GraphStore,
-    label: []const u8,
-    property: []const u8,
-) void {
-    rebuildAdvancedIndexesForProperty(store, label, property);
+    queueAdvancedIndexRebuild(store, manager, names);
 }
 
 /// geode#875 RC-1: keep advanced indexes current for a single node property
@@ -197,16 +180,16 @@ fn maintainAdvancedIndexesForNodeWrite(
     const manager = index_manager.getGlobalIndexManager() orelse return;
     if (!manager.hasAdvancedIndexForProperty(label, property)) return;
 
-    if (advancedIndexRebuildIsDeferred(store, manager, label, property)) {
-        rebuildAdvancedIndexesForProperty(store, label, property);
-        return;
-    }
-
     // SONNY-6703: the node's own graph picks the indexes that take it; one
     // that cannot be read falls to the rebuild, which selects by graph.
     const node_graph: ?[]const u8 = if (store.nodes.getOrHydratePtr(node_id) catch null) |n| n.graph_name else null;
+    if (advancedIndexRebuildIsDeferred(store, manager, node_graph, label, property)) {
+        rebuildAdvancedIndexes(store, node_graph, label, property);
+        return;
+    }
+
     if (!manager.tryIncrementalInsertForPropertyInGraph(node_graph, label, property, node_id, prop)) {
-        rebuildAdvancedIndexesForProperty(store, label, property);
+        rebuildAdvancedIndexes(store, node_graph, label, property);
     }
 }
 
@@ -232,6 +215,7 @@ fn maintainAdvancedIndexesForNodeWrite(
 fn advancedIndexRebuildIsDeferred(
     store: *graph_store.GraphStore,
     manager: *index_manager.IndexManager,
+    graph: ?[]const u8,
     label: []const u8,
     property: []const u8,
 ) bool {
@@ -241,10 +225,14 @@ fn advancedIndexRebuildIsDeferred(
     if (execution.getActiveContext()) |ctx| {
         if (ctx.pending_index_rebuilds) |rebuilds| {
             if (rebuilds.count() == 0) return false;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            manager.rebuild_mutex.lockUncancelable(io);
+            defer manager.rebuild_mutex.unlock(io);
             var iter = manager.advanced_property_indexes.iterator();
             while (iter.next()) |entry| {
                 const meta = entry.value_ptr.*;
                 if (!std.mem.eql(u8, meta.label, label) or !std.mem.eql(u8, meta.property, property)) continue;
+                if (!index_manager.metaServesGraph(meta, graph)) continue;
                 if (rebuilds.contains(meta.name)) return true;
             }
         }
@@ -252,35 +240,17 @@ fn advancedIndexRebuildIsDeferred(
     return false;
 }
 
-fn rebuildAdvancedIndexesForLabel(store: *graph_store.GraphStore, label: []const u8) void {
-    const manager = index_manager.getGlobalIndexManager() orelse return;
-    if (!manager.hasAdvancedIndexForLabel(label)) return;
-
-    var names = std.ArrayList([]const u8).empty;
-    defer names.deinit(store.allocator);
-
-    var iter = manager.advanced_property_indexes.iterator();
-    while (iter.next()) |entry| {
-        const meta = entry.value_ptr.*;
-        if (std.mem.eql(u8, meta.label, label)) {
-            names.append(store.allocator, meta.name) catch continue;
-        }
-    }
-
-    queueAdvancedIndexRebuild(store, manager, &names);
-}
-
 fn queueAdvancedIndexRebuild(
     store: *graph_store.GraphStore,
     manager: *@import("../index/index_manager.zig").IndexManager,
-    names: *std.ArrayList([]const u8),
+    names: []const []u8,
 ) void {
-    if (names.items.len == 0) return;
+    if (names.len == 0) return;
 
     const txn_undo_log = @import("../txn_undo_log.zig");
     const undo_log = txn_undo_log.getGlobalUndoLog(store.allocator);
     if (undo_log.active) {
-        for (names.items) |name| {
+        for (names) |name| {
             undo_log.queueAdvancedIndexRebuild(name) catch |err| {
                 // error-policy: B — a dropped rebuild entry leaves the advanced
                 // index stale after the txn resolves; the mutation itself is
@@ -297,7 +267,8 @@ fn queueAdvancedIndexRebuild(
             // Use the same allocator that will free the keys (gpa in QUIC handler).
             // Using store.allocator here would cause Invalid free when gpa frees them.
             const alloc = ctx.pending_index_rebuilds_allocator orelse store.allocator;
-            for (names.items) |name| {
+            for (names) |name| {
+                if (rebuilds.contains(name)) continue;
                 // error-policy: B — an OOM here drops the pending rebuild and
                 // leaves the advanced index stale; log loudly and continue.
                 const name_copy = alloc.dupe(u8, name) catch {
@@ -313,22 +284,7 @@ fn queueAdvancedIndexRebuild(
         }
     }
 
-    // SONNY-3319: the names are the index manager's own strings, and a
-    // rebuild that fails drops its index and frees them; the log line below
-    // then read freed memory (the next vector SET after a wrong-dimension one
-    // crashed). Every name is copied before any rebuild runs.
-    for (names.items) |*name| {
-        name.* = store.allocator.dupe(u8, name.*) catch {
-            log.warn("failed to copy advanced index name for rebuild: OutOfMemory", .{});
-            name.* = "";
-            continue;
-        };
-    }
-    defer for (names.items) |name| {
-        if (name.len != 0) store.allocator.free(name);
-    };
-    for (names.items) |name| {
-        if (name.len == 0) continue;
+    for (names) |name| {
         manager.rebuildAdvancedIndex(store, name) catch |err| {
             // error-policy: B — a failed rebuild leaves the advanced index
             // stale (queries may serve stale entries); the mutation itself
@@ -596,7 +552,7 @@ pub fn setEdgePropertyFromValue(
     }
 
     try store.setEdgeProperty(edge_id, key, prop_value);
-    rebuildAdvancedIndexesForProperty(store, edge_type, key);
+    rebuildAdvancedIndexes(store, edge_graph, edge_type, key);
 }
 
 // CANARY: REQ=REQ-SONNY-6705-SET-ALL-FROM-ELEMENT; FEATURE="SetClauseSemantics"; ASPECT=SetAllFromElement; STATUS=TESTED; TEST=tests/test_sonny6704_single_hop_repeated_variable.zig; OWNER=engine; UPDATED=2026-11-17
@@ -666,7 +622,7 @@ pub fn replaceNodeProperties(
         );
     }
 
-    for (node.labels) |label| rebuildAdvancedIndexesForLabel(store, label); // SONNY-6368: every label
+    for (node.labels) |label| rebuildAdvancedIndexes(store, node.graph_name, label, null); // SONNY-6368: every label
 }
 
 fn queueRebuildsForReplacedText(node: *graph_store.Node, props_value: Value) void {
@@ -709,7 +665,7 @@ pub fn replaceEdgeProperties(
         );
     }
 
-    rebuildAdvancedIndexesForLabel(store, edge.label);
+    rebuildAdvancedIndexes(store, edge.graph_name, edge.label, null);
 }
 
 // CANARY: REQ=REQ-SONNY-6368-REMOVE-MAINTENANCE; FEATURE="FullText"; ASPECT=RemoveProperty; STATUS=TESTED; TEST=tests/test_sonny6368_index_maintenance.zig; OWNER=engine; UPDATED=2026-11-12
@@ -727,7 +683,7 @@ pub fn removeNodeProperty(
     // SONNY-6612 (1): a value that cannot be read may be indexed text.
     const removed_text = if (store.getNodePropertyOrError(node.id, key)) |maybe| (if (maybe) |pv| pv == .String and pv.String.len > 0 else false) else |_| true;
     store.removeNodeProperty(node.id, key);
-    for (node.labels) |label| rebuildAdvancedIndexesForProperty(store, label, key);
+    for (node.labels) |label| rebuildAdvancedIndexes(store, node.graph_name, label, key);
     if (removed_text) fts_index_ops.queueRebuildForRemovedText(node.graph_name, node.labels, key);
 }
 
@@ -767,9 +723,9 @@ pub fn removeNodeLabel(
     const carried = if (store.getNodePtr(node_id)) |n| hasLabel(n.labels, label) else true;
     try store.removeNodeLabel(node_id, label);
     if (!carried) return;
-    rebuildAdvancedIndexesForLabel(store, label);
-    const graph_name = if (store.getNodePtr(node_id)) |n| n.graph_name else graph_store.DEFAULT_GRAPH_NAME;
-    fts_index_ops.queueRebuildForRemovedLabel(store, graph_name, node_id, label);
+    const graph_name: ?[]const u8 = if (store.getNodePtr(node_id)) |n| n.graph_name else null;
+    rebuildAdvancedIndexes(store, graph_name, label, null);
+    fts_index_ops.queueRebuildForRemovedLabel(store, graph_name orelse graph_store.DEFAULT_GRAPH_NAME, node_id, label);
 }
 
 fn hasLabel(labels: []const []const u8, label: []const u8) bool {
@@ -794,6 +750,7 @@ fn replacesText(store: *graph_store.GraphStore, node_id: u64, key: []const u8, n
 fn maintainAdvancedIndexesForLabelAdded(store: *graph_store.GraphStore, label: []const u8, node_id: u64) void {
     const manager = index_manager.getGlobalIndexManager() orelse return;
     if (!manager.hasAdvancedIndexForLabel(label)) return;
+    const node_graph: ?[]const u8 = if (store.nodes.getOrHydratePtr(node_id) catch null) |n| n.graph_name else null;
     var properties: std.ArrayListUnmanaged([]const u8) = .empty;
     defer {
         for (properties.items) |p| store.allocator.free(p);
@@ -807,6 +764,7 @@ fn maintainAdvancedIndexesForLabelAdded(store: *graph_store.GraphStore, label: [
         while (it.next()) |entry| {
             const meta = entry.value_ptr.*;
             if (!std.mem.eql(u8, meta.label, label)) continue;
+            if (!index_manager.metaServesGraph(meta, node_graph)) continue;
             const copy = store.allocator.dupe(u8, meta.property) catch break :blk false;
             properties.append(store.allocator, copy) catch {
                 store.allocator.free(copy);
@@ -819,13 +777,13 @@ fn maintainAdvancedIndexesForLabelAdded(store: *graph_store.GraphStore, label: [
         // error-policy: B — out of memory: rebuild every index on the label
         // from the store instead (it queues, or runs, as any rebuild does).
         log.warn("advanced index maintenance for SET label '{s}': OutOfMemory; rebuilding its indexes", .{label});
-        return rebuildAdvancedIndexesForLabel(store, label);
+        return rebuildAdvancedIndexes(store, node_graph, label, null);
     }
     for (properties.items) |property| {
         // Borrowed: the statement's graph lock keeps it alive for the call.
         // SONNY-6612 (1): a value that cannot be read: rebuild the label's
         // indexes from the store instead of skipping the node.
-        const prop = (store.getNodePropertyOrError(node_id, property) catch return rebuildAdvancedIndexesForLabel(store, label)) orelse continue;
+        const prop = (store.getNodePropertyOrError(node_id, property) catch return rebuildAdvancedIndexes(store, node_graph, label, null)) orelse continue;
         maintainAdvancedIndexesForNodeWrite(store, label, property, node_id, prop);
     }
 }
@@ -836,5 +794,5 @@ pub fn removeEdgeProperty(
     key: []const u8,
 ) void {
     store.removeEdgeProperty(edge.id, key);
-    rebuildAdvancedIndexesForProperty(store, edge.label, key);
+    rebuildAdvancedIndexes(store, edge.graph_name, edge.label, key);
 }
