@@ -46,6 +46,13 @@ paths = [
   '''^tests/test_s3_backup\.zig$''',
   '''^tests/test_s3_sigv4\.zig$''',
 ]
+# A CANARY test name in a generated CSV (tools/canaryscan/status.csv) reads as
+# a key to generic-api-key when the file it follows is an auth file. This
+# matches the captured value, and only a value that is a test name.
+regexTarget = "secret"
+regexes = [
+  '''^TestCANARY_REQ_[A-Z0-9_]+[A-Za-z_]*$''',
+]
 
 # Targeted commit allowlist: only the specific historical SHAs that carried
 # the now-rotated test keys (clients/test-harness/certs/*.key.bak, removed

@@ -716,7 +716,9 @@ const Wire = struct {
             stop.store(true, .release);
             t.join();
         }
-        for ([_]Transport{ .quic, .grpc }) |tr| {
+        // Plaintext gRPC is served by Debug builds only (SONNY-6782).
+        const transports: []const Transport = if (util.grpc_plaintext_served) &.{ .quic, .grpc } else &.{.quic};
+        for (transports) |tr| {
             var clients: [readers]Client = undefined;
             for (&clients) |*c| {
                 c.* = try Client.connect(server, tr);

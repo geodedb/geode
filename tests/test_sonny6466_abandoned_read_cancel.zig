@@ -371,6 +371,11 @@ test "the watchdog over all connections asks at GEODE_QUIC_STALL_CANCEL_MS, at 6
 
 test "geode serve makes the request over all connections at a GEODE_QUIC_STALL_CANCEL_MS above 60 s, not at 60 s" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // The read has to outlast the 75 s setting. An optimized server ends it
+    // sooner, at GEODE_READ_EXECUTOR_BUDGET_MB (about 40 s), and lifting that
+    // limit would let it take all of the machine's memory. The Debug shards
+    // (test-zig-unit) run it.
+    if (builtin.mode != .Debug) return error.SkipZigTest;
     const allocator = testing.allocator;
     const setting_ms = 75_000;
     var server = try util.spawnServerRandom(allocator, &.{"GEODE_QUIC_STALL_CANCEL_MS=75000"});

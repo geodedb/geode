@@ -276,6 +276,23 @@ DROP CONSTRAINT IF EXISTS person_email;  -- no error
 > geode backup cleanup --dir ./backups --older-than 30d [--yes]  # delete old backups (dry run without --yes)
 > ```
 >
+> By default a remote backup also adds a restore point to the server.
+> Use `--download-only` when an external backup service owns retention.
+> The server needs temporary space for one complete snapshot per active
+> download. It releases that space when the transfer ends. Existing backups
+> and the server's restore index stay unchanged. Keep the downloaded file
+> until the external copy has been verified. This option requires a matching
+> QUIC server that supports `full-download`. Older servers refuse the request.
+> `--local` already writes only the requested file.
+>
+> **Compatibility.** Encrypted archives larger than 64 MiB before compression
+> use format v5 with independent 8 MiB records. Readers from older builds
+> cannot restore these files. Keep the tested server and restore CLI together.
+> Unencrypted backups and smaller encrypted backups still use v4. The new CLI
+> reads both formats. A restore needs memory for the decoded archive and space
+> for the staging and verification copies. For large stores, allow enough time
+> for capture and transfer with `--timeout <seconds>` (default 300).
+>
 > `geode backup info` decodes the header through the same range-checked
 > function as restore and exits 1 with `error: <Name>` for a file that is
 > not a geode backup or whose header is damaged or truncated (it does not

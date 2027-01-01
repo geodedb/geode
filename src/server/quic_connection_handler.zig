@@ -9860,42 +9860,35 @@ fn handleClientMessage(
                     return;
                 }
             }
-            // GAP-0001: Backup reads from the store — shared lock prevents
-            // concurrent mutations from corrupting the snapshot.
-            // NOTE: Backup is a cross-graph operation; global lock is intentional.
-            // TODO(P1): Consider multi-graph lock acquisition for backup.
-            graph_store.acquireStoreLock();
-            defer graph_store.releaseStoreLock();
-            const backup_config = BackupConfig{
-                // GAP-0880: gzip is the only compression codec with a real
-                // encoder; never request zstd (no encoder — it would fail
-                // with UnsupportedCompression).
-                .compression = if (backup_req.compress) .gzip else .none,
-                // SONNY-6355: encrypted under GEODE_TDE_KEY when it is set
-                // (it was always false: a TDE server wrote plaintext backups).
-                .encryption = @import("storage/backup").encryptionFromEnv(),
-            };
-
-            // SONNY-6299: under the data directory the engine has open (or
-            // GEODE_BACKUP_DIR), not ./server_backups of the working directory.
-            var mgr = SimplifiedBackupManager.initForServer(gpa, backup_config) catch |err| {
-                const msg_text = try std.fmt.allocPrint(gpa, "Backup init failed: {s}", .{@errorName(err)});
-                try sendQuicMessage(gpa, stream, .{ .backup = .{ .success = false, .message = msg_text } });
-                return;
-            };
-            defer mgr.deinit();
-
-            const metadata = if (std.ascii.eqlIgnoreCase(backup_req.backup_type, "full"))
-                (mgr.createFullBackup() catch |err| {
-                    const msg_text = try std.fmt.allocPrint(gpa, "Backup failed: {s}", .{@errorName(err)});
-                    try sendQuicMessage(gpa, stream, .{ .backup = .{ .success = false, .message = msg_text } });
-                    return;
-                })
-            else {
+            const download_only = std.ascii.eqlIgnoreCase(backup_req.backup_type, "full-download");
+            if (!download_only and !std.ascii.eqlIgnoreCase(backup_req.backup_type, "full")) {
                 const msg_text = try gpa.dupe(u8, "Only full backups are supported with GraphStore");
                 try sendQuicMessage(gpa, stream, .{ .backup = .{ .success = false, .message = msg_text } });
                 return;
+            }
+            // A consistent snapshot covers all graphs. Once the file is open
+            // the client can receive it without holding up other store users.
+            const transfer = capture: {
+                graph_store.acquireStoreLock();
+                defer graph_store.releaseStoreLock();
+                var mgr = SimplifiedBackupManager.initForServer(gpa, BackupConfig{
+                    .compression = if (backup_req.compress) .gzip else .none,
+                    .encryption = @import("storage/backup").encryptionFromEnv(),
+                }) catch |err| {
+                    const msg_text = try std.fmt.allocPrint(gpa, "Backup init failed: {s}", .{@errorName(err)});
+                    try sendQuicMessage(gpa, stream, .{ .backup = .{ .success = false, .message = msg_text } });
+                    return;
+                };
+                defer mgr.deinit();
+                break :capture mgr.openFullBackup(download_only) catch |err| {
+                    const msg_text = try std.fmt.allocPrint(gpa, "Backup failed: {s}", .{@errorName(err)});
+                    try sendQuicMessage(gpa, stream, .{ .backup = .{ .success = false, .message = msg_text } });
+                    return;
+                };
             };
+            const io_bs = std.Io.Threaded.global_single_threaded.io();
+            defer transfer.file.close(io_bs);
+            const metadata = transfer.metadata;
 
             const backup_id = try std.fmt.allocPrint(gpa, "{x}", .{metadata.backup_id});
             const backup_type = try gpa.dupe(u8, @tagName(metadata.backup_type));
@@ -9911,43 +9904,19 @@ fn handleClientMessage(
                 .checksum = checksum,
             } });
 
-            // Stream backup file bytes after sending metadata response.
-            if (metadata.size_bytes > 0) {
-                const backup_path = try std.fmt.allocPrint(gpa, "{s}/full_{x}.backup", .{ mgr.backupDir(), metadata.backup_id });
-                defer gpa.free(backup_path);
-
-                const io_bs = std.Io.Threaded.global_single_threaded.io();
-                if (std.Io.Dir.cwd().openFile(io_bs, backup_path, .{})) |file| {
-                    defer file.close(io_bs);
-                    var buf: [65536]u8 = undefined;
-                    var remaining: u64 = metadata.size_bytes;
-                    var offset: u64 = 0;
-                    while (remaining > 0) {
-                        const chunk = @min(remaining, buf.len);
-                        const n = file.readPositionalAll(io_bs, buf[0..chunk], offset) catch |err| {
-                            log.err("Failed to read backup file", &.{
-                                Attr.string("path", backup_path),
-                                Attr.string("error", @errorName(err)),
-                            });
-                            break;
-                        };
-                        if (n == 0) break;
-                        offset += n;
-                        stream.writeAll(buf[0..n]) catch |err| {
-                            log.err("Failed to stream backup bytes", &.{
-                                Attr.string("path", backup_path),
-                                Attr.string("error", @errorName(err)),
-                            });
-                            break;
-                        };
-                        remaining -= n;
-                    }
-                } else |err| {
-                    log.err("Backup file missing for streaming", &.{
-                        Attr.string("path", backup_path),
+            var buf: [65536]u8 = undefined;
+            var offset: u64 = 0;
+            while (offset < metadata.size_bytes) {
+                const chunk = @min(metadata.size_bytes - offset, buf.len);
+                const n = transfer.file.readPositionalAll(io_bs, buf[0..chunk], offset) catch |err| {
+                    log.err("Failed to read backup file", &.{
                         Attr.string("error", @errorName(err)),
                     });
-                }
+                    return err;
+                };
+                if (n == 0) return error.UnexpectedEndOfBackup;
+                try stream.writeAll(buf[0..n]);
+                offset += n;
             }
         },
         .restore => |restore_req| {

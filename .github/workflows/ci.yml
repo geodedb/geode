@@ -159,6 +159,10 @@ jobs:
         apt-get update -qq
         apt-get install -y -qq --no-install-recommends git make shellcheck ripgrep >/dev/null
     - *checkout
+    - name: Trust the checkout
+      # The container's user does not own the workspace, and the script
+      # tests run git in it.
+      run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
     - name: governance-status-check
       if: ${{ !cancelled() && env.BRANCH == 'true' }}
       run: |
@@ -588,6 +592,9 @@ jobs:
     - *setup-zig
     - *zig-env
     - *zig-pkg-cache
+    - name: Raise the descriptor limits
+      # Some tests hold more files open than the image's per-process limit.
+      run: sudo sysctl -w kern.maxfiles=131072 kern.maxfilesperproc=65536
     - name: Homebrew OpenSSL prefix
       run: |
         prefix=""

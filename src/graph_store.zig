@@ -7180,19 +7180,21 @@ pub const GraphStore = struct {
 
     /// T2b (hydration merge): pre-size the per-graph node-id index for a bulk
     /// load of `additional` ids (the count is exact post-scan). Same locking
-    /// and getOrPut shape as `addNodeToGraphIndex`.
+    /// shape as `addNodeToGraphIndex`.
     fn reserveGraphNodeIndex(self: *GraphStore, graph_name: []const u8, additional: u32) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.nodes_by_graph_mutex.lockUncancelable(io);
         defer self.nodes_by_graph_mutex.unlock(io);
-        const result = try self.nodes_by_graph.getOrPut(graph_name);
-        if (!result.found_existing) {
-            const key_copy = try self.allocator.dupe(u8, graph_name);
-            errdefer self.allocator.free(key_copy);
-            result.key_ptr.* = key_copy;
-            result.value_ptr.* = std.AutoHashMap(u64, void).init(self.allocator);
-        }
-        try result.value_ptr.ensureUnusedCapacity(additional);
+        if (self.nodes_by_graph.getPtr(graph_name)) |inner| return inner.ensureUnusedCapacity(additional);
+        // As in `addNodeToGraphIndexReportingNewGraph` (SONNY-6268): key and
+        // set are made before the slot. A `getOrPut` slot left undefined by a
+        // refused copy of the key was freed by the store's teardown.
+        const key_copy = try self.allocator.dupe(u8, graph_name);
+        errdefer self.allocator.free(key_copy);
+        var inner = std.AutoHashMap(u64, void).init(self.allocator);
+        errdefer inner.deinit();
+        try inner.ensureUnusedCapacity(additional);
+        try self.nodes_by_graph.put(key_copy, inner);
     }
 
     // PERF-B (issue #811): Remove a node-id from the per-graph node-id index.
@@ -15235,31 +15237,38 @@ pub const GraphStore = struct {
 
         const node_uuid = @as(u64, @truncate(id_map.nodeUuid(row.slot) orelse return null));
 
-        // Labels: dictionary resolution with getNodeLabels' exact
-        // drop-unknown-ids rule; the Node owns the resulting slice.
-        var labels_list: std.ArrayList([]const u8) = .empty;
-        for (row.label_ids) |label_id| {
-            if (adapter.hydrationLabelString(graph_name, label_id)) |name| {
-                try labels_list.append(self.allocator, try self.allocator.dupe(u8, name));
-            }
-        }
-        const labels = try labels_list.toOwnedSlice(self.allocator);
-
-        const graph_name_copy = try self.allocator.dupe(u8, graph_name);
-        const tenant_id_copy = blk_tenant: {
-            if (findStreamPropString(row.props, INTERNAL_TENANT_ID_PROPERTY_KEY)) |text| {
-                break :blk_tenant try self.allocator.dupe(u8, text);
-            }
-            break :blk_tenant try self.allocator.dupe(u8, DEFAULT_TENANT_ID);
-        };
-
+        // The node owns each copy as soon as it is made, so that a refused
+        // allocation anywhere below frees what was copied. The cache takes
+        // them all over when `put` succeeds (a failed `put` stores nothing).
         var node = Node{
             .id = node_uuid,
-            .labels = labels,
+            .labels = &.{},
             .properties = CompactPropertyMap.init(self.allocator),
-            .graph_name = graph_name_copy,
-            .tenant_id = tenant_id_copy,
+            .graph_name = "",
+            .tenant_id = "",
         };
+        var node_cached = false;
+        errdefer if (!node_cached) freeNodeValue(self.allocator, &node);
+
+        // Labels: dictionary resolution with getNodeLabels' exact
+        // drop-unknown-ids rule; the Node owns the resulting slice.
+        {
+            var labels_list: std.ArrayList([]const u8) = .empty;
+            errdefer {
+                for (labels_list.items) |label| self.allocator.free(label);
+                labels_list.deinit(self.allocator);
+            }
+            for (row.label_ids) |label_id| {
+                if (adapter.hydrationLabelString(graph_name, label_id)) |name| {
+                    try labels_list.ensureUnusedCapacity(self.allocator, 1);
+                    labels_list.appendAssumeCapacity(try self.allocator.dupe(u8, name));
+                }
+            }
+            node.labels = try labels_list.toOwnedSlice(self.allocator);
+        }
+
+        node.graph_name = try self.allocator.dupe(u8, graph_name);
+        node.tenant_id = try self.allocator.dupe(u8, findStreamPropString(row.props, INTERNAL_TENANT_ID_PROPERTY_KEY) orelse DEFAULT_TENANT_ID);
 
         for (row.props) |pe| {
             if (!graph_storage_adapter.shouldExposePropertyKey(pe.key)) continue;
@@ -15267,13 +15276,16 @@ pub const GraphStore = struct {
             // never materialize it as a present property.
             if (pe.value == .null) continue;
             const key_copy = try self.allocator.dupe(u8, pe.key);
+            errdefer self.allocator.free(key_copy);
             const pv = try graph_storage_adapter.fromStorageProperty(self.allocator, pe.value);
+            errdefer freePropertyValueWithAllocator(self.allocator, pv);
             try node.properties.put(key_copy, pv);
         }
 
         try self.nodes.pinKey(node_uuid);
         defer self.nodes.unpinKey(node_uuid);
         try self.nodes.put(node_uuid, node);
+        node_cached = true;
 
         if (node_uuid >= self.next_node_id) {
             self.next_node_id = node_uuid + 1;
@@ -15556,15 +15568,13 @@ pub const GraphStore = struct {
         const scan_started_ns = monoNanosNow();
         const shard_count = try adapter.hydrationStreamShardCount(graph_name);
         const accums = try self.allocator.alloc(hydration_scan.ShardAccum, shard_count);
+        defer self.allocator.free(accums);
         const acc_ready = try self.allocator.alloc(bool, shard_count);
+        defer self.allocator.free(acc_ready);
         @memset(acc_ready, false);
-        defer {
-            for (accums, acc_ready) |*acc, ready| {
-                if (ready) acc.deinit();
-            }
-            self.allocator.free(acc_ready);
-            self.allocator.free(accums);
-        }
+        defer for (accums, acc_ready) |*acc, ready| {
+            if (ready) acc.deinit();
+        };
 
         // T2c: scan->merge backpressure gate. Bounds shard outputs in flight
         // (being-scanned + completed-but-unmerged) to the admission window so
