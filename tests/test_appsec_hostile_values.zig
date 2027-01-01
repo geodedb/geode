@@ -120,8 +120,36 @@ const negation_cases = [_]Case{
     .{ .q = "FOR x IN [" ++ min_int ++ ", 1] RETURN x ORDER BY -x", .want = "!22003" },
     .{ .q = "RETURN decimal_sub(Decimal('-170141183460469231731687303715884105727'), Decimal('1')) AS n", .want = "!22003" },
 };
+fn i64le(v: i64) [8]u8 {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(i64, &b, v, .little);
+    return b;
+}
 
-const all_cases = label_cases ++ regex_cases ++ temporal_cases ++ geometry_cases ++ negation_cases;
+/// A JSONB value `{"a":[[...]]}`.
+fn jsonb(comptime depth: usize) []const u8 {
+    const text = "{\"a\":" ++ "[" ** depth ++ "]" ** depth ++ "}";
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, text.len, .little);
+    const l = len;
+    return "\x30" ++ l ++ text;
+}
+
+const text_array = "\x36\x21\x00\x01\x00\x00\x00";
+const param_cases = [_]Case{
+    .{ .q = "RETURN array_length($p) AS n", .type_name = "ARRAY", .bytes = text_array ++ "\x01\x00\x00\x00a", .want = "1;" },
+    .{ .q = "RETURN array_length($p) AS n", .type_name = "ARRAY", .bytes = text_array ++ "\xff\xff", .want = "!22023" },
+    .{ .q = "RETURN $p AS n", .type_name = "ARRAY", .bytes = text_array ++ "\xff\xff\xff\xff", .want = "!22023" },
+    .{ .q = "RETURN size($p) AS n", .type_name = "ARRAY", .bytes = text_array ++ "\x01\x00\x00\x00a\x02\x00\x00\x00b", .want = "!22023" },
+    .{ .q = "RETURN time_part('hour', $p) AS n", .type_name = "TIME", .bytes = "\x29" ++ i64le(3_600_000_000), .want = "1;" },
+    .{ .q = "RETURN time_part('hour', $p) AS n", .type_name = "TIME", .bytes = "\x29" ++ i64le(std.math.maxInt(i64)), .want = "!22023" },
+    .{ .q = "RETURN toString($p) AS n", .type_name = "TIME", .bytes = "\x29" ++ i64le(-1), .want = "!22023" },
+    .{ .q = "RETURN toString([$p]) AS n", .type_name = "TIMETZ", .bytes = "\x2a" ++ i64le(std.math.minInt(i64)) ++ "\x00\x00\x00\x80", .want = "!22023" },
+    .{ .q = "RETURN jsonb_get($p, '$.a') IS NULL AS n", .type_name = "JSONB", .bytes = jsonb(10), .want = "false;" },
+    .{ .q = "RETURN jsonb_get($p, '$.a') AS n", .type_name = "JSONB", .bytes = jsonb(200_000), .want = "!22023" },
+};
+
+const all_cases = label_cases ++ regex_cases ++ temporal_cases ++ geometry_cases ++ negation_cases ++ param_cases;
 
 /// A server and a login with the readonly role. A statement that ends or
 /// hangs the server is counted and the server started again, so one run

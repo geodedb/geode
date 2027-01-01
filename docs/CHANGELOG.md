@@ -22,6 +22,10 @@
 - **The smallest integer does not end the server.** `ORDER BY -x` over it
   answers 22003, and so does a DECIMAL subtraction whose result is the smallest
   128-bit integer. `zig build test-appsec-hostile-values`.
+- **A binary parameter must be a value of its type.** An ARRAY cut inside an
+  element, a TIME outside the day, and a JSONB document that does not parse or
+  nests more than 64 levels are refused with 22023; the first function that used
+  one ended the server. `zig build test-appsec-hostile-values`.
 - **Users forwarded on one connection no longer share its session.** A ReadOnly
   user read a graph they may not bind because the peer was on it, read another
   user's uncommitted changes and rolled their transaction back; session

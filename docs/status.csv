@@ -158,6 +158,8 @@ REQ-ANALYTICS-TEST-003,Anomaly Detection Tests,StatisticalAnalysis,IMPL,,,analyt
 REQ-API-DOCS-001,APIDocumentation,MetadataDerived,EXEMPT,,,tooling,2026-01-03,scripts/generate_api_docs.zig,1
 REQ-API-DOCS-002,APIDocumentation,BuildTarget,EXEMPT,,,tooling,2026-01-03,build.zig,6989
 REQ-APPSEC-HOSTILE-VALUES,AppSecFuzz,Regression,TESTED,,,security,2026-12-29,tests/test_appsec_hostile_values.zig,14
+REQ-APPSEC-HOSTILE-VALUES,Array,WireBounds,TESTED,,,security,2026-12-29,src/types/arrays.zig,109
+REQ-APPSEC-HOSTILE-VALUES,WireParameters,BinaryValueValidation,TESTED,,,security,2026-12-29,src/property_value_codec.zig,1226
 REQ-APPSEC-REGEX-LINEAR,RegexMatching,NoBacktracking,TESTED,,,security,2026-12-29,src/eval/logic_helpers.zig,82
 REQ-ARCH-M2-FIX,DependencyInjection,CATALOG,EXEMPT,,,core,2025-10-17,src/schema/catalog.zig,23
 REQ-AUDIT-2026-12-22-ENV-NUMBERS,ServerCli,EnvironmentNumberRefused,TESTED,,,cli,2026-12-23,src/server/env_numbers.zig,26

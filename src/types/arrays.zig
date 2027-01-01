@@ -106,6 +106,26 @@ pub const DynamicArray = struct {
         };
     }
 
+    // CANARY: REQ=REQ-APPSEC-HOSTILE-VALUES; FEATURE="Array"; ASPECT=WireBounds; STATUS=TESTED; TEST=tests/test_appsec_hostile_values.zig; OWNER=security; UPDATED=2026-12-29
+    /// Whether `data` is a whole number of elements.
+    pub fn wellFormed(self: DynamicArray) bool {
+        switch (self.elem_type) {
+            .int => return self.data.len % 8 == 0,
+            .bool => return true,
+            .decimal => return self.data.len % 18 == 0,
+            .text => {
+                var rest = self.data;
+                while (rest.len > 0) {
+                    if (rest.len < 4) return false;
+                    const len: usize = std.mem.readInt(u32, rest[0..4], .little);
+                    if (len > rest.len - 4) return false;
+                    rest = rest[4 + len ..];
+                }
+                return true;
+            },
+        }
+    }
+
     pub fn contains(self: DynamicArray, value: anytype) bool {
         const T = @TypeOf(value);
         switch (T) {
