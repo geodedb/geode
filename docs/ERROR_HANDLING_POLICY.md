@@ -3,7 +3,8 @@
 Status: Active (introduced 2026-06-11, GAP-0886b — quality issues #721, #556, #809, #810)
 
 This policy governs every `catch {}`, `catch |_| {}`, `catch unreachable`, and bare
-`unreachable` in the Geode codebase. The goal is **zero unjustified error swallows**:
+`unreachable` in the Geode codebase. The goal is **zero unjustified error swallows**
+(not reached; the count is under "Scope and enforcement"):
 every site that discards or asserts away an error must fall into one of the four
 categories below, and (in the audited trees) carry an `// error-policy:` comment
 naming its category and the concrete reason ignoring/asserting is safe.
@@ -25,8 +26,8 @@ Real examples from this repo:
 
 ```zig
 // src/security/gps.zig — authorization decision cache
-// Allocation errors from cache.insert are swallowed — a cache failure must never
-// block an authorization decision.
+// error-policy: A — allocation errors from cache.insert are swallowed; a cache
+// failure must never block an authorization decision.
 cache.insert(k, d) catch {};
 ```
 
@@ -39,8 +40,9 @@ node_shard.abortTxn(local_txn) catch {};
 
 ```zig
 // src/storage/group_commit.zig — observability registration
-// error-policy: A — metric registration is best-effort observability;
-// a duplicate-name or OOM failure must never block the commit pipeline.
+// error-policy: A (26 places) — metric registration is best-effort
+// observability; duplicate-name or OOM failures must never block the
+// commit pipeline.
 reg.register("coord_apply_batches_total", &self.apply_batches_total) catch {};
 ```
 
@@ -130,18 +132,37 @@ return auth_hmac.computeRecordHmac(hmac_key, props) catch unreachable;
 
 ## Scope and enforcement
 
-- **Audited trees (zero unjustified swallows as of 2026-06-11):** `src/security/`,
-  `src/storage/`, `src/wal.zig` (no sites), and `src/execution/` write paths
-  (`property_mutation`, `auth_dispatch`, `audit_dispatch`, `tenant_dispatch`,
-  `storage_dispatch` CDC, `fts_index_ops`).
+- **No tree is free of unexplained swallows.** On 2026-12-23
+  `tools/error_swallow_check.py` counts 424 in `src/`, among them 15 in
+  `src/security/`, 37 in `src/storage/` and 24 in `src/execution/`. An audit of
+  2026-06-11 had reported none in security, storage and the write paths of
+  execution (`property_mutation`, `auth_dispatch`, `audit_dispatch`,
+  `tenant_dispatch`, `storage_dispatch` CDC, `fts_index_ops`); that no longer
+  holds for the trees.
 - **Test code** (file-level `test` blocks, `tests/` helpers): `catch {}` /
   `catch unreachable` for environment setup, spin-wait yields, and cleanup is
   category A by default; a one-line tag is still preferred but not required.
-- **Remaining tiers** (transport, CLI, REPL, execution read paths, etc.) are
-  tracked in the burn-down table in `docs/QUALITY_GAP_ANALYSIS.md` (#721 row) and
-  must be brought under this policy in subsequent rounds. New code in any tree
-  must comply immediately: code review rejects a `catch {}` without a category
-  comment.
+- The burn-down table of the 2026-06 rounds is in `docs/QUALITY_GAP_ANALYSIS.md`
+  (#721 row). New code in any tree must comply immediately.
+- `tools/error_swallow_check.py` (a pre-commit hook and a CI job) counts the
+  places in `src/`, outside `test` blocks, that drop an error without a reason: a
+  `catch` or an `else |err|` that does nothing: a block that is empty, holds only
+  comments, blocks, a `break` out of itself or an `if` without effect, or only
+  discards the error
+  (`_ = err;`, `_ = err == error.X;`), and a call of a helper whose body does
+  nothing. A reason is `// error-policy: A — why`, of at least three words, in the statement or right above it. Only A and D count
+  there: a B is logged and a C returned, so their block is not empty. It covers
+  one place; `A (3 places) — why` covers three that follow each other, and fails
+  when fewer do. The check fails when a tree has more places than its ceiling
+  (the number on 2026-12-23), and when it has fewer, until the ceiling is lowered to the count. `--list`
+  prints the places. `if (x) |_| {} else {}`, whose `else` names no error, is not
+  one: it compiles for an optional only. The check does not see `catch unreachable`, `catch return` or a
+  `switch` arm that drops an error. A reason needs three different words; whether
+  it is true, or means anything, only a reviewer can tell.
+- `catch null`, `catch false` and `catch 0` (and `else |_|` with one of them) have
+  ceilings of their own, `VALUE_CEILINGS`: 168 in `src/` on 2026-12-24. A new one
+  needs a reason as well. Many of the old ones are a value the caller handles;
+  which of them hide a failure has not been looked at.
 - Counting commands (used for the burn-down):
   `rg -c "catch \{\}" src/<tree>/` and `rg -c "catch unreachable" src/<tree>/`.
 

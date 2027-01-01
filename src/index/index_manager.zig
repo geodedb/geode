@@ -45,9 +45,12 @@ const advanced_types = @import("advanced_types_index.zig");
 const jsonb_inverted = @import("jsonb_inverted.zig");
 const domain_trie = @import("domain_trie.zig");
 const vector_index = @import("vector_index.zig");
+const vector_graph_check = @import("vector_graph_check.zig");
 const spatial_index = @import("spatial_index.zig");
 const graph_store = @import("../graph_store.zig");
+const read_budget = @import("../read_budget.zig");
 const eval_extended = @import("../eval_extended.zig");
+const logging = @import("logging");
 const property_codec = @import("../property_value_codec.zig");
 const vector_types = @import("../types/vector.zig");
 const geographic = @import("../types/geographic.zig");
@@ -132,8 +135,8 @@ pub const IndexManager = struct {
     /// implicitly and now relies on explicitly.
     ///
     /// LOCK ORDERING (GAP-0278 table): sits BELOW the per-graph rwlock — a
-    /// caller may hold a graph lock and then take `rebuild_mutex`, never the
-    /// reverse. `rebuild_window_mutex` is below this one.
+    /// caller may hold a graph lock, and a shard lock, and then take
+    /// `rebuild_mutex`, never the reverse. `rebuild_window_mutex` is below it.
     /// INVARIANT: never acquire a graph lock while holding `rebuild_mutex`
     /// (`rebuildAdvancedVectorIndexNonBlocking` deliberately releases it before
     /// taking the SHARED lock for its snapshot and again for its drain).
@@ -148,6 +151,16 @@ pub const IndexManager = struct {
     /// unrelated lookup, and never blocks the very `releaseVectorIndex` it is
     /// waiting for. Mirrors `fts_storage_adapter.drained`.
     vector_drained: std.Io.Condition = .init,
+    // CANARY: REQ=REQ-AUDIT-PR5-REGISTRY-LOCK; FEATURE="VectorIndex"; ASPECT=PropertyRegistryLock; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-22
+    /// Guards `advanced_property_indexes` for the readers that do not hold
+    /// `rebuild_mutex`: the map is changed under BOTH (this one exclusive), and
+    /// read under either. Every labelled property write probes the map, and
+    /// `rebuild_mutex` is held for a whole in-place build, which must not stall
+    /// the writes no index covers.
+    ///
+    /// LOCK ORDERING: leaf, below `rebuild_mutex`. Nothing is acquired while it
+    /// is held, and it covers only the map operation or the copy.
+    property_registry_lock: std.Io.RwLock = .init,
     /// geode#875 RC-2b: the set of indexes currently being rebuilt into a
     /// SHADOW wrapper, each mapped to the entity ids written while its window
     /// was armed. Mirrors `fts_storage_adapter.rebuilds` exactly: a rebuild
@@ -156,18 +169,25 @@ pub const IndexManager = struct {
     /// against the pre-write snapshot. Armed by `beginRebuild`, fed by
     /// `noteWriteDuringRebuild` (called from the write path via
     /// `tryIncrementalInsertForProperty`), drained by `endRebuild`.
-    rebuild_windows: std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(u64, void)) = .{},
-    /// Guards `rebuild_windows` only. LOCK ORDERING: leaf, and strictly BELOW
+    rebuild_windows: std.StringHashMapUnmanaged(*RebuildWindow) = .{},
+    /// How many passes the non-blocking rebuilds have begun
+    /// (`RebuildWindow.pass`). Guarded by `rebuild_window_mutex`.
+    rebuild_passes: u64 = 0,
+    /// Counts the reads of the store for `rebuildFromValues`. Guarded by
+    /// `rebuild_mutex`.
+    value_reads: u64 = 0,
+    /// The latest `AdvancedPropertyIndex.generation`. Guarded by `rebuild_mutex`.
+    index_generations: u64 = 0,
+    /// Guards `rebuild_windows`, every `RebuildWindow` and `rebuild_passes`. LOCK ORDERING: leaf, and strictly BELOW
     /// `rebuild_mutex` — `tryIncrementalInsertForProperty` takes
     /// `rebuild_mutex` and then this one; nothing ever takes `rebuild_mutex`
     /// while holding this.
     rebuild_window_mutex: std.Io.Mutex = std.Io.Mutex.init,
-    /// SONNY-6421: the armed windows whose rebuild must run again from the
-    /// store after its swap (`requestRebuildAgain`): its shadow was built
-    /// from a snapshot that an in-place rebuild (an undo repair, a REMOVE)
-    /// or an overwrite of an indexed id has since superseded, and the swap
-    /// would put the snapshot's rows back. Guarded by `rebuild_window_mutex`.
-    rebuild_again: std.StringHashMapUnmanaged(void) = .{},
+
+    /// The thread that judges a vector index's graph (`checkGraphIfDue`), or
+    /// did and is to be joined. Guarded by `rebuild_mutex`.
+    check_thread: ?std.Thread = null,
+    checking: bool = false,
 
     // GAP-0918: entry in the vector dimension-validation registry.
     pub const VectorDimEntry = struct {
@@ -226,6 +246,15 @@ pub const IndexManager = struct {
         /// graph's. Empty serves every graph, as an engine-wide catalog row
         /// does. Owned when non-empty.
         graph: []const u8 = "",
+        // CANARY: REQ=REQ-AUDIT-I2-INDEX-GENERATION; FEATURE="VectorIndex"; ASPECT=RebuildOwnIndexOnly; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-22
+        /// Which index of this name it is: a rebuild of one that was dropped
+        /// must not touch one created since.
+        generation: u64 = 0,
+        /// A vector index's, as CREATE INDEX recorded it.
+        metric: advanced_types.VectorIndexWrapper.DistanceMetric = .l2,
+        /// `value_reads` when the values it was last built from were read, for
+        /// an index that is not a vector's.
+        values_read: u64 = 0,
     };
 
     pub const PropertyIndex = struct {
@@ -415,13 +444,20 @@ pub const IndexManager = struct {
         // geode#875 RC-2b: any rebuild window still armed at shutdown.
         var rebuild_window_it = self.rebuild_windows.iterator();
         while (rebuild_window_it.next()) |entry| {
-            entry.value_ptr.deinit(self.allocator);
+            entry.value_ptr.*.written.deinit(self.allocator);
+            self.allocator.destroy(entry.value_ptr.*);
             self.allocator.free(entry.key_ptr.*);
         }
         self.rebuild_windows.deinit(self.allocator);
-        var rebuild_again_it = self.rebuild_again.keyIterator();
-        while (rebuild_again_it.next()) |k| self.allocator.free(k.*);
-        self.rebuild_again.deinit(self.allocator);
+
+        {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.rebuild_mutex.lockUncancelable(io);
+            defer self.rebuild_mutex.unlock(io);
+            var checked = self.advanced_vector_indexes.valueIterator();
+            while (checked.next()) |w| w.*.stop.store(true, .release);
+        }
+        if (self.check_thread) |t| t.join();
 
         // Cleanup advanced type indexes
         var adv_vector_it = self.advanced_vector_indexes.iterator();
@@ -784,7 +820,8 @@ pub const IndexManager = struct {
 
     /// Range scan on property index using B-tree range query
     /// Returns all node IDs where the indexed value is between start_key and end_key
-    /// CANARY: REQ=REQ-GQL-INDEX-RANGE-001; FEATURE="B-Tree Range Scan"; ASPECT=QUERY; STATUS=TESTED; TEST=tests/index_operations_test.sh; OWNER=storage; UPDATED=2026-01-15
+    /// No query path calls this, so no script exercises it.
+    /// CANARY: REQ=REQ-GQL-INDEX-RANGE-001; FEATURE="B-Tree Range Scan"; ASPECT=QUERY; STATUS=IMPL; OWNER=storage; UPDATED=2026-12-22
     pub fn rangeScan(
         self: *IndexManager,
         index_name: []const u8,
@@ -1089,8 +1126,24 @@ pub const IndexManager = struct {
     }
 
     // Advanced type index management functions
+    //
+    // `rebuild_mutex` guards the wrapper maps (its other readers and every
+    // teardown hold it): a create takes it, the *Locked* variants are for a
+    // caller that holds it.
 
     pub fn createAdvancedVectorIndex(
+        self: *IndexManager,
+        name: []const u8,
+        dimension: u16,
+        metric: advanced_types.VectorIndexWrapper.DistanceMetric,
+    ) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        return self.createAdvancedVectorIndexLocked(name, dimension, metric);
+    }
+
+    fn createAdvancedVectorIndexLocked(
         self: *IndexManager,
         name: []const u8,
         dimension: u16,
@@ -1120,6 +1173,16 @@ pub const IndexManager = struct {
         self: *IndexManager,
         name: []const u8,
     ) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        return self.createAdvancedSpatialIndexLocked(name);
+    }
+
+    fn createAdvancedSpatialIndexLocked(
+        self: *IndexManager,
+        name: []const u8,
+    ) !void {
         if (name.len == 0 or name.len > 255) return error.InvalidInput;
 
         if (self.advanced_spatial_indexes.contains(name)) {
@@ -1143,6 +1206,16 @@ pub const IndexManager = struct {
         self: *IndexManager,
         name: []const u8,
     ) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        return self.createAdvancedNetworkIndexLocked(name);
+    }
+
+    fn createAdvancedNetworkIndexLocked(
+        self: *IndexManager,
+        name: []const u8,
+    ) !void {
         if (self.advanced_network_indexes.contains(name)) {
             return error.IndexAlreadyExists;
         }
@@ -1158,6 +1231,16 @@ pub const IndexManager = struct {
     }
 
     pub fn createAdvancedSignatureIndex(
+        self: *IndexManager,
+        name: []const u8,
+    ) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        return self.createAdvancedSignatureIndexLocked(name);
+    }
+
+    fn createAdvancedSignatureIndexLocked(
         self: *IndexManager,
         name: []const u8,
     ) !void {
@@ -1179,6 +1262,16 @@ pub const IndexManager = struct {
         self: *IndexManager,
         name: []const u8,
     ) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        return self.createAdvancedIntervalIndexLocked(name);
+    }
+
+    fn createAdvancedIntervalIndexLocked(
+        self: *IndexManager,
+        name: []const u8,
+    ) !void {
         if (self.advanced_interval_indexes.contains(name)) {
             return error.IndexAlreadyExists;
         }
@@ -1197,6 +1290,16 @@ pub const IndexManager = struct {
         self: *IndexManager,
         name: []const u8,
     ) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        return self.createAdvancedJsonbIndexLocked(name);
+    }
+
+    fn createAdvancedJsonbIndexLocked(
+        self: *IndexManager,
+        name: []const u8,
+    ) !void {
         if (self.advanced_jsonb_indexes.contains(name)) {
             return error.IndexAlreadyExists;
         }
@@ -1212,6 +1315,16 @@ pub const IndexManager = struct {
     }
 
     pub fn createAdvancedDomainIndex(
+        self: *IndexManager,
+        name: []const u8,
+    ) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        return self.createAdvancedDomainIndexLocked(name);
+    }
+
+    fn createAdvancedDomainIndexLocked(
         self: *IndexManager,
         name: []const u8,
     ) !void {
@@ -1295,6 +1408,77 @@ pub const IndexManager = struct {
         if (wake) self.vector_drained.broadcast(io);
     }
 
+    // CANARY: REQ=REQ-AUDIT-I1-CHECK-THREAD; FEATURE="VectorIndex"; ASPECT=BackgroundGraphCheck; STATUS=TESTED; TEST=tests/test_audit_vector_overwrite.zig; OWNER=index; UPDATED=2026-12-23
+    /// Have the graph of `wrapper`, which the caller has a pin on, judged on a
+    /// thread of its own when that is due. One check runs at a time: while
+    /// another index's does, and when no thread can be had, the queries of this
+    /// one go on comparing, and the next of them asks again.
+    fn checkGraphIfDue(self: *IndexManager, index_name: []const u8, wrapper: *advanced_types.VectorIndexWrapper) void {
+        if (!wrapper.checkDue()) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        if (self.checking or wrapper.dropped) return;
+        // It ended: it takes no lock any more.
+        if (self.check_thread) |t| t.join();
+        const name = self.allocator.dupe(u8, index_name) catch return;
+        // error-policy: A — the next query asks again.
+        self.check_thread = std.Thread.spawn(.{}, checkGraphThread, .{ self, name, wrapper }) catch null;
+        if (self.check_thread == null) return self.allocator.free(name);
+        self.checking = true;
+        wrapper.refs += 1;
+    }
+
+    fn checkGraphThread(self: *IndexManager, index_name: []u8, wrapper: *advanced_types.VectorIndexWrapper) void {
+        defer self.allocator.free(index_name);
+        wrapper.checkGraph();
+        logVerdict(index_name, wrapper);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        wrapper.refs -= 1;
+        self.checking = false;
+        const wake = wrapper.refs == 0 and wrapper.dropped;
+        self.rebuild_mutex.unlock(io);
+        if (wake) self.vector_drained.broadcast(io);
+    }
+
+    // CANARY: REQ=REQ-AUDIT-I1-VERDICT-LOG; FEATURE="VectorIndex"; ASPECT=GraphVerdictLogged; STATUS=TESTED; TEST=tests/test_audit_vector_overwrite.zig; OWNER=index; UPDATED=2026-12-23
+    /// Say how the queries of the index are answered from now on.
+    fn logVerdict(index_name: []const u8, wrapper: *advanced_types.VectorIndexWrapper) void {
+        if (wrapper.stop.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        wrapper.map_lock.lockSharedUncancelable(io);
+        const v = wrapper.graph;
+        const judged = wrapper.judged;
+        wrapper.map_lock.unlockShared(io);
+        // Too much was inserted meanwhile: another check follows.
+        if (!judged) return;
+        // The key of an index is its graph's name, 0x1f and its own.
+        const cut = std.mem.indexOfScalar(u8, index_name, 0x1f);
+        const attrs = [_]logging.Attr{
+            .string("index", if (cut) |c| index_name[c + 1 ..] else index_name),
+            .string("graph", if (cut) |c| index_name[0..c] else ""),
+            .string("search", if (v.use) "graph, approximate" else "every vector compared, exact"),
+            .uint("vectors", v.checked),
+            .uint("beam", v.beam),
+            .float("own_found_percent", v.worst_own),
+            .float("recall_percent", v.worst),
+        };
+        // The recall is not measured once too few own vectors are found.
+        const told = if (v.worst_own < vector_graph_check.min_own_percent) attrs[0 .. attrs.len - 1] else &attrs;
+        const log = logging.scoped("index");
+        if (v.use) log.info("vector index graph accepted", told) else log.warn("vector index graph refused", told);
+    }
+
+    /// Whether the graph of vector index `index_name` answers its queries, as
+    /// far as the last check goes; null while a check is due or runs.
+    pub fn vectorGraphInUse(self: *IndexManager, index_name: []const u8) ?bool {
+        const wrapper = self.requireVectorIndex(index_name) catch return null;
+        defer self.releaseVectorIndex(wrapper);
+        if (wrapper.checkDue()) return null;
+        return wrapper.graphInUse();
+    }
+
     /// Retire `wrapper`: mark it dropped, wait for every in-flight reader to
     /// release, then tear it down and release its entries from the statistics.
     ///
@@ -1311,6 +1495,7 @@ pub const IndexManager = struct {
     ) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         wrapper.dropped = true;
+        wrapper.stop.store(true, .release);
         while (wrapper.refs != 0) self.vector_drained.waitUncancelable(io, &self.rebuild_mutex);
         // Sole owner from here: unreachable through the registry and drained to
         // zero references, so no other thread holds this pointer.
@@ -1352,8 +1537,9 @@ pub const IndexManager = struct {
     ) !void {
         const wrapper = self.advanced_vector_indexes.get(index_name) orelse return error.IndexNotFound;
         if (wrapper.dropped) return error.IndexNotFound;
+        const present = wrapper.contains(entity_id);
         try wrapper.insert(entity_id, vector_value);
-        self.statistics.total_entries += 1;
+        if (!present) self.statistics.total_entries += 1;
     }
 
     pub fn insertIntoAdvancedSpatialIndex(
@@ -1441,6 +1627,7 @@ pub const IndexManager = struct {
     ) ![]advanced_types.VectorSearchResult {
         const wrapper = try self.requireVectorIndex(index_name);
         defer self.releaseVectorIndex(wrapper);
+        self.checkGraphIfDue(index_name, wrapper);
         return try wrapper.search(query_vector, k, self.allocator);
     }
 
@@ -1452,8 +1639,17 @@ pub const IndexManager = struct {
         k: u32,
         metric: advanced_types.VectorIndexWrapper.DistanceMetric,
     ) ![]advanced_types.VectorSearchResult {
-        const wrapper = try self.requireVectorIndex(index_name);
+        const wrapper = blk: {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.rebuild_mutex.lockUncancelable(io);
+            defer self.rebuild_mutex.unlock(io);
+            const w = self.advanced_vector_indexes.get(index_name) orelse return error.IndexNotFound;
+            // It lacks the rows its first build has yet to give it.
+            if (!w.built) return error.IndexNotFound;
+            break :blk try self.requireVectorIndexLocked(index_name);
+        };
         defer self.releaseVectorIndex(wrapper);
+        self.checkGraphIfDue(index_name, wrapper);
         return try wrapper.searchWithMetric(query_vector, k, metric, self.allocator);
     }
 
@@ -1511,6 +1707,9 @@ pub const IndexManager = struct {
         property: []const u8,
         index_type: IndexType,
     ) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
         if (self.advanced_property_indexes.contains(index_name)) return;
 
         const owned_key = try self.allocator.dupe(u8, index_name);
@@ -1524,13 +1723,18 @@ pub const IndexManager = struct {
         const owned_graph = if (graph.len > 0) try self.allocator.dupe(u8, graph) else "";
         errdefer if (owned_graph.len > 0) self.allocator.free(owned_graph);
 
+        self.property_registry_lock.lockUncancelable(io);
+        defer self.property_registry_lock.unlock(io);
         try self.advanced_property_indexes.put(owned_key, .{
             .name = owned_name,
             .label = owned_label,
             .property = owned_prop,
             .index_type = index_type,
             .graph = owned_graph,
+            .generation = self.index_generations + 1,
+            .metric = if (self.advanced_vector_indexes.get(index_name)) |w| w.metric else .l2,
         });
+        self.index_generations += 1;
     }
 
     // CANARY: REQ=REQ-GAP-0918-VECTOR-INDEX-VALIDATION; FEATURE="VectorIndex"; ASPECT=DimensionWriteCheck; STATUS=TESTED; TEST=tests/test_gap0918_vector_validation.zig; OWNER=index; UPDATED=2026-07-10
@@ -1853,9 +2057,9 @@ pub const IndexManager = struct {
         const ids = store.getNodesByLabel(graph, label) orelse return .{ .first = 0, .mixed = false };
         var first: u16 = 0;
         for (ids) |node_id| {
-            const node = (try store.nodes.getOrHydratePtr(node_id)) orelse continue;
-            const prop = node.properties.get(property) orelse continue;
-            const d = vectorDimOfPropertyValue(prop) orelse continue;
+            const copy = try store.copyNodeProperty(node_id, "", null, property);
+            defer store.freeCopiedProperty(copy);
+            const d = vectorDimOfPropertyValue(copy.get() orelse continue) orelse continue;
             if (first == 0) {
                 first = d;
             } else if (d != first) {
@@ -1881,9 +2085,9 @@ pub const IndexManager = struct {
             if (exclude_node_id) |ex| {
                 if (node_id == ex) continue;
             }
-            const node = (try store.nodes.getOrHydratePtr(node_id)) orelse continue;
-            const prop = node.properties.get(property) orelse continue;
-            if (vectorDimOfPropertyValue(prop)) |stored_dim| return stored_dim;
+            const copy = try store.copyNodeProperty(node_id, "", null, property);
+            defer store.freeCopiedProperty(copy);
+            if (vectorDimOfPropertyValue(copy.get() orelse continue)) |stored_dim| return stored_dim;
         }
         return 0;
     }
@@ -2032,31 +2236,23 @@ pub const IndexManager = struct {
     /// SONNY-6703: DROP GRAPH: tear down the vector indexes of `graph` (their
     /// wrappers, property rows and dimension pins). An index of another graph,
     /// or an engine-wide one, is not the graph's and stays.
+    /// Allocates nothing: the graph is gone whether or not there is memory.
     pub fn dropVectorIndexesForGraph(self: *IndexManager, graph: []const u8) void {
         const io = std.Io.Threaded.global_single_threaded.io();
-        var keys: std.ArrayList([]u8) = .empty;
-        defer {
-            for (keys.items) |k| self.allocator.free(k);
-            keys.deinit(self.allocator);
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        while (self.vectorIndexOfGraphLocked(graph)) |name| {
+            self.unregisterVectorDimValidation(name);
+            _ = self.dropAdvancedIndexLocked(name, .vector_f32);
         }
-        {
-            self.rebuild_mutex.lockUncancelable(io);
-            defer self.rebuild_mutex.unlock(io);
-            var it = self.advanced_property_indexes.iterator();
-            while (it.next()) |e| {
-                if (e.value_ptr.index_type != .vector_f32) continue;
-                if (!std.mem.eql(u8, e.value_ptr.graph, graph)) continue;
-                const copy = self.allocator.dupe(u8, e.key_ptr.*) catch return;
-                keys.append(self.allocator, copy) catch {
-                    self.allocator.free(copy);
-                    return;
-                };
-            }
+    }
+
+    fn vectorIndexOfGraphLocked(self: *IndexManager, graph: []const u8) ?[]const u8 {
+        var it = self.advanced_property_indexes.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.index_type == .vector_f32 and std.mem.eql(u8, e.value_ptr.graph, graph)) return e.value_ptr.name;
         }
-        for (keys.items) |k| {
-            _ = self.dropAdvancedIndex(k, .vector_f32) catch false;
-            self.unregisterVectorDimValidation(k);
-        }
+        return null;
     }
 
     pub fn dropUnindexedVectorDimsForGraph(self: *IndexManager, graph: []const u8) void {
@@ -2150,9 +2346,9 @@ pub const IndexManager = struct {
             if (meta.graph) |own| if (!std.mem.eql(u8, own, graph_name)) continue;
             const ids = store.getNodesByLabel(graph_name, meta.label) orelse continue;
             for (ids) |node_id| {
-                const node = (try store.nodes.getOrHydratePtr(node_id)) orelse continue;
-                const prop = node.properties.get(meta.property) orelse continue;
-                const stored_dim = vectorDimOfPropertyValue(prop) orelse continue;
+                const copy = try store.copyNodeProperty(node_id, "", null, meta.property);
+                defer store.freeCopiedProperty(copy);
+                const stored_dim = vectorDimOfPropertyValue(copy.get() orelse continue) orelse continue;
                 if (first == 0) {
                     first = stored_dim;
                 } else if (stored_dim != first) {
@@ -2183,6 +2379,9 @@ pub const IndexManager = struct {
     /// `findAdvancedVectorIndexForPropertyAlloc` (owned duplicate) or
     /// `hasAdvancedVectorIndexForProperty` (existence probe, nothing escapes).
     pub fn findAdvancedVectorIndexForProperty(self: *IndexManager, property: []const u8) ?[]const u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.property_registry_lock.lockSharedUncancelable(io);
+        defer self.property_registry_lock.unlockShared(io);
         var iter = self.advanced_property_indexes.iterator();
         while (iter.next()) |entry| {
             const meta = entry.value_ptr.*;
@@ -2292,9 +2491,36 @@ pub const IndexManager = struct {
         return try allocator.dupe(u8, meta.label);
     }
 
-    /// O(1) check whether any advanced index is registered for a label+property pair.
-    /// Used by property_mutation to skip expensive rebuilds when no index exists.
+    /// Whether the advanced index `index_name` (its runtime key) is registered.
+    pub fn hasAdvancedIndexNamed(self: *IndexManager, index_name: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.property_registry_lock.lockSharedUncancelable(io);
+        defer self.property_registry_lock.unlockShared(io);
+        return self.advanced_property_indexes.contains(index_name);
+    }
+
+    /// Whether `queued` names an advanced index registered for (label, property).
+    pub fn anyQueuedForProperty(self: *IndexManager, queued: *const std.StringHashMap(void), label: []const u8, property: []const u8) bool {
+        if (queued.count() == 0) return false;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.property_registry_lock.lockSharedUncancelable(io);
+        defer self.property_registry_lock.unlockShared(io);
+        var iter = self.advanced_property_indexes.iterator();
+        while (iter.next()) |entry| {
+            const meta = entry.value_ptr.*;
+            if (!std.mem.eql(u8, meta.label, label) or !std.mem.eql(u8, meta.property, property)) continue;
+            if (queued.contains(meta.name)) return true;
+        }
+        return false;
+    }
+
+    /// Whether any advanced index is registered for a label+property pair (a
+    /// scan of the registry). Used by property_mutation to skip expensive
+    /// rebuilds when no index exists.
     pub fn hasAdvancedIndexForProperty(self: *IndexManager, label: []const u8, property: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.property_registry_lock.lockSharedUncancelable(io);
+        defer self.property_registry_lock.unlockShared(io);
         var iter = self.advanced_property_indexes.iterator();
         while (iter.next()) |entry| {
             const meta = entry.value_ptr.*;
@@ -2305,56 +2531,16 @@ pub const IndexManager = struct {
         return false;
     }
 
-    /// O(1) check whether any advanced index is registered for a label.
+    /// Whether any advanced index is registered for a label.
     pub fn hasAdvancedIndexForLabel(self: *IndexManager, label: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.property_registry_lock.lockSharedUncancelable(io);
+        defer self.property_registry_lock.unlockShared(io);
         var iter = self.advanced_property_indexes.iterator();
         while (iter.next()) |entry| {
             if (std.mem.eql(u8, entry.value_ptr.*.label, label)) return true;
         }
         return false;
-    }
-
-    pub fn rebuildAdvancedIndexesForProperty(
-        self: *IndexManager,
-        store: *graph_store.GraphStore,
-        label: []const u8,
-        property: []const u8,
-    ) !void {
-        var names = std.ArrayList([]const u8).empty;
-        defer names.deinit(self.allocator);
-
-        var iter = self.advanced_property_indexes.iterator();
-        while (iter.next()) |entry| {
-            const meta = entry.value_ptr.*;
-            if (std.mem.eql(u8, meta.label, label) and std.mem.eql(u8, meta.property, property)) {
-                try names.append(self.allocator, meta.name);
-            }
-        }
-
-        for (names.items) |name| {
-            try self.rebuildAdvancedIndex(store, name);
-        }
-    }
-
-    pub fn rebuildAdvancedIndexesForLabel(
-        self: *IndexManager,
-        store: *graph_store.GraphStore,
-        label: []const u8,
-    ) !void {
-        var names = std.ArrayList([]const u8).empty;
-        defer names.deinit(self.allocator);
-
-        var iter = self.advanced_property_indexes.iterator();
-        while (iter.next()) |entry| {
-            const meta = entry.value_ptr.*;
-            if (std.mem.eql(u8, meta.label, label)) {
-                try names.append(self.allocator, meta.name);
-            }
-        }
-
-        for (names.items) |name| {
-            try self.rebuildAdvancedIndex(store, name);
-        }
     }
 
     /// geode#875 RC-1: incrementally insert ONE entity's vector into every
@@ -2395,7 +2581,42 @@ pub const IndexManager = struct {
     ) bool {
         self.rebuild_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.rebuild_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        return self.applyPropertyWriteLocked(graph, label, property, entity_id, prop);
+    }
 
+    // CANARY: REQ=REQ-AUDIT-PS8-COMMIT-ORDER; FEATURE="VectorIndex"; ASPECT=IndexLastCommittedVector; STATUS=TESTED; TEST=tests/test_audit_vector_overwrite.zig; OWNER=index; UPDATED=2026-12-22
+    /// `tryIncrementalInsertForPropertyInGraph` for a write that let its graph
+    /// lock go: another session may have replaced the value since, and have
+    /// indexed its own first. The value is read from the store here, under
+    /// `rebuild_mutex`, so whichever write is applied last, the index holds
+    /// the last committed one. The caller holds no graph lock.
+    pub fn refreshCommittedPropertyInGraph(
+        self: *IndexManager,
+        allocator: std.mem.Allocator,
+        graph: []const u8,
+        label: []const u8,
+        property: []const u8,
+        entity_id: u64,
+    ) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const lock = graph_store.acquireGraphReadLockTagged(graph, .misc);
+        defer graph_store.releaseGraphLock(lock);
+        const store = graph_store.getGlobalStore(allocator);
+        const read = self.lockRebuildAndCopy(store, graph, label, property, entity_id) catch return false;
+        defer if (read.record) |r| r.release();
+        defer self.rebuild_mutex.unlock(io);
+        defer store.freeCopiedProperty(read.copy);
+        return self.applyPropertyWriteLocked(graph, label, property, entity_id, read.copy.get());
+    }
+
+    fn applyPropertyWriteLocked(
+        self: *IndexManager,
+        graph: ?[]const u8,
+        label: []const u8,
+        property: []const u8,
+        entity_id: u64,
+        prop: ?graph_store.PropertyValue,
+    ) bool {
         var handled_any = false;
         var iter = self.advanced_property_indexes.iterator();
         while (iter.next()) |entry| {
@@ -2405,30 +2626,11 @@ pub const IndexManager = struct {
             if (!metaServesGraph(meta, graph)) continue;
             if (meta.index_type != .vector_f32) return false;
             // geode#875 RC-2b: while this index is rebuilding into a SHADOW
-            // wrapper, the live write is QUEUED into the rebuild window rather
-            // than inserted — the visible wrapper is about to be replaced by
-            // one built from a snapshot taken BEFORE this write, so an insert
-            // here would be thrown away at the swap. `endRebuild`'s drain
-            // re-applies the queued ids to the new wrapper.
-            if (self.queueIfRebuilding(meta.name, entity_id)) {
-                // SONNY-6421: an id the index already holds is an overwrite:
-                // the shadow carries the snapshot's vector, and the drain
-                // skips an id the shadow carries, so the rebuild runs again.
-                if (self.advanced_vector_indexes.get(meta.name)) |live| {
-                    if (live.contains(entity_id)) _ = self.requestRebuildAgain(meta.name);
-                }
-                handled_any = true;
-                continue;
-            }
-            const wrapper = self.advanced_vector_indexes.get(meta.name) orelse return false;
-            // OVERWRITE of an already-indexed id: fall back to a full rebuild.
-            if (wrapper.contains(entity_id)) return false;
-            const vec = vectorFromPropertyValue(self.allocator, prop) orelse return false;
-            defer if (vec.owned) |data| self.allocator.free(data);
-            // `rebuild_mutex` is held by this function — the *Locked* variant
-            // is mandatory (the public one would self-deadlock), and no pin is
-            // needed because teardown also runs under this mutex.
-            self.insertIntoAdvancedVectorIndexLocked(meta.name, vec.value, entity_id) catch return false;
+            // wrapper, whose snapshot may predate the write, the write is also
+            // queued for it; the index in use takes it now.
+            const rebuilding = self.queueIfRebuilding(meta.name, entity_id);
+            const applied = self.applyVectorWriteLocked(meta.name, entity_id, prop);
+            if (!applied and !rebuilding) return false;
             handled_any = true;
         }
         return handled_any;
@@ -2436,7 +2638,7 @@ pub const IndexManager = struct {
 
     // CANARY: REQ=REQ-SONNY-6595-FAST-PATH-VECTOR-MAINTENANCE; FEATURE="VectorIndex"; ASPECT=IndexNamesCopied; STATUS=TESTED; TEST=tests/test_sonny6595_vector_write_paths.zig; OWNER=index; UPDATED=2026-11-15
     /// SONNY-6595: the names of the advanced indexes registered for
-    /// (label, property), copied into `allocator` under `rebuild_mutex` (a
+    /// (label, property), copied into `allocator` under the registry lock (a
     /// concurrent DROP INDEX frees the manager's own strings). Caller frees
     /// each name and the slice. Empty when none is registered.
     pub fn advancedIndexNamesForPropertyAlloc(
@@ -2457,8 +2659,19 @@ pub const IndexManager = struct {
         label: []const u8,
         property: []const u8,
     ) ![][]u8 {
-        self.rebuild_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        defer self.rebuild_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        return self.copyIndexNames(allocator, graph, label, property);
+    }
+
+    /// The runtime keys of the advanced indexes on `label`, any property, that
+    /// serve `graph` (any graph when null).
+    pub fn advancedIndexNamesForLabelInGraphAlloc(self: *IndexManager, allocator: std.mem.Allocator, graph: ?[]const u8, label: []const u8) ![][]u8 {
+        return self.copyIndexNames(allocator, graph, label, null);
+    }
+
+    fn copyIndexNames(self: *IndexManager, allocator: std.mem.Allocator, graph: ?[]const u8, label: []const u8, property: ?[]const u8) ![][]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.property_registry_lock.lockSharedUncancelable(io);
+        defer self.property_registry_lock.unlockShared(io);
         var names: std.ArrayListUnmanaged([]u8) = .empty;
         errdefer {
             for (names.items) |n| allocator.free(n);
@@ -2467,7 +2680,8 @@ pub const IndexManager = struct {
         var iter = self.advanced_property_indexes.iterator();
         while (iter.next()) |entry| {
             const meta = entry.value_ptr.*;
-            if (!std.mem.eql(u8, meta.label, label) or !std.mem.eql(u8, meta.property, property)) continue;
+            if (!std.mem.eql(u8, meta.label, label)) continue;
+            if (property) |p| if (!std.mem.eql(u8, meta.property, p)) continue;
             if (!metaServesGraph(meta, graph)) continue;
             try names.ensureUnusedCapacity(allocator, 1);
             names.appendAssumeCapacity(try allocator.dupe(u8, meta.name));
@@ -2503,7 +2717,86 @@ pub const IndexManager = struct {
         if (self.rebuild_windows.contains(index_name)) return error.RebuildInProgress;
         const name_copy = try self.allocator.dupe(u8, index_name);
         errdefer self.allocator.free(name_copy);
-        try self.rebuild_windows.put(self.allocator, name_copy, .{});
+        const window = try self.allocator.create(RebuildWindow);
+        errdefer self.allocator.destroy(window);
+        window.* = .{};
+        try self.rebuild_windows.put(self.allocator, name_copy, window);
+        self.beginPassLocked(window);
+    }
+
+    /// The next snapshot of `window`'s rebuild is about to be read: it holds
+    /// every write made before this. Caller holds `rebuild_window_mutex`.
+    fn beginPassLocked(self: *IndexManager, window: *RebuildWindow) void {
+        self.rebuild_passes += 1;
+        window.pass = self.rebuild_passes;
+        window.again = false;
+        window.written.clearRetainingCapacity();
+    }
+
+    // CANARY: REQ=REQ-AUDIT-PS8-VECTOR-OVERWRITE; FEATURE="VectorIndex"; ASPECT=OverwriteInPlace; STATUS=TESTED; TEST=tests/test_audit_vector_overwrite.zig; OWNER=index; UPDATED=2026-12-22
+    /// Bring vector index `index_name` up to `entity_id`'s value of the indexed
+    /// property (null: it has none, or the entity left the index's label). An
+    /// overwrite retires the old vector; a value that is not a vector, like
+    /// none at all, takes the entity out. False when the index cannot take it.
+    /// Caller holds `rebuild_mutex`.
+    fn applyVectorWriteLocked(self: *IndexManager, index_name: []const u8, entity_id: u64, prop: ?graph_store.PropertyValue) bool {
+        const wrapper = self.advanced_vector_indexes.get(index_name) orelse return false;
+        const vec = if (prop) |p| indexableVector(self.allocator, p) catch return false else null;
+        if (vec) |v| {
+            defer if (v.owned) |data| self.allocator.free(data);
+            self.insertIntoAdvancedVectorIndexLocked(index_name, v.value, entity_id) catch return false;
+        } else if (wrapper.remove(entity_id)) {
+            self.statistics.total_entries -|= 1;
+        }
+        return true;
+    }
+
+    /// Take `entity_id` out of the vector indexes over (label, property) that
+    /// serve `graph`. False when there is none, or one of them needs the full
+    /// rebuild (it is no vector index).
+    pub fn tryIncrementalRemoveForPropertyInGraph(self: *IndexManager, graph: []const u8, label: []const u8, property: []const u8, entity_id: u64) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        return self.applyPropertyWriteLocked(graph, label, property, entity_id, null);
+    }
+
+    /// Whether a vector index over (label, property) that serves `graph` has
+    /// so many retired ids that it is due a rebuild. True once per rebuild.
+    /// Once `more` further vectors are overwritten, that is. A null `property`
+    /// asks for every index on `label`.
+    pub fn takeVectorCompactionDue(self: *IndexManager, graph: []const u8, label: []const u8, property: ?[]const u8, more: usize) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        var due = false;
+        var iter = self.advanced_property_indexes.iterator();
+        while (iter.next()) |entry| {
+            const meta = entry.value_ptr.*;
+            if (meta.index_type != .vector_f32) continue;
+            if (!std.mem.eql(u8, meta.label, label)) continue;
+            if (property) |p| if (!std.mem.eql(u8, meta.property, p)) continue;
+            if (!metaServesGraph(meta, graph) or self.isRebuilding(meta.name)) continue;
+            const wrapper = self.advanced_vector_indexes.get(meta.name) orelse continue;
+            if (wrapper.takeCompactionDue(more)) due = true;
+        }
+        return due;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-DELETE-RETIRES; FEATURE="VectorIndex"; ASPECT=DeletedEntityRetired; STATUS=TESTED; TEST=tests/test_audit_vector_overwrite.zig; OWNER=index; UPDATED=2026-12-22
+    /// Take the deleted entity `entity_id` of `graph` out of every vector index
+    /// on `label`.
+    pub fn removeDeletedEntity(self: *IndexManager, graph: []const u8, label: []const u8, entity_id: u64) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        var iter = self.advanced_property_indexes.iterator();
+        while (iter.next()) |entry| {
+            const meta = entry.value_ptr.*;
+            if (meta.index_type != .vector_f32 or !std.mem.eql(u8, meta.label, label) or !metaServesGraph(meta, graph)) continue;
+            _ = self.queueIfRebuilding(meta.name, entity_id);
+            _ = self.applyVectorWriteLocked(meta.name, entity_id, null);
+        }
     }
 
     /// Queue `entity_id` into `index_name`'s rebuild window when that window is
@@ -2522,25 +2815,25 @@ pub const IndexManager = struct {
     fn queueIfRebuilding(self: *IndexManager, index_name: []const u8, entity_id: u64) bool {
         self.rebuild_window_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.rebuild_window_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-        const pending = self.rebuild_windows.getPtr(index_name) orelse return false;
-        pending.put(self.allocator, entity_id, {}) catch return false;
+        const window = self.rebuild_windows.get(index_name) orelse return false;
+        // Without memory for the id, the store is read again before the swap.
+        window.written.put(self.allocator, entity_id, {}) catch {
+            window.again = true;
+        };
         return true;
     }
 
     // CANARY: REQ=REQ-SONNY-6421-VECTOR-REBUILD-AGAIN; FEATURE="VectorIndex"; ASPECT=RebuildAgainAfterSwap; STATUS=TESTED; TEST=tests/test_sonny6421_index_maintenance.zig; OWNER=index; UPDATED=2026-11-12
-    /// SONNY-6421: have `index_name`'s armed non-blocking rebuild run again
-    /// from the store after its swap. False when no window is armed (nothing
-    /// to supersede: an in-place rebuild then stands as built).
+    /// SONNY-6421: have `index_name`'s armed non-blocking rebuild read the
+    /// store again before it swaps: its snapshot is superseded by an in-place
+    /// rebuild (an undo repair, a REMOVE of a label), and the swap would put the snapshot's rows back. False when no window
+    /// is armed (nothing to supersede: an in-place rebuild then stands as
+    /// built).
     pub fn requestRebuildAgain(self: *IndexManager, index_name: []const u8) bool {
         self.rebuild_window_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.rebuild_window_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-        if (!self.rebuild_windows.contains(index_name)) return false;
-        if (self.rebuild_again.contains(index_name)) return true;
-        const key = self.allocator.dupe(u8, index_name) catch return false;
-        self.rebuild_again.put(self.allocator, key, {}) catch {
-            self.allocator.free(key);
-            return false;
-        };
+        const window = self.rebuild_windows.get(index_name) orelse return false;
+        window.again = true;
         return true;
     }
 
@@ -2556,37 +2849,63 @@ pub const IndexManager = struct {
     /// frees). A name that was never armed returns an empty slice.
     // CANARY: REQ=REQ-GEODE-875-NONBLOCKING-BACKFILL; FEATURE="VectorIndex"; ASPECT=RebuildWindowApi; STATUS=TESTED; TEST=tests/test_geode875_nonblocking_backfill.zig; OWNER=index; UPDATED=2026-09-01
     pub fn endRebuild(self: *IndexManager, index_name: []const u8, allocator: std.mem.Allocator) ![]u64 {
-        var again = false;
-        return self.endRebuildEx(index_name, allocator, &again);
-    }
-
-    /// `endRebuild`, also reporting in `again` whether the rebuild was asked
-    /// to run again (`requestRebuildAgain`, SONNY-6421); the request is
-    /// consumed with the window.
-    pub fn endRebuildEx(self: *IndexManager, index_name: []const u8, allocator: std.mem.Allocator, again: *bool) ![]u64 {
-        self.rebuild_window_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        defer self.rebuild_window_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-        if (self.rebuild_again.fetchRemove(index_name)) |r| {
-            self.allocator.free(r.key);
-            again.* = true;
-        }
-        const kv = self.rebuild_windows.fetchRemove(index_name) orelse return &[_]u64{};
-        var pending = kv.value;
-        defer pending.deinit(self.allocator);
-        self.allocator.free(kv.key);
-
-        const out = try allocator.alloc(u64, pending.count());
-        var it = pending.keyIterator();
+        var written = self.disarmRebuild(index_name, .failed) orelse return &[_]u64{};
+        defer written.deinit(self.allocator);
+        const out = try allocator.alloc(u64, written.count());
+        var it = written.keyIterator();
         var i: usize = 0;
         while (it.next()) |k| : (i += 1) out[i] = k.*;
         return out;
     }
 
-    /// GAP-0511: Rebuild an advanced index. Acquires rebuild_mutex internally
-    /// so callers do NOT need to hold the graph write lock during rebuild.
-    /// The rebuild drops the old index, creates a new empty one, re-registers
-    /// it, then populates from the store. The rebuild_mutex prevents concurrent
-    /// rebuilds from racing on the index manager's data structures.
+    /// Disarm `index_name`'s window and hand its written ids to the caller
+    /// (null: none was armed). The last thread waiting for the rebuild frees
+    /// the window.
+    fn disarmRebuild(self: *IndexManager, index_name: []const u8, outcome: RebuildWindow.State) ?std.AutoHashMapUnmanaged(u64, void) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_window_mutex.lockUncancelable(io);
+        defer self.rebuild_window_mutex.unlock(io);
+        const kv = self.rebuild_windows.fetchRemove(index_name) orelse return null;
+        self.allocator.free(kv.key);
+        const window = kv.value;
+        const written = window.written;
+        window.written = .{};
+        window.state = outcome;
+        if (window.waiters == 0) self.allocator.destroy(window);
+        return written;
+    }
+
+    fn discardRebuild(self: *IndexManager, index_name: []const u8, outcome: RebuildWindow.State) void {
+        var written = self.disarmRebuild(index_name, outcome) orelse return;
+        written.deinit(self.allocator);
+    }
+
+    /// Whether the rebuild must read the store again (`requestRebuildAgain`);
+    /// its next pass then begins.
+    fn takeRebuildAgain(self: *IndexManager, index_name: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_window_mutex.lockUncancelable(io);
+        defer self.rebuild_window_mutex.unlock(io);
+        const window = self.rebuild_windows.get(index_name) orelse return false;
+        if (!window.again) return false;
+        self.beginPassLocked(window);
+        return true;
+    }
+
+    /// How many threads wait for `index_name`'s running rebuild to end.
+    pub fn rebuildWaiters(self: *IndexManager, index_name: []const u8) usize {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_window_mutex.lockUncancelable(io);
+        defer self.rebuild_window_mutex.unlock(io);
+        const window = self.rebuild_windows.get(index_name) orelse return 0;
+        return window.waiters;
+    }
+
+    /// GAP-0511: Rebuild an advanced index. A caller that holds the write lock
+    /// of the index's graph gets it rebuilt in place, under `rebuild_mutex`;
+    /// for any other a vector index is built from a snapshot, as by
+    /// `rebuildAdvancedVectorIndexNonBlocking`, or by the rebuild of it that
+    /// runs already.
     pub fn rebuildAdvancedIndex(
         self: *IndexManager,
         store: *graph_store.GraphStore,
@@ -2604,79 +2923,184 @@ pub const IndexManager = struct {
         store: *graph_store.GraphStore,
         index_name: []const u8,
     ) !usize {
-        self.rebuild_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        defer self.rebuild_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-        const meta = self.advanced_property_indexes.get(index_name) orelse return 0;
-        // SONNY-6421: this rebuild reads the store as it is now; a
-        // non-blocking rebuild of the index building from an older snapshot
-        // would swap that snapshot back in, so it runs again after its swap.
-        _ = self.requestRebuildAgain(index_name);
-        const index_name_copy = try self.allocator.dupe(u8, index_name);
-        defer self.allocator.free(index_name_copy);
-        const label_copy = try self.allocator.dupe(u8, meta.label);
-        defer self.allocator.free(label_copy);
-        const property_copy = try self.allocator.dupe(u8, meta.property);
-        defer self.allocator.free(property_copy);
-        // SONNY-6703: the drop below frees `meta`; the graph is kept so the
-        // re-registered index still serves that graph only.
-        const graph_copy = try self.allocator.dupe(u8, meta.graph);
-        defer self.allocator.free(graph_copy);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const graph = blk: {
+            self.rebuild_mutex.lockUncancelable(io);
+            defer self.rebuild_mutex.unlock(io);
+            const meta = self.advanced_property_indexes.get(index_name) orelse return 0;
+            if (meta.index_type != .vector_f32) break :blk null;
+            if (meta.graph.len > 0 and writersExcluded(meta.graph)) {
+                // SONNY-6421: this rebuild reads the store as it is now; a
+                // non-blocking rebuild of the index building from an older
+                // snapshot would swap that snapshot back in, so it runs again
+                // after its swap.
+                _ = self.requestRebuildAgain(index_name);
+                return self.rebuildVectorIndexLocked(store, meta);
+            }
+            break :blk try self.allocator.dupe(u8, if (meta.graph.len > 0) meta.graph else graph_store.DEFAULT_GRAPH_NAME);
+        } orelse return self.rebuildFromValues(store, index_name);
+        defer self.allocator.free(graph);
+        while (true) {
+            return self.rebuildAdvancedVectorIndexNonBlocking(self.allocator, graph, index_name) catch |err| {
+                if (err != error.RebuildInProgress) return err;
+                if (self.requestRebuildAgain(index_name)) return 0;
+                continue;
+            };
+        }
+    }
+
+    /// Whether the calling thread keeps every writer of `graph` out, so that
+    /// its rows can be read under `rebuild_mutex`, where no shard lock can be
+    /// taken.
+    fn writersExcluded(graph: []const u8) bool {
+        const adapter = graph_store.getGlobalAdapter() orelse return true;
+        return adapter.threadHoldsGraphWriteLock(graph);
+    }
+
+    // CANARY: REQ=REQ-AUDIT-I2-VALUES-BEFORE-MUTEX; FEATURE="AdvancedIndex"; ASPECT=ShardLockedBackfill; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-23
+    /// Rebuild an advanced index that is not a vector's. Its values are copied
+    /// first, each under its shard's lock, and `rebuild_mutex` is taken then:
+    /// a rebuild whose copy is older than the one the index has leaves it.
+    fn rebuildFromValues(self: *IndexManager, store: *graph_store.GraphStore, index_name: []const u8) !usize {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const read, const own = blk: {
+            self.rebuild_mutex.lockUncancelable(io);
+            defer self.rebuild_mutex.unlock(io);
+            const meta = self.advanced_property_indexes.get(index_name) orelse return 0;
+            self.value_reads += 1;
+            break :blk .{ self.value_reads, AdvancedPropertyIndex{
+                .name = index_name,
+                .index_type = meta.index_type,
+                .generation = meta.generation,
+                .graph = try arena.allocator().dupe(u8, meta.graph),
+                .label = try arena.allocator().dupe(u8, meta.label),
+                .property = try arena.allocator().dupe(u8, meta.property),
+            } };
+        };
+        var values: std.ArrayListUnmanaged(EntityValue) = .empty;
+        defer {
+            for (values.items) |v| store.freeCopiedProperty(v.copy);
+            values.deinit(self.allocator);
+        }
+        // SONNY-6594 (2): a body that cannot be read fails the rebuild, and
+        // leaves no index behind.
+        const failure: ?anyerror = if (self.copyIndexedValues(store, own, &values)) |_| null else |err| err;
+
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        const row = self.advanced_property_indexes.getPtr(index_name) orelse return 0;
+        if (row.generation != own.generation or row.values_read > read) return values.items.len;
+        const meta = row.*;
         const index_type = meta.index_type;
 
+        // The registry row stays through the rebuild: a write in another graph
+        // that probed for the index between its removal and its return would
+        // skip its maintenance. A failure takes it out with the index.
+        errdefer {
+            _ = self.dropAdvancedStructureLocked(index_name, index_type);
+            self.removeAdvancedPropertyIndex(index_name);
+        }
+        if (failure) |err| return err;
+
         // `rebuild_mutex` is HELD for this whole sequence, so every drop below
-        // goes through `dropAdvancedIndexLocked` — taking it again would
+        // goes through a *Locked* variant — taking it again would
         // self-deadlock (`std.Io.Mutex` is not reentrant). Holding it across
         // drop -> recreate -> repopulate is also what makes the rebuild atomic
         // to a concurrent reader: it either pins the old wrapper (and the drop
         // waits for it) or is refused until the new one is registered.
         switch (index_type) {
-            .vector_f32 => {
-                const dimension: u16 = if (self.advanced_vector_indexes.get(index_name)) |wrapper| wrapper.dimension else 0;
-                const metric = if (self.advanced_vector_indexes.get(index_name)) |wrapper| wrapper.metric else advanced_types.VectorIndexWrapper.DistanceMetric.l2;
-                // The drop releases the old wrapper's entries from
-                // `statistics.total_entries`; the repopulate below adds the new
-                // ones. No double-count either way.
-                _ = try self.dropAdvancedIndexLocked(index_name, .vector_f32);
-                try self.createAdvancedVectorIndex(index_name_copy, dimension, metric);
-            },
             .spatial_geographic => {
-                _ = try self.dropAdvancedIndexLocked(index_name, .spatial_geographic);
-                try self.createAdvancedSpatialIndex(index_name_copy);
+                _ = self.dropAdvancedStructureLocked(index_name, .spatial_geographic);
+                try self.createAdvancedSpatialIndexLocked(index_name);
             },
             .network_cidr => {
-                _ = try self.dropAdvancedIndexLocked(index_name, .network_cidr);
-                try self.createAdvancedNetworkIndex(index_name_copy);
+                _ = self.dropAdvancedStructureLocked(index_name, .network_cidr);
+                try self.createAdvancedNetworkIndexLocked(index_name);
             },
             .signature_crypto => {
-                _ = try self.dropAdvancedIndexLocked(index_name, .signature_crypto);
-                try self.createAdvancedSignatureIndex(index_name_copy);
+                _ = self.dropAdvancedStructureLocked(index_name, .signature_crypto);
+                try self.createAdvancedSignatureIndexLocked(index_name);
             },
             .interval_tree => {
-                _ = try self.dropAdvancedIndexLocked(index_name, .interval_tree);
-                try self.createAdvancedIntervalIndex(index_name_copy);
+                _ = self.dropAdvancedStructureLocked(index_name, .interval_tree);
+                try self.createAdvancedIntervalIndexLocked(index_name);
             },
             .jsonb_inverted => {
-                _ = try self.dropAdvancedIndexLocked(index_name, .jsonb_inverted);
-                try self.createAdvancedJsonbIndex(index_name_copy);
+                _ = self.dropAdvancedStructureLocked(index_name, .jsonb_inverted);
+                try self.createAdvancedJsonbIndexLocked(index_name);
             },
             .domain_trie => {
-                _ = try self.dropAdvancedIndexLocked(index_name, .domain_trie);
-                try self.createAdvancedDomainIndex(index_name_copy);
+                _ = self.dropAdvancedStructureLocked(index_name, .domain_trie);
+                try self.createAdvancedDomainIndexLocked(index_name);
             },
             else => return 0,
         }
 
-        try self.registerAdvancedPropertyIndexInGraph(index_name_copy, graph_copy, label_copy, property_copy, index_type);
         // SONNY-6594 (2): a backfill that fails (a body it cannot read) leaves
         // no index behind: registered, it answered without the rows it never
         // got. The catalog row stays; a vector index is rebuilt from it by the
         // next query that needs it, any other is scanned around.
-        const indexed = self.populateAdvancedIndex(store, self.advanced_property_indexes.get(index_name_copy).?) catch |err| {
-            _ = self.dropAdvancedIndexLocked(index_name_copy, index_type) catch {};
-            return err;
-        };
+        var indexed: usize = 0;
+        for (values.items) |v| {
+            if (try self.insertAdvancedPropertyValue(meta, v.id, v.copy.value)) indexed += 1;
+        }
+        row.values_read = read;
         self.statistics.rebuild_count += 1;
         return indexed;
+    }
+
+    const EntityValue = struct { id: u64, copy: graph_store.GraphStore.PropertyCopy };
+
+    fn copyIndexedValues(self: *IndexManager, store: *graph_store.GraphStore, meta: AdvancedPropertyIndex, values: *std.ArrayListUnmanaged(EntityValue)) !void {
+        const lock = graph_store.acquireGraphReadLockUnlessHeld(if (meta.graph.len > 0) meta.graph else graph_store.DEFAULT_GRAPH_NAME, .misc);
+        defer if (lock) |l| graph_store.releaseGraphLock(l);
+        const node_ids = try store.getAllNodes(self.allocator);
+        defer self.allocator.free(node_ids);
+        for (node_ids) |id| try self.keepValue(store, id, try store.copyNodeProperty(id, meta.graph, meta.label, meta.property), values);
+        const edge_ids = try store.allEdgeIds(self.allocator);
+        defer self.allocator.free(edge_ids);
+        for (edge_ids) |id| try self.keepValue(store, id, try store.copyEdgeProperty(id, meta.graph, meta.label, meta.property), values);
+    }
+
+    fn keepValue(self: *IndexManager, store: *graph_store.GraphStore, id: u64, copy: graph_store.GraphStore.PropertyCopy, values: *std.ArrayListUnmanaged(EntityValue)) !void {
+        if (copy != .value) return;
+        errdefer store.freeCopiedProperty(copy);
+        try values.append(self.allocator, .{ .id = id, .copy = copy });
+    }
+
+    // CANARY: REQ=REQ-AUDIT-I3-REBUILD-RETIRE-LAST; FEATURE="VectorIndex"; ASPECT=InPlaceRebuildSwap; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-22
+    /// The in-place rebuild of vector index `meta`: the new wrapper takes the
+    /// old one's place and is filled, and only then is the old one retired.
+    /// Retiring waits for the readers and lets `rebuild_mutex` go meanwhile, so
+    /// a DROP INDEX can run and free `meta`'s strings: nothing here reads them,
+    /// or changes the registry, after it. The caller holds the write lock of
+    /// the index's graph.
+    fn rebuildVectorIndexLocked(self: *IndexManager, store: *graph_store.GraphStore, meta: AdvancedPropertyIndex) !usize {
+        const old = self.advanced_vector_indexes.get(meta.name);
+        self.startVectorRebuildLocked(meta, old) catch |err| {
+            _ = self.dropAdvancedIndexLocked(meta.name, .vector_f32);
+            return err;
+        };
+        const indexed = self.populateVectorIndexLocked(store, meta) catch |err| {
+            _ = self.dropAdvancedIndexLocked(meta.name, .vector_f32);
+            if (old) |w| self.retireVectorWrapperLocked(w);
+            return err;
+        };
+        self.advanced_vector_indexes.get(meta.name).?.built = true;
+        self.statistics.rebuild_count += 1;
+        if (old) |w| self.retireVectorWrapperLocked(w);
+        return indexed;
+    }
+
+    /// Put an empty wrapper like `old` in its slot. On error `old` is there.
+    fn startVectorRebuildLocked(self: *IndexManager, meta: AdvancedPropertyIndex, old: ?*advanced_types.VectorIndexWrapper) !void {
+        const w = old orelse return self.createAdvancedVectorIndexLocked(meta.name, 0, meta.metric);
+        const fresh = try self.allocator.create(advanced_types.VectorIndexWrapper);
+        errdefer self.allocator.destroy(fresh);
+        fresh.* = try advanced_types.VectorIndexWrapper.init(self.allocator, w.dimension, meta.metric);
+        self.advanced_vector_indexes.getPtr(meta.name).?.* = fresh;
     }
 
     /// geode#875 RC-2b: rebuild `index_name` WITHOUT pinning the per-graph
@@ -2700,8 +3124,7 @@ pub const IndexManager = struct {
     ///   4. swaps the shadow in under `rebuild_mutex` — readers keep seeing the
     ///      OLD, fully populated index right up to the swap — and
     ///   5. disarms the window and re-applies the ids written while it was
-    ///      armed, skipping any the shadow already carries (HNSW has no remove,
-    ///      so a double insert would leave a stale duplicate).
+    ///      armed (most of them to the shadow, before the swap).
     ///
     /// Only vector indexes take this path; the other advanced index types are
     /// cheap to build and keep the in-place rebuild under the caller's lock.
@@ -2713,6 +3136,23 @@ pub const IndexManager = struct {
         graph_name: []const u8,
         index_name: []const u8,
     ) !usize {
+        var renewed = false;
+        while (true) : (renewed = true) {
+            return (self.rebuildVectorIndexOnce(allocator, graph_name, index_name) catch |err| {
+                if (renewed and err == error.RebuildInProgress) return 0;
+                return err;
+            }) orelse continue;
+        }
+    }
+
+    /// Null when the index was dropped meanwhile, and a rebuild was asked for
+    /// of the one created since under its name.
+    fn rebuildVectorIndexOnce(
+        self: *IndexManager,
+        allocator: std.mem.Allocator,
+        graph_name: []const u8,
+        index_name: []const u8,
+    ) !?usize {
         const io = std.Io.Threaded.global_single_threaded.io();
 
         // Snapshot the metadata we need under `rebuild_mutex` — a concurrent
@@ -2723,54 +3163,135 @@ pub const IndexManager = struct {
         var index_graph_copy: ?[]u8 = null; // SONNY-6703: "" serves every graph
         var dimension: u16 = 0;
         var metric: advanced_types.VectorIndexWrapper.DistanceMetric = .l2;
+        var generation: u64 = 0;
         var is_vector = false;
         var exists = false;
-        {
-            self.rebuild_mutex.lockUncancelable(io);
-            defer self.rebuild_mutex.unlock(io);
-            if (self.advanced_property_indexes.get(index_name)) |meta| {
-                exists = true;
-                if (meta.index_type == .vector_f32) {
-                    is_vector = true;
-                    label_copy = try self.allocator.dupe(u8, meta.label);
-                    errdefer self.allocator.free(label_copy.?);
-                    property_copy = try self.allocator.dupe(u8, meta.property);
-                    index_graph_copy = try self.allocator.dupe(u8, meta.graph);
-                    if (self.advanced_vector_indexes.get(index_name)) |w| {
-                        dimension = w.dimension;
-                        metric = w.metric;
-                    }
-                }
-            }
-        }
         defer {
             if (label_copy) |l| self.allocator.free(l);
             if (property_copy) |p| self.allocator.free(p);
             if (index_graph_copy) |g| self.allocator.free(g);
         }
-        if (!exists) return 0;
-
-        if (!is_vector) {
-            const lock = graph_store.acquireGraphReadLockTagged(graph_name, .misc);
-            defer graph_store.releaseGraphLock(lock);
-            return self.rebuildAdvancedIndexCounted(graph_store.getGlobalStore(allocator), index_name);
+        {
+            self.rebuild_mutex.lockUncancelable(io);
+            defer self.rebuild_mutex.unlock(io);
+            if (self.advanced_property_indexes.get(index_name)) |meta| {
+                exists = true;
+                index_graph_copy = try self.allocator.dupe(u8, meta.graph);
+                if (meta.index_type == .vector_f32) {
+                    is_vector = true;
+                    label_copy = try self.allocator.dupe(u8, meta.label);
+                    property_copy = try self.allocator.dupe(u8, meta.property);
+                    metric = meta.metric;
+                    generation = meta.generation;
+                    if (self.advanced_vector_indexes.get(index_name)) |w| dimension = w.dimension;
+                }
+            }
         }
+        if (!exists) return 0;
+        const index_graph = index_graph_copy.?;
+        // The rows of an index of one graph are read under THAT graph's lock,
+        // whichever graph the caller wrote; `graph_name` serves an engine-wide
+        // index.
+        const lock_graph = if (index_graph.len > 0) index_graph else graph_name;
+
+        if (!is_vector) return try self.rebuildFromValues(graph_store.getPrimaryGlobalStore(allocator), index_name);
 
         const label = label_copy.?;
         const property = property_copy.?;
-        const index_graph = index_graph_copy.?;
 
         try self.beginRebuild(index_name);
-        var window_armed = true;
-        defer if (window_armed) {
-            const leftover = self.endRebuild(index_name, allocator) catch &[_]u64{};
-            allocator.free(leftover);
-        };
+        // Once it is disarmed, the next window under this name is another's.
+        var armed = true;
         // SONNY-6594 (2): a rebuild that fails (a body it cannot read) leaves
         // no index behind. The live one is what the rebuild replaces: empty
         // after CREATE INDEX, stale after an undo or a REMOVE. The next query
         // that needs it rebuilds it from the catalog row.
-        errdefer _ = self.dropAdvancedIndex(index_name, .vector_f32) catch false;
+        errdefer {
+            self.rebuild_mutex.lockUncancelable(io);
+            defer self.rebuild_mutex.unlock(io);
+            const own = self.isGenerationLocked(index_name, generation);
+            // The waiters learn of the failure before the row goes. An index
+            // created meanwhile did not fail, and stays.
+            if (armed) self.discardRebuild(index_name, if (own) .failed else .unfinished);
+            if (own) _ = self.dropAdvancedIndexLocked(index_name, .vector_f32);
+        }
+
+        var spec: VectorRebuild = .{
+            .allocator = allocator,
+            .name = index_name,
+            .index_graph = index_graph,
+            .lock_graph = lock_graph,
+            .label = label,
+            .property = property,
+            .dimension = dimension,
+            .metric = metric,
+            .generation = generation,
+            .armed = &armed,
+        };
+        // CANARY: REQ=REQ-AUDIT-M2-REBUILD-PASSES; FEATURE="VectorIndex"; ASPECT=SecondPassUnlocked; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-22
+        // SONNY-6421: a pass whose snapshot was superseded is not swapped in;
+        // the store is read again.
+        for (0..max_rebuild_passes) |_| {
+            const result = try self.vectorRebuildPass(spec);
+            if (result != .superseded) return self.endPass(result, index_name, &armed);
+        }
+        // CANARY: REQ=REQ-AUDIT-I2-LAST-PASS; FEATURE="VectorIndex"; ASPECT=SharedLockedLastPass; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-23
+        // Superseded every time: one more pass, with the SHARED lock held
+        // throughout. It keeps the statements that ask for another pass out;
+        // the writes of a fast path, which takes the lock shared too, are in
+        // the window. An engine-wide index has other graphs' writers besides.
+        const lock = graph_store.acquireGraphReadLockUnlessHeld(lock_graph, .misc);
+        defer if (lock) |l| graph_store.releaseGraphLock(l);
+        spec.last = index_graph.len > 0;
+        const result = try self.vectorRebuildPass(spec);
+        if (result == .superseded) return error.RebuildSuperseded;
+        return self.endPass(result, index_name, &armed);
+    }
+
+    /// What `rebuildVectorIndexOnce` returns after its last pass.
+    fn endPass(self: *IndexManager, result: PassResult, index_name: []const u8, armed: *bool) ?usize {
+        switch (result) {
+            .superseded => unreachable,
+            .built => |n| return n,
+            .dropped => {
+                // `again`: by a statement that wrote the new index, and did
+                // not wait.
+                const again = self.takeRebuildAgain(index_name);
+                self.discardRebuild(index_name, .unfinished);
+                armed.* = false;
+                return if (again) null else 0;
+            },
+        }
+    }
+
+    const max_rebuild_passes = 8;
+    const max_drain_rounds = 4;
+
+    /// What the passes of one non-blocking rebuild share (copies, not the
+    /// registry's strings).
+    const VectorRebuild = struct {
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        index_graph: []const u8,
+        lock_graph: []const u8,
+        label: []const u8,
+        property: []const u8,
+        dimension: u16,
+        metric: advanced_types.VectorIndexWrapper.DistanceMetric,
+        generation: u64,
+        /// Its window is still in `rebuild_windows`.
+        armed: *bool,
+        /// Swap even when superseded.
+        last: bool = false,
+    };
+
+    const PassResult = union(enum) { built: usize, superseded, dropped };
+
+    /// Snapshot, build, swap: one pass of `rebuildAdvancedVectorIndexNonBlocking`.
+    fn vectorRebuildPass(self: *IndexManager, spec: VectorRebuild) !PassResult {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const allocator = spec.allocator;
+        var dimension = spec.dimension;
 
         // --- 1. Snapshot under the SHARED lock: ids plus a COPY of every
         //        indexed vector, into one flat owned buffer.
@@ -2779,9 +3300,11 @@ pub const IndexManager = struct {
         var flat: std.ArrayListUnmanaged(f32) = .empty;
         defer flat.deinit(allocator);
         {
-            const lock = graph_store.acquireGraphReadLockTagged(graph_name, .misc);
-            defer graph_store.releaseGraphLock(lock);
-            const store = graph_store.getGlobalStore(allocator);
+            const lock = graph_store.acquireGraphReadLockUnlessHeld(spec.lock_graph, .misc);
+            defer if (lock) |l| graph_store.releaseGraphLock(l);
+            // Not a read's own copy: it holds that read's graphs only, and the
+            // index serves every statement.
+            const store = graph_store.getPrimaryGlobalStore(allocator);
 
             // geode#875 RC-2 (bounded-cache-safe): enumerate the COMPLETE
             // persisted id set and hydrate each body — the resident map alone
@@ -2791,32 +3314,29 @@ pub const IndexManager = struct {
             for (node_ids) |nid| {
                 // SONNY-6594 (2): a body that cannot be read fails the build
                 // (it was skipped, and the index served without the row).
-                const node = (try store.getNodePtrHydratedChecked(nid)) orelse continue;
-                if (index_graph.len > 0 and !std.mem.eql(u8, node.graph_name, index_graph)) continue; // SONNY-6703
-                if (!nodeHasLabel(node.labels, label)) continue;
-                const prop = node.properties.get(property) orelse continue;
-                try self.snapshotVectorRow(allocator, prop, node.id, &dimension, &ids, &flat);
+                const copy = try store.copyNodeProperty(nid, spec.index_graph, spec.label, spec.property);
+                defer store.freeCopiedProperty(copy);
+                try self.snapshotVectorRow(allocator, copy.get() orelse continue, nid, &dimension, &ids, &flat);
             }
 
             const edge_ids = try store.allEdgeIds(allocator);
             defer allocator.free(edge_ids);
             for (edge_ids) |eid| {
-                const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                if (index_graph.len > 0 and !std.mem.eql(u8, edge.graph_name, index_graph)) continue; // SONNY-6703
-                if (!std.mem.eql(u8, edge.label, label)) continue;
-                const prop = edge.properties.get(property) orelse continue;
-                try self.snapshotVectorRow(allocator, prop, edge.id, &dimension, &ids, &flat);
+                const copy = try store.copyEdgeProperty(eid, spec.index_graph, spec.label, spec.property);
+                defer store.freeCopiedProperty(copy);
+                try self.snapshotVectorRow(allocator, copy.get() orelse continue, eid, &dimension, &ids, &flat);
             }
         }
-        // --- The graph lock is RELEASED. Everything below is lock-free, so an
-        //     EXCLUSIVE writer can acquire immediately instead of spinning for
-        //     the whole build.
+        // --- The graph lock is RELEASED (unless the caller holds it: the
+        //     first knn after a restart, the last pass). Everything below is
+        //     lock-free, so an EXCLUSIVE writer can acquire immediately
+        //     instead of spinning for the whole build.
 
         // --- 2/3. Build the shadow wrapper. The live wrapper is untouched, so
         //     readers keep seeing the fully populated old index.
         const shadow = try self.allocator.create(advanced_types.VectorIndexWrapper);
         errdefer self.allocator.destroy(shadow);
-        shadow.* = try advanced_types.VectorIndexWrapper.init(self.allocator, dimension, metric);
+        shadow.* = try advanced_types.VectorIndexWrapper.init(self.allocator, dimension, spec.metric);
         var shadow_owned = true;
         errdefer if (shadow_owned) shadow.deinit();
 
@@ -2826,85 +3346,218 @@ pub const IndexManager = struct {
             for (rows, 0..) |*row, i| row.* = flat.items[i * dimension ..][0..dimension];
             try shadow.batchInsert(ids.items, rows);
         }
-        const indexed = ids.items.len;
 
         if (comptime @import("builtin").is_test) {
-            if (test_vector_rebuild_before_swap) |hook| hook(index_name);
+            if (test_vector_rebuild_before_swap) |hook| hook(spec.name);
         }
 
-        // --- 4. Swap under `rebuild_mutex`.
-        {
+        // Bring the shadow up to the writes made while it was built, so the
+        // swap hides none of them. Bounded: a busy writer's last ones are
+        // re-applied after it.
+        for (0..max_drain_rounds) |_| {
+            var written = self.takeWritten(spec.name);
+            defer written.deinit(self.allocator);
+            if (written.count() == 0) break;
+            try self.drainWritten(spec, &written, shadow);
+        }
+        const indexed = shadow.ids.count();
+
+        // --- 4. Swap under `rebuild_mutex`, and disarm the window with it: a
+        //     write from here on is the new wrapper's own.
+        var written = blk: {
             self.rebuild_mutex.lockUncancelable(io);
             defer self.rebuild_mutex.unlock(io);
-            if (self.advanced_vector_indexes.getPtr(index_name)) |slot| {
-                const old = slot.*;
-                slot.* = shadow;
-                shadow_owned = false;
-                // CANARY: REQ=REQ-VECTOR-INDEX-READER-QUIESCENCE-003; FEATURE="VectorIndex"; ASPECT=SwapPinnedReader; STATUS=TESTED; TEST=tests/test_vector_index_reader_quiescence.zig; OWNER=index; UPDATED=2026-09-01
-                // The slot now points at the shadow, so any pin taken from here
-                // on resolves to the NEW wrapper. The OLD one is retired: its
-                // holders keep getting correct rows out of it and the teardown
-                // waits for them (the wait releases `rebuild_mutex`). NO graph
-                // lock is held at this point — step 1 released it — which is
-                // what keeps this wait from deadlocking a writer.
-                //
-                // `retireVectorWrapperLocked` also SUBTRACTS the retired
-                // wrapper's entries before `indexed` is added: the swap REPLACES
-                // the index's rows, it does not add a second copy (a rebuild of
-                // an N-row index used to report 2N).
-                self.retireVectorWrapperLocked(old);
-                self.statistics.total_entries += indexed;
-                self.statistics.rebuild_count += 1;
-            } else {
-                // DROP INDEX won the race while we were building: discard the
-                // shadow rather than resurrecting a dropped index.
+            // DROP INDEX won the race when there is no slot: a dropped index
+            // is not resurrected, nor swapped into one created since.
+            const slot = if (self.isGenerationLocked(spec.name, spec.generation)) self.advanced_vector_indexes.getPtr(spec.name) else null;
+            // An in-place rebuild asks under `rebuild_mutex`, so what it built
+            // is never swapped away.
+            const superseded = slot != null and self.takeRebuildAgain(spec.name) and !spec.last;
+            if (slot == null or superseded) {
                 shadow.deinit();
                 shadow_owned = false;
                 self.allocator.destroy(shadow);
-                return 0;
+                return if (superseded) .superseded else .dropped;
             }
+            const old = slot.?.*;
+            slot.?.* = shadow;
+            shadow_owned = false;
+            const ids_written = self.disarmRebuild(spec.name, .built);
+            spec.armed.* = false;
+            // Not before it has the writes re-applied below.
+            shadow.built = if (ids_written) |w| w.count() == 0 else true;
+            // CANARY: REQ=REQ-VECTOR-INDEX-READER-QUIESCENCE-003; FEATURE="VectorIndex"; ASPECT=SwapPinnedReader; STATUS=TESTED; TEST=tests/test_vector_index_reader_quiescence.zig; OWNER=index; UPDATED=2026-09-01
+            // The slot now points at the shadow, so any pin taken from here
+            // on resolves to the NEW wrapper. The OLD one is retired: its
+            // holders keep getting correct rows out of it and the teardown
+            // waits for them (the wait releases `rebuild_mutex`). A holder
+            // takes no graph lock while it has its pin, so the wait ends
+            // though the caller may hold one.
+            self.statistics.total_entries += indexed;
+            self.statistics.rebuild_count += 1;
+            self.retireVectorWrapperLocked(old);
+            break :blk ids_written orelse return .{ .built = indexed };
+        };
+        defer written.deinit(self.allocator);
+
+        // --- 5. Re-apply the writes captured since step 3.
+        try self.drainWritten(spec, &written, null);
+        self.rebuild_mutex.lockUncancelable(io);
+        defer self.rebuild_mutex.unlock(io);
+        if (self.isGenerationLocked(spec.name, spec.generation)) {
+            if (self.advanced_vector_indexes.get(spec.name)) |w| w.built = true;
         }
 
-        // --- 5. Disarm the window and re-apply the writes it captured. The
-        //     SHARED lock is retaken per id (each hold covers one property read
-        //     plus one HNSW insert) — never re-held across the whole drain.
-        var again = false;
-        const drained = try self.endRebuildEx(index_name, allocator, &again);
-        window_armed = false;
-        defer allocator.free(drained);
-        for (drained) |entity_id| {
-            const lock = graph_store.acquireGraphReadLockTagged(graph_name, .misc);
-            defer graph_store.releaseGraphLock(lock);
-            const store = graph_store.getGlobalStore(allocator);
-            const prop = blk: {
-                if (try store.getNodePtrHydratedChecked(entity_id)) |node| {
-                    if (index_graph.len > 0 and !std.mem.eql(u8, node.graph_name, index_graph)) break :blk null;
-                    break :blk node.properties.get(property);
+        return .{ .built = indexed };
+    }
+
+    // CANARY: REQ=REQ-AUDIT-I1-REBUILD-WAIT; FEATURE="VectorIndex"; ASPECT=WaitForRunningRebuild; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-22
+    /// `rebuildAdvancedVectorIndexNonBlocking` for a write that must be in the
+    /// index when this returns. While another rebuild of the index runs, whose
+    /// snapshot may predate the write, the caller waits, with no lock held,
+    /// and then builds, or waits for a rebuild that began after the write. The
+    /// caller holds no graph lock.
+    ///
+    /// The wait ends when the index is dropped (0: there is nothing to build),
+    /// and when the client cancels, disconnects or the server shuts down: the
+    /// running rebuild then reads the store again for the write.
+    pub fn rebuildAdvancedIndexUnlocked(
+        self: *IndexManager,
+        allocator: std.mem.Allocator,
+        graph_name: []const u8,
+        index_name: []const u8,
+    ) !usize {
+        const mark = self.lastRebuildPass();
+        while (true) {
+            return self.rebuildAdvancedVectorIndexNonBlocking(allocator, graph_name, index_name) catch |err| {
+                if (err != error.RebuildInProgress) return err;
+                if (try self.awaitRebuild(index_name, mark)) return 0;
+                continue;
+            };
+        }
+    }
+
+    /// Whether `index_name` is still the index it was at `generation`. The
+    /// caller holds `rebuild_mutex`.
+    fn isGenerationLocked(self: *IndexManager, index_name: []const u8, generation: u64) bool {
+        const meta = self.advanced_property_indexes.get(index_name) orelse return false;
+        return meta.generation == generation;
+    }
+
+    fn lastRebuildPass(self: *IndexManager) u64 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_window_mutex.lockUncancelable(io);
+        defer self.rebuild_window_mutex.unlock(io);
+        return self.rebuild_passes;
+    }
+
+    /// Wait for `index_name`'s running rebuild to end. True when nothing is
+    /// left to do for a write made at pass `mark`; false when the caller must
+    /// rebuild.
+    fn awaitRebuild(self: *IndexManager, index_name: []const u8, mark: u64) !bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const window = blk: {
+            self.rebuild_window_mutex.lockUncancelable(io);
+            defer self.rebuild_window_mutex.unlock(io);
+            const w = self.rebuild_windows.get(index_name) orelse return false;
+            w.waiters += 1;
+            break :blk w;
+        };
+        defer {
+            self.rebuild_window_mutex.lockUncancelable(io);
+            defer self.rebuild_window_mutex.unlock(io);
+            window.waiters -= 1;
+            if (window.waiters == 0 and window.state != .running) self.allocator.destroy(window);
+        }
+        while (true) {
+            const present = self.hasAdvancedIndexNamed(index_name);
+            {
+                self.rebuild_window_mutex.lockUncancelable(io);
+                defer self.rebuild_window_mutex.unlock(io);
+                switch (window.state) {
+                    .running => {},
+                    .built => return window.pass > mark,
+                    .unfinished => return false,
+                    .failed => return error.IndexRebuildFailed,
                 }
-                if (try store.getEdgePtrHydratedChecked(entity_id)) |edge| {
-                    if (index_graph.len > 0 and !std.mem.eql(u8, edge.graph_name, index_graph)) break :blk null;
-                    break :blk edge.properties.get(property);
-                }
-                break :blk null;
-            } orelse continue; // deleted inside the window — nothing to index
-            // Skips ids the shadow build already carries (`wrapper.contains`),
-            // so a write captured by the window AND visible to the snapshot is
-            // never double-inserted.
-            _ = self.tryIncrementalInsertForPropertyInGraph(if (index_graph.len > 0) index_graph else null, label, property, entity_id, prop);
+            }
+            if (!present) return true;
+            if (read_budget.cancelRequested()) {
+                if (self.requestRebuildAgain(index_name)) return true;
+                return error.RebuildInProgress; // it ended meanwhile: owed
+            }
+            // error-policy: A — the loop looks again, only sooner.
+            io.sleep(.fromMilliseconds(1), .awake) catch {};
         }
+    }
 
-        // --- 6. SONNY-6421: an in-place rebuild (an undo repair, a REMOVE)
-        //     or an overwrite of an indexed id landed in the window, so the
-        //     shadow put superseded rows back: rebuild from the store under
-        //     the SHARED lock (writers wait; it converges), as the other
-        //     index types do.
-        if (again) {
-            const lock = graph_store.acquireGraphReadLockTagged(graph_name, .misc);
-            defer graph_store.releaseGraphLock(lock);
-            return self.rebuildAdvancedIndexCounted(graph_store.getGlobalStore(allocator), index_name);
+    /// The ids written since the last call; the window stays armed.
+    fn takeWritten(self: *IndexManager, index_name: []const u8) std.AutoHashMapUnmanaged(u64, void) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_window_mutex.lockUncancelable(io);
+        defer self.rebuild_window_mutex.unlock(io);
+        const window = self.rebuild_windows.get(index_name) orelse return .{};
+        defer window.written = .{};
+        return window.written;
+    }
+
+    /// Bring `shadow`, or the index in use when null, up to what the store
+    /// holds for the `written` ids. The SHARED lock is retaken per id (each
+    /// hold covers one property read plus one HNSW insert) — never re-held
+    /// across the whole drain.
+    fn drainWritten(self: *IndexManager, spec: VectorRebuild, written: *const std.AutoHashMapUnmanaged(u64, void), shadow: ?*advanced_types.VectorIndexWrapper) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const store = graph_store.getPrimaryGlobalStore(spec.allocator); // as in `vectorRebuildPass`
+        var it = written.keyIterator();
+        while (it.next()) |id| {
+            const lock = graph_store.acquireGraphReadLockUnlessHeld(spec.lock_graph, .misc);
+            defer if (lock) |l| graph_store.releaseGraphLock(l);
+            if (shadow) |w| {
+                const of_node = try store.copyNodeProperty(id.*, spec.index_graph, spec.label, spec.property);
+                const copy = if (of_node != .absent) of_node else try store.copyEdgeProperty(id.*, spec.index_graph, spec.label, spec.property);
+                defer store.freeCopiedProperty(copy);
+                const vec = if (copy.get()) |p| try indexableVector(self.allocator, p) else null;
+                if (vec) |v| {
+                    defer if (v.owned) |data| self.allocator.free(data);
+                    w.insert(id.*, v.value) catch |err| switch (err) {
+                        // As in the snapshot: the row is not the index's.
+                        error.DimensionMismatch => _ = w.remove(id.*),
+                        else => return err,
+                    };
+                } else _ = w.remove(id.*);
+                continue;
+            }
+            // Read under the mutex: see `refreshCommittedPropertyInGraph`.
+            const read = try self.lockRebuildAndCopy(store, spec.index_graph, spec.label, spec.property, id.*);
+            defer if (read.record) |r| r.release();
+            defer self.rebuild_mutex.unlock(io);
+            defer store.freeCopiedProperty(read.copy);
+            if (!self.isGenerationLocked(spec.name, spec.generation)) return;
+            _ = self.applyVectorWriteLocked(spec.name, id.*, read.copy.get());
         }
+    }
 
-        return indexed;
+    const LockedRead = struct {
+        copy: graph_store.GraphStore.PropertyCopy,
+        record: ?graph_store.GraphStore.RecordLock,
+    };
+
+    /// Take `rebuild_mutex` and copy the value entity `id` gives the index. An
+    /// entity that is not a resident node is read under its record's lock, a
+    /// graph lock and so taken before the mutex. The caller, which holds the
+    /// graph's lock, releases both; on error neither is held.
+    fn lockRebuildAndCopy(self: *IndexManager, store: *graph_store.GraphStore, graph: []const u8, label: []const u8, property: []const u8, id: u64) !LockedRead {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.rebuild_mutex.lockUncancelable(io);
+        errdefer self.rebuild_mutex.unlock(io);
+        if (try store.copyResidentNodeProperty(id, graph, label, property)) |copy| return .{ .copy = copy, .record = null };
+        self.rebuild_mutex.unlock(io);
+        const record = store.lockRecord(id);
+        self.rebuild_mutex.lockUncancelable(io);
+        errdefer if (record) |r| r.release();
+        const of_node = try store.copyNodePropertyExcluded(id, graph, label, property);
+        const copy = if (of_node != .absent) of_node else try store.copyEdgePropertyExcluded(id, graph, label, property);
+        return .{ .copy = copy, .record = record };
     }
 
     /// Copy one entity's indexed vector into the flat snapshot buffer. The
@@ -2952,14 +3605,27 @@ pub const IndexManager = struct {
         return self.dropAdvancedIndexLocked(index_name, index_type);
     }
 
-    /// `dropAdvancedIndex` for a caller that ALREADY holds `rebuild_mutex`
-    /// (`rebuildAdvancedIndexCounted`'s drop→recreate, which must keep the
-    /// registry locked across the whole sequence).
+    /// `dropAdvancedIndex` for a caller that ALREADY holds `rebuild_mutex`.
+    /// The registry row goes first: retiring a vector wrapper lets the mutex
+    /// go while it waits for the readers, and a rebuild that found the row
+    /// then would bring the index back. `index_name` may be the row's own.
     fn dropAdvancedIndexLocked(
         self: *IndexManager,
         index_name: []const u8,
         index_type: IndexType,
-    ) !bool {
+    ) bool {
+        const row = if (self.advanced_property_indexes.get(index_name)) |meta| meta.index_type == index_type else false;
+        const kv = if (row) self.takeAdvancedPropertyIndex(index_name) else null;
+        defer if (kv) |r| self.freePropertyIndexRow(r.key, r.value);
+        return self.dropAdvancedStructureLocked(index_name, index_type) or row;
+    }
+
+    /// The index's structure alone; its registry row stays.
+    fn dropAdvancedStructureLocked(
+        self: *IndexManager,
+        index_name: []const u8,
+        index_type: IndexType,
+    ) bool {
         switch (index_type) {
             .vector_f32 => {
                 if (self.advanced_vector_indexes.fetchRemove(index_name)) |kv| {
@@ -2969,7 +3635,6 @@ pub const IndexManager = struct {
                     // and only then frees the wrapper.
                     self.retireVectorWrapperLocked(kv.value);
                     self.allocator.free(kv.key);
-                    self.removeAdvancedPropertyIndex(index_name);
                     self.statistics.total_indexes -= 1;
                     return true;
                 }
@@ -2979,7 +3644,6 @@ pub const IndexManager = struct {
                     kv.value.deinit();
                     self.allocator.destroy(kv.value);
                     self.allocator.free(kv.key);
-                    self.removeAdvancedPropertyIndex(index_name);
                     self.statistics.total_indexes -= 1;
                     return true;
                 }
@@ -2989,7 +3653,6 @@ pub const IndexManager = struct {
                     kv.value.deinit();
                     self.allocator.destroy(kv.value);
                     self.allocator.free(kv.key);
-                    self.removeAdvancedPropertyIndex(index_name);
                     self.statistics.total_indexes -= 1;
                     return true;
                 }
@@ -2999,7 +3662,6 @@ pub const IndexManager = struct {
                     kv.value.deinit();
                     self.allocator.destroy(kv.value);
                     self.allocator.free(kv.key);
-                    self.removeAdvancedPropertyIndex(index_name);
                     self.statistics.total_indexes -= 1;
                     return true;
                 }
@@ -3009,7 +3671,6 @@ pub const IndexManager = struct {
                     kv.value.deinit();
                     self.allocator.destroy(kv.value);
                     self.allocator.free(kv.key);
-                    self.removeAdvancedPropertyIndex(index_name);
                     self.statistics.total_indexes -= 1;
                     return true;
                 }
@@ -3019,7 +3680,6 @@ pub const IndexManager = struct {
                     kv.value.deinit();
                     self.allocator.destroy(kv.value);
                     self.allocator.free(kv.key);
-                    self.removeAdvancedPropertyIndex(index_name);
                     self.statistics.total_indexes -= 1;
                     return true;
                 }
@@ -3029,7 +3689,6 @@ pub const IndexManager = struct {
                     kv.value.deinit();
                     self.allocator.destroy(kv.value);
                     self.allocator.free(kv.key);
-                    self.removeAdvancedPropertyIndex(index_name);
                     self.statistics.total_indexes -= 1;
                     return true;
                 }
@@ -3039,11 +3698,12 @@ pub const IndexManager = struct {
         return false;
     }
 
-    /// Backfill `meta`'s index from the store. Returns the number of entities
-    /// (nodes + edges) actually inserted, so a caller can surface a real
-    /// nodes_indexed count instead of swallowing a zero-indexed backfill as
-    /// success (geode#875 RC-5).
-    fn populateAdvancedIndex(self: *IndexManager, store: *graph_store.GraphStore, meta: AdvancedPropertyIndex) !usize {
+    /// Backfill vector index `meta` from the store. Returns the number of
+    /// entities (nodes + edges) actually inserted, so a caller can surface a
+    /// real nodes_indexed count instead of swallowing a zero-indexed backfill
+    /// as success (geode#875 RC-5). The caller holds `rebuild_mutex` and the
+    /// write lock of the index's graph.
+    fn populateVectorIndexLocked(self: *IndexManager, store: *graph_store.GraphStore, meta: AdvancedPropertyIndex) !usize {
         var indexed: usize = 0;
 
         // geode#875 RC-2 (bounded-cache-safe): enumerate the COMPLETE persisted
@@ -3056,11 +3716,9 @@ pub const IndexManager = struct {
         defer self.allocator.free(adv_node_ids);
         for (adv_node_ids) |__nid| {
             // SONNY-6594 (2): a body that cannot be read fails the backfill.
-            const node = (try store.getNodePtrHydratedChecked(__nid)) orelse continue;
-            if (meta.graph.len > 0 and !std.mem.eql(u8, node.graph_name, meta.graph)) continue; // SONNY-6703
-            if (!nodeHasLabel(node.labels, meta.label)) continue;
-            const prop = node.properties.get(meta.property) orelse continue;
-            if (try self.insertAdvancedPropertyValue(meta, node.id, prop)) indexed += 1;
+            const copy = try store.copyNodePropertyExcluded(__nid, meta.graph, meta.label, meta.property);
+            defer store.freeCopiedProperty(copy);
+            if (try self.insertAdvancedPropertyValue(meta, __nid, copy.get() orelse continue)) indexed += 1;
         }
 
         // PHASE 1 (edge-engine-direct): enumerate the COMPLETE edge id set
@@ -3070,11 +3728,9 @@ pub const IndexManager = struct {
         const adv_edge_ids = try store.allEdgeIds(self.allocator);
         defer self.allocator.free(adv_edge_ids);
         for (adv_edge_ids) |__eid| {
-            const edge = (try store.getEdgePtrHydratedChecked(__eid)) orelse continue;
-            if (meta.graph.len > 0 and !std.mem.eql(u8, edge.graph_name, meta.graph)) continue; // SONNY-6703
-            if (!std.mem.eql(u8, edge.label, meta.label)) continue;
-            const prop = edge.properties.get(meta.property) orelse continue;
-            if (try self.insertAdvancedPropertyValue(meta, edge.id, prop)) indexed += 1;
+            const copy = try store.copyEdgePropertyExcluded(__eid, meta.graph, meta.label, meta.property);
+            defer store.freeCopiedProperty(copy);
+            if (try self.insertAdvancedPropertyValue(meta, __eid, copy.get() orelse continue)) indexed += 1;
         }
         return indexed;
     }
@@ -3092,7 +3748,7 @@ pub const IndexManager = struct {
             .vector_f32 => {
                 if (vectorFromPropertyValue(self.allocator, prop)) |vec| {
                     defer if (vec.owned) |data| self.allocator.free(data);
-                    // Reached only from `populateAdvancedIndex`, which runs
+                    // Reached only from `populateVectorIndexLocked`, which runs
                     // under `rebuild_mutex` — hence the *Locked* variant.
                     try self.insertIntoAdvancedVectorIndexLocked(meta.name, vec.value, entity_id);
                     return true;
@@ -3132,7 +3788,7 @@ pub const IndexManager = struct {
             },
             .jsonb_inverted => {
                 if (jsonbFromPropertyValue(self.allocator, prop)) |doc| {
-                    defer doc.deinit();
+                    defer doc.deinit(self.allocator);
                     try self.insertIntoAdvancedJsonbIndex(meta.name, entity_id, doc);
                     return true;
                 }
@@ -3149,14 +3805,40 @@ pub const IndexManager = struct {
         return false;
     }
 
+    /// A non-blocking rebuild in flight (`rebuild_windows`). Everything in it is
+    /// guarded by `rebuild_window_mutex`.
+    const RebuildWindow = struct {
+        const State = enum { running, built, unfinished, failed };
+
+        /// The entity ids written since its pass began.
+        written: std.AutoHashMapUnmanaged(u64, void) = .{},
+        /// SONNY-6421: read the store again before the swap.
+        again: bool = false,
+        /// The number of its latest pass (`rebuild_passes`): a write made when
+        /// that count was lower is in the pass's snapshot.
+        pass: u64 = 0,
+        state: State = .running,
+        /// Threads in `awaitRebuild`; the last one frees a window that ended.
+        waiters: usize = 0,
+    };
+
     fn removeAdvancedPropertyIndex(self: *IndexManager, index_name: []const u8) void {
-        if (self.advanced_property_indexes.fetchRemove(index_name)) |kv| {
-            self.allocator.free(kv.key);
-            self.allocator.free(kv.value.name);
-            self.allocator.free(kv.value.label);
-            self.allocator.free(kv.value.property);
-            if (kv.value.graph.len > 0) self.allocator.free(kv.value.graph);
-        }
+        if (self.takeAdvancedPropertyIndex(index_name)) |kv| self.freePropertyIndexRow(kv.key, kv.value);
+    }
+
+    fn takeAdvancedPropertyIndex(self: *IndexManager, index_name: []const u8) ?@TypeOf(self.advanced_property_indexes).KV {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.property_registry_lock.lockUncancelable(io);
+        defer self.property_registry_lock.unlock(io);
+        return self.advanced_property_indexes.fetchRemove(index_name);
+    }
+
+    fn freePropertyIndexRow(self: *IndexManager, key: []const u8, meta: AdvancedPropertyIndex) void {
+        self.allocator.free(key);
+        self.allocator.free(meta.name);
+        self.allocator.free(meta.label);
+        self.allocator.free(meta.property);
+        if (meta.graph.len > 0) self.allocator.free(meta.graph);
     }
 };
 
@@ -3214,7 +3896,7 @@ pub fn rebuildVectorIndexesForRestoredGraph(graph_name: []const u8) void {
         }
     }
     for (names.items) |name| {
-        _ = self.rebuildAdvancedVectorIndexNonBlocking(allocator, graph_name, name) catch |err| {
+        _ = self.rebuildAdvancedIndexUnlocked(allocator, graph_name, name) catch |err| {
             std.log.warn("vector index {s} could not be rebuilt after the restore of graph {s}: {s}", .{ name, graph_name, @errorName(err) });
         };
     }
@@ -3251,13 +3933,6 @@ pub fn cleanupGlobalIndexManager() void {
     }
 }
 
-fn nodeHasLabel(labels: [][]const u8, label: []const u8) bool {
-    for (labels) |node_label| {
-        if (std.mem.eql(u8, node_label, label)) return true;
-    }
-    return false;
-}
-
 const OwnedVector = struct {
     value: vector_types.VectorF32,
     owned: ?[]f32 = null,
@@ -3291,6 +3966,21 @@ fn numericExtListDim(items: []const eval_extended.ExtValue) ?u16 {
         if (numericExtValueAsF64(item) == null) return null;
     }
     return @intCast(items.len);
+}
+
+/// `vectorFromPropertyValue`, telling a value that is no vector (null) from
+/// one there was no memory to convert.
+fn indexableVector(allocator: std.mem.Allocator, prop: graph_store.PropertyValue) error{OutOfMemory}!?OwnedVector {
+    if (vectorFromPropertyValue(allocator, prop)) |v| return v;
+    const converts = switch (prop) {
+        .ExtValue => |ext| switch (ext) {
+            .VectorI32 => true,
+            .List => |items| numericExtListDim(items) != null,
+            else => false,
+        },
+        else => false,
+    };
+    return if (converts) error.OutOfMemory else null;
 }
 
 fn vectorFromPropertyValue(allocator: std.mem.Allocator, prop: graph_store.PropertyValue) ?OwnedVector {

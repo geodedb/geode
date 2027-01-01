@@ -386,6 +386,16 @@ const read_procedures = [_][]const u8{
     "CALL cdc.get_watermark()",
 };
 
+/// The server ends a connection that has not logged in within
+/// GEODE_QUIC_HELLO_READ_TIMEOUT_MS, and each operation waits for admin
+/// logins: an unauthenticated caller connects anew for each.
+fn reconnectIfAnonymous(a: std.mem.Allocator, srv: *const Server, who: Principal, c: *util.QuicProtoClient) !void {
+    if (who != .anonymous) return;
+    const fresh = try quicConnect(a, srv, who);
+    c.deinit();
+    c.* = fresh;
+}
+
 fn compareState(a: std.mem.Allocator, srv: *const Server, state: []const u8, tally: *Tally) !void {
     for ([_]Principal{ .admin, .readwrite, .readonly, .anonymous }) |who| {
         var qc = try quicConnect(a, srv, who);
@@ -399,6 +409,7 @@ fn compareState(a: std.mem.Allocator, srv: *const Server, state: []const u8, tal
             const op = try std.fmt.allocPrint(a, "CDC_CONTROL '{s}'", .{action});
             defer a.free(op);
             const before_q = try adminEpoch(a, srv);
+            try reconnectIfAnonymous(a, srv, who, &qc);
             const q = try quicCtrl(a, &qc, action, before_q);
             const g = if (gs) |*session| try session.ctrl(a, action, try adminEpoch(a, srv)) else null;
             tally.check(a, state, who, op, q, g);

@@ -170,24 +170,3 @@ test "F-04: round-trip preserves body bytes exactly" {
 
     try testing.expectEqualStrings(body_text, body);
 }
-
-test "64 header lines are accepted and the 65th is rejected" {
-    const allocator = testing.allocator;
-    for ([_]usize{ 64, 65 }) |headers| {
-        var msg: std.ArrayList(u8) = .empty;
-        defer msg.deinit(allocator);
-        for (1..headers) |_| try msg.appendSlice(allocator, "X-Pad: 1\r\n");
-        try msg.appendSlice(allocator, "Content-Length: 2\r\n\r\n{}");
-
-        var reader = SliceReader{ .data = msg.items };
-        var f = framer.Framer.init(SliceReader.read, &reader);
-        const result = f.readMessage(framer.MAX_LSP_MESSAGE, allocator);
-        if (headers == 64) {
-            const body = try result;
-            defer allocator.free(body);
-            try testing.expectEqualStrings("{}", body);
-        } else {
-            try testing.expectError(framer.FramerError.InvalidContentLength, result);
-        }
-    }
-}

@@ -53,7 +53,7 @@ fn textOf(v: Value) []const u8 {
 /// The array of a list value. The data belongs to `allocator`.
 pub fn arrayFromList(allocator: std.mem.Allocator, items: []const Value) EvalError!Value {
     if (items.len == 0) {
-        return .{ .ExtValue = .{ .Array = .{ .elem_type = .int, .data = &.{}, .allocator = allocator } } };
+        return .{ .ExtValue = .{ .Array = .{ .elem_type = .int, .data = &.{} } } };
     }
     const kind = try kindOf(items[0]);
     for (items[1..]) |item| {
@@ -92,7 +92,7 @@ pub fn arrayFromList(allocator: std.mem.Allocator, items: []const Value) EvalErr
         .text => .text,
         .decimal => .decimal,
     };
-    return .{ .ExtValue = .{ .Array = .{ .elem_type = elem_type, .data = try data.toOwnedSlice(allocator), .allocator = allocator } } };
+    return .{ .ExtValue = .{ .Array = .{ .elem_type = elem_type, .data = try data.toOwnedSlice(allocator) } } };
 }
 
 /// The length of an array or a list value, or null for another value.
@@ -112,7 +112,7 @@ test "arrayFromList: element types" {
     const a = std.testing.allocator;
     const ints = [_]Value{ .{ .Int = 1 }, .{ .SmallInt = 2 }, .{ .BigInt = 3 } };
     const arr = try arrayFromList(a, &ints);
-    defer arr.ExtValue.Array.deinit();
+    defer arr.ExtValue.Array.deinit(a);
     try std.testing.expectEqual(@as(usize, 3), lengthOf(arr).?);
     try std.testing.expectError(EvalError.TypeMismatch, arrayFromList(a, &[_]Value{ .{ .Int = 1 }, .{ .Bool = true } }));
     try std.testing.expectError(EvalError.TypeMismatch, arrayFromList(a, &[_]Value{.Null}));

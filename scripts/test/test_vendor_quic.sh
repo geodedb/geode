@@ -4,11 +4,6 @@ set -eu
 echo "Testing vendor QUIC communication"
 echo "===================================="
 
-# Clean state
-pkill -KILL quic-server 2>/dev/null || true
-pkill -KILL quic-client 2>/dev/null || true
-sleep 1
-
 # Start server
 echo "Starting vendor QUIC server on 127.0.0.1:4433..."
 ./vendor/quic/zig-out/bin/quic-server --bind 127.0.0.1:4433 --insecure > /tmp/quic_server.log 2>&1 &

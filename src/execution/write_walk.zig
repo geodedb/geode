@@ -128,6 +128,17 @@ pub fn exprWrites(e: *const ast.Expr, opts: Options) bool {
     return run(.{ .ptr = e, .kind = .expr, .counts = true }, opts, true).writesData();
 }
 
+/// The names of the procedures `stmt` calls, wherever in it, as written.
+/// `arena` keeps them.
+pub fn procedureNames(arena: std.mem.Allocator, stmt: *const ast.Statement) ![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    var w = Walker{ .alloc = arena, .opts = .{}, .first_only = false, .names = &names };
+    w.push(.stmt, stmt, true);
+    w.walk();
+    if (w.failed) return error.OutOfMemory;
+    return names.items;
+}
+
 // ---------------------------------------------------------------------------
 
 const Kind = enum(u8) { stmt, query, expr };
@@ -158,6 +169,32 @@ const Walker = struct {
 
     /// Whether the item being visited is inside an expression or a CTE body.
     nested: bool = false,
+
+    /// Every procedure called is added here (`procedureNames`).
+    names: ?*std.ArrayList([]const u8) = null,
+
+    fn walk(w: *Walker) void {
+        while (!(w.first_only and w.found.writesData()) and !w.failed) {
+            const item = w.stack.pop() orelse break;
+            w.nested = item.nested;
+            switch (item.kind) {
+                .stmt => w.statement(@ptrCast(@alignCast(item.ptr)), item.counts),
+                .query => w.query(@ptrCast(@alignCast(item.ptr)), item.counts),
+                .expr => w.expr(@ptrCast(@alignCast(item.ptr))),
+            }
+        }
+    }
+
+    fn noteProcedure(w: *Walker, procedure: ast.Expr) void {
+        const names = w.names orelse return;
+        const resolved = procedure_access.resolveProcedureName(w.alloc, .{ .procedure = procedure }) catch {
+            w.failed = true;
+            return;
+        };
+        names.append(w.alloc, resolved.name) catch {
+            w.failed = true;
+        };
+    }
 
     fn push(w: *Walker, kind: Kind, ptr: *const anyopaque, counts: bool) void {
         w.stack.append(w.alloc, .{ .ptr = ptr, .kind = kind, .counts = counts, .nested = w.nested }) catch {
@@ -205,6 +242,7 @@ const Walker = struct {
             },
             .Call => |*c| switch (c.*) {
                 .Procedure => |*proc| {
+                    w.noteProcedure(proc.procedure);
                     if (counts and w.procedureWrites(proc.procedure)) w.found.write = true;
                     w.visit(ast.CallProcedure, proc, true);
                 },
@@ -288,6 +326,7 @@ const Walker = struct {
                     w.visit(field.type, v, true);
                 },
                 .call => if (v.*) |*cc| {
+                    w.noteProcedure(cc.procedure);
                     if (counts and w.procedureWrites(cc.procedure)) w.found.write = true;
                     w.visit(ast.CallClause, cc, true);
                 },
@@ -431,7 +470,7 @@ fn queryField(comptime name: []const u8) QueryField {
         .{ "initial_where", .walk },          .{ "pre_with_where", .walk },                      .{ "with_where", .walk },
         .{ "chained_write", .walk },          .{ "split_create", .walk },                        .{ "select_projection", .walk },
         .{ "optional_where", .walk },         .{ "set_clause_ends", .walk },                     .{ "detach_delete", .walk },
-        .{ "match_clauses", .walk },          .{ "return_grouping", .walk },
+        .{ "match_clauses", .walk },          .{ "return_grouping", .walk },                     .{ "let_definitions", .walk },
     };
     for (roles) |r| {
         if (std.mem.eql(u8, r[0], name)) return r[1];
@@ -458,15 +497,7 @@ fn run(root: Item, opts: Options, first_only: bool) Actions {
     var w = Walker{ .alloc = sfa.get(), .opts = opts, .first_only = first_only };
     defer w.stack.deinit(w.alloc);
     w.push(root.kind, root.ptr, root.counts);
-    while (!(w.first_only and w.found.writesData()) and !w.failed) {
-        const item = w.stack.pop() orelse break;
-        w.nested = item.nested;
-        switch (item.kind) {
-            .stmt => w.statement(@ptrCast(@alignCast(item.ptr)), item.counts),
-            .query => w.query(@ptrCast(@alignCast(item.ptr)), item.counts),
-            .expr => w.expr(@ptrCast(@alignCast(item.ptr))),
-        }
-    }
+    w.walk();
     // A walk that could not finish answers "writes": refused or serialized,
     // never let through.
     if (w.failed) w.found.write = true;

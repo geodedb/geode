@@ -387,6 +387,9 @@ pub const ApplyResult = struct {
     created: bool = false,
     /// CLOCK_MONOTONIC timestamp set immediately before queue insertion.
     enqueued_ns: u64 = 0,
+    /// GAP-0959: the graph whose reads the submitter keeps out from
+    /// `submitNoWait` until `awaitOp`.
+    gated: ?*graph_storage_adapter.ManagedGraph = null,
     /// 0 = pending, 1 = done.  Waited on by submitter via `futexWait`.
     done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 };
@@ -541,6 +544,11 @@ pub const ShardedCoordinator = struct {
     /// On the SourceNodeNotFound early-out the op is completed in place
     /// (done=1, no error) exactly as the original `submit()` did; a later
     /// `awaitOp` on it returns 0 immediately.
+    ///
+    /// GAP-0959: the caller's thread waits here for the materialized reads
+    /// that run, once for all the ops it has under way, so a wait given up
+    /// (`GraphWriteLockTimeout`, `WriteQueryCancelled`) leaves none of them
+    /// written. The same thread calls `awaitOp`.
     pub fn submitNoWait(self: *ShardedCoordinator, op: *ApplyOp) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         const collect_phase_metrics = phaseMetricsEnabled();
@@ -623,6 +631,10 @@ pub const ShardedCoordinator = struct {
         };
         const s = &self.shards[shard_idx];
 
+        const gated = try self.adapter.enterBulkWrite(self.graph_name);
+        errdefer if (gated) |mg| self.adapter.leaveBulkWrite(mg);
+        op.resultPtr().gated = gated;
+
         const enqueue_start_ns = if (collect_phase_metrics) monoNanosNow() else 0;
         s.queue_mutex.lockUncancelable(io);
         s.queue.pushBack(self.allocator, op) catch |err| {
@@ -654,6 +666,8 @@ pub const ShardedCoordinator = struct {
         while (result.done.load(.acquire) == 0) {
             std.Io.futexWaitUncancelable(io, u32, &result.done.raw, 0);
         }
+        if (result.gated) |mg| self.adapter.leaveBulkWrite(mg);
+        result.gated = null;
         if (collect_phase_metrics) {
             const wait_done_ns = monoNanosNow();
             recordDuration(&self.submit_wait_ns_total, &self.submit_wait_max_ns, wait_done_ns -| wait_start_ns);
@@ -689,7 +703,7 @@ pub const ShardedCoordinator = struct {
         // these counters for an existing coordinator appended duplicate registry
         // entries and allocated under the runtime-metrics mutex on every MERGE.
         if (self.metrics_registered.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) return;
-        // error-policy: A (whole block) — metric registration is best-effort
+        // error-policy: A (26 places) — metric registration is best-effort
         // observability; duplicate-name or OOM failures must never block the
         // commit pipeline.
         reg.register("coord_apply_batches_total", &self.apply_batches_total) catch {};
@@ -831,16 +845,16 @@ pub const ShardedCoordinator = struct {
         // (`StorageAdapter.enterBatchTxn`): the writer's engine transactions
         // would overlap it, and recovery could lose committed writes
         // (SONNY-2978). The batches of the 16 shard workers stay concurrent.
-        if (pinned_graph) |mg| self.adapter.enterBatchTxn(mg);
-        var in_batch_txn = pinned_graph != null;
+        const refused: ?anyerror = if (pinned_graph) |mg| (if (self.adapter.enterBatchTxn(mg)) |_| null else |err| err) else null;
+        var in_batch_txn = pinned_graph != null and refused == null;
         defer if (in_batch_txn) self.adapter.leaveBatchTxn(pinned_graph.?);
         // SONNY-3033: the graph is gone (never there, or dropped while this
         // batch waited): every op fails, and nothing is applied, since the
         // ops' own lookups would create it again. Inside the gate no DROP
         // GRAPH can complete until the batch is over.
-        const graph_gone = if (pinned_graph) |mg| mg.isDropped() else !is_default_graph;
+        const graph_gone = if (pinned_graph) |mg| refused != null or mg.isDropped() else !is_default_graph;
         if (graph_gone) {
-            for (batch) |op| op.resultPtr().err = error.GraphNotFound;
+            for (batch) |op| op.resultPtr().err = refused orelse error.GraphNotFound;
         }
 
         // Task 7 (ShardedGraphEngine migration): open a statement txn pinned

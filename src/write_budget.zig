@@ -49,7 +49,6 @@
 //! `setBudgetBytesForTest`.
 
 const std = @import("std");
-const user_memory = @import("user_memory.zig");
 // SONNY-1841: the WRITE scope captures the SAME per-stream / watchdog cancel
 // flags the transport installs for the READ scope (the QUIC CANCEL message maps
 // a stream id → that reader's `cancel_requested` atomic, wired through
@@ -109,12 +108,12 @@ pub const Scope = struct {
     live_bytes: u64 = 0,
     peak_bytes: u64 = 0,
     exceeded: bool = false,
-    /// The user whose account this statement is also charged to.
-    user: user_memory.Charge = .{},
     /// SONNY-1841: per-stream (connection close) cancel flag captured at install.
     cancel: ?*const std.atomic.Value(bool) = null,
-    /// SONNY-1841: per-reader (QUIC CANCEL / stall watchdog) cancel flag.
+    /// SONNY-1841: per-reader stall watchdog cancel flag.
     watchdog_cancel: ?*const std.atomic.Value(bool) = null,
+    /// Client CANCEL of this statement.
+    statement_cancel: ?*const read_budget.StatementCancel = null,
     prev: ?*Scope = null,
 
     pub fn init() Scope {
@@ -122,6 +121,7 @@ pub const Scope = struct {
             .budget_bytes = budgetBytes(),
             .cancel = read_budget.streamCancelSource(),
             .watchdog_cancel = read_budget.watchdogCancelSource(),
+            .statement_cancel = read_budget.statementCancelSource(),
         };
     }
 };
@@ -134,7 +134,6 @@ pub fn beginScope(s: *Scope) void {
 }
 
 pub fn endScope(s: *Scope) void {
-    s.user.release();
     t_active = s.prev;
 }
 
@@ -147,7 +146,7 @@ pub fn charge(n: u64) void {
     const s = t_active orelse return;
     s.live_bytes +|= n;
     if (s.live_bytes > s.peak_bytes) s.peak_bytes = s.live_bytes;
-    if (s.live_bytes > s.budget_bytes or !s.user.cover(s.live_bytes)) s.exceeded = true;
+    if (s.live_bytes > s.budget_bytes) s.exceeded = true;
 }
 
 /// Credit `n` bytes back (freed) to the active scope (no-op without one).
@@ -156,7 +155,6 @@ pub fn charge(n: u64) void {
 pub fn credit(n: u64) void {
     const s = t_active orelse return;
     s.live_bytes -|= n;
-    _ = s.user.cover(s.live_bytes);
 }
 
 /// Store-side charge for a DETACHED scan-box adoption (graph_store
@@ -181,6 +179,9 @@ pub fn cancelled() bool {
     if (s.watchdog_cancel) |flag| {
         if (flag.load(.acquire)) return true;
     }
+    if (s.statement_cancel) |state| {
+        if (state.load(.acquire) == .cancelled) return true;
+    }
     return false;
 }
 
@@ -199,6 +200,9 @@ pub fn check() CheckError!void {
     }
     if (s.watchdog_cancel) |flag| {
         if (flag.load(.acquire)) return error.WriteQueryCancelled;
+    }
+    if (s.statement_cancel) |state| {
+        if (state.load(.acquire) == .cancelled) return error.WriteQueryCancelled;
     }
 }
 

@@ -1,5 +1,4 @@
 const std = @import("std");
-const read_budget = @import("../read_budget.zig");
 const builtin = @import("builtin");
 const ast = @import("../gql/ast.zig");
 const eval = @import("../eval.zig");
@@ -34,6 +33,7 @@ const query_arena = @import("../server/query_arena.zig");
 
 // Import helper functions used by statement handlers
 const getCatalog = execution.getCatalog;
+const checkBudgets = execution.checkBudgets;
 const executeMatchQueryWithParams = execution.executeMatchQueryWithParams;
 const executeStatementWithContext = execution.executeStatementWithContext;
 
@@ -113,9 +113,6 @@ pub fn executeShow(allocator: std.mem.Allocator, s: ast.ShowStatement, context: 
     // Build rows based on show type
     var rows_list = std.ArrayList([]Value).empty;
 
-    var tables: ?@import("meta_dispatch.zig").VisibleTables = if (s.show_type == .indexes) try @import("meta_dispatch.zig").visibleTables(allocator, context) else null;
-    defer if (tables) |*t| t.deinit();
-
     // Phase 3: Shared lock for SHOW (read-only, allows concurrent access)
     cat.rwlock.lockSharedUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer cat.rwlock.unlockShared(std.Io.Threaded.global_single_threaded.io());
@@ -153,7 +150,6 @@ pub fn executeShow(allocator: std.mem.Allocator, s: ast.ShowStatement, context: 
                 while (iter.next()) |entry| {
                     const info = entry.value_ptr.*;
                     if (!catalog_mod.rowInGraph(info.graph, show_graph)) continue;
-                    if (!tables.?.lists(info.name, info.table_name)) continue;
                     var row = try allocator.alloc(Value, 4);
                     row[0] = Value{ .Str = try allocator.dupe(u8, info.name) };
                     row[1] = Value{ .Str = try allocator.dupe(u8, info.index_type) };
@@ -302,8 +298,6 @@ pub fn executeShow(allocator: std.mem.Allocator, s: ast.ShowStatement, context: 
         // GPS policy DDL (Phase 4, Task 4-4): enumerate in-memory PolicyCatalog.
         // CANARY: REQ=REQ-GPS-DDL-003; FEATURE="GPS Policy DDL"; ASPECT=ShowPoliciesExecution; STATUS=TESTED; TEST=tests/test_gps_policy_ddl_integration.zig; OWNER=security; UPDATED=2026-05-20
         .policies => {
-            // A policy's condition names what it hides, and from whom.
-            try @import("fle_admin.zig").requireAdminFor(allocator, "show policies", context, "policy listing");
             const policy_catalog_mod = @import("../security/policy_catalog.zig");
             if (policy_catalog_mod.getGlobalCatalog()) |pol_cat| {
                 // SONNY-2756: the rows copy each policy under a shared hold
@@ -665,7 +659,6 @@ fn runForBodyInto(
     defer param_values.deinit(allocator);
 
     for (items, 0..) |item, idx| {
-        try read_budget.check();
         param_names.clearRetainingCapacity();
         param_values.clearRetainingCapacity();
 
@@ -873,6 +866,8 @@ fn expandForTable(allocator: std.mem.Allocator, header: ast.ForLoop, table: ForT
         rows.deinit(allocator);
     }
     for (table.rows) |row| {
+        // A row whose list is empty polls too.
+        try checkBudgets();
         // The request params ride along so a `$param` list resolves.
         const env = Env{
             .names = table.columns,
@@ -884,13 +879,13 @@ fn expandForTable(allocator: std.mem.Allocator, header: ast.ForLoop, table: ForT
         // SONNY-6449: a list the header computes is the statement's (its
         // scratch arena): the rows borrow its elements, and it leaked.
         const collection_value = try eval.evalExpr(value_utilities.lentAllocator(allocator), header.collection, env);
+        // Computing one list can take long.
+        try checkBudgets();
         const items = try forElements(allocator, collection_value);
         defer if (items.owned) allocator.free(items.values);
         try rows.ensureUnusedCapacity(allocator, items.values.len);
         for (items.values, 0..) |item, idx| {
-            // Chained FORs multiply: without this the statement ran on for a
-            // client that had gone.
-            if (idx % 1024 == 0) try read_budget.check();
+            try checkBudgets();
             const new_row = try allocator.alloc(Value, extra + row.len);
             var v: usize = 0;
             new_row[v] = item;

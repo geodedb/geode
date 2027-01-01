@@ -1055,7 +1055,8 @@ test "store-free scalar reads bypass graph snapshot locks" {
     try testing.expect(std.mem.indexOf(u8, handler, "query_traits.statementPlan(&parse_result.program, &analysis, query_graph_name, homeGraphName(state), .quic)") != null);
     try testing.expect(std.mem.indexOf(u8, traits, "analysis.kind == .rows and analysis.is_store_free and rest_is_noop") != null);
     // SONNY-2749: reads snapshot the graph the program reads (`lock_graph`).
-    try testing.expect(std.mem.indexOf(u8, handler, "snapshotUnderReadLock(gpa, lock_graph)") != null);
+    // GAP-0959: and hold it while the result is built.
+    try testing.expect(std.mem.indexOf(u8, handler, "read_hold_store.begin(gpa, lock_graph, if (live) .live else .copy,") != null);
 }
 
 test "password auth coalesces concurrent identical verifies" {
@@ -1511,6 +1512,13 @@ test "quic connection handlers are not cpu-count auto sized" {
     try testing.expect(std.mem.indexOf(u8, content, ".blocking_workers = 0") != null);
 }
 
+/// The text between the first `start` and the `end` that follows it.
+fn textBetween(text: []const u8, start: []const u8, end: []const u8) ![]const u8 {
+    const from = (std.mem.indexOf(u8, text, start) orelse return error.StartNotFound) + start.len;
+    const len = std.mem.indexOf(u8, text[from..], end) orelse return error.EndNotFound;
+    return text[from..][0..len];
+}
+
 test "quic connection admission can bypass pool worker ceiling" {
     // The external thread-pool dependency caps worker pools at 64. Release
     // builds use short-lived detached admission threads for HELLO fan-out, then
@@ -1527,8 +1535,19 @@ test "quic connection admission can bypass pool worker ceiling" {
     try testing.expect(std.mem.indexOf(u8, content, "std.Thread.spawn") != null);
     try testing.expect(std.mem.indexOf(u8, content, "handleConnectionAsync") != null);
     try testing.expect(std.mem.indexOf(u8, content, "admission_thread.detach()") != null);
-    try testing.expect(std.mem.indexOf(u8, content, "gate.release()") != null);
     try testing.expect(std.mem.indexOf(u8, content, "stream_pool.submit") == null);
+
+    // The admission slot is released by `ConnectionContext.finish`, after the
+    // context is freed (shutdown waits for the slots). The admission thread
+    // ends with it, and so does a connection whose thread cannot be spawned.
+    const finish = try textBetween(content, "    fn finish(self: *ConnectionContext) void {\n", "\n    }\n");
+    try testing.expect(std.mem.startsWith(u8, finish, "        const gate = self.admission_gate;\n"));
+    try testing.expect(std.mem.indexOf(u8, finish, "self.allocator.destroy(self);\n        if (gate) |g| g.release();") != null);
+    const thread_body = try textBetween(content, "fn handleConnectionAsync(context: *anyopaque) void {\n", "\n}\n");
+    try testing.expect(std.mem.indexOf(u8, thread_body, "    defer ctx.finish();\n") != null);
+    const spawn = try textBetween(content, "ctx.admission_gate = &g_connection_admission_gate;", "admission_thread.detach();");
+    const spawn_failed = try textBetween(spawn, ") catch |err| {\n", "};\n");
+    try testing.expect(std.mem.indexOf(u8, spawn_failed, "ctx.finish();\n                    continue;\n") != null);
 }
 
 test "quic high fanout defaults avoid setup admission collapse" {
@@ -1892,7 +1911,7 @@ test "high concurrency harness scrapes runtime diagnostics from metrics endpoint
     try testing.expect(std.mem.indexOf(u8, metrics_server, "runtime_body") != null);
     try testing.expect(std.mem.indexOf(u8, metrics_server, "MetricsAcceptWake") != null);
     try testing.expect(std.mem.indexOf(u8, metrics_server, "fn wakeAcceptLoop") != null);
-    try testing.expect(std.mem.indexOf(u8, metrics_server, "wakeAcceptLoop(self.wake_address, self.port)") != null);
+    try testing.expect(std.mem.indexOf(u8, metrics_server, "wakeAcceptLoop(self.port)") != null);
 
     const maybe_main = try readFile(allocator, "src/server/main.zig");
     const main_content = maybe_main orelse return error.FileNotFound;
@@ -2551,13 +2570,14 @@ test "quic count-only reads bypass query snapshot clone" {
 
     try testing.expect(std.mem.indexOf(u8, content, "REQ=REQ-QUIC-HC-008") != null);
     try testing.expect(std.mem.indexOf(u8, content, "REQ=REQ-QUIC-HC-146") != null);
-    const direct_count = std.mem.indexOf(u8, content, "execution.countNodesLabelRefcountFastPath") orelse return error.MissingGraphLockFreeCountPath;
-    const point_read_lock = std.mem.indexOf(u8, content, "graph_store.acquireGraphReadLockTagged(query_graph_name, .point_read)") orelse return error.MissingPointReadLock;
-    try testing.expect(direct_count < point_read_lock);
+    // GAP-0959: the label count reads a live counter, under the graph's locks.
+    const count_hold = std.mem.indexOf(u8, content, "count_hold.begin(gpa, query_graph_name, .live, .point_read)") orelse return error.MissingCountHold;
+    const direct_count = std.mem.indexOf(u8, content, "execution.countNodesLabelRefcountFastPath") orelse return error.MissingLabelCountPath;
+    try testing.expect(count_hold < direct_count);
     const fast_path = std.mem.indexOf(u8, content, "execution.countNodesFastPath") orelse return error.MissingCountFastPath;
-    const snapshot_path = std.mem.indexOf(u8, content, "graph_store.snapshotUnderReadLock(gpa, lock_graph)") orelse return error.MissingSnapshotPath;
+    const snapshot_path = std.mem.indexOf(u8, content, "read_hold_store.begin(gpa, lock_graph, if (live) .live else .copy,") orelse return error.MissingSnapshotPath;
+    try testing.expect(direct_count < fast_path);
     try testing.expect(fast_path < snapshot_path);
-    try testing.expect(std.mem.indexOf(u8, content, "graph_store.acquireGraphReadLockTagged(query_graph_name, .point_read)") != null);
 }
 
 test "quic count fast path batches schema and page responses" {
@@ -2573,9 +2593,15 @@ test "quic count fast path batches schema and page responses" {
 
     const fast_path_start = std.mem.indexOf(u8, content, "execution.countNodesFastPath") orelse return error.MissingCountFastPath;
     const fast_path_rest = content[fast_path_start..];
-    // SONNY-2799: the audit takes the graph the request ran on (lock_graph).
-    const audit_idx = std.mem.indexOf(u8, fast_path_rest, "auditQueryExecution(lock_graph, query_text, is_mutation)") orelse return error.MissingCountFastPathAudit;
-    const fast_path_body = fast_path_rest[0..audit_idx];
+    // SONNY-2799: the audit takes the graph the request ran on (lock_graph),
+    // named before any fast path. Its record is written by the arm's first
+    // defer (`audited.end()`), so on this path too.
+    const audit_idx = std.mem.indexOf(u8, content, "audited.parsed(&parse_result.program, &stmt_plan, lock_graph,") orelse return error.MissingCountFastPathAudit;
+    try testing.expect(audit_idx < fast_path_start);
+    const end_idx = std.mem.indexOf(u8, content, "defer audited.end();") orelse return error.MissingCountFastPathAudit;
+    try testing.expect(end_idx < audit_idx);
+    const path_end = std.mem.indexOf(u8, fast_path_rest, "syncGraphFromSession(state);") orelse return error.MissingCountFastPathEnd;
+    const fast_path_body = fast_path_rest[0..path_end];
 
     try testing.expect(std.mem.indexOf(u8, fast_path_body, "try sendSinglePageExecutionResultBatched(gpa, stream, &exec_result)") != null);
     try testing.expect(std.mem.indexOf(u8, fast_path_body, "try sendQuicMessage(") == null);
@@ -3054,7 +3080,7 @@ test "quic hello admission has bounded lifetime" {
     const init_content = maybe_init orelse return error.FileNotFound;
     defer allocator.free(init_content);
     try testing.expect(std.mem.indexOf(u8, init_content, "REQ=REQ-QUIC-HC-114") != null);
-    try testing.expect(std.mem.indexOf(u8, init_content, "quic_hello_read_timeout_ms: u64 = 1_000") != null);
+    try testing.expect(std.mem.indexOf(u8, init_content, "quic_hello_read_timeout_ms: u64 = 5_000") != null);
     try testing.expect(std.mem.indexOf(u8, init_content, "\"GEODE_QUIC_HELLO_READ_TIMEOUT_MS\"") != null);
 
     const maybe_e2e = try readFile(allocator, "tests/e2e_quic_high_concurrency.zig");
@@ -3066,5 +3092,5 @@ test "quic hello admission has bounded lifetime" {
     const maybe_main = try readFile(allocator, "src/server/main.zig");
     const main_content = maybe_main orelse return error.FileNotFound;
     defer allocator.free(main_content);
-    try testing.expect(std.mem.indexOf(u8, main_content, "g_connection_admission_gate.waitForZero(10 * std.time.ns_per_s)") != null);
+    try testing.expect(std.mem.indexOf(u8, main_content, "g_connection_admission_gate.waitForZero(waits.left(shutdownNowMs(), 10_000) * std.time.ns_per_ms)") != null);
 }

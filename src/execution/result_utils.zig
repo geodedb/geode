@@ -196,6 +196,7 @@ pub fn applyDistinct(allocator: std.mem.Allocator, result: *ExecutionResult) !vo
     defer allocator.free(keep);
     var kept: usize = 0;
     for (result.rows, keep) |row, *k| {
+        try execution.checkBudgets();
         key.clearRetainingCapacity();
         for (row) |val| try distinct_set.appendGroupKeyPart(&key, scratch, val);
         const gop = try seen.getOrPut(scratch, key.written());

@@ -69,6 +69,7 @@ const txn_undo_log = @import("txn_undo_log.zig");
 const write_budget = @import("write_budget.zig");
 const update_counts = @import("update_counts.zig");
 const txn_durable_undo = @import("txn_durable_undo.zig");
+const undo_conflicts = @import("undo_conflicts.zig");
 const logging = @import("logging");
 const log = logging.scoped("statement_undo");
 const Attr = logging.Attr;
@@ -94,6 +95,10 @@ pub const Record = struct {
     /// a write was refused because the record would not fit the budget.
     bytes: u64 = 0,
     budget_exceeded: bool = false,
+    /// What its engine transactions hold (`setEngineBytes`), and the undo
+    /// entries its explicit transaction had when it began: both count too.
+    engine_bytes: u64 = 0,
+    txn_bytes: u64 = 0,
     /// Slots `reserve` promised to creates that have not recorded themselves
     /// yet: with several threads one free slot is not one per create. A
     /// create that fails after its `reserve` leaves its slot reserved, which
@@ -102,6 +107,11 @@ pub const Record = struct {
     /// SONNY-6658: the statement runs outside an explicit transaction (set
     /// when it opens).
     auto_commit: bool = false,
+    /// The explicit transaction it runs in (0 outside one): its claims are
+    /// that transaction's (`undo_conflicts`), on a joined thread too.
+    txn: u64 = 0,
+    /// Whose claims they are (`userId`).
+    user: u64 = 0,
     /// SONNY-6658: its id in the durable undo log once a change of it
     /// committed an engine transaction of its own (`beforeOwnEngineCommit`),
     /// else 0; `entries[0..logged]` are on disk.
@@ -137,6 +147,10 @@ threadlocal var t_record: ?*Record = null;
 /// scope it opens is nested in that one.
 threadlocal var t_attached: bool = false;
 threadlocal var t_suspended: u32 = 0;
+/// A Raft entry is being applied on this thread (nesting depth).
+threadlocal var t_applying: u32 = 0;
+/// The engine transactions of the replay running are aborted after it.
+threadlocal var t_replay_aborted: bool = false;
 
 /// SONNY-3348: counters for tests and diagnostics (exported as
 /// `statement_undo_*` by the metrics registry, `registerAll`).
@@ -151,6 +165,10 @@ pub var attached_threads_total: std.atomic.Value(u64) = .init(0);
 /// would.
 pub var test_fail_undo_entries: std.atomic.Value(u32) = .init(0);
 
+/// Tests only: the next transaction's COMMITTED record cannot be written, as
+/// on a full disk.
+pub var test_fail_commit_record: std.atomic.Value(bool) = .init(false);
+
 // CANARY: REQ=REQ-SONNY-6658-STATEMENT-KILL-HOOK; FEATURE="TransactionManagement"; ASPECT=CrashPointHook; STATUS=TESTED; TEST=tests/test_sonny6658_autocommit_crash_atomicity.zig; OWNER=storage; UPDATED=2026-11-16
 /// SONNY-6658: a crash point for tests, compiled only into test and Debug
 /// builds (release builds are ReleaseSafe or ReleaseFast and have none of
@@ -164,6 +182,9 @@ var kill_key_buf: [64]u8 = undefined;
 var kill_key_len: usize = 0;
 var kill_after: std.atomic.Value(u32) = .init(0);
 var kill_seen: std.atomic.Value(u32) = .init(0);
+/// When set (GEODE_TEST_STATEMENT_STALL_MS), the statement stays at that point
+/// this long, with its locks, instead of killing the process.
+pub var test_stall_ms: u64 = 0;
 
 pub fn armTestKill(key: []const u8, after: u32) error{ KillHookUnavailable, NameTooLong }!void {
     if (comptime !kill_hook_available) return error.KillHookUnavailable;
@@ -185,6 +206,12 @@ fn testKillPoint(entry: UndoEntry) void {
     };
     if (!std.mem.eql(u8, key, kill_key_buf[0..kill_key_len])) return;
     if (kill_seen.fetchAdd(1, .acq_rel) < after) return;
+    if (test_stall_ms > 0) {
+        log.warn("TEST HOOK: a statement stays at a change (Debug build only)", &.{Attr.uint("changes_made", after)});
+        // error-policy: A — a test hook of Debug builds.
+        std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(@intCast(test_stall_ms)), .awake) catch {};
+        return;
+    }
     log.warn("TEST HOOK: killing the process at a statement's change (Debug build only)", &.{Attr.uint("changes_made", after)});
     std.posix.raise(.KILL) catch {};
 }
@@ -221,52 +248,129 @@ pub fn recordBytes() u64 {
     return t_own.bytes;
 }
 
+/// What an allocation of `len` bytes takes of `allocator`: it rounds up to a
+/// power of two, and to whole pages from half a slab (64 KiB) on.
+fn heapBytes(len: usize) u64 {
+    if (len == 0) return 0;
+    if (len > 32 * 1024) return std.mem.alignForward(usize, len, std.heap.pageSize());
+    return std.math.ceilPowerOfTwoAssert(usize, @max(len, @sizeOf(usize)));
+}
+
+/// An entry's place in the record or its transaction's list, with the room
+/// the list keeps to grow and the entry's tag there.
+const entry_slot_bytes: u64 = @sizeOf(UndoEntry) * 3 / 2 + @sizeOf(u64);
+
 fn propertyBytes(p: txn_undo_log.SerializedProperty) u64 {
-    var n: u64 = @sizeOf(txn_undo_log.SerializedProperty) + p.key.len;
-    if (p.string_value) |v| n += v.len;
-    if (p.binary_value) |v| n += v.len;
+    var n: u64 = @sizeOf(txn_undo_log.SerializedProperty) + heapBytes(p.key.len);
+    if (p.string_value) |v| n += heapBytes(v.len);
+    if (p.binary_value) |v| n += heapBytes(v.len);
     return n;
 }
 
 /// The memory `entry` holds, its slot in the record included.
 fn entryBytes(entry: UndoEntry) u64 {
-    var n: u64 = @sizeOf(UndoEntry);
+    var n: u64 = entry_slot_bytes;
     switch (entry) {
-        .CreateNode => |e| n += e.graph_name.len,
-        .CreateEdge => |e| n += e.graph_name.len,
-        .SetNodeProperty => |e| n += e.key.len + propertyBytes(e.old_value),
-        .SetEdgeProperty => |e| n += e.key.len + propertyBytes(e.old_value),
+        .CreateNode => |e| n += heapBytes(e.graph_name.len),
+        .CreateEdge => |e| n += heapBytes(e.graph_name.len),
+        .SetNodeProperty => |e| n += heapBytes(e.key.len) + propertyBytes(e.old_value),
+        .SetEdgeProperty => |e| n += heapBytes(e.key.len) + propertyBytes(e.old_value),
         .RemoveNodeProperty => |e| n += propertyBytes(e.old_value),
         .RemoveEdgeProperty => |e| n += propertyBytes(e.old_value),
         .DeleteNode => |e| {
-            n += e.graph_name.len + e.tenant_id.len + e.labels.len * @sizeOf([]const u8);
-            for (e.labels) |l| n += l.len;
+            n += heapBytes(e.graph_name.len) + heapBytes(e.tenant_id.len) + heapBytes(e.labels.len * @sizeOf([]const u8));
+            for (e.labels) |l| n += heapBytes(l.len);
             for (e.properties) |p| n += propertyBytes(p);
         },
         .DeleteEdge => |e| {
-            n += e.graph_name.len + e.tenant_id.len + e.label.len;
+            n += heapBytes(e.graph_name.len) + heapBytes(e.tenant_id.len) + heapBytes(e.label.len);
             for (e.properties) |p| n += propertyBytes(p);
         },
-        .AddNodeLabel => |e| n += e.label.len,
-        .RemoveNodeLabel => |e| n += e.label.len,
+        .AddNodeLabel => |e| n += heapBytes(e.label.len),
+        .RemoveNodeLabel => |e| n += heapBytes(e.label.len),
     }
     return n;
 }
 
+/// What every running statement's record and engine transactions hold.
+/// `undo_conflicts.live.undo_total` is what the open transactions'
+/// earlier statements left.
+var running_total: std.atomic.Value(u64) = .init(0);
+
+/// The undo entries a transaction may hold whatever the others hold: large
+/// transactions must not stop small writes.
+pub const always_allowed: u64 = 1024 * 1024;
+
+/// The page images its running statement may hold besides. A small change
+/// needs up to `txn_memory.floor` on each of the 16 shards before they are
+/// reduced to one a page, and the room their buffer keeps to grow. They go
+/// when the statement ends.
+pub const always_allowed_images: u64 = 32 * 1024 * 1024;
+
 /// Would `extra` more bytes of `rec` take the statement past its write
-/// budget (the record plus the write executor's working set)? `rec` locked.
+/// budget (the record, its transaction's earlier entries, its engine
+/// transactions and the write executor's working set), or all sessions'
+/// statements and open transactions past it together? `rec` locked.
 fn overBudget(rec: *const Record, extra: u64) bool {
     const budget = write_budget.budgetBytes();
     if (budget == write_budget.unlimited) return false;
     const live: u64 = if (write_budget.activeScope()) |scope| scope.live_bytes else 0;
-    return rec.bytes +| extra +| live > budget;
+    const own = rec.bytes +| rec.txn_bytes +| rec.engine_bytes +| extra;
+    if (own +| live > budget) return true;
+    if (rec.bytes +| rec.txn_bytes +| extra <= always_allowed and rec.engine_bytes <= always_allowed_images) return false;
+    return running_total.load(.monotonic) +| undo_conflicts.live.undo_total.load(.monotonic) +| extra > budget;
+}
+
+// CANARY: REQ=REQ-AUDIT-MEM-ENG; FEATURE="TransactionManagement"; ASPECT=TransactionBudget; STATUS=TESTED; TEST=tests/test_audit_engine_memory.zig; OWNER=storage; UPDATED=2026-12-23
+/// The engine transactions of the statement this thread works for hold
+/// `bytes` (`graph_storage_adapter.noteTxnMemory`).
+pub fn setEngineBytes(bytes: u64) void {
+    const rec = t_record orelse return;
+    rec.lock();
+    defer rec.unlock();
+    setEngineBytesLocked(rec, bytes);
+}
+
+fn setEngineBytesLocked(rec: *Record, bytes: u64) void {
+    // Wraps when it shrinks; the sum does not.
+    _ = running_total.fetchAdd(bytes -% rec.engine_bytes, .monotonic);
+    rec.engine_bytes = bytes;
+}
+
+fn addBytesLocked(rec: *Record, bytes: u64) void {
+    _ = running_total.fetchAdd(bytes, .monotonic);
+    rec.bytes += bytes;
+}
+
+/// What the running statements hold (tests).
+pub fn runningBytes() u64 {
+    return running_total.load(.monotonic);
+}
+
+/// `entries` of transaction `txn` were undone by a savepoint's rollback: they
+/// no longer count against its statements' budget.
+pub fn refundTxn(txn: u64, undone: []const UndoEntry) void {
+    var bytes: u64 = 0;
+    for (undone) |e| bytes += entryBytes(e);
+    undo_conflicts.live.refundUndo(txn, bytes);
 }
 
 /// The write the record could not take is not made, and the statement
 /// fails at its relay with the write budget's error (the fence refuses its
 /// other writes meanwhile). `rec` locked.
 fn refuseOverBudget(rec: *Record) error{OutOfMemory}!void {
-    if (!rec.budget_exceeded) _ = budget_refusals_total.fetchAdd(1, .monotonic);
+    if (!rec.budget_exceeded) {
+        _ = budget_refusals_total.fetchAdd(1, .monotonic);
+        log.warn("a write statement was refused at the write budget (GEODE_WRITE_EXECUTOR_BUDGET_MB)", &.{
+            Attr.uint("budget_bytes", write_budget.budgetBytes()),
+            Attr.uint("statement_bytes", rec.bytes),
+            Attr.uint("its_transaction_bytes", rec.txn_bytes),
+            Attr.uint("engine_bytes", rec.engine_bytes),
+            Attr.uint("executor_bytes", if (write_budget.activeScope()) |scope| scope.live_bytes else 0),
+            Attr.uint("open_transactions_bytes", undo_conflicts.live.undo_total.load(.monotonic)),
+            Attr.uint("running_statements_bytes", running_total.load(.monotonic)),
+        });
+    }
     rec.budget_exceeded = true;
     @import("eval.zig").recordLimitError(error.OutOfMemory);
     return error.OutOfMemory;
@@ -275,7 +379,33 @@ fn refuseOverBudget(rec: *Record) error{OutOfMemory}!void {
 /// Is a statement's record open on this thread (its own, or one it joined),
 /// and not suspended? The store records a change only then.
 pub fn capturing() bool {
-    return t_record != null and t_suspended == 0;
+    return t_record != null and !suspended();
+}
+
+/// The transaction this thread changes data for (0: none): that of the
+/// statement it works for, else its own.
+pub fn txnId() u64 {
+    if (t_record) |rec| return rec.txn;
+    return txn_undo_log.currentThreadTxnId();
+}
+
+/// The user this thread serves (a hash of the name; 0: none), whose open
+/// transactions share a limit (`undo_conflicts.max_user_claims`).
+threadlocal var t_user: u64 = 0;
+
+/// Set for one request (`ServerState.enterSessionTxn`). Returns the last one.
+pub fn setThreadUser(name: ?[]const u8) u64 {
+    return swapThreadUser(if (name) |n| std.hash.Wyhash.hash(0, n) else 0);
+}
+
+pub fn swapThreadUser(user: u64) u64 {
+    defer t_user = user;
+    return t_user;
+}
+
+/// The user of the statement this thread works for, else its own.
+pub fn userId() u64 {
+    return if (t_record) |rec| rec.user else t_user;
 }
 
 /// SONNY-6362: the record of the statement this thread works for, for a
@@ -303,10 +433,24 @@ pub fn detach() void {
     t_attached = false;
 }
 
-/// A replay or a transaction undo is running on this thread: nothing is
-/// recorded, and the statement write fence is down.
+/// A replay, a transaction undo or a Raft apply is running on this thread:
+/// nothing is recorded, and the statement write fence is down.
 pub fn suspended() bool {
+    return t_suspended != 0 or t_applying != 0;
+}
+
+/// A replay or a transaction undo, whose writes a quarantined graph and an
+/// unrecorded rollback let through.
+pub fn undoing() bool {
     return t_suspended != 0;
+}
+
+pub fn beginApply() void {
+    t_applying += 1;
+}
+
+pub fn endApply() void {
+    if (t_applying > 0) t_applying -= 1;
 }
 
 pub fn suspendCapture() void {
@@ -324,7 +468,10 @@ pub fn begin(owns: bool) void {
     if (!owns or t_attached) return;
     discardAll();
     t_own.budget_exceeded = false;
-    t_own.auto_commit = !txn_undo_log.threadInTxn();
+    t_own.txn = txn_undo_log.currentThreadTxnId();
+    t_own.user = t_user;
+    t_own.auto_commit = t_own.txn == 0;
+    t_own.txn_bytes = undo_conflicts.live.undoBytes(t_own.txn);
     t_record = &t_own;
 }
 
@@ -355,7 +502,8 @@ fn autoCommitRecord() ?*Record {
 /// Is an auto-commit statement of this thread's own open (the thread that
 /// ends it), with the durable undo log installed?
 pub fn autoCommitStatementOpen() bool {
-    return t_record == &t_own and t_suspended == 0 and t_own.auto_commit and txn_durable_undo.current() != null;
+    if (t_replay_aborted) return true;
+    return t_record == &t_own and !suspended() and t_own.auto_commit and txn_durable_undo.current() != null;
 }
 
 /// Does a create about to be made need its intent noted
@@ -463,13 +611,24 @@ pub fn finishSucceeded(owns: bool) error{ OutOfMemory, StatementUndoIncomplete }
     const cdc_hooks = txn_undo_log.cdcHooks();
     const txn_pos = if (cdc_hooks != null) undo_log.threadTxnEntryCount() else 0;
     undo_log.adoptStatementEntries(t_own.entries.items) catch |err| {
-        if (!replay()) return error.StatementUndoIncomplete;
+        const graphs = changedGraphs();
+        if (!replay()) {
+            txn_durable_undo.keepThreadTxnForRestart(graphs, error.StatementUndoIncomplete);
+            return error.StatementUndoIncomplete;
+        }
         return err;
     };
+    undo_conflicts.live.chargeUndo(t_own.txn, t_own.bytes);
     // SONNY-7111: change capture holds its events until the COMMIT.
     if (cdc_hooks) |h| h.statement_committed(t_own.store, t_own.entries.items, txn_undo_log.currentThreadTxnId(), txn_pos);
     discardAll();
     update_counts.noteCommitted(counts);
+}
+
+/// The graphs the open statement changed (`txn_durable_undo.keepForRestart`).
+pub fn changedGraphs() txn_durable_undo.Graphs {
+    const store = t_own.store orelse return .{};
+    return .of(store, t_own.entries.items);
 }
 
 /// Room for `n` more entries, so a create can record itself after it
@@ -479,7 +638,7 @@ pub fn reserve(n: usize) error{OutOfMemory}!void {
     const rec = t_record.?;
     rec.lock();
     defer rec.unlock();
-    if (overBudget(rec, @as(u64, n) * @sizeOf(UndoEntry))) return refuseOverBudget(rec);
+    if (overBudget(rec, n * entry_slot_bytes)) return refuseOverBudget(rec);
     try rec.entries.ensureUnusedCapacity(allocator, rec.reserved + n);
     rec.reserved += n;
 }
@@ -514,7 +673,7 @@ pub fn append(store: *graph_store.GraphStore, entry: UndoEntry) error{OutOfMemor
         return err;
     };
     rec.entries.appendAssumeCapacity(entry);
-    rec.bytes += bytes;
+    addBytesLocked(rec, bytes);
     rec.counts.countEntry(entry); // SONNY-2822
     if (rec.store == null) rec.store = store;
 }
@@ -523,6 +682,9 @@ pub fn append(store: *graph_store.GraphStore, entry: UndoEntry) error{OutOfMemor
 /// (the graph's name is not kept: the undo deletes by id).
 pub fn appendCreated(store: *graph_store.GraphStore, entry: UndoEntry) void {
     if (!capturing()) return;
+    // Unclaimed, another transaction could change it, and the undo of the
+    // create would take that change with it.
+    std.debug.assert(undo_conflicts.createdIsClaimed(entry));
     // SONNY-2979: a create path that logged no intent before the create
     // (`txn_durable_undo.noteCreateIntent`) logs the create now.
     txn_durable_undo.noteCreated(entry) catch |err| {
@@ -551,7 +713,7 @@ pub fn appendCreated(store: *graph_store.GraphStore, entry: UndoEntry) void {
             return;
         };
     }
-    rec.bytes += bytes;
+    addBytesLocked(rec, bytes);
     rec.counts.countEntry(entry); // SONNY-2822
     if (rec.store == null) rec.store = store;
 }
@@ -569,10 +731,15 @@ pub fn noteCreatedNodeLabels(n: usize) void {
 }
 
 /// Undo the record newest first, through the store's logged write methods,
-/// then empty it. An entry that cannot be undone is logged, counted and
-/// skipped, and the rest are undone; false when one could not be.
+/// then empty it (its durable id stays, for the caller). An entry that cannot
+/// be undone is logged, counted and skipped, and the rest are undone; false
+/// when one could not be.
 fn replay() bool {
-    defer discardAll();
+    defer {
+        const id = t_own.durable_id;
+        discardAll();
+        t_own.durable_id = id;
+    }
     if (t_own.entries.items.len == 0) return true;
     const store = t_own.store orelse return true;
     suspendCapture();
@@ -596,14 +763,32 @@ fn replay() bool {
             log.err("statement undo: an entry could not be undone; the failed statement is partly applied", &.{Attr.string("error", @errorName(err))});
         };
     }
+    // The next start undoes it, so the log needs all of it.
+    if (!complete and t_own.auto_commit and txn_durable_undo.current() != null) {
+        t_own.lock();
+        defer t_own.unlock();
+        flushLocked(&t_own) catch |err|
+            log.err("the undo of a partly applied statement is not on disk; the next start cannot undo it", &.{Attr.string("error", @errorName(err))});
+    }
     return complete;
+}
+
+/// See `graph_storage_adapter.beginAbortedReplay`.
+pub fn setReplayAborted(on: bool) void {
+    t_replay_aborted = on;
+}
+
+pub fn replayIsAborted() bool {
+    return t_replay_aborted;
 }
 
 fn discardAll() void {
     for (t_own.entries.items) |entry| txn_undo_log.freeEntryWith(allocator, entry);
     t_own.entries.clearAndFree(allocator);
     t_own.store = null;
+    _ = running_total.fetchSub(t_own.bytes, .monotonic);
     t_own.bytes = 0;
+    setEngineBytesLocked(&t_own, 0);
     t_own.reserved = 0;
     t_own.intents.clearAndFree(allocator); // SONNY-6658
     t_own.durable_id = 0;

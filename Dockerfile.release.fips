@@ -25,7 +25,7 @@ FROM registry.gitlab.com/devnw/ci-catalog/zig-fips:0.16.0 AS fipsprov
 # bookworm-slim (glibc 2.36). debian:trixie-slim ships glibc 2.41, the same
 # runtime as Dockerfile.devimage.fips (SONNY-4885). release/dockerfile_manifest.json
 # records this as glibc_required and tools/release_dockerfile_manifest.py checks it.
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Install runtime dependencies (ca-certificates + base TLS libs for system calls;
@@ -61,6 +61,7 @@ COPY docker/health-check.sh /usr/local/bin/health-check.sh
 RUN chmod +x /usr/local/bin/geode /usr/local/bin/health-check.sh
 
 # Switch to non-root user
+# hadolint ignore=DL3066
 USER geode
 WORKDIR /home/geode
 
@@ -94,7 +95,7 @@ EXPOSE 3141/udp 50051/tcp 9090/tcp
 
 # Health check using shared script (see docker/health-check.sh)
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD /usr/local/bin/health-check.sh
+    CMD ["/usr/local/bin/health-check.sh"]
 
 # Default entrypoint
 ENTRYPOINT ["/usr/local/bin/geode"]

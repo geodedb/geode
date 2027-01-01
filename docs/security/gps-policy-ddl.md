@@ -93,8 +93,7 @@ policy).
   it is UNKNOWN and does not hold. For example, `owner = current_user() OR current_user() =
   'auditor'` grants statement access only to `auditor`.
 - **Listing.** `SHOW POLICIES` shows the condition text in its `using` column,
-  and `CALL geode.auth.policy_list()` in its `condition` column. Both need the
-  Admin role (42501 otherwise): they name what is hidden, and from whom.
+  and `CALL geode.auth.policy_list()` in its `condition` column.
 - **Persistence.** The condition text is stored with the policy in
   `__geode_security` and compiled again at startup.
 

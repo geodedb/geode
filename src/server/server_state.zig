@@ -1,6 +1,10 @@
 const std = @import("std");
 const txn_undo_log = @import("../txn_undo_log.zig");
+const statement_undo = @import("../statement_undo.zig");
+const query_traits = @import("../query/query_traits.zig");
+const ast = @import("../gql/ast.zig");
 const gsa = @import("../storage/graph_storage_adapter.zig");
+const query_audit = @import("query_audit.zig");
 
 // CANARY: REQ=REQ-SERVER-REFACTOR-001; FEATURE="ServerRefactoring"; ASPECT=SERVER_STATE; STATUS=EXEMPT; OWNER=refactor; UPDATED=2026-01-09
 // Phase 3 M3.1 - Server State Management Module (Complete)
@@ -238,6 +242,8 @@ pub const UnionMetrics = struct {
 // Additional imports needed for ServerState (use relative imports since this file is part of geode module)
 const execution = @import("../execution.zig");
 const node_scan_stream = @import("node_scan_stream.zig");
+const authorization_epoch = @import("../security/authorization_epoch.zig");
+const acting_identity = @import("acting_identity.zig");
 const query_plan_cache = @import("query_plan_cache.zig");
 // Note: query_ast_cache type reference is opaque to avoid circular dependency with lib.zig
 // The actual type is query_ast_cache.SharedAstCache but we use *anyopaque here
@@ -262,7 +268,18 @@ pub const ServerState = struct {
     active_result: bool = false,
     // Optional value-backed result set for protobuf paging.
     active_result_values: ?execution.ExecutionResult = null,
+    /// SEC-011: the policies and grants `active_result_values` was authorized
+    /// under (`security/authorization_epoch.zig`).
+    active_result_epoch: u64 = 0,
+    /// The request that opened the active result has stored a change: an
+    /// error on a later page must not advise to run it again.
+    result_change_stored: bool = false,
     active_node_scan_stream: ?node_scan_stream.NodeScanStream = null,
+    /// The user a cluster peer forwarded the result's statement for, whom its
+    /// later pages act as; null: the session's own.
+    result_identity: ?acting_identity.Identity = null,
+    /// What the session holds of the users a cluster peer forwards on it.
+    forwarded: acting_identity.Forwarded = .{},
     // Pointer to the shared connection state for cross-stream PULL fallback.
     // Set during stream handler init; null for standalone (non-multiplexed) usage.
     shared_conn: ?*anyopaque = null,
@@ -280,6 +297,25 @@ pub const ServerState = struct {
     // Transaction session state: single active txn baseline
     in_txn: bool = false,
     txn_id: u64 = 0,
+    /// When transaction `txn_began_id` began, in monotonic milliseconds.
+    txn_began_ms: i64 = 0,
+    txn_began_id: u64 = 0,
+    /// When a request of the transaction's own user last ended, in monotonic
+    /// milliseconds: it has been idle since.
+    txn_used_ms: i64 = 0,
+    /// The message was refused before it ran as anybody (`acting_identity`):
+    /// it does not count as a use of the transaction.
+    request_refused: bool = false,
+    /// A forwarded user is told of a transaction they lost, on a graph or in a
+    /// tenant that is not theirs any more: nothing but its end runs there.
+    may_only_end_txn: bool = false,
+    /// A forwarded user's transaction was undone with a result not fetched to
+    /// its end: the next page is refused, not missing. The session's
+    /// own user is told by `txn_aborted`.
+    result_undone: bool = false,
+    /// The open transaction is read-only (BeginRequest.read_only, START
+    /// TRANSACTION READ ONLY): a change in it is refused.
+    txn_read_only: bool = false,
     // CANARY: REQ=REQ-SONNY-3348-ABORTED-TXN; FEATURE="TransactionManagement"; ASPECT=SessionState; STATUS=TESTED; TEST=tests/test_sonny3348_statement_undo.zig; OWNER=engine; UPDATED=2026-09-29
     // SONNY-3348 (round 18, I2): a statement failed inside the session's
     // explicit transaction, which was rolled back. Until the client ends it
@@ -300,6 +336,9 @@ pub const ServerState = struct {
     // write lock. They used to take `current_graph`'s, which gRPC never
     // set (so always `default`'s) and QUIC set to the session's latest graph.
     txn_graph: ?[]const u8 = null,
+    /// The tenant of every request that changed something in it, "" for none;
+    /// each once, owned like it. A forwarded user may go from one to another.
+    txn_tenants: std.ArrayListUnmanaged([]const u8) = .empty,
     // CANARY: REQ=REQ-SONNY-2823-SESSION-ENGINE-TXN; FEATURE="TransactionManagement"; ASPECT=SessionState; STATUS=TESTED; TEST=tests/test_sonny2823_session_engine_txn.zig; OWNER=storage; UPDATED=2026-09-26
     // SONNY-2823: the session's engine transaction (R9), opened by the
     // executor on the transaction's first change in a program and committed
@@ -383,6 +422,11 @@ pub const ServerState = struct {
     // worker-thread handoff can re-install the role without borrowing from
     // the decoded protobuf packet.
     fle_user_role: ?[]const u8 = null,
+    /// What the audit records of this session call it
+    /// (`query_audit.sessionTag`); zeros before a HELLO.
+    audit_session: [16]u8 = @splat(0),
+    /// The open transaction in the audit logs of the graphs it touched.
+    audit_txn: ?*query_audit.Transaction = null,
 
     // CANARY: REQ=REQ-MULTI-GRAPH-004; FEATURE="MultiGraphSupport"; ASPECT=SessionGraph; STATUS=TESTED; TEST=geodetestlab/specs/multi_graph.yml; OWNER=engine; UPDATED=2025-12-20
     // Current graph for this session (set by USE GRAPH command)
@@ -392,6 +436,8 @@ pub const ServerState = struct {
     // When true, this session was bound to a graph via DSN/HELLO and USE GRAPH is rejected
     graph_bound: bool = false,
 
+    pub const NoteError = std.mem.Allocator.Error || error{TooManyTransactionTenants};
+
     /// SONNY-2776: note that the open transaction changes `graph`; its first
     /// change fixes the transaction's graph.
     ///
@@ -399,13 +445,29 @@ pub const ServerState = struct {
     /// `clearTxnGraph`: DROP GRAPH of it is refused (55006), from any
     /// session. The handlers call this while the request holds the graph's
     /// write lock.
-    pub fn noteTxnWrite(self: *ServerState, graph: []const u8) std.mem.Allocator.Error!void {
+    ///
+    /// On an error the change is not remembered: the caller undoes the
+    /// transaction, or a right taken away later would not stop its COMMIT.
+    pub fn noteTxnWrite(self: *ServerState, graph: []const u8) NoteError!void {
+        try self.noteTxnTenant();
         if (self.txn_graph != null) return;
         const graph_store_mod = @import("../graph_store.zig");
         const owned = try self.allocator.dupe(u8, graph);
         errdefer self.allocator.free(owned);
         try graph_store_mod.holdGraphForTxn(owned);
         self.txn_graph = owned;
+    }
+
+    /// How many tenants one transaction may change: each is asked for at every
+    /// further request of a forwarded user.
+    pub const max_txn_tenants = 64;
+
+    fn noteTxnTenant(self: *ServerState) NoteError!void {
+        const tenant = (if (self.session_config) |cfg| cfg.tenant_id else null) orelse "";
+        for (self.txn_tenants.items) |t| if (std.mem.eql(u8, t, tenant)) return;
+        if (self.txn_tenants.items.len >= max_txn_tenants) return error.TooManyTransactionTenants;
+        try self.txn_tenants.ensureUnusedCapacity(self.allocator, 1);
+        self.txn_tenants.appendAssumeCapacity(try self.allocator.dupe(u8, tenant));
     }
 
     /// SONNY-2776: would a change of `graph` make the open transaction change
@@ -428,6 +490,8 @@ pub const ServerState = struct {
             @import("../graph_store.zig").releaseGraphForTxn(g);
             self.allocator.free(g);
         }
+        for (self.txn_tenants.items) |t| self.allocator.free(t);
+        self.txn_tenants.clearAndFree(self.allocator);
         self.txn_graph = null;
     }
 
@@ -440,9 +504,134 @@ pub const ServerState = struct {
         return incomplete;
     }
 
+    // CANARY: REQ=REQ-AUDIT-2026-12-22-TXN-TIMEOUT; FEATURE="Transactions"; ASPECT=TransactionAge; STATUS=TESTED; TEST=tests/test_audit_txn_wire.zig; OWNER=transport; UPDATED=2026-12-22
+    /// Has the session's transaction been open for `timeout_ms` (0: no limit)?
+    pub fn txnPastLimit(self: *const ServerState, timeout_ms: u64) bool {
+        const open = self.in_txn and self.txn_id != 0 and !self.txn_aborted;
+        return timeout_ms > 0 and (open or self.abortedInTheWay()) and self.txnAgeMs() >= timeout_ms;
+    }
+
+    /// Has nobody used it for `timeout_ms` (0: no limit) whose it is?
+    pub fn txnIdleFor(self: *const ServerState, timeout_ms: u64) bool {
+        return timeout_ms > 0 and self.txnHeld() and self.txnIdleMs() >= timeout_ms;
+    }
+
+    /// Is there a transaction for the time limits to end? One a failure
+    /// aborted is over for a session of one user; a forwarded user's keeps the
+    /// connection's others out.
+    pub fn txnHeld(self: *const ServerState) bool {
+        return self.in_txn or self.abortedInTheWay();
+    }
+
+    /// `query_traits.abortedTxnVerdict` for the session's next statement.
+    pub fn abortedTxnVerdict(self: *const ServerState, program: *const ast.Program) query_traits.AbortedTxnVerdict {
+        if (self.may_only_end_txn and program.statements.len != 1) return .refuse;
+        return query_traits.abortedTxnVerdict(program);
+    }
+
+    fn abortedInTheWay(self: *const ServerState) bool {
+        return self.txn_aborted and self.forwarded.txn_holder != null;
+    }
+
+    /// Before a message is looked at: a forwarded user's transaction idle for
+    /// `idle_ms` is over, however busy the connection's others are.
+    pub fn endAbandonedTransaction(self: *ServerState, idle_ms: u64) void {
+        if (self.forwarded.txn_holder != null and self.txnIdleFor(idle_ms)) self.abortExpiredTransaction();
+    }
+
+    pub fn txnIdleMs(self: *const ServerState) u64 {
+        return @intCast(@max(0, monoMillis() - self.txn_used_ms));
+    }
+
+    pub fn noteTxnUse(self: *ServerState) void {
+        self.txn_used_ms = monoMillis();
+    }
+
+    fn monoMillis() i64 {
+        return @intCast(@import("../graph_store.zig").monoNanosNowPub() / std.time.ns_per_ms);
+    }
+
+    pub fn txnAgeMs(self: *const ServerState) u64 {
+        return @intCast(@max(0, monoMillis() - self.txn_began_ms));
+    }
+
+    /// Round 3 (audit 2026-12-22): the transaction is past a timeout: its
+    /// client left it idle, or it is open too long. It is rolled back, as
+    /// after a failed statement: the session answers 25P02 until ROLLBACK, or
+    /// a COMMIT that fails.
+    pub fn abortExpiredTransaction(self: *ServerState) void {
+        if (!self.txnHeld()) return;
+        std.log.warn("transaction past its timeout rolled back (txn_id={d}, open for {d} ms)", .{ self.txn_id, self.txnAgeMs() });
+        self.noteAbortReason("transaction_timeout");
+        self.undoTransaction();
+    }
+
+    /// Roll back what `txnHeld` says there is, and leave its user to be told.
+    /// If it was a forwarded user's, only they are answered so, and the
+    /// connection is free for its others. A result left to pull is dropped:
+    /// its next page would show what was undone.
+    pub fn undoTransaction(self: *ServerState) void {
+        const had_result = self.active_result_values != null or self.active_node_scan_stream != null;
+        self.resetResult();
+        if (self.in_txn) self.rollBackTransaction(self.sessionGraph());
+        const forwarded_users = self.forwarded.loseTransaction(self);
+        self.txn_aborted = !forwarded_users;
+        self.result_undone = had_result and forwarded_users;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-FORWARDED-IDENTITY; FEATURE="EnvelopeTrustGate"; ASPECT=ReloginStartsOver; STATUS=TESTED; TEST=tests/test_audit_forwarded_session.zig; OWNER=security; UPDATED=2026-12-24
+    /// The session now logs in as `user`. Nothing of somebody else it was
+    /// logged in as stays: transaction, result, graph, parameters. With nobody
+    /// logged in, an earlier login was ended by a change to its user, and whose
+    /// the rest is, is not known.
+    pub fn startOverFor(self: *ServerState, user: []const u8) void {
+        if (self.authenticated_user) |before| if (std.mem.eql(u8, before, user)) return;
+        self.resetResult();
+        self.result_undone = false;
+        self.rollBackTransaction(self.sessionGraph());
+        self.txn_aborted = false;
+        self.txn_rollback_incomplete = false;
+        self.forwarded.deinit(self.allocator);
+        if (self.exec_session) |*s| s.reset();
+        if (self.current_graph) |g| self.allocator.free(g);
+        self.current_graph = null;
+        self.graph_bound = false;
+    }
+
+    /// The session's transaction committed: its audit records say so.
+    pub fn endAuditTxnAs(self: *ServerState, how: query_audit.Transaction.Ended) void {
+        const txn = self.audit_txn orelse return;
+        self.audit_txn = null;
+        txn.end(how);
+    }
+
+    /// Before a COMMIT message commits: true when an audited graph changed
+    /// and its log cannot take the record; the transaction is rolled back.
+    /// The caller holds no graph lock.
+    pub fn refuseUnrecordedCommit(self: *ServerState) bool {
+        const txn = self.audit_txn orelse return false;
+        txn.prepareCommit() catch {
+            txn.reason = "commit_not_recorded";
+            self.rollBackTransaction(self.sessionGraph());
+            return true;
+        };
+        return false;
+    }
+
+    pub fn endAuditTxn(self: *ServerState) void {
+        self.endAuditTxnAs(.aborted);
+    }
+
+    /// Why the transaction is about to be rolled back, for its audit record.
+    pub fn noteAbortReason(self: *ServerState, reason: []const u8) void {
+        if (self.audit_txn) |txn| txn.reason = reason;
+    }
+
     pub fn endTransaction(self: *ServerState) void {
+        self.endAuditTxn();
         self.in_txn = false;
         self.txn_id = 0;
+        self.txn_read_only = false;
         self.clearTxnGraph();
     }
 
@@ -453,6 +642,8 @@ pub const ServerState = struct {
         /// session's when this one's teardown runs inside that session's
         /// request). `leaveSessionTxn` puts it back.
         prev_undo_txn: u64 = 0,
+        /// The user the thread served before (`statement_undo.setThreadUser`).
+        prev_user: u64 = 0,
         /// SONNY-3191 (N-4): the hold release the thread had installed
         /// before (`graph_store.setThreadTxnHoldRelease`).
         prev_hold_release: ?@import("../graph_store.zig").TxnHoldRelease = null,
@@ -461,8 +652,13 @@ pub const ServerState = struct {
     /// SONNY-3191 (N-4): the executor ended the transaction with a COMMIT or
     /// ROLLBACK statement (`graph_store.releaseThreadTxnHold`): its graph
     /// hold goes now, so the rest of the program can drop the graph.
-    fn releaseTxnHoldThunk(ctx: *anyopaque) void {
+    fn releaseTxnHoldThunk(ctx: *anyopaque, how: @import("../graph_store.zig").TxnStatementEnd) void {
         const self: *ServerState = @ptrCast(@alignCast(ctx));
+        // Here, not after the program: a later statement of it can fail.
+        self.endAuditTxnAs(switch (how) {
+            .committed => .committed,
+            .rolled_back => .rolled_back,
+        });
         self.clearTxnGraph();
     }
 
@@ -483,9 +679,10 @@ pub const ServerState = struct {
         if (engine.nested) return .{ .engine = engine };
         const prev_undo_txn = txn_undo_log.currentThreadTxnId();
         txn_undo_log.setThreadTxnId(self.txn_id);
+        const prev_user = statement_undo.setThreadUser(self.authenticated_user);
         // SONNY-3191 (N-4): a COMMIT or ROLLBACK statement lets the hold go.
         const prev_hold_release = @import("../graph_store.zig").setThreadTxnHoldRelease(.{ .ctx = self, .release = releaseTxnHoldThunk });
-        return .{ .engine = engine, .prev_undo_txn = prev_undo_txn, .prev_hold_release = prev_hold_release };
+        return .{ .engine = engine, .prev_undo_txn = prev_undo_txn, .prev_user = prev_user, .prev_hold_release = prev_hold_release };
     }
 
     /// After a request, the session's transaction is whatever the undo log's
@@ -494,8 +691,16 @@ pub const ServerState = struct {
     /// the session's transactions, for the next session it serves.
     pub fn leaveSessionTxn(self: *ServerState, scope: SessionTxnScope) void {
         self.txn_id = txn_undo_log.currentThreadTxnId();
+        if (self.txn_id != 0 and self.txn_id != self.txn_began_id) {
+            self.txn_began_id = self.txn_id;
+            self.txn_began_ms = monoMillis();
+        }
         if (!scope.engine.nested) {
+            // A forwarded user's use of theirs is noted by their `Scope`.
+            if (self.forwarded.txn_holder == null and !self.request_refused) self.noteTxnUse();
+            self.request_refused = false;
             txn_undo_log.setThreadTxnId(scope.prev_undo_txn);
+            _ = statement_undo.swapThreadUser(scope.prev_user);
             _ = @import("../graph_store.zig").setThreadTxnHoldRelease(scope.prev_hold_release);
             // The handler's transaction and the undo log's agree after every
             // request. A transaction the undo log no longer has is over. One
@@ -587,6 +792,7 @@ pub const ServerState = struct {
     /// the next. `self` must outlive the request (both keep the session's
     /// state for its lifetime).
     pub fn installRequestThreadState(self: *const ServerState) void {
+        authorization_epoch.beginRequest();
         const fle_integration = @import("../fle_integration.zig");
         const audit_mod = @import("../security/audit.zig");
         const tenant = if (self.session_config) |cfg| cfg.tenant_id else null;
@@ -639,6 +845,7 @@ pub const ServerState = struct {
 
     /// SONNY-6334: undoes `installRequestThreadState`.
     pub fn clearRequestThreadState() void {
+        authorization_epoch.endRequest();
         const fle_integration = @import("../fle_integration.zig");
         const audit_mod = @import("../security/audit.zig");
         fle_integration.clearCurrentThreadState();
@@ -685,6 +892,8 @@ pub const ServerState = struct {
             stream.deinit();
             self.active_node_scan_stream = null;
         }
+        if (self.result_identity) |*id| id.deinit(self.allocator);
+        self.result_identity = null;
         for (self.result_order_keys) |key| {
             self.allocator.free(key);
         }
@@ -692,6 +901,7 @@ pub const ServerState = struct {
         self.result_ordered = false;
         self.result_page_index = 0;
         self.active_result = false;
+        self.result_change_stored = false;
         if (self.query_text) |qt| self.allocator.free(qt);
         self.query_text = null;
     }

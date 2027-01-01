@@ -330,9 +330,7 @@ fn setUp(gpa: std.mem.Allocator, tag: []const u8, port: u16, grpc_port: u16) !?F
     };
 
     var arena = std.heap.ArenaAllocator.init(gpa);
-    // The fixture owns it once it is made; both freed it when setup failed.
-    var arena_moved = false;
-    errdefer if (!arena_moved) arena.deinit();
+    errdefer arena.deinit();
     const aa = arena.allocator();
 
     const stamp = nowMillis();
@@ -354,7 +352,6 @@ fn setUp(gpa: std.mem.Allocator, tag: []const u8, port: u16, grpc_port: u16) !?F
         .spawn_threaded = threaded,
         .gpa = gpa,
     };
-    arena_moved = true;
     errdefer fx.deinit();
 
     const serve_args = try fx.aa().alloc([]const u8, 9);

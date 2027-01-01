@@ -1463,7 +1463,7 @@ pub fn executeFleMigrate(allocator: std.mem.Allocator, call_stmt: ast.CallProced
         else => return err,
     };
 
-    const names = [_][]const u8{ "graph", "scanned", "encrypted", "already_encrypted", "non_string", "skipped_tenant", "skipped_rls", "batches", "complete", "dead_pages_zeroed", "dead_bytes_zeroed" };
+    const names = [_][]const u8{ "graph", "scanned", "encrypted", "already_encrypted", "non_string", "skipped_tenant", "skipped_rls", "batches", "complete", "dead_pages_zeroed", "dead_bytes_zeroed", "repaired", "too_large", "values_left" };
     const columns = try allocator.alloc([]const u8, names.len);
     for (names, columns) |n, *c| c.* = try allocator.dupe(u8, n);
     const row = try allocator.alloc(Value, names.len);
@@ -1478,6 +1478,9 @@ pub fn executeFleMigrate(allocator: std.mem.Allocator, call_stmt: ast.CallProced
     row[8] = .{ .Bool = report.complete() };
     row[9] = .{ .Int = @intCast(report.dead_pages_zeroed) };
     row[10] = .{ .Int = @intCast(report.dead_bytes_zeroed) };
+    row[11] = .{ .Int = @intCast(report.repaired) };
+    row[12] = .{ .Int = @intCast(report.too_large) };
+    row[13] = .{ .Int = @intCast(report.valuesLeft()) };
     const rows = try allocator.alloc([]Value, 1);
     rows[0] = row;
     return .{ .columns = columns, .rows = rows, .flags = std.ArrayList([]const u8).empty };
@@ -1899,8 +1902,9 @@ pub fn auditStorageScrub(allocator: std.mem.Allocator, context: execution.Execut
 /// every graph (graph-storage `scrubDeadSpace`: freed property and var-store
 /// pages, tombstoned property slab blobs, freed var-store slab runs, and
 /// allocated pages no live record owns, after a walk that proves what every
-/// live record owns) and checkpoint it in full, so no superseded value stays
-/// in the store files or the WAL. Admin only and audited
+/// live record owns), checkpoint it in full and remove its hydration snapshot
+/// of property values, so no superseded value stays in the store files, the
+/// WAL or a snapshot. Admin only and audited
 /// (`isStorageAdministrationProcedure`). It takes each graph's lock itself,
 /// one graph after another, waiting at most `scrub_graph_lock_timeout_ns`
 /// for each; so it must be the only statement in its request (the handlers
@@ -1993,21 +1997,12 @@ fn storageGraph(call_stmt: ast.CallProcedure, context: execution.ExecutionContex
     return graph_name;
 }
 
-// CANARY: REQ=REQ-APPSEC-HIDDEN-COUNTS; FEATURE="GPS Metadata Isolation"; ASPECT=StorageProcedures; STATUS=TESTED; TEST=tests/test_appsec_session_isolation.zig; OWNER=security; UPDATED=2026-12-22
-/// The engine counts every tenant's rows and those a policy hides. A session
-/// with either restriction gets no such totals, unless it is an Admin's.
-fn refuseCountsOfHiddenRows(context: execution.ExecutionContext) !void {
-    if (context.role) |role| if (role == .Admin) return;
-    if (@import("planned_read_runtime.zig").sessionIsRestricted(context)) return error.Unauthorized;
-}
-
 fn handleGeodeStorageStats(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: execution.ExecutionContext) anyerror!ExecutionResult {
     // geode.storage.stats([graph_name]) -> node_count, edge_count, ...
     // Reads storage-level statistics from the graph-storage engine.
     const adapter = graph_store.getGlobalAdapter() orelse return ExecutionError.UnknownProcedure;
 
     const graph_name = try storageGraph(call_stmt, context);
-    try refuseCountsOfHiddenRows(context);
 
     const stats = adapter.getStorageStats(graph_name) catch |err| {
         log.warn("geode.storage.stats failed", &.{Attr.string("error", @errorName(err))});
@@ -2053,7 +2048,6 @@ fn handleGeodeStorageIntegrity(allocator: std.mem.Allocator, call_stmt: ast.Call
     const adapter = graph_store.getGlobalAdapter() orelse return ExecutionError.UnknownProcedure;
 
     const graph_name = try storageGraph(call_stmt, context);
-    try refuseCountsOfHiddenRows(context);
 
     const report = adapter.checkIntegrity(graph_name) catch |err| {
         log.warn("geode.storage.integrity failed", &.{Attr.string("error", @errorName(err))});

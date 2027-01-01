@@ -4,6 +4,7 @@ const ast = @import("gql/ast.zig");
 const eval_funcs = @import("types/evaluator_functions.zig");
 const heap = @import("storage/heap.zig");
 const fle_integration = @import("fle_integration.zig");
+const fle_values = @import("fle_values.zig");
 const graph_store = @import("graph_store.zig");
 const advanced_types_index = @import("index/advanced_types_index.zig");
 const index_manager = @import("index/index_manager.zig");
@@ -157,9 +158,15 @@ pub fn isResourceLimitError(err: anyerror) bool {
         error.ExpressionTooDeep,
         error.ReadQueryBudgetExceeded,
         error.ReadQueryCancelled,
+        error.ReadQueryTimeout,
         error.WriteQueryBudgetExceeded,
         error.WriteQueryCancelled,
         error.OutOfMemory,
+        // GAP-0959, SEC-011: a scan's cursor that can no longer answer.
+        error.ReadSnapshotTooOld,
+        error.ReadSnapshotLost,
+        error.ReadCursorExpired,
+        error.CursorAuthorizationChanged,
         => true,
         else => false,
     };
@@ -222,7 +229,7 @@ pub fn takeDeferredLimitError(owns: bool) ?EvalError {
 
 // CANARY: REQ=REQ-SONNY-3348-LIMIT-ATOMICITY; FEATURE="ExpressionEvaluator"; ASPECT=PendingStatementFailure; STATUS=TESTED; TEST=tests/test_sonny3348_limit_atomicity.zig; OWNER=eval; UPDATED=2026-09-28
 /// SONNY-3348 (round 17): the errors a statement's relay fails it with.
-pub const StatementFailure = error{ ExpressionTooDeep, ReadQueryBudgetExceeded, ReadQueryCancelled, OutOfMemory, InListRequiresList };
+pub const StatementFailure = error{ ExpressionTooDeep, ReadQueryBudgetExceeded, ReadQueryCancelled, OutOfMemory, InListRequiresList, TransactionConflict, TransactionTooLarge, UserTransactionsTooLarge, OpenTransactionsTooLarge };
 
 /// SONNY-3348 (round 17): the error the statement running on this thread
 /// will fail with at its relay (`execution.executeStatementWithContext`),
@@ -240,6 +247,10 @@ pub fn pendingStatementFailure() ?StatementFailure {
         error.ExpressionTooDeep => error.ExpressionTooDeep,
         error.ReadQueryBudgetExceeded => error.ReadQueryBudgetExceeded,
         error.ReadQueryCancelled => error.ReadQueryCancelled,
+        error.TransactionConflict => error.TransactionConflict,
+        error.TransactionTooLarge => error.TransactionTooLarge,
+        error.UserTransactionsTooLarge => error.UserTransactionsTooLarge,
+        error.OpenTransactionsTooLarge => error.OpenTransactionsTooLarge,
         // Only the limits `isResourceLimitError` names are recorded, and of
         // those only memory is left.
         else => error.OutOfMemory,
@@ -558,16 +569,14 @@ pub fn getGlobalTimeseriesStore() ?*TimeseriesStore {
     return g_timeseries_store;
 }
 
-/// The series a `timeseries.*` function may read: those of the running
-/// statement's session (`ts_dispatch.activeScope`).
-pub fn timeseriesScope() EvalError!?@import("timeseries/timeseries.zig").Scope {
-    if (installedCallbacks()) |callbacks| {
-        if (callbacks.timeseriesScopeFn) |scope| return scope() catch |err| switch (err) {
-            error.TenantScopeRequired => EvalError.TenantScopeRequired,
-            else => EvalError.Unsupported,
-        };
+/// Get the timeseries store for a specific graph, falling back to the global
+/// store when no per-graph store is available or `graph_name` is null.
+pub fn getTimeseriesStoreForGraph(graph_name: ?[]const u8) ?*TimeseriesStore {
+    if (graph_name) |name| {
+        const adapter = graph_store.getGlobalAdapter() orelse return g_timeseries_store;
+        if (adapter.getTimeseriesStore(name)) |store| return store;
     }
-    return .{ .store = g_timeseries_store orelse return null };
+    return g_timeseries_store;
 }
 
 // CANARY: REQ=REQ-M5.2-EVAL-REFACTOR-007; FEATURE="Circular Dependency Resolution"; ASPECT=NullCheck; STATUS=EXEMPT; OWNER=eval; UPDATED=2025-11-13
@@ -581,6 +590,7 @@ const truthy = value_types.truthy;
 // CANARY: REQ=REQ-M6.1-EVAL-REFACTOR-001; FEATURE="Phase 6 Modularization"; ASPECT=TypePromotionImport; STATUS=EXEMPT; OWNER=eval; UPDATED=2025-11-13
 // Phase 6 M6.1: Import type promotion module for type conversion and validation utilities
 const type_promotion = @import("eval/type_promotion.zig");
+const distinct_set = @import("execution/distinct_set.zig");
 const value_order = @import("execution/value_order.zig");
 const temporal_ops = @import("eval/temporal_ops.zig");
 const canonical_string = @import("unicode/canonical_string.zig");
@@ -601,6 +611,10 @@ const logic_helpers = @import("eval/logic_helpers.zig");
 const and3 = logic_helpers.and3;
 const or3 = logic_helpers.or3;
 const xor3 = logic_helpers.xor3;
+const regexEatEsc = logic_helpers.regexEatEsc;
+const regexMatchClass = logic_helpers.regexMatchClass;
+const regexRec = logic_helpers.regexRec;
+const transformPlusQuantifier = logic_helpers.transformPlusQuantifier;
 pub const matchSimplePattern = logic_helpers.matchSimplePattern;
 
 // CANARY: REQ=REQ-REFACTOR-EVAL-003; FEATURE="EvalRefactoring"; ASPECT=StringHelpersImport; STATUS=TESTED; OWNER=refactor; UPDATED=2026-01-30
@@ -1152,7 +1166,7 @@ pub fn evalBinary(alloc: std.mem.Allocator, op: ast.BinOp, l: Value, r: Value) E
             const pattern = r.Str;
 
             // Use the existing matchSimplePattern function
-            const matched = try matchSimplePattern(alloc, input, pattern);
+            const matched = matchSimplePattern(input, pattern);
 
             const result = if (op == .RegexMatch) matched else !matched;
             break :blk7 .{ .Bool = result };
@@ -1463,15 +1477,13 @@ fn projectValue(allocator: std.mem.Allocator, source: Value, fields: []const []c
             .Node => |node| blk_node: {
                 // Try to get the property from the node
                 const val = node.properties.get(field) orelse break :blk_node Value{ .Null = {} };
-                // SONNY-6327: a string through the FLE read policy.
-                if (val == .String) break :blk_node Value{ .Str = try fleReadEntity(allocator, .node, if (node.labels.len > 0) node.labels[0] else "Unknown", field, val.String, node.id, node.tenant_id) };
-                break :blk_node property_codec.propertyValueToProjectedValue(allocator, val) catch Value{ .Null = {} };
+                // SONNY-6327: through the FLE read policy.
+                break :blk_node try fleReadEntity(allocator, fle_values.nodeOwner(node), field, val);
             },
             .Edge => |edge| blk_edge: {
                 // Try to get the property from the edge
                 const val = edge.properties.get(field) orelse break :blk_edge Value{ .Null = {} };
-                if (val == .String) break :blk_edge Value{ .Str = try fleReadEntity(allocator, .edge, edge.label, field, val.String, edge.id, edge.tenant_id) };
-                break :blk_edge property_codec.propertyValueToProjectedValue(allocator, val) catch Value{ .Null = {} };
+                break :blk_edge try fleReadEntity(allocator, fle_values.edgeOwner(edge), field, val);
             },
             // ExtValue types don't support property access
             else => Value{ .Null = {} },
@@ -1995,27 +2007,16 @@ fn evalExprNode(allocator: std.mem.Allocator, e: ast.Expr, env: Env) EvalError!V
             switch (object) {
                 .Node => |node| {
                     if (node.properties.get(pa.property)) |val| {
-                        const result = switch (val) {
-                            // SONNY-6327: the shared FLE read policy; a
-                            // decrypt failure is an error (never the bytes).
-                            .String => |s| Value{ .Str = try fleReadMemberView(lent, .node, if (node.labels.len > 0) node.labels[0] else "Unknown", pa.property, s, node.id, node.tenant_id) },
-                            .ExtValue => |ext| property_codec.extValueToProjectedValue(lent, ext) catch return EvalError.OutOfMemory,
-                            else => property_codec.propertyValueToValue(val),
-                        };
-                        break :blk_property result;
+                        // SONNY-6327: the shared FLE read policy; a
+                        // decrypt failure is an error (never the bytes).
+                        break :blk_property try fleReadMemberView(lent, fle_values.nodeOwner(node), pa.property, val);
                     }
                 },
                 .Edge => |edge| {
                     if (edge.properties.get(pa.property)) |val| {
-                        const result: Value = switch (val) {
-                            // SONNY-6327: an edge's string goes through the
-                            // same FLE read policy as a node's (it was
-                            // returned as stored: ciphertext, to everyone).
-                            .String => |s| .{ .Str = try fleReadMemberView(lent, .edge, edge.label, pa.property, s, edge.id, edge.tenant_id) },
-                            .ExtValue => |ext| property_codec.extValueToProjectedValue(lent, ext) catch return EvalError.OutOfMemory,
-                            else => property_codec.propertyValueToValue(val),
-                        };
-                        break :blk_property result;
+                        // SONNY-6327: an edge's value goes through the same
+                        // FLE read policy as a node's.
+                        break :blk_property try fleReadMemberView(lent, fle_values.edgeOwner(edge), pa.property, val);
                     }
                 },
                 else => {},
@@ -2265,9 +2266,9 @@ fn evalExprNode(allocator: std.mem.Allocator, e: ast.Expr, env: Env) EvalError!V
 }
 
 // CANARY: REQ=REQ-SONNY-6327-FLE-READ-POLICY; FEATURE="FieldLevelEncryption"; ASPECT=EvalReadSites; STATUS=TESTED; TEST=tests/test_sonny6327_fle_read_gaps.zig; OWNER=security; UPDATED=2026-11-11
-/// SONNY-6327: a node's or edge's stored string read as one property
+/// SONNY-6327: a node's or edge's stored value read as one property
 /// (`n.p`, `r.p`, in RETURN, WHERE, ORDER BY, aggregates) goes through the
-/// shared FLE read policy (`fle_integration.readStoredString`), as an
+/// shared FLE read policy (`fle_values.read`), as an
 /// evaluator error: `fleReadMemberView`.
 // CANARY: REQ=REQ-SONNY-6433-MEMBER-READ-BORROWED; FEATURE="ExpressionEvaluator"; ASPECT=MemberReadOwnership; STATUS=TESTED; TEST=tests/test_sonny2653_planned_read_ext_read_leak.zig; OWNER=eval; UPDATED=2026-11-12
 // CANARY: REQ=REQ-SONNY-6449-MEMBER-READ-OWNERSHIP; FEATURE="ExpressionEvaluator"; ASPECT=LentValues; STATUS=TESTED; TEST=tests/test_sonny6449_projection_value_ownership.zig; OWNER=eval; UPDATED=2026-11-12
@@ -2277,8 +2278,8 @@ fn evalExprNode(allocator: std.mem.Allocator, e: ast.Expr, env: Env) EvalError!V
 /// reads in plaintext); a decrypted or redacted string is allocated on
 /// `allocator`, which callers pass as `lentValueAllocator`. Either way the
 /// value is borrowed (`value_utilities.evaluatesFresh`).
-fn fleReadMemberView(allocator: std.mem.Allocator, kind: fle_integration.EntityKind, type_name: []const u8, field: []const u8, stored: []const u8, id: u64, record_tenant: []const u8) EvalError![]const u8 {
-    return fle_integration.readStoredString(allocator, kind, type_name, field, stored, id, record_tenant) catch |err| fleEvalError(err);
+fn fleReadMemberView(allocator: std.mem.Allocator, owner: fle_values.Owner, field: []const u8, stored: graph_store.PropertyValue) EvalError!Value {
+    return fle_values.readValueView(allocator, owner, field, stored) catch |err| fleEvalError(err);
 }
 
 /// SONNY-6449: the allocator of a value the evaluator lends its caller
@@ -2317,8 +2318,8 @@ pub fn evalExprNothingLent(allocator: std.mem.Allocator, e: ast.Expr, env: Env) 
 
 /// SONNY-6327: the same, for a whole-entity read (`properties()`, map
 /// projection): a field the principal may not read is "[REDACTED]".
-fn fleReadEntity(allocator: std.mem.Allocator, kind: fle_integration.EntityKind, type_name: []const u8, field: []const u8, stored: []const u8, id: u64, record_tenant: []const u8) EvalError![]u8 {
-    return fle_integration.readStoredStringForEntity(allocator, kind, type_name, field, stored, id, record_tenant) catch |err| fleEvalError(err);
+fn fleReadEntity(allocator: std.mem.Allocator, owner: fle_values.Owner, field: []const u8, stored: graph_store.PropertyValue) EvalError!Value {
+    return fle_values.readEntityValue(allocator, owner, field, stored) catch |err| fleEvalError(err);
 }
 
 fn fleEvalError(err: fle_integration.FleReadError) EvalError {
@@ -2341,13 +2342,9 @@ fn memberOfValue(allocator: std.mem.Allocator, target: Value, field: []const u8)
     if (target == .Node) {
         const node = target.Node;
         if (node.properties.get(field)) |val| {
-            const result = switch (val) {
-                // SONNY-6327: the shared FLE read policy (a decrypt failure
-                // is an error; it fell back to the stored bytes).
-                .String => |s| Value{ .Str = try fleReadMemberView(lentValueAllocator(allocator), .node, if (node.labels.len > 0) node.labels[0] else "Unknown", field, s, node.id, node.tenant_id) },
-                else => property_codec.propertyValueToProjectedValue(lentValueAllocator(allocator), val) catch Value{ .Null = {} },
-            };
-            return result;
+            // SONNY-6327: the shared FLE read policy (a decrypt failure is an
+            // error; it fell back to the stored bytes).
+            return fleReadMemberView(lentValueAllocator(allocator), fle_values.nodeOwner(node), field, val);
         }
     }
 
@@ -2355,14 +2352,7 @@ fn memberOfValue(allocator: std.mem.Allocator, target: Value, field: []const u8)
     if (target == .Edge) {
         const edge = target.Edge;
         if (edge.properties.get(field)) |val| {
-            const result = switch (val) {
-                // SONNY-6327: the edge's record identity ("edge_<id>", as the
-                // write side encrypts it; it used the node form, so nothing
-                // decrypted and the stored bytes were returned).
-                .String => |s| Value{ .Str = try fleReadMemberView(lentValueAllocator(allocator), .edge, edge.label, field, s, edge.id, edge.tenant_id) },
-                else => property_codec.propertyValueToProjectedValue(lentValueAllocator(allocator), val) catch Value{ .Null = {} },
-            };
-            return result;
+            return fleReadMemberView(lentValueAllocator(allocator), fle_values.edgeOwner(edge), field, val);
         }
     }
 
@@ -2473,8 +2463,6 @@ fn jsonStdValueToValue(allocator: std.mem.Allocator, value: std.json.Value) !Val
 fn parseJsonStructuredValue(allocator: std.mem.Allocator, json_slice: []const u8) ?Value {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_slice, .{}) catch return null;
     defer parsed.deinit();
-    // The conversion recurses once per level, and the text is a client's.
-    @import("types/jsonb.zig").checkDepth(parsed.value, 0) catch return null;
     return jsonStdValueToValue(allocator, parsed.value) catch null;
 }
 
@@ -2658,6 +2646,33 @@ const VectorCandidate = struct {
     id: u64,
     score: f64,
 };
+
+/// The largest magnitude in a list of numbers; null when an element is NULL.
+/// Any other element is a type error.
+fn maxMagnitude(items: []const Value) EvalError!?f64 {
+    var max: f64 = 0;
+    var has_null = false;
+    for (items) |item| {
+        if (item == .Null) {
+            has_null = true;
+            continue;
+        }
+        max = @max(max, @abs(numericValueAsF64(item) orelse return error.TypeMismatch));
+    }
+    return if (has_null) null else max;
+}
+
+/// The values of `items`, each once: numbers by value, as `=` compares them,
+/// NULLs as one.
+fn valueSet(arena: std.mem.Allocator, items: []const Value) !std.StringHashMapUnmanaged(void) {
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    for (items) |item| {
+        var key: std.Io.Writer.Allocating = .init(arena);
+        try distinct_set.appendGroupKeyPart(&key, arena, item);
+        try set.put(arena, key.written(), {});
+    }
+    return set;
+}
 
 /// Numeric coercion for vector elements: every integral/fractional Value the
 /// GQL literal path can produce, or null for anything non-numeric.
@@ -2932,6 +2947,10 @@ fn scanVectorKnnBatched(
             if (!scope.edgeVisible(entry)) continue;
         }
         const prop = entry.properties.get(property_name) orelse continue;
+        // A vector stored before the field was protected: no distance to it
+        // is computed for anyone, as none is to a sealed one.
+        const labels: []const []const u8 = if (comptime Cache == graph_store.EdgeCache) (&entry.label)[0..1] else entry.labels;
+        if (fle_values.governingLabel(labels, property_name) != null) continue;
         if (comptime Cache == graph_store.EdgeCache) {
             if (edge_carriers) |carriers| {
                 // SONNY-2692: whether the session may see this edge depends on
@@ -3480,13 +3499,21 @@ fn evalVectorKnn(allocator: std.mem.Allocator, args: []*ast.Expr, env: Env) Eval
             // SONNY-7103: an index whose stored vectors are of more than one
             // dimension (none pinned) answers no query, by index or scan.
             const pin = try manager.vectorDimPin(index_name);
-            if (advancedVectorIndexIsAuthoritative(allocator, manager, index_name, property_name)) {
+            // CANARY: REQ=REQ-AUDIT-I2-KNN-OWN-COMMIT; FEATURE="VectorKnn"; ASPECT=ScanWhileRebuildQueued; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=eval; UPDATED=2026-12-22
+            // A rebuild this program queued (its COMMIT's) runs after it, once
+            // the graph's write lock is let go: until then the index lacks the
+            // program's own rows, and the scan answers. So it does while the
+            // open transaction owes the index a rebuild.
+            const owed = rebuildQueuedByStatement(index_name) or @import("txn_undo_log.zig").threadOwesRebuild(index_name);
+            if (owed or advancedVectorIndexIsAuthoritative(allocator, manager, index_name, property_name)) {
                 // SONNY-7103: a query vector from another embedding space than
                 // the index's pinned one is refused (22000). With the index
                 // empty (every vector deleted) it fell through to the scan and
                 // answered nothing, silently.
                 if (pin != 0 and pin != query_vec.vector.dim) return error.VectorDimensionMismatch;
-                if (try knnFromVectorIndex(allocator, manager, index_name, property_name, query_vec.vector, k, metric)) |ranked| return ranked;
+                if (!owed) {
+                    if (try knnFromVectorIndex(allocator, manager, index_name, property_name, query_vec.vector, k, metric)) |ranked| return ranked;
+                }
             }
         }
     }
@@ -3512,6 +3539,13 @@ fn evalVectorKnn(allocator: std.mem.Allocator, args: []*ast.Expr, env: Env) Eval
         return error.UnknownProperty;
     }
     return scanned.value;
+}
+
+/// Whether the running statement has queued a rebuild of index `index_name`.
+fn rebuildQueuedByStatement(index_name: []const u8) bool {
+    const ctx = @import("execution.zig").getActiveContext() orelse return false;
+    const queued = ctx.pending_index_rebuilds orelse return false;
+    return queued.contains(index_name);
 }
 
 // CANARY: REQ=REQ-SONNY-2692-KNN-ROW-VISIBILITY; FEATURE="VectorKnn"; ASPECT=IndexPathVisibility; STATUS=TESTED; TEST=tests/test_sonny2692_knn_rls.zig; OWNER=security; UPDATED=2026-09-25
@@ -3561,12 +3595,17 @@ fn knnFromVectorIndex(
     // hold, so k is clamped.
     const max_fetch = std.math.maxInt(u32);
     var fetch: u32 = std.math.cast(u32, k) orelse max_fetch;
+    // CANARY: REQ=REQ-AUDIT-KNN-FILTER-ROUNDS; FEATURE="VectorKnn"; ASPECT=KeepRankingBetweenRounds; STATUS=TESTED; TEST=tests/test_sonny2692_knn_rls.zig; OWNER=eval; UPDATED=2026-12-23
+    // Each request may compare every vector. After a first one that did, a
+    // longer ranking is taken at once and gone through in the same steps.
+    const kept_ranking = 64 * 1024;
+    var ask = fetch;
     while (true) {
         const no_results: []advanced_types_index.VectorSearchResult = &.{};
-        const results = manager.queryAdvancedVectorIndexWithMetric(index_name, query_vec, fetch, metric) catch |err| switch (err) {
+        const results = manager.queryAdvancedVectorIndexWithMetric(index_name, query_vec, ask, metric) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // An index the manager no longer holds is treated exactly
-            // like an EMPTY one: fall through to the scan.
+            // An index the manager no longer holds, or has not built yet,
+            // is treated exactly like an EMPTY one: fall through to the scan.
             error.IndexNotFound => no_results,
             error.DimensionMismatch, error.InvalidDimension, error.InvalidConfig => return error.InvalidArgs,
             // Spec geode-vectorization-and-reranking: the query metric does
@@ -3574,12 +3613,18 @@ fn knnFromVectorIndex(
             // propagate distinctly instead of folding it into InvalidArgs —
             // it gets its own GQLSTATE (42704) in proto_util.mapError.
             error.VectorMetricMismatch => return error.VectorMetricMismatch,
+            error.ReadQueryBudgetExceeded, error.ReadQueryCancelled => |e| return e,
         };
         defer manager.allocator.free(results);
         if (results.len == 0) return null;
 
         candidates.clearRetainingCapacity();
-        for (results) |result| {
+        for (results, 0..) |result, n| {
+            if (n == fetch) {
+                if (candidates.items.len >= k) break;
+                fetch *|= 2;
+                try read_budget.check();
+            }
             // SONNY-7103: the row as the store holds it NOW, not as the index
             // remembers it (`KnnLiveHit`).
             var live: KnnLiveHit = .{
@@ -3596,8 +3641,10 @@ fn knnFromVectorIndex(
             try candidates.append(allocator, .{ .id = result.node_id, .score = live.score });
         }
         // Enough visible rows, or nothing more to ask the index for.
-        if (candidates.items.len >= k or results.len < fetch or fetch == max_fetch) break;
-        fetch = std.math.mul(u32, fetch, 2) catch max_fetch;
+        if (candidates.items.len >= k or results.len < ask or ask == max_fetch) break;
+        fetch = ask *| 2;
+        // The graph answers a short request faster.
+        ask = if (manager.vectorGraphInUse(index_name) orelse false) fetch else @max(fetch, kept_ranking);
     }
     std.sort.pdq(VectorCandidate, candidates.items, {}, compareVectorCandidates);
     return try vectorCandidatesToList(allocator, candidates.items, k);
@@ -3639,6 +3686,7 @@ const KnnLiveHit = struct {
         } else false;
         if (!carries_label) return false;
         const prop = node.properties.get(self.property) orelse return false;
+        if (fle_values.governingLabel(node.labels, self.property) != null) return false;
         const score = knnScore(self.allocator, prop, self.query_vec, self.metric) catch |err| {
             self.failed = err;
             return false;
@@ -3934,12 +3982,9 @@ fn tryBasicFunction(allocator: std.mem.Allocator, function_name: []const u8, arg
                 var prop_map = std.StringHashMap(Value).init(allocator);
                 var prop_iter = node.properties.iterator();
                 while (prop_iter.next()) |entry| {
-                    // SONNY-6327: a string through the FLE read policy (it
-                    // was the stored bytes: ciphertext).
-                    const prop_val = if (entry.value_ptr.* == .String)
-                        Value{ .Str = try fleReadEntity(allocator, .node, if (node.labels.len > 0) node.labels[0] else "Unknown", entry.key_ptr.*, entry.value_ptr.String, node.id, node.tenant_id) }
-                    else
-                        property_codec.propertyValueToProjectedValue(allocator, entry.value_ptr.*) catch continue;
+                    // SONNY-6327: through the FLE read policy (it was the
+                    // stored bytes: ciphertext).
+                    const prop_val = try fleReadEntity(allocator, fle_values.nodeOwner(node), entry.key_ptr.*, entry.value_ptr.*);
                     const key_copy = allocator.dupe(u8, entry.key_ptr.*) catch continue;
                     prop_map.put(key_copy, prop_val) catch {
                         allocator.free(key_copy);
@@ -3954,10 +3999,7 @@ fn tryBasicFunction(allocator: std.mem.Allocator, function_name: []const u8, arg
                 var prop_map = std.StringHashMap(Value).init(allocator);
                 var prop_iter = edge.properties.iterator();
                 while (prop_iter.next()) |entry| {
-                    const prop_val = if (entry.value_ptr.* == .String)
-                        Value{ .Str = try fleReadEntity(allocator, .edge, edge.label, entry.key_ptr.*, entry.value_ptr.String, edge.id, edge.tenant_id) }
-                    else
-                        property_codec.propertyValueToProjectedValue(allocator, entry.value_ptr.*) catch continue;
+                    const prop_val = try fleReadEntity(allocator, fle_values.edgeOwner(edge), entry.key_ptr.*, entry.value_ptr.*);
                     const key_copy = allocator.dupe(u8, entry.key_ptr.*) catch continue;
                     prop_map.put(key_copy, prop_val) catch {
                         allocator.free(key_copy);
@@ -4481,19 +4523,19 @@ fn tryBasicFunction(allocator: std.mem.Allocator, function_name: []const u8, arg
             else => return Value{ .Decimal = .{ .coeff = 0, .scale = 0 } },
         };
 
-        // Count intersection
+        // The lists are compared as sets: a repeated value counts once.
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const set1 = try valueSet(arena.allocator(), list1);
+        const set2 = try valueSet(arena.allocator(), list2);
         var intersection: usize = 0;
-        for (list1) |item1| {
-            for (list2) |item2| {
-                if (eqVals(item1, item2)) {
-                    intersection += 1;
-                    break;
-                }
-            }
+        var it = set1.keyIterator();
+        while (it.next()) |key| {
+            if (set2.contains(key.*)) intersection += 1;
         }
 
         // Calculate union size
-        const union_size = list1.len + list2.len - intersection;
+        const union_size = set1.count() + set2.count() - intersection;
         if (union_size == 0) {
             return Value{ .Decimal = .{ .coeff = 0, .scale = 0 } };
         }
@@ -4536,34 +4578,28 @@ fn tryBasicFunction(allocator: std.mem.Allocator, function_name: []const u8, arg
             return Value{ .Null = {} };
         }
 
+        // Each list is scaled by its largest magnitude, so squaring neither
+        // overflows nor underflows.
+        const max1 = try maxMagnitude(vec1) orelse return Value{ .Null = {} };
+        const max2 = try maxMagnitude(vec2) orelse return Value{ .Null = {} };
+        if (max1 == 0.0 or max2 == 0.0) return Value{ .Null = {} };
+
         // Calculate dot product and magnitudes
         var dot_product: f64 = 0.0;
         var norm1: f64 = 0.0;
         var norm2: f64 = 0.0;
 
         for (vec1, vec2) |v1, v2| {
-            const val1: f64 = switch (v1) {
-                .Int => |i| @floatFromInt(i),
-                .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10.0, @floatFromInt(d.scale)),
-                else => continue,
-            };
-            const val2: f64 = switch (v2) {
-                .Int => |i| @floatFromInt(i),
-                .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10.0, @floatFromInt(d.scale)),
-                else => continue,
-            };
+            const val1 = (numericValueAsF64(v1) orelse return error.TypeMismatch) / max1;
+            const val2 = (numericValueAsF64(v2) orelse return error.TypeMismatch) / max2;
 
             dot_product += val1 * val2;
             norm1 += val1 * val1;
             norm2 += val2 * val2;
         }
 
-        if (norm1 == 0.0 or norm2 == 0.0) {
-            return Value{ .Null = {} };
-        }
-
         const similarity = dot_product / (@sqrt(norm1) * @sqrt(norm2));
-        return Value{ .Decimal = .{ .coeff = @intFromFloat(similarity * float_to_decimal_scale_f64), .scale = 6 } };
+        return Value{ .Decimal = .{ .coeff = try call_handlers.roundedScale6(similarity), .scale = 6 } };
     }
 
     // Evaluate arguments first
@@ -4938,7 +4974,7 @@ fn isNanNumber(n: value_order.Number) bool {
 // parseAggregation, evalArrayBasedTsFunction) moved to the dedicated handler
 // module src/eval/ts_call_handlers.zig. The global-store accessors
 // (setGlobalTimeseriesStore / getGlobalTimeseriesStore /
-// timeseriesScope) stay here as the public wiring surface.
+// getTimeseriesStoreForGraph) stay here as the public wiring surface.
 // ---------------------------------------------------------------------------
 
 // RETIRED (2026-05-31): the scalar `fulltext_search(index, query [, max])` value

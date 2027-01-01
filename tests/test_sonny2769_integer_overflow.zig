@@ -558,7 +558,7 @@ test "SONNY-2769: parameter decoders refuse or fold what does not fit" {
     var data: [18]u8 = undefined;
     std.mem.writeInt(i128, data[0..16], 1, .little);
     std.mem.writeInt(i16, data[16..18], 1000, .little);
-    const ext = geode.eval_ext.ExtValue{ .Array = .{ .elem_type = .decimal, .data = &data, .allocator = a } };
+    const ext = geode.eval_ext.ExtValue{ .Array = .{ .elem_type = .decimal, .data = &data } };
     try testing.expectError(error.InvalidParams, codec.extValueToProjectedValue(a, ext));
 }
 

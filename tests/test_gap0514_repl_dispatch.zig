@@ -279,6 +279,30 @@ test "session: back-to-back queries do not desync the protocol (inline page cons
     try testing.expect(session.inline_page_response == null);
 }
 
+// A server with inline results off keeps the rows for a PULL, which this path
+// never sends. The shell showed the end of its wait as a result with no rows.
+test "a statement whose rows never come fails, and is not an empty result" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    disarmSigint();
+    defer disarmSigint();
+    const devnull = try silenceReplStdout();
+    defer restoreReplStdout(devnull);
+    var server = try repl_util.startServerWith(allocator, "GEODE_INLINE_RESULTS=0");
+    defer server.deinit();
+    defer repl_dispatch.deinitBackgroundPool();
+    var session = try repl_util.connectSession(allocator, server.addr);
+    defer session.deinit();
+    var state = TestReplState{ .allocator = allocator, .session = &session };
+    try repl_dispatch.executeGql(&state, "CREATE (:Late {k: 1})");
+
+    // The shell reads 600 times before it gives up: a minute, not hours.
+    const saved = geode.repl.quic_transport.read_idle_timeout_ms;
+    geode.repl.quic_transport.read_idle_timeout_ms = 1;
+    defer geode.repl.quic_transport.read_idle_timeout_ms = saved;
+    try testing.expectError(error.QueryExecutionFailed, repl_dispatch.executeGql(&state, "MATCH (n:Late) RETURN n.k AS k"));
+}
+
 // ---------------------------------------------------------------------------
 // REQ-SHELL-INTERRUPT-013 (BeginInterrupt),
 // REQ-SHELL-TXN-ERROR-001 (ErrorMessage),

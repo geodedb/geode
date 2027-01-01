@@ -150,8 +150,24 @@ fn readSource(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(std.Io.Threaded.global_single_threaded.io(), path, allocator, .unlimited);
 }
 
-/// Every call of a post-filter in `src` answers its error with `answer`, and
-/// there are `want` of them.
+/// The one other form allowed: the handler ends its read hold, then answers.
+const release_then_answer = [_][]const u8{
+    "if (read_hold) |h| h.releaseLocks();",
+    "return sendPostFilterError(gpa, stream, err);",
+    "};",
+};
+
+/// `lines` goes on with exactly `release_then_answer`.
+fn releasesThenAnswers(lines: std.mem.SplitIterator(u8, .scalar)) bool {
+    var rest = lines;
+    for (release_then_answer) |want| {
+        if (!std.mem.eql(u8, std.mem.trim(u8, rest.next() orelse return false, " "), want)) return false;
+    }
+    return true;
+}
+
+/// Every call of a post-filter in `src` answers its error with `answer`, or
+/// in the `release_then_answer` form, and there are `want` of them.
 fn expectEveryCallAnswers(src: []const u8, answer: []const u8, want: usize) !void {
     var calls: usize = 0;
     var lines = std.mem.splitScalar(u8, src, '\n');
@@ -159,7 +175,9 @@ fn expectEveryCallAnswers(src: []const u8, answer: []const u8, want: usize) !voi
         const at = std.mem.indexOf(u8, line, "rls_filter.apply") orelse continue;
         if (std.mem.indexOf(u8, line[0..at], "//") != null) continue;
         calls += 1;
-        if (std.mem.indexOf(u8, line, answer) == null) {
+        const answered = std.mem.indexOf(u8, line, answer) != null or
+            (std.mem.endsWith(u8, line, " catch |err| {") and releasesThenAnswers(lines));
+        if (!answered) {
             std.debug.print("a post-filter result is not answered: {s}\n", .{std.mem.trim(u8, line, " ")});
             return error.PostFilterFailsOpen;
         }
@@ -175,4 +193,18 @@ test "SONNY-2729: both handlers answer a post-filter that cannot run with its er
     const grpc = try readSource(testing.allocator, "src/transport/grpc_server.zig");
     defer testing.allocator.free(grpc);
     try expectEveryCallAnswers(grpc, "catch |err| return postFilterErrorResponse(allocator, err);", 5);
+}
+
+test "SONNY-2729: a post-filter error that is caught and not answered is found (source text)" {
+    const answer = "catch |err| return sendPostFilterError(gpa, stream, err);";
+    const call = "_ = rls_filter.applyRLSFilter(gpa, &r, e, u, g) ";
+    const hold = "    if (read_hold) |h| h.releaseLocks();\n";
+    const reply = "    return sendPostFilterError(gpa, stream, err);\n";
+    try expectEveryCallAnswers(call ++ answer ++ "\n" ++ call ++ "catch |err| {\n" ++ hold ++ reply ++ "};\n", answer, 2);
+    for ([_][]const u8{
+        call ++ "catch |err| {\n" ++ hold ++ "};\n" ++ reply,
+        call ++ "catch |err| {\n" ++ hold ++ "    log.warn(\"{t}\", .{err});\n};\n",
+        call ++ "catch |err| {\n" ++ hold ++ "    if (strict) return sendPostFilterError(gpa, stream, err);\n};\n",
+        call ++ "catch 0;\n" ++ hold ++ reply ++ "};\n",
+    }) |src| try testing.expectError(error.PostFilterFailsOpen, expectEveryCallAnswers(src, answer, 1));
 }

@@ -176,6 +176,8 @@ fn executeQuery(allocator: std.mem.Allocator, endpoint: ?[]const u8, read_only: 
         }
     }
 
+    if (sessionStateRefusal(allocator, query)) |message| return try formatErrorResponse(allocator, message);
+
     const endpoint_str = endpoint orelse "localhost:3141";
 
     // Create client and execute query
@@ -409,6 +411,40 @@ fn formatErrorResponse(allocator: std.mem.Allocator, error_msg: []const u8) ![]c
     return try json_lib.encode(allocator, result, .{});
 }
 
+// CANARY: REQ=REQ-AUDIT-QR7-MCP-SESSION-STATE; FEATURE="MCPBackendTools"; ASPECT=SessionStateRefused; STATUS=TESTED; TEST=tests/test_audit_txn_wire.zig; OWNER=mcp; UPDATED=2026-12-22
+/// Each `query` call is a server session of its own, closed when the call
+/// answers. A query that only selects a graph or changes a session setting,
+/// or would leave a transaction open, is refused before it is sent: it
+/// reported success, and the next call wrote to the default graph in
+/// autocommit.
+/// Returns the reason, or null for a query that is complete in one call. One
+/// that does not parse is left to the server to answer.
+fn sessionStateRefusal(allocator: std.mem.Allocator, query: []const u8) ?[]const u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var lexer = geode_gql.lexer.Lexer{ .src = query, .idx = 0, .line = 1, .col = 1, .has_double_solidus_comment = false };
+    var parser = geode_gql.parser.Parser{ .lx = &lexer, .arena = &arena, .cur = lexer.next(), .has_ordinal_sort_key = false };
+    const program = parser.parseProgram() catch return null;
+
+    var in_txn = false;
+    var settings = false;
+    var work = false;
+    for (program.statements) |stmt| switch (stmt) {
+        .UseGraph, .SessionSet, .SessionReset, .SessionClose => settings = true,
+        .StartTransaction => |st| {
+            if (st.body == null) in_txn = true else work = true;
+        },
+        .Commit, .Rollback => {
+            if (!in_txn) return "the query tool keeps no transaction between calls, so there is none to end: send START TRANSACTION, the statements and COMMIT in one query, separated by ';'";
+            in_txn = false;
+        },
+        else => work = true,
+    };
+    if (in_txn) return "the query tool keeps no transaction between calls, so this one would be rolled back: send START TRANSACTION, the statements and COMMIT in one query, separated by ';'";
+    if (settings and !work) return "the query tool keeps no session between calls, so this session statement would have no effect: send it in the same query as the statements it is for, for example USE GRAPH g; MATCH (n) RETURN n";
+    return null;
+}
+
 /// Verdict of the in-process read-only pre-flight classifier.
 const ReadOnlyVerdict = enum { read_ok, refused };
 
@@ -481,7 +517,7 @@ const tools_json = "{\"tools\":[" ++
     "{\"name\":\"explain\",\"description\":\"Get the execution plan for a GQL query without running it. Useful for query optimization.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"The GQL query to explain\"}},\"required\":[\"query\"]}}," ++
     "{\"name\":\"graphs\",\"description\":\"List the graphs the caller can see.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," ++
     "{\"name\":\"validate\",\"description\":\"Validate GQL syntax and return diagnostics including Geode extensions (FLE, BACKUP/RESTORE, SESSION, double-dash comments). Does not require a running Geode server.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"The GQL query to validate\"}},\"required\":[\"query\"]}}," ++
-    "{\"name\":\"complete\",\"description\":\"Get GQL completions at a cursor position. Returns keywords, functions, types, and procedures including Geode extensions (BACKUP, RESTORE, SESSION, FLE annotations).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"The GQL query text\"},\"line\":{\"type\":\"integer\",\"description\":\"Cursor line number (1-indexed)\"},\"column\":{\"type\":\"integer\",\"description\":\"Cursor column number (1-indexed)\"}},\"required\":[\"query\",\"line\",\"column\"]}}," ++
+    "{\"name\":\"complete\",\"description\":\"Get GQL completions at a cursor position. Returns keywords, functions, types, and procedures including Geode extensions (BACKUP, RESTORE, SESSION). To encrypt a property use CALL geode.fle.configureField, not an @encrypted field, which is refused.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"The GQL query text\"},\"line\":{\"type\":\"integer\",\"description\":\"Cursor line number (1-indexed)\"},\"column\":{\"type\":\"integer\",\"description\":\"Cursor column number (1-indexed)\"}},\"required\":[\"query\",\"line\",\"column\"]}}," ++
     "{\"name\":\"hover\",\"description\":\"Get hover information (documentation) for the GQL element at a position.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"The GQL query text\"},\"line\":{\"type\":\"integer\",\"description\":\"Cursor line number (1-indexed)\"},\"column\":{\"type\":\"integer\",\"description\":\"Cursor column number (1-indexed)\"}},\"required\":[\"query\",\"line\",\"column\"]}}," ++
     "{\"name\":\"diagnostics\",\"description\":\"Get all diagnostics (errors, warnings, information) for a GQL document including Geode extension notices. Alias for validate.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"The GQL query to analyze\"}},\"required\":[\"query\"]}}" ++
     "]}";
@@ -535,6 +571,12 @@ test "listTools contains all required tools" {
     try std.testing.expect(std.mem.indexOf(u8, result, "\"name\":\"complete\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, result, "\"name\":\"hover\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, result, "\"name\":\"diagnostics\"") != null);
+}
+
+test "listTools names configureField, not a field annotation, which Geode refuses (audit 2026-12-22)" {
+    const result = try listTools(null);
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(result, "annotation") == null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "geode.fle.configureField") != null);
 }
 
 test "listTools contains valid JSON structure" {

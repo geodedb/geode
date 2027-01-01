@@ -27,13 +27,18 @@
 //!     the principal out (guard);
 //!   * the audit log records each faulted login as an auth-system error
 //!     (event_type system_event, action AUTH_ERROR, result error_) and only
-//!     the wrong passwords as failed logins (authentication_failure).
+//!     the wrong passwords as failed logins (authentication_failure). The
+//!     auth-system errors of one address are limited, whoever they name
+//!     (`audit_refusals.zig`): the first ten in a minute are recorded in
+//!     full, the next one as a notice, and the rest are counted in a record
+//!     written when the server stops. None is lost.
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const geode_test_bin = @import("geode_test_bin");
 const util = @import("proto_test_util.zig");
 const test_scratch = @import("test_scratch.zig");
+const recorded_per_window = @import("geode").security.audit_refusals.recorded_per_window;
 
 const fault_user = "kdf6598";
 const bad_hash_user = "badhash6598";
@@ -56,6 +61,7 @@ const Server = struct {
     grpc_addr: []u8,
     audit_path: []u8,
     allocator: std.mem.Allocator,
+    stopped: bool = false,
 
     fn start(a: std.mem.Allocator) !Server {
         const root = try test_scratch.processRoot();
@@ -100,8 +106,14 @@ const Server = struct {
         return .{ .handle = handle, .quic_addr = quic_addr, .grpc_addr = grpc_addr, .audit_path = audit_path, .allocator = a };
     }
 
+    /// Its own clean shutdown, which writes the counts of the audit limit.
+    fn stop(self: *Server) !void {
+        self.stopped = true; // `stopGracefully` releases the handle.
+        try testing.expectEqual(util.ServerHandle.StopOutcome.exited, self.handle.stopGracefully(60_000));
+    }
+
     fn deinit(self: *Server) void {
-        self.handle.deinit();
+        if (!self.stopped) self.handle.deinit();
         self.allocator.free(self.quic_addr);
         self.allocator.free(self.grpc_addr);
         self.allocator.free(self.audit_path);
@@ -161,10 +173,14 @@ fn setup(a: std.mem.Allocator, srv: *const Server) !void {
 const AuditCounts = struct {
     auth_errors: usize = 0,
     failed_logins: usize = 0,
+    /// Auth-system errors told only as a number: how many records do so
+    /// (details.suppressed), and the sum of their numbers.
+    limit_records: usize = 0,
+    suppressed: usize = 0,
 };
 
-/// The audit records naming `user` (details.username): auth-system errors
-/// and failed logins.
+/// The audit records naming `user` (details.username; "" for those that name
+/// nobody): auth-system errors and failed logins.
 fn countAudit(a: std.mem.Allocator, path: []const u8, user: []const u8) !AuditCounts {
     const io = std.Io.Threaded.global_single_threaded.io();
     const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
@@ -179,12 +195,16 @@ fn countAudit(a: std.mem.Allocator, path: []const u8, user: []const u8) !AuditCo
         const obj = parsed.value.object;
         const details = obj.get("details") orelse continue;
         if (details != .object) continue;
-        const name = details.object.get("username") orelse continue;
+        const name = details.object.get("username") orelse std.json.Value{ .string = "" };
         if (name != .string or !std.mem.eql(u8, name.string, user)) continue;
         const event_type = (obj.get("event_type") orelse continue).string;
         const action = (obj.get("action") orelse continue).string;
         const result = (obj.get("result") orelse continue).string;
-        if (std.mem.eql(u8, event_type, "system_event") and std.mem.eql(u8, action, "AUTH_ERROR") and std.mem.eql(u8, result, "error_")) {
+        if (details.object.get("suppressed")) |n| {
+            if (!std.mem.eql(u8, action, "AUTH_ERROR")) continue;
+            counts.limit_records += 1;
+            counts.suppressed += try std.fmt.parseInt(usize, n.string, 10);
+        } else if (std.mem.eql(u8, event_type, "system_event") and std.mem.eql(u8, action, "AUTH_ERROR") and std.mem.eql(u8, result, "error_")) {
             counts.auth_errors += 1;
         } else if (std.mem.eql(u8, event_type, "authentication_failure") and std.mem.eql(u8, action, "LOGIN") and std.mem.eql(u8, result, "failure")) {
             counts.failed_logins += 1;
@@ -230,8 +250,22 @@ test "SONNY-6598: a KDF failure or a malformed stored hash at HELLO is a server-
     // two wrong passwords are failed logins.
     const fault_audit = try countAudit(a, srv.audit_path, fault_user);
     try testing.expectEqual(@as(usize, 2 * faults_per_transport), fault_audit.auth_errors);
+    try testing.expectEqual(@as(usize, 0), fault_audit.limit_records);
     try testing.expectEqual(@as(usize, 2), fault_audit.failed_logins);
+    // The malformed hash's errors go on from there: in full up to the limit,
+    // then one notice, at once and with the user's name.
     const bad_hash_audit = try countAudit(a, srv.audit_path, bad_hash_user);
-    try testing.expectEqual(@as(usize, 2 * faults_per_transport), bad_hash_audit.auth_errors);
+    try testing.expectEqual(@as(usize, recorded_per_window - 2 * faults_per_transport), bad_hash_audit.auth_errors);
+    try testing.expectEqual(@as(usize, 1), bad_hash_audit.limit_records);
+    try testing.expectEqual(@as(usize, 1), bad_hash_audit.suppressed);
     try testing.expectEqual(@as(usize, 0), bad_hash_audit.failed_logins);
+    try testing.expectEqual(@as(usize, 0), (try countAudit(a, srv.audit_path, "")).limit_records);
+    // The rest are in the count written when the server stops.
+    try srv.stop();
+    const told_at_stop = try countAudit(a, srv.audit_path, "");
+    try testing.expectEqual(@as(usize, 1), told_at_stop.limit_records);
+    try testing.expectEqual(
+        @as(usize, 4 * faults_per_transport),
+        fault_audit.auth_errors + bad_hash_audit.auth_errors + bad_hash_audit.suppressed + told_at_stop.suppressed,
+    );
 }

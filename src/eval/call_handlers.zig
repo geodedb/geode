@@ -580,15 +580,14 @@ pub fn evalMathFunction(
         // i128, 10, n)` aborted the server past 10^18 or 10^38 (`round(5, -19)`,
         // a scale-60 decimal), `@intCast` past i64 (`round(1e30)`) or u8
         // (`round(1.5, -300)`). A result past i64 is IntegerOverflow (22003).
-        // The rounding itself is unchanged: an Int rounds half up
-        // (`(i + 10^k / 2) / 10^k`, truncated), a Decimal half away from zero.
+        // Every numeric type rounds half away from zero.
         switch (arg) {
             .Int => |i| {
                 if (precision >= 0) return Value{ .Int = i };
                 // |i| < 10^19, so past 10^38 the quotient is 0.
                 const k = @abs(precision);
                 const factor = if (k <= 38) narrowing.pow10(@intCast(k)).? else return Value{ .Int = 0 };
-                const rounded = @divTrunc(@as(i128, i) + @divTrunc(factor, 2), factor) * factor;
+                const rounded = narrowing.decimalRound(i, @intCast(k), .half_away_from_zero) * factor;
                 return Value{ .Int = std.math.cast(i64, rounded) orelse return EvalError.IntegerOverflow };
             },
             .Decimal => |d| {
@@ -1269,10 +1268,7 @@ pub fn castValue(allocator: std.mem.Allocator, source: Value, target_type: []con
             },
             .Timestamp => return value_arg,
             .Date => |d| {
-                // An i32 day count reaches past the timestamps an i64 of
-                // microseconds holds; the product aborted the server.
-                const micros = std.math.mul(i64, d.days_since_epoch, std.time.us_per_day) catch return EvalError.DatetimeFieldOverflow;
-                return Value{ .Timestamp = .{ .micros_since_epoch = micros } };
+                return Value{ .Timestamp = .{ .micros_since_epoch = @as(i64, d.days_since_epoch) * 24 * 3600 * 1_000_000 } };
             },
             else => return EvalError.TypeMismatch,
         }
@@ -2315,7 +2311,7 @@ pub fn evalAdvancedTypeFunction(
         const key = try eval.evalExpr(allocator, args[1].*, env);
         if (anyNull(&.{ doc, key })) return Value{ .Null = {} };
         const key_text = (try textArg(key)) orelse return Value{ .Null = {} };
-        const result = evaluator_functions.jsonb_exists(evalValueToHeapValue(doc), key_text) catch |err| return mapEvaluatorError(err);
+        const result = evaluator_functions.jsonb_exists(allocator, evalValueToHeapValue(doc), key_text) catch |err| return mapEvaluatorError(err);
         return heapValueToEvalValue(result);
     }
 

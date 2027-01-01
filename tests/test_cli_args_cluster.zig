@@ -50,14 +50,10 @@ test "cluster_port defaults to null and peers defaults to empty slice" {
     try std.testing.expectEqual(@as(usize, 0), cfg.peers.len);
 }
 
-test "--cluster-port with malformed value yields null" {
+test "--cluster-port with a malformed value is refused" {
     const a = std.testing.allocator;
     const argv = [_][]const u8{ "geode", "--cluster-port", "not-a-number" };
-    const maybe_cfg = try cli_args.parseArgsFromSlice(a, &argv);
-    try std.testing.expect(maybe_cfg != null);
-    var cfg = maybe_cfg.?;
-    defer cfg.deinit(a);
-    try std.testing.expectEqual(@as(?u16, null), cfg.cluster_port);
+    try std.testing.expectError(error.InvalidServeOptionValue, cli_args.parseArgsFromSlice(a, &argv));
 }
 
 // ── ENG-3954 / #874 residual R1: brute-force lockout CLI flags ───────────────
@@ -76,8 +72,8 @@ test "--cluster-port with malformed value yields null" {
 //   auth_rate_limiter.resolveConfig can apply flags > env > default):
 //       auth_lockout_attempts : ?u32  <- --auth-lockout-attempts <n>
 //       auth_lockout_secs     : ?u64  <- --auth-lockout-secs <n>
-//   A malformed value parses to null rather than aborting startup, matching
-//   the existing --cluster-port arm.
+//   A malformed value is refused (error.InvalidServeOptionValue), as
+//   --cluster-port's is.
 //
 // RED at HEAD: neither field exists, so these fail with
 // error.MissingAuthLockoutCliFlags. (@hasField-guarded rather than a direct
@@ -123,18 +119,11 @@ test "auth lockout flags default to null so env/defaults still apply (ENG-3954)"
     }
 }
 
-test "malformed auth lockout flag values yield null, not a startup abort (ENG-3954)" {
-    if (comptime !hasAuthLockoutFlags()) {
-        return error.MissingAuthLockoutCliFlags;
-    } else {
-        const a = std.testing.allocator;
-        const argv = [_][]const u8{ "geode", "--auth-lockout-attempts", "not-a-number", "--auth-lockout-secs", "-5" };
-        const maybe_cfg = try cli_args.parseArgsFromSlice(a, &argv);
-        try std.testing.expect(maybe_cfg != null);
-        var cfg = maybe_cfg.?;
-        defer cfg.deinit(a);
-
-        try std.testing.expect(cfg.auth_lockout_attempts == null);
-        try std.testing.expect(cfg.auth_lockout_secs == null);
+// `--auth-lockout-secs 1h` used to mean the default, 60 s.
+test "malformed auth lockout flag values are refused (ENG-3954)" {
+    const a = std.testing.allocator;
+    for ([_][2][]const u8{ .{ "--auth-lockout-attempts", "not-a-number" }, .{ "--auth-lockout-secs", "-5" } }) |bad| {
+        const argv = [_][]const u8{ "geode", bad[0], bad[1] };
+        try std.testing.expectError(error.InvalidServeOptionValue, cli_args.parseArgsFromSlice(a, &argv));
     }
 }

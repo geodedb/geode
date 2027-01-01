@@ -19,6 +19,7 @@
 //! this file only handles DDL + one-shot backfill of pre-existing nodes.
 
 const std = @import("std");
+const fle_values = @import("../fle_values.zig");
 const graph_store = @import("../graph_store.zig");
 const tokenizer = @import("../index/fts_tokenizer.zig");
 const adapter_mod = @import("../storage/fts_storage_adapter.zig");
@@ -162,6 +163,10 @@ fn dupeSpec(
 /// the drain). A test holds the rebuild there to land a write, or an undo,
 /// in its window.
 pub var rebuild_backfilled_hook: ?*const fn (index_name: []const u8) void = null;
+
+/// Test instrumentation: called by `indexNodeDocument` with a text of a node
+/// that is not resident, before it copies the text.
+pub var document_text_read_hook: ?*const fn (text: []const u8) void = null;
 
 /// Spec geode-vectorization-and-reranking: post-bulk-ingest invariant — rebuild
 /// the fulltext engine for `index_name` from current store contents. Resolves
@@ -521,11 +526,12 @@ pub fn validateTextProperty(
     var saw_any_value = false;
     for (node_ids) |node_id| {
         for (properties) |prop| {
-            const pv = (store.getNodePropertyOrError(node_id, prop) catch |err| {
+            const copy = store.copyNodeProperty(node_id, "", null, prop) catch |err| {
                 log.err("fulltext index validation could not read a node's value: {}", .{err});
                 return error.StorageReadFailed;
-            }) orelse continue;
-            switch (pv) {
+            };
+            defer store.freeCopiedProperty(copy);
+            switch (copy.get() orelse continue) {
                 .String => return, // at least one string value → text index is meaningful
                 .Null => {},
                 else => saw_any_value = true, // a present non-string value
@@ -604,8 +610,9 @@ fn backfillExistingNodes(
         }
 
         for (properties) |prop| {
-            const pv = (try store.getNodePropertyOrError(node_id, prop)) orelse continue;
-            const text = switch (pv) {
+            const copy = try store.copyNodeProperty(node_id, "", null, prop);
+            defer store.freeCopiedProperty(copy);
+            const text = switch (copy.get() orelse continue) {
                 .String => |s| s,
                 else => continue, // only string is indexable for FTS (skip Int/Float/Bool/Null/...)
             };
@@ -802,7 +809,7 @@ pub fn maintainFulltextOnWrite(
     // create/update time). Fall back to the default graph if the node is gone.
     // A missing graph is a clean no-op — never fail a user write for missing FTS.
     const gname = graph_name orelse blk: {
-        const np = store.getNodePtr(node_id) orelse break :blk graph_store.DEFAULT_GRAPH_NAME;
+        const np = (try store.getNodePtrHydratedChecked(node_id)) orelse break :blk graph_store.DEFAULT_GRAPH_NAME;
         break :blk np.graph_name;
     };
 
@@ -912,10 +919,10 @@ pub fn maintainFulltextOnWrite(
 /// Task 5 (geode-vectorization-and-reranking, 2026-08-29): when the shard
 /// lock's `getPtrUnlocked` misses (the node was evicted from the bounded
 /// cache before this hook ran, though still durable), fall back — OUTSIDE
-/// the shard lock — to `store.getNodePropertyValue`'s hydrate-on-miss path.
-/// That accessor is self-locking (`getOrHydratePtr`) and, like the resident
+/// the shard lock — to `store.copyNodeProperty`, which rebuilds the node from
+/// the engine. That accessor is self-locking and, like the resident
 /// fast path above, does NOT decrypt FLE — the same ciphertext-indexing
-/// posture is preserved on both paths. `error.NodeNotFound` there maps to
+/// posture is preserved on both paths. `.absent` there maps to
 /// the same "vanished, no fallback possible" `false` return as the old
 /// resident-only miss.
 ///
@@ -975,6 +982,8 @@ fn indexNodeDocument(
             resident = true;
             for (properties) |prop| {
                 const pv = np.properties.get(prop) orelse continue;
+                // A field another label protects is not indexed, sealed or not.
+                if (fle_values.governingLabel(np.labels, prop) != null) continue;
                 const text = switch (pv) {
                     .String => |s| s,
                     else => continue, // only string is indexable for FTS
@@ -986,27 +995,27 @@ fn indexNodeDocument(
     }
 
     // Fast path: resident node — copy property text under the shard's
-    // SHARED lock (realloc-safe). Fallback: hydrate-on-miss via
-    // getNodePropertyValue (self-locking, NO FLE decrypt — ciphertext
-    // indexing posture preserved), for nodes evicted from the bounded
-    // cache between write-commit and this hook.
-    // CANARY: REQ=REQ-FTS-MAINT-HYDRATE-001; FEATURE="FullText"; ASPECT=NonResidentFallback; STATUS=TESTED; TEST=tests/test_fts_bulk_merge_maintenance.zig; OWNER=fts; UPDATED=2026-08-29
+    // SHARED lock (realloc-safe). Fallback: `copyNodeProperty` (self-locking, NO
+    // FLE decrypt), for nodes evicted from the bounded cache between
+    // write-commit and this hook. Audit MEM-ENG: this hook holds no graph lock,
+    // so a pointer into the cache could be freed under it by a checkpoint.
+    // CANARY: REQ=REQ-FTS-MAINT-HYDRATE-001; FEATURE="FullText"; ASPECT=NonResidentFallback; STATUS=TESTED; TEST=tests/test_fts_bulk_merge_maintenance.zig; OWNER=fts; UPDATED=2026-12-24
+    // CANARY: REQ=REQ-MEM-ENG-FTS-HOOK-COPY; FEATURE="FullText"; ASPECT=OwnedPropertyCopy; STATUS=TESTED; TEST=tests/test_audit_fts_hook_copy.zig; OWNER=storage; UPDATED=2026-12-24
     if (!resident) {
-        // Never call the hydrating accessor while the shard lock is held —
-        // it is self-locking (getOrHydratePtr) and re-entrant cache calls
+        // Never call the copying accessor while the shard lock is held —
+        // it is self-locking and re-entrant cache calls
         // are forbidden (node_cache.zig's lockShardShared contract). We are
         // outside that lock here.
         for (properties) |prop| {
-            const pv = store.getNodePropertyValue(node_id, prop) catch |err| switch (err) {
-                error.NodeNotFound => return false, // genuinely gone — no fallback possible
-                error.PropertyNotFound => continue,
-                else => return err,
-            };
-            const text = switch (pv) {
-                .String => |s| s,
-                else => continue, // only string is indexable for FTS
+            const copy = try store.copyNodeProperty(node_id, "", null, prop);
+            defer store.freeCopiedProperty(copy);
+            const text = switch (copy) {
+                .absent => return false, // genuinely gone — no fallback possible
+                .none => continue,
+                .value => |pv| if (pv == .String) pv.String else continue, // only string is indexable for FTS
             };
             if (text.len == 0) continue;
+            if (document_text_read_hook) |hook| hook(text);
             try raw_props.append(allocator, .{ .key = prop, .text = try allocator.dupe(u8, text) });
         }
     }
@@ -1064,6 +1073,13 @@ pub fn registerFtsApplyHook() void {
 }
 
 // CANARY: REQ=REQ-SONNY-6433-FOLLOWER-FTS-REBUILD; FEATURE="FullText"; ASPECT=ApplyRemovedTextRebuild; STATUS=TESTED; TEST=tests/test_sonny6433_follower_fts_rebuild.zig; OWNER=fts; UPDATED=2026-11-12
+fn hydratedForApply(store: *graph_store.GraphStore, node_id: u64) ?*const graph_store.Node {
+    return store.getNodePtrHydratedChecked(node_id) catch |err| {
+        log.err("fts maintain (raft apply): node {d} could not be read: {}", .{ node_id, err });
+        return null;
+    };
+}
+
 /// SONNY-6433: an applied entry took the text in `key` away from a node
 /// (see `cluster_replication.FtsApplyTextHooks`): queue the covering indexes
 /// for a rebuild, as the executor's SET and REMOVE do.
@@ -1075,7 +1091,7 @@ fn ftsApplyRemovedTextHook(
 ) void {
     const global = graph_store.getCurrentGlobalStore() orelse return;
     if (store != global) return;
-    const node = store.getNodePtr(node_id) orelse return;
+    const node = hydratedForApply(store, node_id) orelse return;
     queueRebuildForRemovedText(graph_name, node.labels, key);
 }
 
@@ -1108,7 +1124,7 @@ fn ftsApplyMaintenanceHook(
     if (store != global) return;
 
     // Labels still resolvable for `.delete`: the hook fires pre-delete.
-    const node_ptr = store.getNodePtr(node_id) orelse return;
+    const node_ptr = hydratedForApply(store, node_id) orelse return;
 
     var arena = std.heap.ArenaAllocator.init(graph_store.global_allocator());
     defer arena.deinit();

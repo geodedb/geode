@@ -127,3 +127,148 @@ fn listEqualsExtList(values: []const Value, ext: []const ExtValue) bool {
     }
     return true;
 }
+
+// CANARY: REQ=REQ-AUDIT-QR3-KEY-HASH; FEATURE="ConstraintEnforcement"; ASPECT=EqualValuesHashAlike; STATUS=TESTED; TEST=tests/test_audit_txn_claims.zig; OWNER=engine; UPDATED=2026-12-22
+/// Adds `v` to `h`. Values `valuesEqual` calls equal add the same; a type with
+/// a rule of its own there needs it here too. Text is hashed where it is,
+/// however long; one that is not in NFC allocates its canonical form.
+pub fn hashValue(h: *std.hash.Wyhash, v: Value) error{OutOfMemory}!void {
+    return hashIn(h, v, false);
+}
+
+fn hashIn(h: *std.hash.Wyhash, v: Value, in_list: bool) error{OutOfMemory}!void {
+    if (value_order.numberOf(v)) |n| return hashNumber(h, n);
+    switch (v) {
+        // Every string type, and each type below, tells itself apart.
+        .Str => |s| return hashText(h, s),
+        .Text => |s| return hashText(h, s),
+        .Char => |c| return hashText(h, c.data),
+        .Varchar => |c| return hashText(h, c.data),
+        .List => |items| {
+            hashTag(h, .List, items.len);
+            for (items) |x| try hashIn(h, x, true);
+            return;
+        },
+        .ExtValue => |e| return hashExt(h, e),
+        else => std.hash.autoHash(h, std.meta.activeTag(v)),
+    }
+    switch (v) {
+        .Null, .Path, .Map => {},
+        .Node => |n| std.hash.autoHash(h, n.id),
+        .Edge => |e| std.hash.autoHash(h, e.id),
+        .Bool => |b| std.hash.autoHash(h, b),
+        .Bytea, .Json => |b| hashBytes(h, b),
+        .Jsonb => |j| hashBytes(h, j.data),
+        .Xml => |x| hashBytes(h, x.data),
+        .Date => |d| std.hash.autoHash(h, d.days_since_epoch),
+        .Time => |t| std.hash.autoHash(h, t.micros_since_midnight),
+        .TimeTZ => |t| std.hash.autoHash(h, t.utcMicros()),
+        .Timestamp => |t| std.hash.autoHash(h, t.micros_since_epoch),
+        .TimestampTZ => |t| std.hash.autoHash(h, t.micros_since_epoch_utc),
+        .Interval => |i| {
+            std.hash.autoHash(h, i.months);
+            std.hash.autoHash(h, i.dayTimeMicros());
+        },
+        .UUID => |u| h.update(&u.bytes),
+        .Enum => |e| std.hash.autoHash(h, .{ e.type_id, e.value_ordinal }),
+        .IntRange => |r| std.hash.autoHash(h, .{ r.lower, r.upper, r.bounds }),
+        .BitString, .VarBit => |b| {
+            std.hash.autoHash(h, b.bit_length);
+            hashBytes(h, b.bytes);
+        },
+        .Url => |u| {
+            hashBytes(h, u.scheme);
+            hashBytes(h, u.host);
+            std.hash.autoHash(h, u.port);
+            // `eqExtValues`, which compares list elements, stops here.
+            if (in_list) return;
+            hashBytes(h, u.path);
+            for ([_]?[]const u8{ u.query, u.fragment }) |part| {
+                std.hash.autoHash(h, part != null);
+                if (part) |b| hashBytes(h, b);
+            }
+        },
+        .Domain => |d| {
+            std.hash.autoHash(h, d.labels.len);
+            for (d.labels) |l| hashBytes(h, l);
+        },
+        .Str, .Text, .Char, .Varchar, .List, .ExtValue => unreachable,
+        .Int, .SmallInt, .BigInt, .Real, .Double, .Decimal => unreachable,
+    }
+}
+
+/// As `value_types.eqExtValues` compares them.
+fn hashExt(h: *std.hash.Wyhash, e: ExtValue) error{OutOfMemory}!void {
+    switch (e) {
+        .List => |items| {
+            hashTag(h, .List, items.len);
+            for (items) |x| try hashIn(h, property_codec.extValueToValue(x), true);
+            return;
+        },
+        else => std.hash.autoHash(h, std.meta.activeTag(e)),
+    }
+    switch (e) {
+        .IpAddr => |a| hashAddr(h, a),
+        .Subnet => |s| {
+            std.hash.autoHash(h, s.prefix_len);
+            hashAddr(h, s.addr);
+        },
+        .Mac => |m| h.update(&m.bytes),
+        .Hash => |x| {
+            std.hash.autoHash(h, x.alg);
+            hashBytes(h, x.digest);
+        },
+        .Currency => |c| h.update(&c.code),
+        .LanguageTag => |t| hashBytes(h, t.tag),
+        .LatLon => |l| hashFloats(h, &.{ l.lat, l.lon }),
+        .LatLonAlt => |l| hashFloats(h, &.{ l.lat, l.lon, l.alt }),
+        .Geometry => |g| hashBytes(h, g.wkb),
+        .Temperature => |t| hashFloats(h, &.{t.value_K}),
+        .Pressure => |p| hashFloats(h, &.{p.value_Pa}),
+        .VectorF32 => |x| {
+            std.hash.autoHash(h, x.data.len);
+            for (x.data) |f| hashFloats(h, &.{f});
+        },
+        .VectorI32 => |x| hashBytes(h, std.mem.sliceAsBytes(x.data)),
+        .Array => |a| {
+            std.hash.autoHash(h, a.elem_type);
+            hashBytes(h, a.data);
+        },
+        // `extValueToValue` made a `Value` of any other.
+        else => {},
+    }
+}
+
+fn hashTag(h: *std.hash.Wyhash, tag: std.meta.Tag(Value), len: usize) void {
+    std.hash.autoHash(h, tag);
+    std.hash.autoHash(h, len);
+}
+
+fn hashBytes(h: *std.hash.Wyhash, b: []const u8) void {
+    std.hash.autoHash(h, b.len);
+    h.update(b);
+}
+
+fn hashText(h: *std.hash.Wyhash, s: []const u8) error{OutOfMemory}!void {
+    const c = try canonical_string.canonical(std.heap.smp_allocator, s);
+    defer c.deinit(std.heap.smp_allocator);
+    std.hash.autoHash(h, std.meta.Tag(Value).Str);
+    hashBytes(h, c.bytes);
+}
+
+fn hashNumber(h: *std.hash.Wyhash, n: value_order.Number) void {
+    var buf: [32]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    value_order.writeNumberKey(&w, n) catch unreachable;
+    h.update(w.buffered());
+}
+
+fn hashFloats(h: *std.hash.Wyhash, floats: []const f64) void {
+    for (floats) |f| hashNumber(h, .{ .float = f });
+}
+
+fn hashAddr(h: *std.hash.Wyhash, addr: anytype) void {
+    switch (addr) {
+        inline else => |a| hashBytes(h, &a),
+    }
+}

@@ -119,6 +119,11 @@ pub const Query = struct {
     is_initial_with: bool = false,
     // CALL clause for MATCH ... CALL pattern (e.g., MATCH (n) CALL algo.bfs.stream(n) YIELD ...)
     call_clause: ?CallClause = null,
+    // Audit 2026-12-22: the RETURN items are the definitions of one LET that
+    // read each other: each is evaluated over the ones before it (the first
+    // over the incoming row), and the part answers one row, a column per
+    // definition (ISO/IEC 39075:2024 14.7 SR 9-11). `parser.letPart`.
+    let_definitions: bool = false,
     // Query chaining: supports CREATE ... WITH ... MATCH ... pattern
     // When WITH clause is present and followed by MATCH/CREATE, the next query is stored here
     // CANARY: REQ=REQ-GQL-CHAIN; FEATURE="Query Chaining via WITH"; ASPECT=AST; STATUS=TESTED; TEST=graph_algorithms; OWNER=parser; UPDATED=2025-10-10
@@ -674,6 +679,7 @@ pub const UseGraphStatement = struct {
 // Transaction control statements
 pub const StartTransactionStatement = struct {
     body: ?[]Statement = null, // Optional body for START TRANSACTION { statements }
+    read_only: bool = false, // START TRANSACTION READ ONLY
 };
 
 // Index operation statements

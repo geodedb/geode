@@ -53,6 +53,10 @@ fn now() u64 {
     return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
 }
 
+fn threadCpu() u64 {
+    return @intCast(std.Io.Clock.cpu_thread.now(io).nanoseconds);
+}
+
 // ---------------------------------------------------------------------------
 // Three in-process Raft nodes, every call timed
 // ---------------------------------------------------------------------------
@@ -60,6 +64,9 @@ fn now() u64 {
 const LibNet = struct {
     const Pending = struct { from: u64, to: u64, msg: raft_lib.Message };
     const Endpoint = struct { net: *LibNet, id: u64 };
+    /// `cpu_ns` far below the call's time: it waited (a disk, a lock or a
+    /// busy machine), it did not compute.
+    const Call = struct { node: u64 = 0, what: []const u8 = "none", bytes: usize = 0, cpu_ns: u64 = 0 };
 
     a: std.mem.Allocator,
     nodes: [3]*RaftNode = undefined,
@@ -70,6 +77,8 @@ const LibNet = struct {
     watched: usize = 0,
     /// The longest tick or delivery while the watched node was snapshotting.
     max_call_during_snapshot_ns: u64 = 0,
+    /// Which call that was.
+    max_call: Call = .{},
     calls_during_snapshot: u64 = 0,
 
     const vtable = raft_lib.Transport.VTable{ .send = &send };
@@ -124,11 +133,14 @@ const LibNet = struct {
         }
     }
 
-    fn timed(self: *LibNet, start: u64) void {
+    fn timed(self: *LibNet, start: u64, cpu_start: u64, call: Call) void {
         if (!self.nodes[self.watched].snapshotInProgress()) return;
         const took = now() - start;
         self.calls_during_snapshot += 1;
-        if (took > self.max_call_during_snapshot_ns) self.max_call_during_snapshot_ns = took;
+        if (took <= self.max_call_during_snapshot_ns) return;
+        self.max_call_during_snapshot_ns = took;
+        self.max_call = call;
+        self.max_call.cpu_ns = threadCpu() - cpu_start;
     }
 
     fn deliver(self: *LibNet) void {
@@ -137,8 +149,13 @@ const LibNet = struct {
             const p = self.queue.items[i];
             if (!self.cut[p.from] and !self.cut[p.to]) {
                 const t0 = now();
+                const cpu0 = threadCpu();
                 self.nodes[p.to - 1].stepInner(p.from, p.msg) catch {};
-                self.timed(t0);
+                self.timed(t0, cpu0, .{
+                    .node = p.to,
+                    .what = @tagName(p.msg),
+                    .bytes = if (p.msg == .install_snapshot) p.msg.install_snapshot.data.len else 0,
+                });
             }
             free(self.a, p.msg);
         }
@@ -146,10 +163,11 @@ const LibNet = struct {
     }
 
     fn round(self: *LibNet) void {
-        for (self.nodes) |n| {
+        for (self.nodes, 1..) |n, id| {
             const t0 = now();
+            const cpu0 = threadCpu();
             n.tick() catch {};
-            self.timed(t0);
+            self.timed(t0, cpu0, .{ .node = id, .what = "tick" });
         }
         self.deliver();
         io.sleep(.fromNanoseconds(200 * std.time.ns_per_us), .awake) catch {};
@@ -321,6 +339,10 @@ fn runCluster(store_node: usize) !void {
         store_node + 1,            node.appliedIndex(),                                  taken,                                                  snap_index,
         log_len,                   SNAPSHOT_EVERY,                                       node.stats.snapshot_create_max_ns / std.time.ns_per_ms, node.stats.snapshot_install_max_ns / std.time.ns_per_ms,
         net.calls_during_snapshot, net.max_call_during_snapshot_ns / std.time.ns_per_ms, HEARTBEAT_BUDGET_NS / std.time.ns_per_ms,
+    });
+    std.debug.print("SONNY-6636: the longest call was {s} on node {d} ({d} bytes of snapshot): {d} ms, of it {d} ms CPU\n", .{
+        net.max_call.what,                        net.max_call.node, net.max_call.bytes, net.max_call_during_snapshot_ns / std.time.ns_per_ms,
+        net.max_call.cpu_ns / std.time.ns_per_ms,
     });
     // The log is bounded: snapshots were taken, and the log holds no more
     // than a threshold's worth of entries past the last one (plus the

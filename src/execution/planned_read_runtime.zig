@@ -248,15 +248,7 @@ fn sessionTenantConcrete(context: ExecutionContext) bool {
 /// scope, or an RLS policy that may deny a row)? The storage-native runtime
 /// enforces neither, so `buildPlanIfSupported` demotes such a session to the
 /// legacy executor, and the ungated walks here refuse to run for one.
-///
-// CANARY: REQ=REQ-APPSEC-EXPLAIN-RLS; FEATURE="EXPLAIN"; ASPECT=EstimatesUnderSession; STATUS=TESTED; TEST=tests/test_appsec_session_isolation.zig; OWNER=security; UPDATED=2026-12-22
-///
-/// `wouldEvaluateRLS` asks the active session, so `context` is made that here:
-/// EXPLAIN had none, and its row estimates were the true counts of what a
-/// policy hides.
-pub fn sessionIsRestricted(context: ExecutionContext) bool {
-    const prev = execution.pushActiveContext(&context);
-    defer execution.popActiveContext(prev);
+fn sessionIsRestricted(context: ExecutionContext) bool {
     return sessionTenantConcrete(context) or execution.wouldEvaluateRLS();
 }
 
@@ -288,6 +280,7 @@ pub fn buildPlanIfSupported(allocator: std.mem.Allocator, q: *const ast.Query, c
     // mode; we ignore that error here and let the legacy path re-resolve and
     // surface it (so this guard never changes error behaviour).
     if (execution_mode == .storage_native and q.match.chains.len > 0) {
+        const concrete = sessionTenantConcrete(context);
         // REQ-PROFILE-RLS-TENANT-001: the storage-native runtime also has NO
         // RLS enforcement of its own — passesRLSFilter/passesRLSExprFilter
         // live in match_operations (the legacy executor). Normal
@@ -300,7 +293,7 @@ pub fn buildPlanIfSupported(allocator: std.mem.Allocator, q: *const ast.Query, c
         // legacy (RLS-aware) executor whenever the active session (pushed by
         // executeProfiledIfSupported above) would evaluate RLS policies.
         // CANARY: REQ=REQ-PROFILE-RLS-TENANT-001; FEATURE="PROFILE"; ASPECT=RLSBlindFastPathDemotion; STATUS=TESTED; TEST=tests/test_profile_rls_tenant.zig; OWNER=security; UPDATED=2026-08-29
-        if (sessionIsRestricted(context)) {
+        if (concrete or execution.wouldEvaluateRLS()) {
             // Bail to the legacy (tenant/RLS-aware) executor. Free the only
             // two allocations made so far (`graph_name` dupe + any binding
             // names); the rest are `defer`-freed. A `null` return is NOT an
@@ -2993,18 +2986,19 @@ fn collectStartSlots(
         }
         break :blk try slots.toOwnedSlice(allocator);
     };
-    errdefer allocator.free(initial);
+    var initial_live = true;
+    defer if (initial_live) allocator.free(initial);
 
     // Fewer label-index slots than the window needs: the index may be stale,
     // so collect the start slots from a full scan instead.
     if (stale_index_threshold) |needed| {
         if (pattern.labels.len > 0 and initial.len < needed) {
-            allocator.free(initial);
             return scanAndFilterStartSlots(allocator, adapter, graph_name, pattern, param_names, param_values, context);
         }
     }
 
     if (pattern.labels.len <= 1 and pattern.props == null) {
+        initial_live = false;
         return initial;
     }
 
@@ -3015,7 +3009,6 @@ fn collectStartSlots(
             try filtered.append(allocator, slot_id);
         }
     }
-    allocator.free(initial);
     return try filtered.toOwnedSlice(allocator);
 }
 
@@ -3550,6 +3543,7 @@ fn applyResultFilters(
     const keep = try allocator.alloc(bool, result.rows.len);
     defer allocator.free(keep);
     for (result.rows, keep) |row, *k| {
+        try execution.checkBudgets();
         const env = Env{
             .names = result.columns,
             .values = row,

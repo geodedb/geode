@@ -304,33 +304,20 @@ test "SONNY-6667: a coordinator shut down while its restore thread runs frees no
 
     // Node 3 starts behind it and is shut down, under CPU load, as soon as
     // its restore thread runs.
-    // A restore that ends between two looks at it is tried again with a new
-    // node 3: on a busy machine this thread may not run for that long.
-    var third: *ClusterCoordinator = undefined;
-    var third_live = false;
+    const third = try initNode(a, arena.allocator(), 3, dir);
+    var third_live = true;
     defer if (third_live) {
         third.deinit();
         a.destroy(third);
     };
-    const deadline = nowMillis() + 300_000;
-    start: while (true) {
-        third = try initNode(a, arena.allocator(), 3, dir);
-        third_live = true;
-        try third.start();
-        while (!restoring(third)) {
-            if (nowMillis() > deadline) {
-                std.debug.print("SONNY-6667: node 3's restore thread was never seen running (applied {d})\n", .{third.raft.appliedIndex()});
-                return error.Timeout;
-            }
-            if (third.raft.appliedIndex() > 0) {
-                third_live = false;
-                third.deinit();
-                a.destroy(third);
-                continue :start;
-            }
-            sleepMs(1);
+    try third.start();
+    const deadline = nowMillis() + 60_000;
+    while (!restoring(third)) {
+        if (nowMillis() > deadline) {
+            std.debug.print("SONNY-6667: node 3's restore thread never ran (applied {d})\n", .{third.raft.appliedIndex()});
+            return error.Timeout;
         }
-        break;
+        sleepMs(1);
     }
     var load: Load = .{};
     try load.start();

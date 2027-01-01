@@ -89,8 +89,7 @@ CALL geode.fts.search('<index>', '<query>'[, <max>]);
 Returns one row per match with two columns:
 
 - `node` — the matching node's id
-- `score` — the BM25 relevance score. In a tenant, or under row policies, it
-  counts only the documents the session may see
+- `score` — the BM25 relevance score
 
 The optional third argument caps the number of results. The call is reachable
 over the QUIC wire because results ride the generic GQL Execute+rows protocol —
@@ -223,6 +222,14 @@ After an index exists, ordinary write paths keep it current automatically:
   thread — never a group-commit worker thread — satisfying the fts engine's
   single-writer-thread contract. Bulk-MERGE'd nodes are searchable
   **immediately**, no rebuild required.
+- **A search may see another version than the nodes** — on the bulk paths
+  (simple `CREATE`, bulk `MERGE`, `/*+BATCH*/`) the index is brought up to date
+  after the write, when reads may run again (before the write is answered). A
+  read of another client in between sees the new node, but `geode.fts.*` does
+  not find it yet, or finds it by its old text. The vector indexes behind
+  `knn` are the same. All other parts of a read are of one version; see
+  [ENHANCED_TRANSACTION_ISOLATION.md](ENHANCED_TRANSACTION_ISOLATION.md)
+  (GAP-0959).
 - **After a restart** — the hooks find an index through a label -> index
   registry held in memory. The first hook on a graph after a restart fills
   it from the catalog's fulltext rows (written by CREATE INDEX, removed by

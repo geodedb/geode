@@ -140,37 +140,36 @@ test "set_user_active_semantics" {
 
     try user_mgmt.initUserStore(testing.allocator);
 
-    // Create a user (active=true). Its version never repeats for
-    // the name (firstAuthVersion), so the changes below count from it.
+    // Create a user (active=true, auth_version=1)
     try user_mgmt.createUser(testing.allocator, "suat", "Persistence Test Passphrase", "suat@x.com", .User, false);
-    const first = blk: {
+    {
         const u = user_mgmt.getUser("suat") orelse return error.TestSetupFailed;
         try testing.expect(u.active);
-        break :blk u.auth_version;
-    };
+        try testing.expectEqual(@as(u64, 1), u.auth_version);
+    }
 
-    // disable -> real change, version goes up by one
+    // disable -> real change, version bumps to 2
     try user_mgmt.setUserActive(testing.allocator, "suat", false);
     {
         const u = user_mgmt.getUser("suat") orelse return error.TestSetupFailed;
         try testing.expect(!u.active);
-        try testing.expectEqual(first + 1, u.auth_version);
+        try testing.expectEqual(@as(u64, 2), u.auth_version);
     }
 
-    // disable again -> no-op, version stays
+    // disable again -> no-op, version stays at 2
     try user_mgmt.setUserActive(testing.allocator, "suat", false);
     {
         const u = user_mgmt.getUser("suat") orelse return error.TestSetupFailed;
         try testing.expect(!u.active);
-        try testing.expectEqual(first + 1, u.auth_version);
+        try testing.expectEqual(@as(u64, 2), u.auth_version);
     }
 
-    // enable -> real change, version goes up by one
+    // enable -> real change, version bumps to 3
     try user_mgmt.setUserActive(testing.allocator, "suat", true);
     {
         const u = user_mgmt.getUser("suat") orelse return error.TestSetupFailed;
         try testing.expect(u.active);
-        try testing.expectEqual(first + 2, u.auth_version);
+        try testing.expectEqual(@as(u64, 3), u.auth_version);
     }
 }
 

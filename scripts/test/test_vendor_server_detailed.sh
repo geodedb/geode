@@ -2,9 +2,6 @@
 set -eu
 
 echo "=== Test: Vendor Server with Different Configurations ==="
-pkill -KILL quic-server 2>/dev/null || true
-sleep 1
-
 # Generate test certs
 cd vendor/quic
 mkdir -p test_certs
@@ -14,13 +11,14 @@ openssl req -x509 -newkey rsa:2048 -keyout test_certs/test.key -out test_certs/t
 echo ""
 echo "Test 1: Starting server in insecure mode..."
 ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --insecure > /tmp/vendor_insecure.log 2>&1 &
+SERVER_PID=$!
 sleep 3
 
 echo "Sending netcat packet to insecure server..."
 echo "test1" | nc -u 127.0.0.1 4433 &
 sleep 2
 
-pkill -KILL quic-server 2>/dev/null || true
+kill -KILL "$SERVER_PID" 2>/dev/null || true
 sleep 1
 
 if grep -q "recvfrom got" /tmp/vendor_insecure.log; then
@@ -33,13 +31,14 @@ fi
 echo ""
 echo "Test 2: Starting server in real TLS mode..."
 ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --real-tls --cert test_certs/test.crt --key test_certs/test.key > /tmp/vendor_realtls.log 2>&1 &
+SERVER_PID=$!
 sleep 3
 
 echo "Sending netcat packet to TLS server..."
 echo "test2" | nc -u 127.0.0.1 4433 &
 sleep 2
 
-pkill -KILL quic-server 2>/dev/null || true
+kill -KILL "$SERVER_PID" 2>/dev/null || true
 
 if grep -q "recvfrom got" /tmp/vendor_realtls.log; then
     echo "✅ Real TLS mode: Packets RECEIVED"

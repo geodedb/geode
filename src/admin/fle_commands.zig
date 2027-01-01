@@ -205,7 +205,7 @@ pub fn showPolicyStatus(allocator: std.mem.Allocator, schema_name: []const u8) !
     // SONNY-6327: copies made under the catalog mutex, owned here.
     const fields = (try catalog.copyTypeFields(allocator, schema_name)) orelse {
         std.debug.print("Schema '{s}' not found in FLE catalog.\n", .{schema_name});
-        std.debug.print("To register a schema, use encrypted field annotations.\n", .{});
+        std.debug.print("To encrypt a field, run CALL geode.fle.configureField('{s}', '<property>', {{visibility: ['<role>']}}) as an Admin.\n", .{schema_name});
         return;
     };
     defer fle_catalog.freeFieldCopies(allocator, fields);

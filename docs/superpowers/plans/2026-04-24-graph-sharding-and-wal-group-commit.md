@@ -29,7 +29,7 @@ Before starting, confirm the 2026-04-23 work is fully on `main` and reproduces t
   Run:
 
   ```bash
-  pkill -9 -f "geode serve --data-dir /tmp/geode-" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf /tmp/geode-sharding-baseline && mkdir -p /tmp/geode-sharding-baseline
   cd /home/benji/src/devnw/codepros/geode/geode
   zig build -Doptimize=ReleaseFast install 2>&1 | tail -3
@@ -1836,7 +1836,7 @@ The coordinator becomes `ShardedCoordinator` with N per-shard queues and N threa
 
   ```bash
   cd /home/benji/src/devnw/codepros/geode/geode
-  pkill -9 -f "geode serve --data-dir /tmp/geode-" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf /tmp/geode-phase2 && mkdir -p /tmp/geode-phase2
   zig build -Doptimize=ReleaseFast install 2>&1 | tail -3
   GEODE_ADMIN_PASSWORD="Geode1234Abc" GEODE_GROUP_COMMIT=1 \
@@ -2298,7 +2298,7 @@ After this task, each coordinator batch still writes its records but does NOT fs
 
   ```bash
   cd /home/benji/src/devnw/codepros/geode/geode
-  pkill -9 -f "geode serve --data-dir /tmp/geode-" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf /tmp/geode-phase3 && mkdir -p /tmp/geode-phase3
   zig build -Doptimize=ReleaseFast install 2>&1 | tail -3
   GEODE_ADMIN_PASSWORD="Geode1234Abc" GEODE_GROUP_COMMIT=1 \
@@ -2620,7 +2620,7 @@ Task 11 eliminates per-chunk reconnect. This task eliminates per-file reconnect 
 - [ ] **Step 12.3: Run the e2e seed against a local server.**
 
   ```bash
-  pkill -9 -f "geode serve --data-dir /tmp/geode-" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf /tmp/geode-phase4 && mkdir -p /tmp/geode-phase4
   cd /home/benji/src/devnw/codepros/geode/geode
   GEODE_ADMIN_PASSWORD="Geode1234Abc" GEODE_GROUP_COMMIT=1 \
@@ -2634,7 +2634,7 @@ Task 11 eliminates per-chunk reconnect. This task eliminates per-file reconnect 
   time GEODE_DSN="quic://127.0.0.1:3146/abs_eagleg?user=geode&pass=Geode1234Abc&insecure=true" \
       msft-graph seed --input /home/benji/eagleg-topology-data-16 \
       --parallel --workers 16 --chunk-size 1000 2>&1 | tee docs/performance/2026-04-24-sharding/phase4-run.log | tail -30
-  pkill -9 -f "geode serve --data-dir /tmp/geode-phase4" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   ```
 
 - [ ] **Step 12.4: Verify the node phase dropped.**
@@ -2675,7 +2675,7 @@ Task 11 eliminates per-chunk reconnect. This task eliminates per-file reconnect 
 - [ ] **Step 13.1: Run the full ingest on a clean server with all phases active.**
 
   ```bash
-  pkill -9 -f "geode serve --data-dir /tmp/geode-" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf /tmp/geode-final && mkdir -p /tmp/geode-final
   cd /home/benji/src/devnw/codepros/geode/geode
   GEODE_ADMIN_PASSWORD="Geode1234Abc" GEODE_GROUP_COMMIT=1 \
@@ -2691,7 +2691,7 @@ Task 11 eliminates per-chunk reconnect. This task eliminates per-file reconnect 
       msft-graph seed --input /home/benji/eagleg-topology-data-16 \
       --parallel --workers 16 --chunk-size 1000 2>&1 | tee docs/performance/2026-04-24-sharding/final-run.log | tail -30
   echo "=== end $(date -Iseconds) ==="
-  pkill -9 -f "geode serve --data-dir /tmp/geode-final" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   ```
 
 - [ ] **Step 13.2: Check the wall-clock.**
@@ -2715,7 +2715,7 @@ Task 11 eliminates per-chunk reconnect. This task eliminates per-file reconnect 
       -U geode -P Geode1234Abc --no-saved-session \
       --graph abs_eagleg \
       "MATCH ()-[r]->() RETURN count(r) AS edges"
-  pkill -9 -f "geode serve --data-dir /tmp/geode-final" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   ```
 
   Expected: `nodes = 9350` and `edges = 35208` (matches the R13 baseline).

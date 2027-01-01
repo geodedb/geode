@@ -113,9 +113,9 @@ const max_keyword_len: usize = 22;
 /// longer than any keyword (and so equals none).
 fn caseNormalForm(word: []const u8, buf: *[max_keyword_len]u8) ?[]const u8 {
     var n: usize = 0;
-    // Not valid UTF-8, so no keyword (the iterator asserts validity).
-    const view = std.unicode.Utf8View.init(word) catch return null;
-    var it = view.iterator();
+    // Every keyword is ASCII, and what is not UTF-8 is no keyword.
+    const text = std.unicode.Utf8View.init(word) catch return null;
+    var it = text.iterator();
     while (it.nextCodepoint()) |cp| {
         const upper = unicode.toUpperCase(cp);
         // Every keyword is ASCII; a character whose upper case is not

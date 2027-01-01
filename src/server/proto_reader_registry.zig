@@ -61,6 +61,9 @@ pub const Handle = struct {
     /// pre-existing handles keep compiling; null = cancellation not
     /// supported for this reader.
     requestCancel: ?*const fn (self: *anyopaque) void = null,
+    /// A client's CANCEL: cancel the statement the reader is running. False
+    /// when it is running none.
+    cancelStatement: ?*const fn (self: *anyopaque) bool = null,
 };
 
 /// Snapshot of the slowest-progressing reader; returned by
@@ -256,27 +259,20 @@ pub const Registry = struct {
         return n;
     }
 
-    /// SONNY-1841: request cancellation of the reader(s) driving a SPECIFIC
-    /// QUIC stream id — the plumbing behind the per-stream CANCEL wire message
-    /// (and a peer STOP_SENDING / reset for that stream). Sets the target
-    /// stream's existing `cancel_requested` atomic so its in-flight statement
-    /// (including a mutation waiting on / holding the per-graph write lock)
-    /// aborts and releases the lock at the next row/batch boundary, instead of
-    /// running to its own ~120s deadline while the next writer waits it out.
-    /// Reuses the GAP-ENT-0045 `requestCancel` callback. Returns the number of
-    /// matching readers whose cancel was requested (0 = no such live stream).
-    /// `conn_id` is the asking connection: stream ids repeat on every one
-    /// (0, 4, 8, ...), so without it one client cancelled everyone's statements.
-    pub fn requestCancelByStreamId(self: *Registry, conn_id: usize, stream_id: u64) usize {
+    /// Request cancellation of the reader driving `stream_id` on connection
+    /// `conn_id` (the CANCEL wire message, SONNY-1841). Stream ids repeat on
+    /// every QUIC connection, so the id alone names a stream of every client.
+    /// Returns the number of running statements cancelled.
+    pub fn requestCancelStream(self: *Registry, conn_id: usize, stream_id: u64) usize {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         var n: usize = 0;
         for (self.entries.items) |entry| {
-            if (entry.getConnId(entry.self) != conn_id or entry.getStreamId(entry.self) != stream_id) continue;
-            const cb = entry.requestCancel orelse continue;
-            cb(entry.self);
-            n += 1;
+            if (entry.getConnId(entry.self) != conn_id) continue;
+            if (entry.getStreamId(entry.self) != stream_id) continue;
+            const cb = entry.cancelStatement orelse continue;
+            if (cb(entry.self)) n += 1;
         }
         return n;
     }
@@ -306,6 +302,7 @@ const FakeReader = struct {
     /// string (`connIdOf`) so the older cases read as before.
     conn: ?usize = null,
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    running: bool = true,
 
     fn getActivity(ptr: *anyopaque) u64 {
         const self: *FakeReader = @ptrCast(@alignCast(ptr));
@@ -331,6 +328,13 @@ const FakeReader = struct {
         self.cancel_requested.store(true, .release);
     }
 
+    fn cancelStatement(ptr: *anyopaque) bool {
+        const self: *FakeReader = @ptrCast(@alignCast(ptr));
+        if (!self.running) return false;
+        self.cancel_requested.store(true, .release);
+        return true;
+    }
+
     fn handle(self: *FakeReader) Handle {
         return .{
             .self = @ptrCast(self),
@@ -339,6 +343,7 @@ const FakeReader = struct {
             .getPeerAddr = FakeReader.getPeerAddr,
             .getConnId = FakeReader.getConnId,
             .requestCancel = FakeReader.requestCancel,
+            .cancelStatement = FakeReader.cancelStatement,
         };
     }
 };
@@ -368,27 +373,50 @@ test "sonny1841_request_cancel_by_stream_id" {
 
     var a = FakeReader{ .activity = 10, .stream_id = 4, .peer = "10.0.0.1" };
     var b = FakeReader{ .activity = 20, .stream_id = 8, .peer = "10.0.0.1" };
-    var c = FakeReader{ .activity = 30, .stream_id = 8, .peer = "10.0.0.2" };
+    var c = FakeReader{ .activity = 30, .stream_id = 12, .peer = "10.0.0.2" };
     try reg.register(testing.allocator, a.handle());
     try reg.register(testing.allocator, b.handle());
     try reg.register(testing.allocator, c.handle());
 
-    // Cancelling stream 8 sets ONLY that connection's stream 8: `c` is
-    // another client's stream of the same id.
-    const conn = FakeReader.connIdOf("10.0.0.1");
-    try testing.expectEqual(@as(usize, 1), reg.requestCancelByStreamId(conn, 8));
+    // Cancelling stream 8 sets ONLY stream 8's flag.
+    try testing.expectEqual(@as(usize, 1), reg.requestCancelStream(FakeReader.connIdOf("10.0.0.1"), 8));
     try testing.expect(!a.cancel_requested.load(.acquire));
     try testing.expect(b.cancel_requested.load(.acquire));
     try testing.expect(!c.cancel_requested.load(.acquire));
 
     // An unknown stream id cancels nothing and reports zero.
-    try testing.expectEqual(@as(usize, 0), reg.requestCancelByStreamId(conn, 999));
+    try testing.expectEqual(@as(usize, 0), reg.requestCancelStream(FakeReader.connIdOf("10.0.0.1"), 999));
     try testing.expect(!a.cancel_requested.load(.acquire));
     try testing.expect(!c.cancel_requested.load(.acquire));
 
     // A second, distinct stream id still resolves independently.
-    try testing.expectEqual(@as(usize, 1), reg.requestCancelByStreamId(conn, 4));
+    try testing.expectEqual(@as(usize, 1), reg.requestCancelStream(FakeReader.connIdOf("10.0.0.1"), 4));
     try testing.expect(a.cancel_requested.load(.acquire));
+}
+
+test "Registry cancel by stream id stays on its own connection" {
+    var reg = Registry.init();
+    defer reg.deinit(testing.allocator);
+
+    var victim = FakeReader{ .activity = 10, .stream_id = 0, .peer = "10.0.0.1", .conn = 1 };
+    var attacker = FakeReader{ .activity = 20, .stream_id = 0, .peer = "10.0.0.2", .conn = 2 };
+    try reg.register(testing.allocator, victim.handle());
+    try reg.register(testing.allocator, attacker.handle());
+
+    try testing.expectEqual(@as(usize, 1), reg.requestCancelStream(2, 0));
+    try testing.expect(attacker.cancel_requested.load(.acquire));
+    try testing.expect(!victim.cancel_requested.load(.acquire));
+}
+
+test "Registry cancel by stream id counts only a running statement" {
+    var reg = Registry.init();
+    defer reg.deinit(testing.allocator);
+
+    var idle = FakeReader{ .activity = 10, .stream_id = 4, .peer = "10.0.0.1", .conn = 1, .running = false };
+    try reg.register(testing.allocator, idle.handle());
+
+    try testing.expectEqual(@as(usize, 0), reg.requestCancelStream(1, 4));
+    try testing.expect(!idle.cancel_requested.load(.acquire));
 }
 
 test "Registry unregister is idempotent when entry missing" {

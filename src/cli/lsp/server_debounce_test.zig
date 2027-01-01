@@ -85,3 +85,40 @@ test "F-01: flushPendingDiagnostics within debounce window does not send" {
     try testing.expectEqual(@as(usize, 0), srv.diagnostics_send_count_for_test);
     try testing.expect(srv.isDirty(uri));
 }
+
+// CANARY: REQ=REQ-AUDIT-T5-DEBOUNCE-KEYS; FEATURE="DidChangeDebounce"; ASPECT=OwnedKeys; STATUS=TESTED; TEST=src/cli/lsp/server_debounce_test.zig; OWNER=lsp; UPDATED=2026-12-22
+test "audit T5: a closed document leaves no debounce entry behind" {
+    const allocator = testing.allocator;
+    var srv = try newDebounceServer(allocator);
+    defer srv.deinit();
+
+    // `documents.close` frees the document's URI, which was the map's key:
+    // the next lookup or flush of that bucket read freed memory.
+    for (0..100) |i| {
+        var buf: [64]u8 = undefined;
+        const uri = try std.fmt.bufPrint(&buf, "file:///closed-{d}.gql", .{i});
+        try srv.documents.open(uri, "RETURN 1", 1);
+        srv.markDocumentDirty(uri);
+        const close = try std.fmt.allocPrint(allocator, "{{\"textDocument\":{{\"uri\":\"{s}\"}}}}", .{uri});
+        defer allocator.free(close);
+        const params = try std.json.parseFromSlice(std.json.Value, allocator, close, .{});
+        defer params.deinit();
+        try srv.handleDidClose(params.value);
+        try testing.expect(!srv.isDirty(uri));
+    }
+    try testing.expectEqual(@as(usize, 0), srv.debounce_state.count());
+}
+
+test "audit T5: a flushed document leaves no debounce entry behind" {
+    const allocator = testing.allocator;
+    var srv = try newDebounceServer(allocator);
+    defer srv.deinit();
+    for ([_][]const u8{ "file:///a.gql", "file:///b.gql", "file:///c.gql" }) |uri| {
+        try srv.documents.open(uri, "RETURN 1", 1);
+        srv.markDocumentDirty(uri);
+    }
+    srv.diagnostics_send_count_for_test = 0;
+    try srv.flushPendingDiagnostics(srv.lastChangeNanos("file:///c.gql").? + 200 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(usize, 3), srv.diagnostics_send_count_for_test);
+    try testing.expectEqual(@as(usize, 0), srv.debounce_state.count());
+}

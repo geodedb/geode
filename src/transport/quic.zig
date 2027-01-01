@@ -31,6 +31,7 @@ fn monoNsRaw() u64 {
 // CANARY: REQ=REQ-GQL-074; FEATURE="Network Transport"; ASPECT=QUICCore; STATUS=IMPL; TEST=TestCANARY_REQ_GQL_074_QUICCore; OWNER=wire; UPDATED=2026-11-14
 
 const logging = @import("logging");
+const key_update_limit = @import("key_update_limit.zig");
 const tlog = logging.scoped("transport");
 const Attr = logging.Attr;
 const quic_response_metrics = @import("quic_response_metrics");
@@ -490,6 +491,8 @@ pub const QuicTransport = struct {
     /// Heap-allocated endpoint (via api.endpointInit / api.endpointDeinit).
     endpoint: ?*Endpoint = null,
     connections: std.ArrayList(*QuicConnection),
+    /// When `closeKeyUpdateFloods` last looked.
+    key_updates_seen_ms: i64 = 0,
     // GAP-0202: Mutex for thread-safe connection list access in async mode
     connections_mutex: std.Io.Mutex = std.Io.Mutex.init,
     /// 2026-06-08 idle-CPU fix: lock-free mirror of `connections.items.len`,
@@ -1179,6 +1182,27 @@ pub const QuicTransport = struct {
         return stalled;
     }
 
+    // CANARY: REQ=REQ-AUDIT-R4-M5-KEY-UPDATE-FLOOD; FEATURE="QUICTransport"; ASPECT=KeyUpdateLimit; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=transport; UPDATED=2026-12-23
+    /// Close the connections whose peer floods key updates
+    /// (`key_update_limit.zig`). Looks once a second; the accept loop calls it,
+    /// the thread that frees the inner connections (`drainPendingDestroy`).
+    pub fn closeKeyUpdateFloods(self: *QuicTransport) void {
+        const now: i64 = @intCast(monoNsRaw() / std.time.ns_per_ms);
+        if (now - self.key_updates_seen_ms < 1000) return;
+        self.key_updates_seen_ms = now;
+        self.connections_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.connections_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        for (self.connections.items) |conn| {
+            const qc = conn.quic_connection orelse continue;
+            if (conn.shutdown_requested.load(.acquire)) continue;
+            const updates = @atomicLoad(u64, &qc.rx_key_gen, .monotonic);
+            const packet = @atomicLoad(u64, &qc.rx_key_gen_start_pn, .monotonic);
+            if (!conn.key_updates.floods(now, updates, packet)) continue;
+            logging.scoped("quic").warn("closing a QUIC connection whose peer floods key updates", &.{logging.Attr.int("updates", @intCast(@min(updates, std.math.maxInt(i64))))});
+            conn.requestShutdown(app_error.server_teardown);
+        }
+    }
+
     /// #864 §6.6: snapshot the max-observed `poll(0)` cycle latency
     /// (nanoseconds).  Surfaces pollLoop saturation independently of the
     /// proto-reader would-block counter so dashboards can alert on the
@@ -1445,6 +1469,8 @@ pub const QuicConnection = struct {
     /// to 10 000 `streams_mu` locks inside that hold and stalling the accept loop
     /// on every `/metrics` scrape.
     tracked_stream_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// `closeKeyUpdateFloods`'s, under `connections_mutex`.
+    key_updates: key_update_limit.Window = .{},
 
     pub fn openStream(self: *QuicConnection, bidirectional: bool) !*QuicStream {
         const qc = self.quic_connection orelse return QuicError.Closed;
@@ -1578,6 +1604,18 @@ pub const QuicConnection = struct {
     pub fn exportKeyingMaterial(self: *QuicConnection, label: []const u8, out: []u8) !void {
         const qc = self.quic_connection orelse return error.NoTlsContext;
         return exportTlsKeyingMaterial(qc, label, out);
+    }
+
+    /// The peer's address without its port, as in `peer_conn_limit.PeerKey`;
+    /// null when it is not an IP one.
+    pub fn peerKey(self: *QuicConnection) ?[16]u8 {
+        const qc = self.quic_connection orelse return null;
+        const ip = qc.peer.getIpBytes();
+        return switch (ip.len) {
+            4 => [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff } ++ ip[0..4].*,
+            16 => ip[0..16].*,
+            else => null,
+        };
     }
 
     /// Return a human-readable IP string for the peer (e.g. "192.168.1.1").

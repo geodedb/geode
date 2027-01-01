@@ -596,7 +596,7 @@ pub const TxnCoordinator = struct {
                 };
                 switch (node_op.op_type) {
                     .create => {
-                        if (self.store.getNodePtr(node_op.node_id) == null) {
+                        if ((try self.store.getNodePtrHydratedChecked(node_op.node_id)) == null) {
                             const labels = [_][]const u8{node_op.label};
                             const label_slice: []const []const u8 = if (node_op.label.len > 0) &labels else &.{};
                             self.store.createNodeWithId(node_op.node_id, label_slice, graph_name) catch |err| switch (err) {
@@ -618,7 +618,7 @@ pub const TxnCoordinator = struct {
                         // the target graph first (no-op once hydrated / for a
                         // non-deferred graph) so the by-id gate sees the node.
                         try self.store.ensureGraphHydratedForReplicatedApply(graph_name);
-                        if (self.store.getNodePtr(node_op.node_id) != null) {
+                        if ((try self.store.getNodePtrHydratedChecked(node_op.node_id)) != null) {
                             for (node_op.props) |p| {
                                 try self.store.setNodeProperty(node_op.node_id, p.key, p.value);
                             }

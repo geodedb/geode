@@ -38,6 +38,10 @@
 // secret). The scan refuses a computed-name secret lookup with a fallback;
 // the runners now fail the test with UnknownSecretError instead.
 //
+// `$(random_passphrase)` is the one generator the scan resolves: to the text
+// its function prints (scripts/lib/throwaway_server.sh), the random part at
+// its weakest. Any other `$(...)` stays one short word.
+//
 // CANARY: REQ=REQ-SONNY-6451-UNKNOWN-SECRET; FEATURE="GQL Auth DDL"; ASPECT=UndeclaredSecretIsAnError; STATUS=TESTED; TEST=tests/test_sonny6436_fixture_secrets.zig; OWNER=security; UPDATED=2026-11-12
 // CANARY: REQ=REQ-SONNY-6447-FIXTURE-SECRETS; FEATURE="GQL Auth DDL"; ASPECT=ClientsAndUserPasswords; STATUS=TESTED; TEST=tests/test_sonny6436_fixture_secrets.zig; OWNER=security; UPDATED=2026-11-12
 // CANARY: REQ=REQ-SONNY-6436-FIXTURE-SECRETS; FEATURE="GQL Auth DDL"; ASPECT=Regression; STATUS=TESTED; TEST=tests/test_sonny6436_fixture_secrets.zig; OWNER=security; UPDATED=2026-11-12
@@ -58,6 +62,9 @@ const password_keys = [_][]const u8{ "GEODE_ADMIN_PASSWORD", "GEODE_DEFAULT_PASS
 const hmac_keys = [_][]const u8{ "GEODE_AUTH_HMAC_KEY", "GEODE_TDE_KEY" };
 /// The one generator accepted for an HMAC key: 32 random bytes, hex.
 const hmac_generator = "$(openssl rand -hex 32)";
+/// Prints the scripts' random admin passphrase.
+const passphrase_function = "random_passphrase";
+const passphrase_library = "scripts/lib/throwaway_server.sh";
 /// Python dictionary / environment keys naming the admin password or, for
 /// `user_password`, a user's password (SONNY-6447: CREATE USER checks it
 /// against the same policy).
@@ -171,9 +178,46 @@ fn evalValue(aa: std.mem.Allocator, text: []const u8, value: []const u8, depth: 
     }
 }
 
-/// `value` with each `$(...)` replaced by "x", the weakest output a
-/// generator can give (one short lowercase word).
-fn weakestExpansion(aa: std.mem.Allocator, value: []const u8) ![]const u8 {
+/// Where `text` (one shell script) defines `random_passphrase`, if it does.
+fn passphraseDefinition(text: []const u8) ?usize {
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, text, pos, passphrase_function)) |i| {
+        pos = i + passphrase_function.len;
+        if (Scan.isComment(text, i)) continue;
+        if (std.mem.startsWith(u8, text[pos..], "()")) return i;
+        if (std.mem.endsWith(u8, text[0..i], "function ")) return i;
+    }
+    return null;
+}
+
+/// What the `random_passphrase` that `text` defines prints at its weakest:
+/// the format of its `printf '...' "$(...)"`, with "x" for `%s`. Null when
+/// `text` defines none; an error when the function does anything else, since
+/// its output is then unknown.
+fn weakestPassphrase(aa: std.mem.Allocator, text: []const u8) !?[]const u8 {
+    const at = passphraseDefinition(text) orelse return null;
+    const open = passphrase_function ++ "() {\n";
+    if (!std.mem.startsWith(u8, text[at..], open)) return error.UnreadablePassphraseFunction;
+    const start = at + open.len;
+    const end = std.mem.indexOfPos(u8, text, start, "\n}") orelse return error.UnreadablePassphraseFunction;
+    const line = std.mem.trim(u8, text[start..end], " \t");
+    const head = "printf '";
+    if (std.mem.indexOfScalar(u8, line, '\n') != null or !std.mem.startsWith(u8, line, head)) return error.UnreadablePassphraseFunction;
+    const close = std.mem.indexOfScalarPos(u8, line, head.len, '\'') orelse return error.UnreadablePassphraseFunction;
+    const format = line[head.len..close];
+    // One argument, a command's output, and nothing after it.
+    const arg = line[close + 1 ..];
+    if (!std.mem.startsWith(u8, arg, " \"$(") or !std.mem.endsWith(u8, arg, ")\"") or
+        std.mem.count(u8, arg, "\"") != 2) return error.UnreadablePassphraseFunction;
+    const out = try std.mem.replaceOwned(u8, aa, format, "%s", "x");
+    if (std.mem.count(u8, format, "%s") != 1 or std.mem.indexOfAny(u8, out, "%\\") != null) return error.UnreadablePassphraseFunction;
+    return out;
+}
+
+/// `value` with each `$(random_passphrase)` replaced by `passphrase` and any
+/// other `$(...)` by "x", the weakest output a generator can give (one short
+/// lowercase word).
+fn weakestExpansion(aa: std.mem.Allocator, value: []const u8, passphrase: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < value.len) {
@@ -184,7 +228,8 @@ fn weakestExpansion(aa: std.mem.Allocator, value: []const u8) ![]const u8 {
                 if (value[j] == '(') depth += 1;
                 if (value[j] == ')') depth -= 1;
             }
-            try out.append(aa, 'x');
+            const known = std.mem.eql(u8, value[i..j], "$(" ++ passphrase_function ++ ")");
+            try out.appendSlice(aa, if (known) passphrase else "x");
             i = j;
             continue;
         }
@@ -197,7 +242,10 @@ fn weakestExpansion(aa: std.mem.Allocator, value: []const u8) ![]const u8 {
 const Scan = struct {
     aa: std.mem.Allocator,
     policy: PasswordPolicy,
+    /// What `$(random_passphrase)` prints at its weakest.
+    passphrase: []const u8 = "x",
     bad: usize = 0,
+    passphrases_checked: usize = 0,
     passwords_checked: usize = 0,
     hmac_checked: usize = 0,
     secret_lookups_checked: usize = 0,
@@ -216,7 +264,8 @@ const Scan = struct {
     fn checkPassword(self: *Scan, path: []const u8, text: []const u8, pos: usize, value: []const u8) !void {
         if (std.mem.indexOfScalar(u8, value, '$') != null and std.mem.indexOf(u8, value, "$(") == null) return; // a variable, checked where it is set
         self.passwords_checked += 1;
-        const weakest = try weakestExpansion(self.aa, value);
+        if (std.mem.indexOf(u8, value, "$(" ++ passphrase_function ++ ")") != null) self.passphrases_checked += 1;
+        const weakest = try weakestExpansion(self.aa, value, self.passphrase);
         if (self.policy.check(weakest)) |v| {
             std.debug.print("{s}:{d}: seeds admin password \"{s}\": {s}\n", .{ path, lineOf(text, pos), value, self.policy.message(v) });
             self.bad += 1;
@@ -399,11 +448,23 @@ const Scan = struct {
             try self.pythonDefaults(path, text);
             self.pythonSecretFallbacks(path, text);
         } else {
-            try self.assignedValues(text, &password_keys, onPassword, path);
-            try self.assignedValues(text, &hmac_keys, onHmac, path);
-            try self.expansionDefaults(path, text);
+            try self.script(path, text);
         }
         try self.dsnPasswords(path, text);
+    }
+
+    /// Anything but Zig and Python. A script's own `random_passphrase` hides
+    /// the library's.
+    fn script(self: *Scan, path: []const u8, text: []const u8) !void {
+        const library = self.passphrase;
+        defer self.passphrase = library;
+        if (weakestPassphrase(self.aa, text) catch |err| {
+            std.debug.print("{s}: cannot tell what {s} prints\n", .{ path, passphrase_function });
+            return err;
+        }) |own| self.passphrase = own;
+        try self.assignedValues(text, &password_keys, onPassword, path);
+        try self.assignedValues(text, &hmac_keys, onHmac, path);
+        try self.expansionDefaults(path, text);
     }
 
     fn wanted(path: []const u8) bool {
@@ -457,6 +518,7 @@ test "SONNY-6436: every admin password and auth-chain key the in-repo scripts an
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var scan: Scan = .{ .aa = arena.allocator(), .policy = PasswordPolicy.geodeSecure() };
+    scan.passphrase = (try weakestPassphrase(arena.allocator(), try readFileAlloc(arena.allocator(), passphrase_library))) orelse return error.NoPassphraseFunction;
     try scan.tree("tests");
     try scan.tree("scripts");
     try scan.tree("deployment");
@@ -466,6 +528,7 @@ test "SONNY-6436: every admin password and auth-chain key the in-repo scripts an
     try testing.expect(scan.files > 0);
     try testing.expect(scan.hmac_checked >= 2);
     try testing.expect(scan.passwords_checked > 10);
+    try testing.expect(scan.passphrases_checked > 0);
     try testing.expectEqual(@as(usize, 0), scan.bad);
 }
 
@@ -531,7 +594,7 @@ test "SONNY-6436: the scan resolves hand-offs and generated values" {
     values.clearRetainingCapacity();
     try evalValue(aa, text, "$GOOD", 0, &values);
     try testing.expectEqualStrings(hmac_generator, values.items[0]);
-    try testing.expectEqualStrings("Otel Compose x Passphrase", try weakestExpansion(aa, "Otel Compose $(od -An) Passphrase"));
+    try testing.expectEqualStrings("Otel Compose x Passphrase", try weakestExpansion(aa, "Otel Compose $(od -An) Passphrase", "never used"));
 
     var scan: Scan = .{ .aa = aa, .policy = PasswordPolicy.geodeSecure() };
     try scan.assignedValues(text, &password_keys, Scan.onPassword, "fixture");
@@ -542,4 +605,49 @@ test "SONNY-6436: the scan resolves hand-offs and generated values" {
     // and the passphrase around od are accepted.
     try testing.expectEqual(@as(usize, 2), scan.hmac_checked);
     try testing.expectEqual(@as(usize, 4), scan.bad);
+}
+
+test "the scan reads what random_passphrase prints and trusts no other generator" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const good =
+        \\# random_passphrase() is described here.
+        \\random_passphrase() {
+        \\    printf 'throwaway lantern %s 7Q' "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+        \\}
+        \\
+    ;
+    try testing.expectEqualStrings("throwaway lantern x 7Q", (try weakestPassphrase(aa, good)).?);
+    try testing.expectEqual(@as(?[]const u8, null), try weakestPassphrase(aa, "PW=\"$(random_passphrase)\"\n# random_passphrase() {\n"));
+
+    // Its output is unknown: more than the one printf, another command, a
+    // format that is not plain text around one %s.
+    for ([_][]const u8{
+        "random_passphrase() {\n    printf 'throwaway lantern %s 7Q' \"$(od)\"\n    echo\n}\n",
+        "random_passphrase() {\n    printf 'throwaway lantern %s 7Q' \"$(od)\" | cut -c1-3\n}\n",
+        "random_passphrase() {\n    echo \"$(od)\"\n}\n",
+        "random_passphrase() {\n    printf 'throwaway lantern %.1s 7Q' \"$(od)\"\n}\n",
+        "random_passphrase() {\n    printf 'throwaway lantern 7Q' \"$(od)\"\n}\n",
+        "function random_passphrase {\n    printf 'throwaway lantern %s 7Q' \"$(od)\"\n}\n",
+        "random_passphrase() { printf 'throwaway lantern %s 7Q' \"$(od)\"; }\n",
+    }) |text| try testing.expectError(error.UnreadablePassphraseFunction, weakestPassphrase(aa, text));
+
+    const uses = "PW=\"$(random_passphrase)\"\nGEODE_ADMIN_PASSWORD=\"$PW\" x\n";
+    const weak = "random_passphrase() {\n    printf 'lantern %s' \"$(od)\"\n}\n";
+    var scan: Scan = .{ .aa = aa, .policy = PasswordPolicy.geodeSecure(), .passphrase = (try weakestPassphrase(aa, good)).? };
+    try scan.script("fixture.sh", uses);
+    try testing.expectEqual(@as(usize, 0), scan.bad);
+    // Another generator; the function's text made weak; a script's own weak
+    // function, for that script only.
+    try scan.script("fixture.sh", "GEODE_ADMIN_PASSWORD=\"$(other)\" x\n");
+    try testing.expectEqual(@as(usize, 1), scan.bad);
+    try scan.script("fixture.sh", weak ++ uses);
+    try testing.expectEqual(@as(usize, 2), scan.bad);
+    try scan.script("fixture.sh", uses);
+    try testing.expectEqual(@as(usize, 2), scan.bad);
+    scan.passphrase = (try weakestPassphrase(aa, weak)).?;
+    try scan.script("fixture.sh", uses);
+    try testing.expectEqual(@as(usize, 3), scan.bad);
+    try testing.expectEqual(@as(usize, 4), scan.passphrases_checked);
 }

@@ -505,6 +505,78 @@ pub fn hasUnsavedRestriction(username: []const u8) bool {
     return hasUnsavedLocked(username);
 }
 
+// CANARY: REQ=REQ-AUDIT-FORWARDED-IDENTITY; FEATURE="EnvelopeTrustGate"; ASPECT=StandingHere; STATUS=TESTED; TEST=tests/test_audit_forwarded_limits.zig; OWNER=security; UPDATED=2026-12-24
+/// The names dropped since the start, each with the number of its last drop;
+/// 0 while the first is under way, or if it failed; it moves again when the
+/// name is created. Guarded by
+/// `user_store_mutex`; one entry per name an Admin dropped.
+var dropped_users: std.StringHashMapUnmanaged(u64) = .empty;
+var drops: u64 = 0;
+
+/// Before `username` is deleted: without room to record it the deletion fails.
+/// The number moves when the user is gone, as one who could not be deleted
+/// keeps their account.
+fn reserveDropped(username: []const u8) !void {
+    const gpa = std.heap.c_allocator;
+    user_store_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    defer user_store_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+    const place = try dropped_users.getOrPut(gpa, username);
+    if (!place.found_existing) {
+        place.key_ptr.* = gpa.dupe(u8, username) catch |err| {
+            dropped_users.removeByPtr(place.key_ptr);
+            return err;
+        };
+        place.value_ptr.* = 0;
+    }
+}
+
+fn noteDroppedLocked(username: []const u8) void {
+    drops += 1;
+    if (dropped_users.getPtr(username)) |number| number.* = drops;
+}
+
+fn deinitDroppedLocked() void {
+    var names = dropped_users.keyIterator();
+    while (names.next()) |name| std.heap.c_allocator.free(name.*);
+    dropped_users.deinit(std.heap.c_allocator);
+    dropped_users = .empty;
+}
+
+/// What a login of a user would meet here, their password aside.
+pub const Standing = union(enum) {
+    /// No such user, nor one dropped since the start: nothing of a dropped
+    /// user is stored.
+    unknown,
+    /// Disabled, dropped, or locked out by a change that could not be saved.
+    refused: u64,
+    account: u64,
+
+    /// Which account of the name it is, for as long as the process: the number
+    /// changes when the user is dropped. One first made here is still whom a
+    /// peer spoke of before, and both are 0.
+    pub fn number(self: Standing) u64 {
+        return switch (self) {
+            .unknown => 0,
+            .refused, .account => |n| n,
+        };
+    }
+};
+
+/// Ask again when `authInvalidationEpoch` moved.
+pub fn standing(username: []const u8) !Standing {
+    const exists = try refreshCachedUserIfStale(username);
+    user_store_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    defer user_store_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+    const drop = dropped_users.get(username);
+    const number = drop orelse 0;
+    if (hasUnsavedLocked(username)) return .{ .refused = number };
+    if (!exists) return if (drop == null) .unknown else .{ .refused = number };
+    const store = if (user_store) |*st| st else return error.AuthUnavailable;
+    // Evicted or dropped since it was looked up.
+    const cached = store.entries.get(username) orelse return error.AuthUnavailable;
+    return if (cached.user.active) .{ .account = number } else .{ .refused = number };
+}
+
 fn deinitUnsavedLocked() void {
     const map = &(unsaved_restrictions orelse return);
     var it = map.keyIterator();
@@ -608,6 +680,7 @@ pub fn deinitUserStore() void {
     persistent_resolver = null;
     persistent_writer = null;
     deinitUnsavedLocked();
+    deinitDroppedLocked();
     publishPasswordPersistenceOwnership();
     auth_invalidation_epoch.store(1, .release);
     auth_flight_lane.store(0, .release);
@@ -1052,14 +1125,6 @@ fn beginUserChange(allocator: std.mem.Allocator, username: []const u8, presence:
     return .{ .store_allocator = user_store.?.allocator, .writer = persistent_writer };
 }
 
-/// The version a new user's sessions start at. It never repeats for a name:
-/// sessions and cached decisions are matched by name and version, so a user
-/// dropped and created again at version 1 gave the old one's sessions back.
-/// Each change adds one, far slower than the microseconds this counts.
-pub fn firstAuthVersion() u64 {
-    return @intCast(@max(1, compat_microTimestamp()));
-}
-
 /// A new `User` owning `password_hash` (allocated with `store_allocator`).
 fn newUser(store_allocator: std.mem.Allocator, username: []const u8, password_hash: []const u8, email: []const u8, role: Role, password_reset_required: bool) !User {
     errdefer store_allocator.free(password_hash);
@@ -1074,7 +1139,7 @@ fn newUser(store_allocator: std.mem.Allocator, username: []const u8, password_ha
         .last_login = null,
         .active = true,
         .password_reset_required = password_reset_required,
-        .auth_version = firstAuthVersion(),
+        .auth_version = 1,
     };
 }
 
@@ -1082,13 +1147,9 @@ fn newUser(store_allocator: std.mem.Allocator, username: []const u8, password_ha
 /// The user is stored, so a cache that cannot take it is not an error: the
 /// persistent resolver loads it at its first use.
 fn cacheNewUser(allocator: std.mem.Allocator, change: UserChange, username: []const u8, user: User) void {
-    // The store gave the user its version. One that cannot be read here is
-    // read at the user's first use, as a cached version that differs is stale.
-    const stored_version = (resolvePersistentAuthVersion(username) catch null) orelse user.auth_version;
     user_store_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer user_store_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     var owned = user;
-    owned.auth_version = stored_version;
     if (user_store == null) user_store = UserCache.init(allocator, authCacheCapacity(allocator));
     if (user_store.?.allocator.ptr != change.store_allocator.ptr) {
         // The store was replaced while the change ran (tests only).
@@ -1099,6 +1160,9 @@ fn cacheNewUser(allocator: std.mem.Allocator, change: UserChange, username: []co
             owned.deinit(change.store_allocator);
         };
     }
+    // Another account than one of the name whose deletion was stored and
+    // reported as failed.
+    noteDroppedLocked(username);
     bumpAuthInvalidationEpoch();
     clearUnsavedLocked(username, all_unsaved);
 }
@@ -1315,6 +1379,7 @@ pub fn deleteUser(username: []const u8) !void {
     defer ddl_guard.release();
     if (!try ensureUserCached(username)) return error.Unauthenticated;
     const change = try beginUserChange(std.heap.c_allocator, username, .must_be_present) orelse return error.Unauthenticated;
+    try reserveDropped(username);
 
     if (change.writer) |w| {
         if (w.delete_fn) |f| {
@@ -1334,6 +1399,7 @@ pub fn deleteUser(username: []const u8) !void {
     defer user_store_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     if (user_store) |*store| _ = store.remove(username);
     clearUnsavedLocked(username, all_unsaved);
+    noteDroppedLocked(username);
     bumpAuthInvalidationEpoch();
     // SONNY-6341: a dropped user acts under no FLE role (leaf lock).
     @import("fle_role_grants.zig").forgetUser(username);
@@ -2348,12 +2414,13 @@ test "assignRole_changes_role_and_bumps_version" {
 
     const before = getUser("ru") orelse return error.TestSetupFailed;
     try testing.expectEqual(Role.User, before.role);
+    try testing.expectEqual(@as(u64, 1), before.auth_version);
 
     try assignRole(testing.allocator, "ru", .Admin);
 
     const after = getUser("ru") orelse return error.TestSetupFailed;
     try testing.expectEqual(Role.Admin, after.role);
-    try testing.expectEqual(before.auth_version + 1, after.auth_version);
+    try testing.expectEqual(@as(u64, 2), after.auth_version);
 }
 
 // CANARY: REQ=REQ-AUTH-ROLE-001; FEATURE="RoleAssignment"; ASPECT=Idempotent; STATUS=TESTED; TEST=assignRole_same_role_is_noop; OWNER=security; UPDATED=2026-05-11
@@ -2366,13 +2433,12 @@ test "assignRole_same_role_is_noop" {
 
     try createUser(testing.allocator, "ru2", "Persistence Test Passphrase", "ru2@x.com", .Admin, false);
 
-    const before = getUser("ru2") orelse return error.TestSetupFailed;
     try assignRole(testing.allocator, "ru2", .Admin);
 
     const u = getUser("ru2") orelse return error.TestSetupFailed;
     try testing.expectEqual(Role.Admin, u.role);
     // auth_version must not have been incremented (no-op path)
-    try testing.expectEqual(before.auth_version, u.auth_version);
+    try testing.expectEqual(@as(u64, 1), u.auth_version);
 }
 
 // CANARY: REQ=REQ-AUTH-ROLE-001; FEATURE="RoleAssignment"; ASPECT=ErrorHandling; STATUS=TESTED; TEST=assignRole_missing_user_returns_unauthenticated; OWNER=security; UPDATED=2026-05-11

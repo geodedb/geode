@@ -5,16 +5,7 @@ const std = @import("std");
 // CANARY: REQ=GAP-0436; FEATURE="JsonbDepthGuard"; ASPECT=SECURITY; STATUS=TESTED; OWNER=security; UPDATED=2026-02-18
 pub const MAX_JSONB_DEPTH: u32 = 64;
 
-/// Whether `text` is JSON nested no deeper than a JSONB document may be.
-pub fn isUsable(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch |err|
-        return if (err == error.OutOfMemory) error.OutOfMemory else false;
-    defer parsed.deinit();
-    checkDepth(parsed.value, 0) catch return false;
-    return true;
-}
-
-pub fn checkDepth(value: std.json.Value, depth: u32) error{TooDeep}!void {
+fn checkDepth(value: std.json.Value, depth: u32) error{TooDeep}!void {
     if (depth > MAX_JSONB_DEPTH) return error.TooDeep;
     switch (value) {
         .object => |obj| {
@@ -46,9 +37,10 @@ pub const JsonbValue = union(enum) {
     };
 };
 
+/// Freed with the allocator it was made with, as a string is. It does not keep
+/// that allocator: a copy outlives the one it was made through.
 pub const JsonbDocument = struct {
     data: []const u8,
-    allocator: std.mem.Allocator,
 
     pub const Error = error{
         InvalidJson,
@@ -63,7 +55,7 @@ pub const JsonbDocument = struct {
         checkDepth(parsed.value, 0) catch return Error.InvalidJson;
 
         const canonical = try canonicalize(allocator, parsed.value);
-        return JsonbDocument{ .data = canonical, .allocator = allocator };
+        return JsonbDocument{ .data = canonical };
     }
 
     /// The value at `path` (`$.a.b.0`) within a parsed document, or null.
@@ -89,17 +81,16 @@ pub const JsonbDocument = struct {
         return current;
     }
 
-    pub fn get(self: JsonbDocument, path: []const u8) ?JsonbValue {
+    pub fn get(self: JsonbDocument, allocator: std.mem.Allocator, path: []const u8) ?JsonbValue {
         if (!std.mem.startsWith(u8, path, "$.")) return null;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, self.data, .{}) catch return null;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, self.data, .{}) catch return null;
         defer parsed.deinit();
-        checkDepth(parsed.value, 0) catch return null; // walked with recursion below
 
         const current = walk(&parsed.value, path) orelse return null;
 
         // P2-3: Pass allocator to jsonValueToJsonb
-        return jsonValueToJsonb(self.allocator, current.*);
+        return jsonValueToJsonb(allocator, current.*);
     }
 
     /// SONNY-6733: the value at `path` as JSON text in `allocator` (owned by
@@ -109,16 +100,15 @@ pub const JsonbDocument = struct {
     pub fn getText(self: JsonbDocument, allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
         if (!std.mem.startsWith(u8, path, "$.")) return null;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, self.data, .{}) catch return null;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, self.data, .{}) catch return null;
         defer parsed.deinit();
-        checkDepth(parsed.value, 0) catch return null; // walked with recursion below
 
         const current = walk(&parsed.value, path) orelse return null;
         return std.json.Stringify.valueAlloc(allocator, current.*, .{}) catch null;
     }
 
-    pub fn exists(self: JsonbDocument, key: []const u8) bool {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, self.data, .{}) catch return false;
+    pub fn exists(self: JsonbDocument, allocator: std.mem.Allocator, key: []const u8) bool {
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, self.data, .{}) catch return false;
         defer parsed.deinit();
 
         switch (parsed.value) {
@@ -133,7 +123,7 @@ pub const JsonbDocument = struct {
 
         try setAtPath(&parsed.value, path, value);
         const new_canonical = try canonicalize(allocator, parsed.value);
-        return JsonbDocument{ .data = new_canonical, .allocator = allocator };
+        return JsonbDocument{ .data = new_canonical };
     }
 
     fn setAtPath(json_val: *std.json.Value, path: []const u8, value: JsonbValue) Error!void {
@@ -243,17 +233,17 @@ pub const JsonbDocument = struct {
         };
     }
 
-    pub fn deinit(self: JsonbDocument) void {
-        self.allocator.free(self.data);
+    pub fn deinit(self: JsonbDocument, allocator: std.mem.Allocator) void {
+        allocator.free(self.data);
     }
 };
 
 test "jsonb canonicalization" {
     const allocator = std.testing.allocator;
     const doc1 = try JsonbDocument.fromString(allocator, "{\"b\":[2,3],\"a\":1}");
-    defer doc1.deinit();
+    defer doc1.deinit(allocator);
     const doc2 = try JsonbDocument.fromString(allocator, "{\"a\":1,\"b\":[2,3]}");
-    defer doc2.deinit();
+    defer doc2.deinit(allocator);
 
     std.testing.expectEqualSlices(u8, doc1.data, doc2.data) catch unreachable;
 }

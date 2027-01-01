@@ -118,7 +118,7 @@ test "jsonb inverted index" {
     defer index.deinit();
 
     const doc = try jsonb.JsonbDocument.fromString(allocator, "{\"a\":1,\"b\":[2,3]}");
-    defer doc.deinit();
+    defer doc.deinit(allocator);
 
     try index.indexDocument(0, doc);
 

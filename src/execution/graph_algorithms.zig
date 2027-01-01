@@ -155,9 +155,9 @@ const ExprScope = struct {
     /// traversable by the tenant scope (the edge's own tag and both endpoints
     /// visible: SONNY-1318, SONNY-2693), and allowed by the RLS policies on
     /// its type (SONNY-2679).
-    fn edgeWalkable(self: *ExprScope, store: *graph_store.GraphStore, edge: graph_store.Edge) bool {
+    fn edgeWalkable(self: *ExprScope, store: *graph_store.GraphStore, edge: graph_store.Edge) !bool {
         if (!std.mem.eql(u8, edge.graph_name, self.graph)) return false;
-        if (!tenant_visibility.edgeTraversable(store, edge, self.tenant)) return false;
+        if (!try tenant_visibility.edgeTraversable(store, edge, self.tenant)) return false;
         return self.rls.allowsEdge(&edge);
     }
 
@@ -169,8 +169,8 @@ const ExprScope = struct {
     /// tenants. The node is read through a transient copy, freed at once,
     /// and decided once per evaluation; the walk neither retains node copies
     /// nor fills the bounded node cache.
-    fn stepVisible(self: *ExprScope, store: *graph_store.GraphStore, edge: graph_store.Edge, next_id: u64) bool {
-        if (!self.edgeWalkable(store, edge)) return false;
+    fn stepVisible(self: *ExprScope, store: *graph_store.GraphStore, edge: graph_store.Edge, next_id: u64) anyerror!bool {
+        if (!try self.edgeWalkable(store, edge)) return false;
         if (!self.rls.may_deny) return true;
         if (self.verdicts.get(next_id)) |visible| return visible;
         const visible = store.decideOnTransientNode(next_id, self, decideTransientNode) orelse false;
@@ -192,7 +192,7 @@ const ExprScope = struct {
         return .{ .ctx = self, .allowFn = allowPathStep };
     }
 
-    fn allowPathStep(ctx: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) bool {
+    fn allowPathStep(ctx: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool {
         const self: *ExprScope = @ptrCast(@alignCast(ctx));
         return self.stepVisible(store, edge.*, next_node_id);
     }
@@ -343,7 +343,7 @@ fn findScopedEdgeOfType(
             const edge = (try store.getEdgeHydratedChecked(edge_id)) orelse continue;
             if (edge.to_id != to_id) continue;
             if (!typeAllowed(types, edge.label)) continue;
-            if (!scope.edgeWalkable(store, edge)) continue;
+            if (!try scope.edgeWalkable(store, edge)) continue;
             if ((try store.getEdgePtrHydratedChecked(edge_id))) |edge_ptr| return edge_ptr;
         }
     }
@@ -352,7 +352,7 @@ fn findScopedEdgeOfType(
             const edge = (try store.getEdgeHydratedChecked(edge_id)) orelse continue;
             if (edge.to_id != from_id) continue;
             if (!typeAllowed(types, edge.label)) continue;
-            if (!scope.edgeWalkable(store, edge)) continue;
+            if (!try scope.edgeWalkable(store, edge)) continue;
             if ((try store.getEdgePtrHydratedChecked(edge_id))) |edge_ptr| return edge_ptr;
         }
     }
@@ -592,9 +592,9 @@ const PatternWalk = struct {
                 // SONNY-1326 / SONNY-2687 / SONNY-2693: the edge (in the
                 // session's graph, its own tag) and BOTH its endpoints are
                 // visible, and its type's RLS policies allow it (SONNY-2679).
-                if (!self.scope.edgeWalkable(self.store, edge)) continue;
+                if (!try self.scope.edgeWalkable(self.store, edge)) continue;
                 if (hop.rel.props) |props| {
-                    if (!try nodeMatchesProperties(pattern_helpers.edgeOwner(edge), edge.properties, props, env, self.allocator)) continue;
+                    if (!try nodeMatchesProperties(pattern_helpers.edgeOwner(&edge), edge.properties, props, env, self.allocator)) continue;
                 }
                 if (bound_rel) |v| if (v.Edge.id != edge.id) continue;
                 const far_id = if (side == 0) edge.to_id else edge.from_id;
@@ -663,7 +663,7 @@ const PatternWalk = struct {
                 };
                 if (!typeAllowed(hop.rel.types, e.label)) edges_ok = false;
                 if (edges_ok) if (hop.rel.props) |props| {
-                    if (!try nodeMatchesProperties(pattern_helpers.edgeOwner(e), e.properties, props, env, self.allocator)) edges_ok = false;
+                    if (!try nodeMatchesProperties(pattern_helpers.edgeOwner(&e), e.properties, props, env, self.allocator)) edges_ok = false;
                 };
                 if (!edges_ok) break;
             }
@@ -848,8 +848,8 @@ pub fn findShortestPath(allocator: std.mem.Allocator, pattern: ast.GraphPattern,
     // SONNY-1326: final fail-closed gate on the start node itself. An id that
     // resolves NOWHERE, or to a row the scope may not see, yields "no path" —
     // never an error that would confirm the id exists.
-    if (!tenant_visibility.nodeIdVisible(store, start_id.?, filter_tenant)) return Value{ .Null = {} };
-    if (end_id) |eid| if (!tenant_visibility.nodeIdVisible(store, eid, filter_tenant)) return Value{ .Null = {} };
+    if (!try tenant_visibility.nodeIdVisible(store, start_id.?, filter_tenant)) return Value{ .Null = {} };
+    if (end_id) |eid| if (!try tenant_visibility.nodeIdVisible(store, eid, filter_tenant)) return Value{ .Null = {} };
 
     // Start BFS from start_id. SONNY-6613: `all_nodes` has room for each
     // node before it is made, so a node that cannot be tracked is never made
@@ -897,7 +897,7 @@ pub fn findShortestPath(allocator: std.mem.Allocator, pattern: ast.GraphPattern,
                 // edge (in the session's graph) AND both endpoints must be
                 // visible to the session scope, and the neighbour must not be
                 // denied by RLS.
-                if (!scope.stepVisible(store, edge, neighbor_id)) continue;
+                if (!try scope.stepVisible(store, edge, neighbor_id)) continue;
                 if (shouldQueue(&visited, neighbor_id, current.depth + 1, all) and (try queued_from_current.fetchPut(neighbor_id, {})) == null) {
                     try all_nodes.ensureUnusedCapacity(allocator, 1);
                     const neighbor_node = try allocator.create(PathNode);
@@ -915,7 +915,7 @@ pub fn findShortestPath(allocator: std.mem.Allocator, pattern: ast.GraphPattern,
                     const edge = (try store.getEdgeHydratedChecked(edge_id)) orelse continue;
                     if (!typeAllowed(hop.rel.types, edge.label)) continue;
                     const neighbor_id = edge.from_id;
-                    if (!scope.stepVisible(store, edge, neighbor_id)) continue;
+                    if (!try scope.stepVisible(store, edge, neighbor_id)) continue;
                     if (shouldQueue(&visited, neighbor_id, current.depth + 1, all) and (try queued_from_current.fetchPut(neighbor_id, {})) == null) {
                         try all_nodes.ensureUnusedCapacity(allocator, 1);
                         const neighbor_node = try allocator.create(PathNode);

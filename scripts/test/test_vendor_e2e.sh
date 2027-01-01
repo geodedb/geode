@@ -2,10 +2,6 @@
 set -eu
 
 echo "=== Vendor QUIC End-to-End Test ==="
-pkill -KILL quic-server 2>/dev/null || true
-pkill -KILL quic-client 2>/dev/null || true
-sleep 1
-
 # Start server
 echo "Starting vendor server..."
 ./vendor/quic/zig-out/bin/quic-server --bind 127.0.0.1:4433 --insecure > /tmp/e2e_server.log 2>&1 &
@@ -39,4 +35,3 @@ echo "Client log (first 20 lines):"
 head -20 /tmp/e2e_client.log
 
 kill -KILL $SERVER_PID 2>/dev/null || true
-pkill -KILL quic 2>/dev/null || true

@@ -26,6 +26,16 @@ var store_alloc: std.mem.Allocator = std.heap.c_allocator;
 
 var g_attrs: std.StringHashMap(std.StringHashMap([]const u8)) = undefined;
 var g_attrs_init: bool = false;
+
+/// SEC-011: counts every change (`security/authorization_epoch.zig`).
+pub var changes: std.atomic.Value(u64) = .init(0);
+/// How many of them this thread made (`authorization_epoch.ofRequest`).
+pub threadlocal var own_changes: u64 = 0;
+
+fn changed() void {
+    own_changes +%= 1;
+    _ = changes.fetchAdd(1, .acq_rel);
+}
 var g_attrs_mu: std.Io.Mutex = std.Io.Mutex.init;
 
 fn ensureInit() void {
@@ -47,6 +57,7 @@ pub fn setAttribute(
     _ = allocator;
     g_attrs_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer g_attrs_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    defer changed();
     ensureInit();
     // CANARY: REQ=REQ-SONNY-6377-ATTR-STORE-OOM; FEATURE="ABAC user attribute store"; ASPECT=AllOrNothingSet; STATUS=TESTED; TEST=tests/test_sonny6377_security_residuals.zig; OWNER=security; UPDATED=2026-11-12
     // SONNY-6377: every allocation that can fail happens before the store
@@ -83,6 +94,7 @@ pub fn removeAttribute(username: []const u8, key: []const u8, allocator: std.mem
     _ = allocator;
     g_attrs_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer g_attrs_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    defer changed();
     if (!g_attrs_init) return false;
     if (g_attrs.getPtr(username)) |attrs| {
         if (attrs.fetchRemove(key)) |old| {
