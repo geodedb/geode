@@ -135,21 +135,28 @@ test "SONNY-6487: --listen resolves bracketed IPv6, host-only and port-only form
     }
 }
 
-test "SONNY-6487: --listen-grpc parses brackets and keeps refusing IPv6 (grpc-zig binds IPv4 only)" {
+test "SONNY-6487: --listen-grpc accepts numeric IPv6 and rejects malformed addresses" {
     const ok = try cli_args.resolveGrpcBind("127.0.0.1:50051", null);
     try std.testing.expectEqualStrings("127.0.0.1", ok.address);
     try std.testing.expectEqual(@as(u16, 50051), ok.port);
-    for ([_][]const u8{ "[::1]:50051", "::1:50051", "[::]:50051", "grpc.example:50051" }) |v6| {
-        try std.testing.expectError(error.GrpcListenAddressNotIpv4, cli_args.resolveGrpcBind(v6, null));
+    try std.testing.expectEqualStrings("grpc.example", (try cli_args.resolveGrpcBind("grpc.example:50051", null)).address);
+    try std.testing.expectEqualStrings("grpc.example", (try cli_args.resolveGrpcBind("50051", "grpc.example:3141")).address);
+    try std.testing.expect(!(try cli_args.resolveGrpcBind("grpc.example:50051", "[::1]:3141")).inherited);
+    try std.testing.expect((try cli_args.resolveGrpcBind(":50051", "grpc.example:3141")).inherited);
+    try std.testing.expectEqualStrings("127.0.0.1", (try cli_args.resolveGrpcBind("LOCALHOST.:0", null)).address);
+    for ([_][]const u8{ "::1:50051", "bad_host:50051", "123.99.999.0:1", "name..example:1", "[bad]:2", "[::1]tail:1" }) |invalid| {
+        try std.testing.expectError(error.GrpcListenAddressNotIpv4, cli_args.resolveGrpcBind(invalid, null));
     }
     for ([_][]const u8{ "127.0.0.1:+80", "127.0.0.1:", "127.0.0.1:grpc", "[::1]:x", "1_000" }) |bad| {
         try std.testing.expectError(error.InvalidGrpcListenPort, cli_args.resolveGrpcBind(bad, null));
     }
-    // A port alone binds the QUIC listener's IPv4 address; beside an IPv6
-    // QUIC listener it is refused, not widened to 0.0.0.0 (SONNY-6494).
+    // A port alone inherits the numeric QUIC host, never widening it.
+    try std.testing.expectEqualStrings("::1", (try cli_args.resolveGrpcBind("[::1]:50051", null)).address);
+    try std.testing.expectEqualStrings("::", (try cli_args.resolveGrpcBind("[::]:50051", null)).address);
     const same = try cli_args.resolveGrpcBind("50051", "127.0.0.2:3141");
     try std.testing.expectEqualStrings("127.0.0.2", same.address);
-    try std.testing.expectError(error.GrpcPortOnlyListenNotIpv4, cli_args.resolveGrpcBind("50051", "[::1]:3141"));
+    try std.testing.expectEqualStrings("::1", (try cli_args.resolveGrpcBind("50051", "[::1]:3141")).address);
+    try std.testing.expectEqualStrings("::1", (try cli_args.resolveGrpcBind(":50051", "[::1]:3141")).address);
 }
 
 test "SONNY-6487: cluster peer specs with bracketed IPv6 hosts are loopback, not DNS names" {

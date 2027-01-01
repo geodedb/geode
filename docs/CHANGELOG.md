@@ -27,6 +27,10 @@
   indexes use the same Unicode normalization and case folding for queries
   and writes. Existing indexes keep their original terms until a rebuild.
   See [upgrading a full-text index](INDEX_MAINTENANCE_AND_BULK_INGEST.md#upgrading-a-full-text-index).
+- **gRPC listener addresses (SONNY-6477).** Use a bracketed IPv6 address
+  or a DNS name with `--listen-grpc`. A port alone shares the QUIC host.
+  Both listeners use the same resolved address when the host is inherited.
+  Invalid addresses stop startup before the database opens.
 - **Document imports with combining marks (SONNY-3055).** Hash canonical
   strings directly after normalization. Repeating normalization on an
   already normalized combining sequence could exhaust the stack.

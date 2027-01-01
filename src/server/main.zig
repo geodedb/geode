@@ -1560,6 +1560,20 @@ pub fn main() !void {
     var memcurve_profile = false;
     const listen_quic = config.listen_quic;
     const listen_grpc = config.listen_grpc;
+    // Resolve before opening storage: a failed DNS bind is a usage error,
+    // not a partially initialized database. Retain the owned address until shutdown.
+    const grpc_listen: ?cli_args.GrpcBind = if (listen_grpc) |text| blk: {
+        var bind = try cli_args.resolveGrpcBind(text, listen_quic);
+        bind.address = quic_transport.resolveListenIpAlloc(gpa, bind.address) catch |err| switch (err) {
+            error.InvalidAddress => {
+                std.debug.print("Error: geode serve: --listen-grpc '{s}' could not resolve host '{s}'\n", .{ text, bind.address });
+                std.process.exit(2);
+            },
+            else => return err,
+        };
+        break :blk bind;
+    } else null;
+    defer if (grpc_listen) |bind| gpa.free(bind.address);
     const order_keys_mode_expr = config.order_keys_mode_expr;
     const log_level_arg = config.log_level_arg;
 
@@ -2720,11 +2734,7 @@ pub fn main() !void {
         }
     }
 
-    if (listen_grpc) |grpc_addr| {
-        // SONNY-1336: bind the --listen-grpc address itself (it used to reach
-        // only the log line, and grpc-zig bound 127.0.0.1). cli_args already
-        // refused an address that cannot be bound as given.
-        const grpc_bind = try cli_args.resolveGrpcBind(grpc_addr, listen_quic);
+    if (grpc_listen) |grpc_bind| {
         const grpc_port = grpc_bind.port;
         const grpc_address = grpc_bind.address;
 
@@ -2796,7 +2806,12 @@ pub fn main() !void {
             return err;
         };
         const port: u16 = quic_listen.port;
-        const address_str: []const u8 = quic_listen.address;
+        var address_str = quic_listen.address;
+        // Resolve an inherited name just once, even with round-robin DNS.
+        // QuicTransport.formatBindAddress handles bare IPv6 literals too.
+        if (grpc_listen) |bind| {
+            if (bind.inherited) address_str = bind.address;
+        }
 
         // Initialize QUIC transport
         // GAP-0327: honor --max-connections; 0 means "transport default".
