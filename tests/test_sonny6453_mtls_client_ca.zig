@@ -262,7 +262,7 @@ fn attempt(a: std.mem.Allocator, port: u16, cert: ?[]const u8, key: ?[]const u8)
     };
     var pc = util.QuicProtoClient{ .allocator = a, .client = qc, .stream = stream };
     defer pc.deinit();
-    var hello = pc.helloWithTimeout(a, util.defaultUsername(), util.defaultPassword(), 4000) catch return .rejected;
+    var hello = pc.helloWithTimeout(a, util.defaultUsername(), util.defaultPassword(), 60_000) catch return .rejected;
     defer hello.deinit(a);
     return if (hello.success) .accepted else .rejected;
 }

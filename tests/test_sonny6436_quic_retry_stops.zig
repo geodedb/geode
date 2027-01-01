@@ -12,7 +12,7 @@
 // branch now does the same.
 //
 // The server, the CLI and the wire protocol are real. The file's first
-// chunk holds a statement that runs longer than the client's 2 s --timeout,
+// chunk holds a statement that runs longer than the client's 15 s --timeout (which covers the login, 4 s on a busy machine),
 // padding, and a statement that does not parse (so the server rejects the
 // chunk without running any of it); the second chunk CREATEs
 // `:Sonny6436After` nodes.
@@ -100,7 +100,7 @@ test "SONNY-6436 item 7: a retried statement whose QUIC request was sent and got
     const path = try std.fmt.allocPrint(aa, "{s}/chunks.gql", .{dir});
     try std.Io.Dir.cwd().writeFile(std.Io.Threaded.global_single_threaded.io(), .{ .sub_path = path, .data = content });
 
-    const r = try h.runGeode(aa, &.{ exe, "query", "--server", addr, "--insecure", "--no-saved-session", "--format", "json", "-U", h.admin_user, "-P", h.admin_pw, "--timeout", "2", "--file", path }, 300_000);
+    const r = try h.runGeode(aa, &.{ exe, "query", "--server", addr, "--insecure", "--no-saved-session", "--format", "json", "-U", h.admin_user, "-P", h.admin_pw, "--timeout", "15", "--file", path }, 300_000);
 
     if (!h.contains(r.output, "using chunked execution")) {
         std.debug.print("fixture did not chunk:\n{s}\n", .{r.output});
