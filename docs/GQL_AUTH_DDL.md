@@ -122,6 +122,11 @@ checked when a password is set.
 | `SHOW VERSION` | *(local — no auth handler)* |
 | `SHOW CAPABILITIES` | *(local — no auth handler)* |
 
+`SHOW CAPABILITIES` returns `feature` and `supported` strings. For
+`gql_impl_defined_flags`, `supported` contains the implementation-defined
+GQL declarations separated by semicolons, not a boolean. Split each declaration
+at the first `=` if present; commas belong to the value (SONNY-6515).
+
 `SHOW PERMISSIONS` without a `FOR` clause uses the current authenticated user's
 permissions. With `FOR <username>`, an Admin role is required unless
 `<username>` is the current user; a refusal answers 42501 and is audited

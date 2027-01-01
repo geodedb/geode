@@ -90,6 +90,7 @@ const expected_rows = [_]ExpectedRow{
     .{ .name = "federation_deterministic_topk", .value = "false" },
     .{ .name = "federation_partial_shard_errors", .value = "false" },
     .{ .name = "graph_community_summary_layer", .value = "false" },
+    .{ .name = "gql_impl_defined_flags", .value = "CollationBinaryDefault;NullOrderPolicyDefault;UnorderedPaginationAllowed;UA005PathTieBreak;UA006PathTieBreak;UnicodeVersion=15.1.0;StringMaxLength=16383;BytestringMaxLength=65534;SecondsPrec=6;TemporalFormat=ISO8601;UtcSls=true;SessionParamPrefix=_;ConfusableDetection=TR39-skeleton;MinPropertyTypes=STRING,BOOLEAN,SIGNEDINTEGER,FLOAT;CharRepertoire=Unicode" },
 };
 
 const ExpectedRequirement = struct {
@@ -320,7 +321,7 @@ fn requireJsonString(object: std.json.ObjectMap, name: []const u8) ![]const u8 {
     };
 }
 
-test "SHOW CAPABILITIES emits the exact ordered 59-row typed value oracle" {
+test "SHOW CAPABILITIES emits the exact ordered typed value oracle" {
     var catalog = try TestCatalog.init(testing.allocator);
     defer catalog.deinit();
     var result = try showCapabilities(testing.allocator, catalog.catalog);
@@ -361,7 +362,7 @@ test "SHOW CAPABILITIES production dispatch cleans every capability-builder allo
     var builder_trace = RecordingAllocator.init(testing.allocator);
     var direct_result = try admin_ddl.executeShowCapabilities(builder_trace.allocator());
     direct_result.deinit(builder_trace.allocator());
-    const expected_builder_allocation_count: usize = 4 + 3 * expected_rows.len;
+    const expected_builder_allocation_count: usize = 5 + 3 * expected_rows.len; // includes the temporary flag list
     try testing.expectEqual(expected_builder_allocation_count, builder_trace.event_count);
     try testing.expectEqual(@as(usize, 0), builder_trace.resize_count);
     try testing.expectEqual(@as(usize, 0), builder_trace.remap_count);

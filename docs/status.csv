@@ -767,7 +767,7 @@ REQ-DIST-RAFT-RESTART-IDEMPOTENT,DistributedCluster,RestartApplyIdempotency,TEST
 REQ-DIST-RAFT-STALL-LIVENESS,Raft transport stalled-stream liveness,StallEvictDecision,TESTED,,,distributed,2026-06-11,src/distributed/raft_consensus.zig,5286
 REQ-DIST-RAFT-STALL-LIVENESS,Raft transport stalled-stream liveness,StallEvictDecision,TESTED,,,distributed,2026-06-11,tests/test_raft_stall_detector.zig,1
 REQ-DIST-ROW-CMP-001,Distributed Row Comparison,Distributed,TESTED,,,protocol,2026-02-03,src/protocol.zig,37
-REQ-DIST-SHOW-CLUSTER-STATUS,SHOW CLUSTER STATUS,ExecuteHandler,TESTED,,,distributed,2026-05-26,src/execution/admin_ddl.zig,497
+REQ-DIST-SHOW-CLUSTER-STATUS,SHOW CLUSTER STATUS,ExecuteHandler,TESTED,,,distributed,2026-05-26,src/execution/admin_ddl.zig,506
 REQ-DIST-SHOW-CLUSTER-STATUS,SHOW CLUSTER STATUS,GlobalCoordinatorHandle,TESTED,,,distributed,2026-05-26,src/distributed/cluster.zig,91
 REQ-DIST-SHOW-CLUSTER-STATUS,SHOW CLUSTER STATUS,ParserDispatch,TESTED,,,distributed,2026-05-26,src/gql/parser.zig,7141
 REQ-DIST-SHOW-CLUSTER-STATUS,SHOW CLUSTER STATUS,ShowClusterStatusTest,TESTED,,,distributed,2026-05-26,tests/test_show_cluster_status.zig,1
@@ -5180,6 +5180,7 @@ REQ-SONNY-6500-FTS-PERSIST,FullText,CanonicalRebuild,TESTED,,,fts,2026-12-30,tes
 REQ-SONNY-6500-FTS-PERSIST,FullText,LegacyWithoutMarker,TESTED,,,fts,2026-12-30,tests/test_fts_storage_adapter.zig,58
 REQ-SONNY-6500-FTS-PERSIST,FullText,UnicodeRestart,TESTED,,,fts,2026-12-30,tests/test_sonny779_fts_ingest.zig,100
 REQ-SONNY-6515,ClosenessScratchReuse,DisconnectedTraversal,TESTED,,,graph,2026-12-30,tests/test_gap0883_algo_procedures.zig,1252
+REQ-SONNY-6515,Implementation-defined GQL flags,Discovery,TESTED,,,execution,2027-01-01,src/execution/admin_ddl.zig,456
 REQ-SONNY-6517-PARSE-OOM,ParserErrors,OutOfMemoryIdentity,TESTED,,,parser,2026-11-13,src/lib.zig,766
 REQ-SONNY-6517-PARSE-OOM,ParserErrors,OutOfMemoryIdentity,TESTED,,,parser,2026-11-13,tests/test_sonny6517_parse_oom.zig,15
 REQ-SONNY-6518-BUILTIN-ERRORS,BuiltinFunctions,ArgumentErrors,TESTED,,,eval,2026-11-13,tests/test_sonny6518_builtin_errors.zig,21
@@ -5788,7 +5789,7 @@ REQ-SONNY-779-INDEX-BUDGET,VectorIndex,BackfillStatus,TESTED,,,index,2026-12-30,
 REQ-SONNY-779-INDEX-BUDGET,VectorIndex,BoundedBuild,TESTED,,,index,2026-12-30,src/index/vector_build.zig,1
 REQ-SONNY-779-INDEX-BUDGET,VectorIndex,BoundedBuild,TESTED,,,index,2026-12-30,tests/test_sonny779_vector_budget.zig,1
 REQ-SONNY-8473,MFA authentication,SingleUseTotp,TESTED,,,security,2027-01-01,src/execution/auth_dispatch.zig,1419
-REQ-SONNY-CAPABILITY-PROFILE-001,SonnyCapabilityProfile,DiscoveryRows,TESTED,,,execution,2026-09-08,src/execution/admin_ddl.zig,294
+REQ-SONNY-CAPABILITY-PROFILE-001,SonnyCapabilityProfile,DiscoveryRows,TESTED,,,execution,2026-09-08,src/execution/admin_ddl.zig,301
 REQ-SONNY-CAPABILITY-PROFILE-001,SonnyCapabilityProfile,PublicationContract,TESTED,,,execution,2026-09-08,tests/test_sonny_capability_profile.zig,1
 REQ-SONNY-CAPABILITY-PROFILE-002,SonnyCapabilityProfile,Config,IMPL,,,server,2026-09-08,src/server/cli_args.zig,68
 REQ-SONNY-CAPABILITY-PROFILE-002,SonnyCapabilityProfile,ProcessRefusal,IMPL,,,server,2026-09-08,tests/test_capability_gate_startup.zig,1

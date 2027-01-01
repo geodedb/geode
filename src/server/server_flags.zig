@@ -42,7 +42,7 @@ pub inline fn nullsFlag() []const u8 {
 // isImplDefinedInited deleted with src/server/flagger_impl_defined.zig. No
 // server path called them (the cache stayed empty) and the flagger's
 // collect did not compile. The implementation-defined items are listed by
-// conformance.collectImplDefinedFlags; the server does not report them.
+// conformance.collectImplDefinedFlags and reported by SHOW CAPABILITIES.
 
 /// Thread-safe buffer type for base flags (caller-owned).
 pub const BaseFlagsBuf = [12][]const u8;

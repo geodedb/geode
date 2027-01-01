@@ -140,7 +140,12 @@ test "SHOW CAPABILITIES: row count equals expected total exactly" {
     var res = try admin_ddl.executeShowCapabilities(allocator);
     defer res.deinit(allocator);
 
-    const expected: usize = legacy_rows.len + new_rows.len + sonny_profile_rows.len;
+    const flags = try geode.conformance.collectImplDefinedFlags(allocator);
+    defer allocator.free(flags);
+    const report = try std.mem.join(allocator, ";", flags);
+    defer allocator.free(report);
+    try std.testing.expectEqualStrings(report, findRow(res, "gql_impl_defined_flags") orelse return error.MissingReport);
+    const expected: usize = legacy_rows.len + new_rows.len + sonny_profile_rows.len + 1;
     try std.testing.expectEqual(expected, res.rows.len);
 }
 

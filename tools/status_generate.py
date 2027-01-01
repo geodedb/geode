@@ -49,6 +49,7 @@ def find_canary_markers(repo_path: Path) -> list[dict[str, str]]:
             "/.git" in root
             or "/vendor" in root
             or "/zig-cache" in root
+            or "/.zig-cache" in root
             or "/zig-packages" in root
             or "/zig-pkg" in root
             or "/.worktrees" in root

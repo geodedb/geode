@@ -250,10 +250,17 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         boolean: bool,
         profile_version: void,
 
-        fn wireValue(self: @This()) []const u8 {
+        impl_flags: void,
+
+        fn wireValue(self: @This(), alloc: std.mem.Allocator) ![]const u8 {
             return switch (self) {
-                .boolean => |supported| if (supported) "true" else "false",
-                .profile_version => "1",
+                .boolean => |supported| try alloc.dupe(u8, if (supported) "true" else "false"),
+                .profile_version => try alloc.dupe(u8, "1"),
+                .impl_flags => blk: {
+                    const flags = try @import("../conformance.zig").collectImplDefinedFlags(alloc);
+                    defer alloc.free(flags);
+                    break :blk try std.mem.join(alloc, ";", flags);
+                },
             };
         }
     };
@@ -446,6 +453,8 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         .{ .name = "federation_deterministic_topk", .value = .{ .boolean = false } },
         .{ .name = "federation_partial_shard_errors", .value = .{ .boolean = false } },
         .{ .name = "graph_community_summary_layer", .value = .{ .boolean = false } },
+        // CANARY: REQ=REQ-SONNY-6515; FEATURE="Implementation-defined GQL flags"; ASPECT=Discovery; STATUS=TESTED; TEST=tests/test_show_capabilities.zig; OWNER=execution; UPDATED=2027-01-01
+        .{ .name = "gql_impl_defined_flags", .value = .impl_flags },
     };
     const columns = try allocator.alloc([]const u8, 2);
     var initialized_columns: usize = 0;
@@ -476,7 +485,7 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         }
         row[0] = Value{ .Str = try allocator.dupe(u8, f.name) };
         initialized_values += 1;
-        row[1] = Value{ .Str = try allocator.dupe(u8, f.value.wireValue()) };
+        row[1] = Value{ .Str = try f.value.wireValue(allocator) };
         initialized_values += 1;
         rows[i] = row;
         initialized_rows += 1;
