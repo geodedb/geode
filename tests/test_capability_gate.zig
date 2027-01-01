@@ -324,7 +324,8 @@ test "real discovery satisfies the canonical profile at the engine floor" {
     defer testing.allocator.free(bytes);
     var caps = try geode.execution.admin_ddl.executeShowCapabilities(testing.allocator);
     defer caps.deinit(testing.allocator);
-    var rows: [59]gate.CapabilityRow = undefined;
+    var rows: [60]gate.CapabilityRow = undefined;
+    try testing.expectEqualStrings("gql_impl_defined_flags", caps.rows[caps.rows.len - 1][0].Str);
     try testing.expectEqual(rows.len, caps.rows.len);
     for (caps.rows, 0..) |row, i| rows[i] = .{ .name = row[0].Str, .value = row[1].Str };
     try testing.expectError(error.InvalidEngineVersion, gate.validateProfile(testing.allocator, bytes, &rows, @import("build_options").version));

@@ -196,8 +196,15 @@ pub fn validateProfile(allocator: std.mem.Allocator, manifest_json: []const u8, 
     const running = semanticVersion(engine_version) orelse return error.InvalidEngineVersion;
     if (rows.len > 256) return error.MalformedCapabilityRows;
     for (rows, 0..) |row, i| {
-        if (!validName(row.name) or row.value.len > 128 or !std.unicode.utf8ValidateSlice(row.value)) return error.MalformedCapabilityRows;
+        // SONNY-6515: the flag report is metadata, never a boolean prerequisite.
+        const report = std.mem.eql(u8, row.name, "gql_impl_defined_flags");
+        const limit: usize = if (report) 4096 else 128;
+        if (!validName(row.name) or row.value.len > limit or !std.unicode.utf8ValidateSlice(row.value)) return error.MalformedCapabilityRows;
         for (rows[0..i]) |earlier| if (std.mem.eql(u8, earlier.name, row.name)) return error.MalformedCapabilityRows;
+        if (report) {
+            if (row.value.len == 0 or std.mem.indexOfAny(u8, row.value, "\x00\r\n") != null) return error.MalformedCapabilityRows;
+            continue;
+        }
         if (!std.mem.eql(u8, row.name, "sonny_profile_version") and
             !std.mem.eql(u8, row.value, "true") and !std.mem.eql(u8, row.value, "false")) return error.MalformedCapabilityRows;
     }
