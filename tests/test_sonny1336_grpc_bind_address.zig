@@ -8,16 +8,10 @@
 // did not parse silently became 3142 (the embedded LSP port), and an address
 // grpc-zig cannot bind (IPv6, a host name) was silently replaced by loopback.
 //
-// The pinned grpc-zig (fe88ba8d, 0.1.15) has `GrpcServer.initWithBind`, which
-// binds a given IPv4 address. Each case below starts the real built
-// `geode serve` and reads the kernel's socket table (/proc/net/tcp) for the
-// LISTEN socket, then speaks the real gRPC HELLO to the address it asked for:
-//   * an explicit IPv4 address (127.0.0.2, 0.0.0.0) is the address bound;
-//   * a port alone binds the QUIC listener's address, or 0.0.0.0 (the QUIC
-//     port-only default) when there is no QUIC listener;
-//   * the startup banner names the address and port bound;
-//   * an address grpc-zig cannot bind (IPv6, a host name) or a bad port is
-//     refused at startup (exit 2) naming --listen-grpc, and nothing listens.
+// SONNY-6477: grpc-zig v0.1.17 can bind numeric IPv4 and IPv6.
+// Start the real server and verify the selected address, banner and HELLO.
+// For IPv4 also check the kernel socket table, including the port-only form.
+// Malformed endpoints and unresolvable names must fail before listening.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -304,13 +298,13 @@ test "SONNY-1336 --listen-grpc <port> alone without a QUIC listener binds 0.0.0.
     try expectListensOn(&.{ "--listen-grpc", arg }, port, .{ 0, 0, 0, 0 }, dial, "port only, gRPC only");
 }
 
-test "SONNY-1336 a --listen-grpc address grpc-zig cannot bind, or a bad port, is refused at startup" {
+test "SONNY-1336 --listen-grpc refuses invalid addresses and ports at startup" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const port = try test_ports.freeTcpPort();
     var bufs: [4][48]u8 = undefined;
     const cases = [_][]const u8{
-        try std.fmt.bufPrint(&bufs[0], "[::1]:{d}", .{port}),
-        try std.fmt.bufPrint(&bufs[1], "grpc.example.invalid:{d}", .{port}),
+        try std.fmt.bufPrint(&bufs[0], "[::1:{d}", .{port}),
+        try std.fmt.bufPrint(&bufs[1], "grpc.example.invalid.:{d}", .{port}),
         try std.fmt.bufPrint(&bufs[2], "127.0.0.1:{d}x", .{port}),
         try std.fmt.bufPrint(&bufs[3], "127.0.0.1:{d}", .{@as(u32, 70000)}),
     };
@@ -334,4 +328,47 @@ test "SONNY-1336 a --listen-grpc address grpc-zig cannot bind, or a bad port, is
         }
     }
     try testing.expectEqual(@as(usize, 0), failures);
+}
+
+fn expectIPv6Loopback(inherited: bool) !void {
+    const port = try test_ports.freeTcpPort();
+    var arg_buf: [48]u8 = undefined;
+    const arg = try std.fmt.bufPrint(&arg_buf, "[::1]:{d}", .{port});
+    var server = try Server.start(if (inherited)
+        &.{ "--listen", "[::1]:0", "--listen-grpc", arg["[::1]:".len..] }
+    else
+        &.{ "--listen-grpc", arg });
+    defer server.deinit();
+    var banner_buf: [160]u8 = undefined;
+    const banner = try std.fmt.bufPrint(&banner_buf, "\"transport\":\"grpc\",\"address\":\"::1\",\"port\":{d}", .{port});
+    const t0 = nowMillis();
+    while (!server.saw(banner) and nowMillis() - t0 < startup_deadline_ms and !server.pollExit()) {
+        sleepMs(100);
+        server.drain();
+    }
+    if (!server.saw(banner)) server.dump("IPv6 bind");
+    try testing.expect(server.saw(banner));
+    if (proto_util.grpc_plaintext_served) {
+        var client = try proto_util.GrpcProtoClient.connect(testing.allocator, arg);
+        defer client.deinit();
+        var hello = try client.hello(testing.allocator, proto_util.defaultUsername(), proto_util.defaultPassword());
+        defer hello.deinit(testing.allocator);
+        try testing.expect(hello.success);
+    }
+}
+
+test "SONNY-6477 explicit and inherited IPv6 gRPC binds answer HELLO" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    try expectIPv6Loopback(false);
+    try expectIPv6Loopback(true);
+}
+
+test "SONNY-6477 absolute localhost always stays on loopback" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const port = try test_ports.freeTcpPort();
+    var arg_buf: [64]u8 = undefined;
+    const arg = try std.fmt.bufPrint(&arg_buf, "LOCALHOST.:{d}", .{port});
+    var dial_buf: [32]u8 = undefined;
+    const dial = try std.fmt.bufPrint(&dial_buf, "127.0.0.1:{d}", .{port});
+    try expectListensOn(&.{ "--listen-grpc", arg }, port, .{ 127, 0, 0, 1 }, dial, "absolute localhost");
 }

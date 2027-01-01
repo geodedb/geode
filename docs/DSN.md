@@ -147,8 +147,9 @@ Geode server` or the transport error's name.
 without a port (port 3141; `--listen localhost` used to bind
 0.0.0.0:3141). `--listen [::1]:3141` binds the IPv6 loopback, and geode's
 own QUIC client (the cluster peer dialler and the test client) dials
-`[ipv6]:port`. `--listen-grpc` parses the same grammar but still refuses
-IPv6: grpc-zig binds IPv4 only.
+`[ipv6]:port`. `--listen-grpc` accepts IPv4, bracketed IPv6 and host names
+with a port. A port alone uses the QUIC listener’s address when configured.
+See [gRPC listen addresses](GRPC_TRANSPORT.md#listen-address).
 
 The CLI's QUIC client (`geode query`, `geode shell`, `geode backup`, ...)
 and the MCP endpoint client reach IPv6 servers (geode-client-zig v0.3.16,
