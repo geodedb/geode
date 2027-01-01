@@ -58,6 +58,11 @@ const admin_password = "Geode Test Password Passphrase 123";
 const ready_deadline_ms: i64 = 120_000;
 const cli_deadline_ms: i64 = 120_000;
 
+/// The client's --timeout where a statement must outlive it. It covers the
+/// login too, which takes over 4 s in a Debug build on a busy machine: with 3 s
+/// the client gave up before it had sent the statement.
+const slow_timeout_s = 15;
+
 /// The exit code a client-side timeout must carry (ExitCode.timeout_error).
 const expected_timeout_exit: u8 = 4;
 
@@ -565,7 +570,7 @@ test "geode query reports a client timeout with its own exit code and a truthful
 
     try fx.seed(200);
 
-    const args = try std.fmt.allocPrint(fx.aa(), "--timeout 3 \"{s}\"", .{slow_statement});
+    const args = try std.fmt.allocPrint(fx.aa(), "--timeout {d} \"{s}\"", .{ slow_timeout_s, slow_statement });
     var p = try fx.runQuery(args);
     defer p.deinit();
     const code = p.waitExit(cli_deadline_ms) orelse {
@@ -991,7 +996,7 @@ test "geode query over gRPC reports a client timeout without re-submitting the s
     defer std.Io.Dir.cwd().deleteFile(io_fs, script_path) catch {};
 
     const authority = try std.fmt.allocPrint(fx.aa(), "127.0.0.1:{d}", .{proxy.port});
-    const args = try std.fmt.allocPrint(fx.aa(), "--timeout 3 --file {s}", .{script_path});
+    const args = try std.fmt.allocPrint(fx.aa(), "--timeout {d} --file {s}", .{ slow_timeout_s, script_path });
 
     const started_ms = nowMillis();
     var p = try fx.runGrpcQuery(authority, args);
@@ -1093,10 +1098,10 @@ test "geode query over gRPC reports a client timeout without re-submitting the s
 
     // ASSERTION 6 — one deadline, not three. A retry loop spends ~3 x the
     // timeout before giving up; a correct classification returns after one.
-    if (elapsed_ms >= 2 * 3 * 1000) {
+    if (elapsed_ms >= 2 * slow_timeout_s * 1000) {
         p.dump("grpc query client (took multiple deadlines to give up)");
         std.debug.print(
-            "\n[cli-timeout/grpc] the client took {d} ms to report a 3 s timeout — more than one deadline, i.e. it reconnected and waited again\n",
+            "\n[cli-timeout/grpc] the client took {d} ms to report one timeout — more than one deadline, i.e. it reconnected and waited again\n",
             .{elapsed_ms},
         );
         return error.GrpcTimeoutBurnedMultipleDeadlines;
