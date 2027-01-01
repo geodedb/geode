@@ -1216,7 +1216,7 @@ pub const UserStorageBackend = struct {
     /// none removes the record.
     pub fn setMfaRecoveryDigests(self: *Self, user_id: u64, digests: []const [32]u8) !void {
         if (digests.len == 0) {
-            _ = self.removeMfaRecoveryDigests(user_id);
+            _ = try self.removeMfaRecoveryDigests(user_id);
             return;
         }
         if (digests.len > max_mfa_recovery_codes) return error.FieldTooLong;
@@ -1323,9 +1323,10 @@ pub const UserStorageBackend = struct {
     }
 
     /// Remove `user_id`'s recovery codes; false when it had none.
-    pub fn removeMfaRecoveryDigests(self: *Self, user_id: u64) bool {
-        const kv = self.mfa_recovery_nodes.fetchRemove(user_id) orelse return false;
-        self.store.deleteNode(kv.value);
+    pub fn removeMfaRecoveryDigests(self: *Self, user_id: u64) !bool {
+        const node_id = self.mfa_recovery_nodes.get(user_id) orelse return false;
+        try self.deleteNodeChecked(node_id);
+        _ = self.mfa_recovery_nodes.remove(user_id);
         return true;
     }
 
@@ -1550,7 +1551,7 @@ pub const UserStorageBackend = struct {
         _ = self.removeCachedUser(user_id);
         // SONNY-6608: the user's MFA recovery codes go with it, SONNY-6614:
         // and its MFA attempt record.
-        _ = self.removeMfaRecoveryDigests(user_id);
+        _ = try self.removeMfaRecoveryDigests(user_id);
         _ = self.removeMfaAttempts(user_id);
     }
 

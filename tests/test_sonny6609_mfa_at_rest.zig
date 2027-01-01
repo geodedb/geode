@@ -277,6 +277,58 @@ test "SONNY-6609 (1): a secret stored in plaintext is sealed when the server loa
     try testing.expectEqualStrings(sealed_once, (try storedUser(&w.agm, "up6609")).getMFASecret().?);
 }
 
+test "SONNY-6603 recovery redemption preserves enabled enrollment and rejects reuse" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const ga = w.arena.allocator();
+    try fx.expectRuns(ga, w.admin, "CREATE USER rc6603 SET PASSWORD '" ++ user_pw ++ "'");
+    const digest = [_]u8{0x42} ** 32;
+    const other = [_]u8{0x24} ** 32;
+    try w.agm.enrollMfaWriteThrough(&HMAC_KEY, "rc6603", "JBSWY3DPEHPK3PXP", &.{ digest, other });
+    try w.agm.setMfaEnabledWriteThrough(&HMAC_KEY, "rc6603", true);
+    const before = try storedUser(&w.agm, "rc6603");
+    if (comptime @hasDecl(AuthGraphManager, "redeemMfaRecoveryDigestWriteThrough")) {
+        const saved_allocator = w.agm.allocator;
+        w.agm.allocator = std.mem.Allocator.failing;
+        const allocation_result = w.agm.redeemMfaRecoveryDigestWriteThrough(&HMAC_KEY, "rc6603", &digest);
+        w.agm.allocator = saved_allocator;
+        try testing.expectError(error.OutOfMemory, allocation_result);
+        try testing.expect(try w.agm.redeemMfaRecoveryDigestWriteThrough(&HMAC_KEY, "rc6603", &digest));
+        try testing.expect(!try w.agm.redeemMfaRecoveryDigestWriteThrough(&HMAC_KEY, "rc6603", &digest));
+        const after = try storedUser(&w.agm, "rc6603");
+        try testing.expect(after.mfa_enabled);
+        try testing.expectEqualStrings(before.getMFASecret().?, after.getMFASecret().?);
+        const remaining = (try w.agm.storage.mfaRecoveryDigests(testing.allocator, after.id)).?;
+        defer testing.allocator.free(remaining);
+        try testing.expectEqual(@as(usize, 1), remaining.len);
+        try testing.expectEqualSlices(u8, &other, &remaining[0]);
+        try w.agm.verifyChain(&HMAC_KEY);
+        // Recreate the auth manager from graph records, not its user cache.
+        w.agm.deinit();
+        w.agm = try AuthGraphManager.init(testing.allocator, &w.sec_store);
+        w.agm.hmac_key = HMAC_KEY;
+        try testing.expect((try storedUser(&w.agm, "rc6603")).mfa_enabled);
+        try testing.expect(!try w.agm.redeemMfaRecoveryDigestWriteThrough(&HMAC_KEY, "rc6603", &digest));
+        const saved_store_allocator = w.sec_store.allocator;
+        w.sec_store.allocator = std.mem.Allocator.failing;
+        const delete_result = w.agm.storage.setMfaRecoveryDigests(after.id, &.{});
+        w.sec_store.allocator = saved_store_allocator;
+        try testing.expectError(error.SecurityRecordDeleteFailed, delete_result);
+        const retained = (try w.agm.storage.mfaRecoveryDigests(testing.allocator, after.id)).?;
+        defer testing.allocator.free(retained);
+        try testing.expectEqualSlices(u8, &other, &retained[0]);
+        try w.agm.verifyChain(&HMAC_KEY);
+        try testing.expect(try w.agm.redeemMfaRecoveryDigestWriteThrough(&HMAC_KEY, "rc6603", &other));
+        try w.agm.verifyChain(&HMAC_KEY);
+        w.agm.deinit();
+        w.agm = try AuthGraphManager.init(testing.allocator, &w.sec_store);
+        w.agm.hmac_key = HMAC_KEY;
+        try w.agm.verifyChain(&HMAC_KEY);
+        try testing.expect(!try w.agm.redeemMfaRecoveryDigestWriteThrough(&HMAC_KEY, "rc6603", &other));
+    } else return error.DurableRecoveryRedemptionMissing;
+}
+
 fn cheapPhc(buf: []u8, password: []const u8) ![]const u8 {
     const salt = [16]u8{ 6, 6, 0, 9, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
     var hash: [32]u8 = undefined;

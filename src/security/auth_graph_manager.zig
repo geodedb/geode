@@ -2672,6 +2672,43 @@ pub const AuthGraphManager = struct {
         self.logSecurityGraphMutation(.configuration_change, if (state.lockout_until_ms != 0) "MFA_LOCKOUT" else "MFA_ATTEMPTS_RESET", uid, username, null);
     }
 
+    // CANARY: REQ=REQ-SONNY-6603-RECOVERY-PERSIST; FEATURE="MFA authentication"; ASPECT=RecoveryDigestWriteThrough; STATUS=TESTED; TEST=tests/test_sonny6609_mfa_at_rest.zig; OWNER=security; UPDATED=2026-12-20
+    /// Redeem a digest without re-enrolling (which would disable MFA).
+    /// Callers must apply authentication and attempt limits before this operation.
+    pub fn redeemMfaRecoveryDigestWriteThrough(self: *Self, hmac_key: *const [32]u8, username: []const u8, digest: *const [32]u8) !bool {
+        const ddl_guard = geode.security.auth_ddl_lock.acquire();
+        defer ddl_guard.release();
+        suspendStatementUndo();
+        defer geode.statement_undo.resumeCapture();
+        const uid = (try self.findUserIdByName(username)) orelse return error.UserNotFound;
+        const user = self.storage.getUser(uid) orelse return error.UserNotFound;
+        if (!user.mfa_enabled) return false;
+        const old = (try self.storage.mfaRecoveryDigests(self.allocator, uid)) orelse return false;
+        defer self.allocator.free(old);
+        var found = false;
+        for (old) |stored| {
+            found = std.crypto.timing_safe.eql([32]u8, stored, digest.*) or found;
+        }
+        if (!found) return false;
+        const remaining = try self.allocator.alloc([32]u8, old.len);
+        defer self.allocator.free(remaining);
+        var count: usize = 0;
+        for (old) |stored| {
+            if (!std.crypto.timing_safe.eql([32]u8, stored, digest.*)) {
+                remaining[count] = stored;
+                count += 1;
+            }
+        }
+        errdefer {
+            self.storage.setMfaRecoveryDigests(uid, old) catch |err| logRestoreFailure("MFA recovery codes", err);
+            self.sealChain(hmac_key) catch |err| logRestoreFailure("chain seal", err);
+        }
+        try self.storage.setMfaRecoveryDigests(uid, remaining[0..count]);
+        try self.sealChain(hmac_key);
+        self.logSecurityGraphMutation(.configuration_change, "MFA_RECOVERY_REDEEM", uid, username, null);
+        return true;
+    }
+
     /// SONNY-6614: `user_id`'s stored offline MFA attempts, or null.
     pub fn mfaAttempts(self: *Self, user_id: u64) !?UserStorageBackend.MfaAttemptState {
         return self.storage.getMfaAttempts(user_id);
