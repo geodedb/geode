@@ -23,8 +23,7 @@ that claimed them, see "Session and API-key commands" below):**
   and no server keeps the session ids it issues, so a session can be
   neither reused, validated, rotated nor invalidated
 - API keys (see "API Key Authentication" below)
-- Multi-factor authentication at login (SONNY-6602; wiring it in is story
-  SONNY-6604): see "MFA is not enforced at login" below
+- MFA proof entry in password-only clients (see "MFA at login" below)
 
 **Not supported (no implementation in `src/security/`):**
 
@@ -714,7 +713,7 @@ This authentication system provides **enterprise-grade security** with **complet
 | Method | Status | Use Case | Security Level | Implementation |
 |--------|--------|----------|----------------|----------------|
 | **Username/Password** | ✅ Implemented | Interactive login | High | `src/security/user_management.zig` |
-| **MFA (TOTP)** | ❌ Not enforced at login | Two-factor auth | — | HELLO (QUIC and gRPC) never asks for a TOTP code or a recovery code; `SecurityManager.authenticateWithMFA` has no production caller. The `geode.auth.mfa_*` procedures enroll a secret and check a code on request only (SONNY-6602; login enforcement is SONNY-6604); see "MFA is not enforced at login" |
+| **MFA (TOTP)** | Enforced when enabled | Two-factor auth | — | QUIC and gRPC HELLO require TOTP or a single-use recovery code for enabled accounts. |
 | **Session Tokens** | ❌ Not on the server wire | Session continuity | — | The HELLO carries no token and no server keeps the session ids it issues (SONNY-6551, SONNY-6554); `src/security/authn.zig`'s session store is used only by the embedded LSP verifier, which nothing populates |
 | **API Keys** | ❌ Not on the server wire | Service accounts, automation | — | Library `auth_lib.api_keys` only; `geode apikey` refuses everything but a format check (SONNY-6554); see below |
 | **mTLS (Certificate)** | ⚠️ Transport gate only (see below) | Zero-trust, service mesh | Very High | `GEODE_MTLS_REQUIRED` + `GEODE_MTLS_CLIENT_CA`; `src/security/mtls_provider.zig` |
@@ -1012,20 +1011,17 @@ SONNY-6600 carries the rule to the remaining checks:
   the process allocator (it kept the allocator of the first `mfa_*`
   request). Note: no procedure redeems the codes `mfa_setup` issues.
 
-### MFA is not enforced at login
+### MFA at login
 
-**No login is protected by MFA today (SONNY-6602).** The QUIC and gRPC
-HELLO authenticate with a user name and password only (mTLS is a
-transport gate in front of it): neither asks for a TOTP code or a
-recovery code, and
-`SecurityManager.authenticateWithMFA`, the library's MFA login path, has
-no production caller. Wiring MFA into HELLO is story SONNY-6604.
-
-What exists:
+For users with MFA enabled, QUIC and gRPC HELLO require the password and
+exactly one of `totp_code` (field 11) or `recovery_code` (field 12).
+A successful TOTP check consumes the time step; a recovery code can be
+redeemed once. Password-only clients, including the LSP password callback,
+cannot log in to these accounts. Confirm client support before enabling MFA.
+Login enforcement does not imply automatic step-up for sensitive operations.
 
 - `geode.auth.mfa_setup(user)` generates a TOTP secret and recovery codes.
-  Every result carries a `warning` column saying MFA is not enforced at
-  login and that no procedure redeems the recovery codes.
+  Enrollment alone does not enable MFA. The `warning` column explains this.
 - `geode.auth.mfa_verify(user, code)` checks a code against the stored
   secret when it is called (an application may use it for its own step-up
   check). A successful check consumes the matching 30-second step. Wait
@@ -1042,8 +1038,8 @@ What exists:
   had none; a malformed code from an enrolled user counts and is still
   22023, a missing code is an argument error and does not) and turns the
   user's stored `mfa_enabled` on, answering "MFA enabled for <user>" with the same
-  `warning` column; `mfa_disable(user)` turns it off. No login reads the
-  flag yet. `mfa_disable` needs no proof of possession (no code, or a code
+  `warning` column; `mfa_disable(user)` turns it off.
+  `mfa_disable` needs no proof of possession (no code, or a code
   checked for its format only: the Admin recovery route), so every disable
   that takes effect is audited as `MFA_RESET_BY_ADMIN` with the actor
   (`details.username`) and the target (`details.target_user`) (SONNY-6624),
@@ -1070,15 +1066,11 @@ What exists:
   record's HMAC rewritten) on every wrong guess, a cost an attacker could
   impose at will. The trade-off: a restart forgets up to four failures
   that had not reached the limit.
-- SecurityManager (library-only until SONNY-6604) follows `mfa_setup`
-  (new secret and codes, MFA off) and `mfa_enable` / `mfa_disable`, and
-  `DROP USER` removes the user from it entirely (SONNY-6619).
-- `geode user show` prints the stored MFA state, e.g. `MFA: disabled
-  (enrolled, 8 recovery codes; not enforced at login yet, SONNY-6604)` or
-  `MFA: disabled (not enrolled)` (SONNY-6609).
-- At startup `SecurityManager` is loaded with each user's opened secret and
-  stored recovery codes, so `authenticateWithMFA` (library-only until
-  SONNY-6604) can redeem a stored code once (SONNY-6609).
+- `SecurityManager` follows enrollment, enablement, disablement and user removal.
+  HELLO checks the stored policy through `enforceLoginMfa` rather than the
+  library's `authenticateWithMFA` method.
+- `geode user show` reports the stored MFA state and remaining recovery-code
+  count for enrolled users.
 
 **Where an enrollment is stored (SONNY-6608).** `mfa_setup` (and the
 offline `geode user mfa-setup`) writes the enrollment through to the

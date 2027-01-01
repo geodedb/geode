@@ -1,13 +1,7 @@
 //! SONNY-6602: MFA honesty, the dead recovery-code matcher, and the MFA
 //! rate limiter.
 //!
-//! (1) MFA is not enforced at login: HELLO never asks for a TOTP code or a
-//!     recovery code, and `SecurityManager.authenticateWithMFA` has no
-//!     production caller (wiring it in is story SONNY-6604).
-//!     `geode.auth.mfa_setup` nonetheless answered a TOTP secret and
-//!     recovery codes, and `geode.auth.mfa_enable` answered "MFA enabled for
-//!     <user>", with nothing saying that no login is protected. Both now
-//!     answer a `warning` column that says so.
+//! (1) The warning column explains how login changes after enablement.
 //! (2) `mfa.verifyRecoveryCode` matched 8-character codes only, the issued
 //!     codes are 32 characters, and nothing but a test called it. It is
 //!     gone; the one redemption path is `SecurityManager.authenticateWithMFA`
@@ -169,12 +163,12 @@ fn answer(ga: std.mem.Allocator, session: []const u8, query: []const u8) !Answer
 
 fn expectWarnsNotEnforced(query: []const u8, a: Answer) !void {
     const w = a.get("warning") orelse {
-        std.debug.print("SONNY-6602 (1): {s} answered no `warning` column saying MFA is not enforced at login; its columns:", .{query});
+        std.debug.print("SONNY-6602 (1): {s} answered no `warning` column saying enabled MFA requires a login proof; its columns:", .{query});
         for (a.columns) |c| std.debug.print(" {s}", .{c});
         std.debug.print("\n", .{});
         return error.NoNotEnforcedWarning;
     };
-    for ([_][]const u8{ "not enforced at login", "SONNY-6604" }) |needle| {
+    for ([_][]const u8{ "HELLO requires", "TOTP code", "single-use recovery code", "SONNY-6603" }) |needle| {
         if (std.mem.indexOf(u8, w, needle) == null) {
             std.debug.print("SONNY-6602 (1): {s} warning \"{s}\" does not say \"{s}\"\n", .{ query, w, needle });
             return error.NoNotEnforcedWarning;
@@ -182,7 +176,7 @@ fn expectWarnsNotEnforced(query: []const u8, a: Answer) !void {
     }
 }
 
-test "SONNY-6602 (1): mfa_setup and mfa_enable say MFA is not enforced at login (SONNY-6604)" {
+test "SONNY-6602 (1): mfa_setup and mfa_enable say enabled MFA requires a login proof" {
     // SONNY-6770: raw Linux syscalls (SIGSYS on macOS).
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var w: World = undefined;

@@ -1284,13 +1284,9 @@ fn handleUserResetPassword(allocator: std.mem.Allocator, _: []const u8, call_stm
 }
 
 // CANARY: REQ=REQ-SONNY-6602-MFA-NOT-ENFORCED-WARNING; FEATURE="MFA authentication"; ASPECT=ProcedureWarning; STATUS=TESTED; TEST=tests/test_sonny6602_mfa.zig; OWNER=security; UPDATED=2026-11-15
-/// SONNY-6602: MFA is not enforced at login. HELLO (QUIC and gRPC) never
-/// asks for a TOTP code or a recovery code, and nothing redeems the recovery
-/// codes mfa_setup issues; wiring MFA into login is SONNY-6604. mfa_setup
-/// and mfa_enable answer this in a `warning` column, next to the secret and
-/// the codes, so no operator takes an enrollment for a protected login.
-pub const mfa_setup_not_enforced_warning = "MFA is not enforced at login yet (SONNY-6604): HELLO does not ask for a TOTP code or a recovery code, so this enrollment protects no login, and no procedure redeems these recovery codes. geode.auth.mfa_verify only checks a code when it is called.";
-pub const mfa_enable_not_enforced_warning = "MFA is not enforced at login yet (SONNY-6604): the code was checked against the user's TOTP secret, but HELLO does not ask for one, so the user's logins are not protected by MFA.";
+/// SONNY-6603: retain the warning column for existing clients.
+pub const mfa_setup_not_enforced_warning = "Enrollment alone does not enable MFA. Once enabled, HELLO requires a fresh TOTP code or a single-use recovery code (SONNY-6603). Check client support before enabling MFA.";
+pub const mfa_enable_not_enforced_warning = "HELLO requires a fresh TOTP code or a single-use recovery code (SONNY-6603). Wait for a new code after enablement.";
 
 fn handleMfaSetup(allocator: std.mem.Allocator, proc_name: []const u8, call_stmt: ast.CallProcedure, context: ExecutionContext) anyerror!ExecutionResult {
     // geode.auth.mfa_setup(username, opts) -> MFA secret, recovery codes, provisioning URI

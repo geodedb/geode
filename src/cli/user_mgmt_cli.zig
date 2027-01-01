@@ -99,14 +99,11 @@ fn printUserUsage() void {
 }
 
 // CANARY: REQ=REQ-SONNY-6602-MFA-CLI-HONESTY; FEATURE="MFA authentication"; ASPECT=OfflineCliWarning; STATUS=TESTED; TEST=tests/test_sonny6602_mfa_cli.zig; OWNER=security; UPDATED=2026-11-15
-/// SONNY-6602: MFA is not enforced at login (HELLO never asks for a code;
-/// SONNY-6604), and nothing redeems the recovery codes mfa-setup prints.
-/// mfa-setup, mfa enable and their help say so.
+/// SONNY-6603: distinguish enrollment from enforcement in both commands and help.
 const mfa_not_enforced_note =
-    \\Warning: MFA is not enforced at login yet (SONNY-6604). HELLO does not ask
-    \\for a TOTP code or a recovery code, so enrolling or enabling MFA protects
-    \\no login, and nothing redeems the recovery codes (they are stored only as
-    \\SHA-256 digests).
+    \\Warning: enrollment alone does not enable MFA. Once enabled, HELLO requires
+    \\a fresh TOTP code or a single-use recovery code (SONNY-6603).
+    \\Confirm your client supports second-factor proofs before enabling MFA.
     \\
 ;
 
@@ -723,13 +720,11 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
                 if (u.is_active) "active" else "disabled",
             });
             // CANARY: REQ=REQ-SONNY-6609-USER-SHOW-MFA; FEATURE="MFA authentication"; ASPECT=UserShowMfaState; STATUS=TESTED; TEST=tests/test_sonny6609_mfa_at_rest_scan.zig; OWNER=security; UPDATED=2026-11-15
-            // SONNY-6609: the MFA state (it printed none). No login reads it
-            // yet (SONNY-6604).
             const on = if (u.mfa_enabled) "enabled" else "disabled";
             if (u.getMFASecret() != null) {
                 const digests = mgr.mfaRecoveryDigests(allocator, u.id) catch null;
                 defer if (digests) |d| allocator.free(d);
-                printOut("MFA: {s} (enrolled, {d} recovery codes; not enforced at login yet, SONNY-6604)\n", .{ on, if (digests) |d| d.len else 0 });
+                printOut("MFA: {s} (enrolled, {d} recovery codes; HELLO requires a second factor when enabled)\n", .{ on, if (digests) |d| d.len else 0 });
             } else {
                 printOut("MFA: {s} (not enrolled)\n", .{on});
             }
@@ -1015,8 +1010,6 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
             printOut("  {s}\n", .{code});
         }
 
-        // SONNY-6602: --show-recovery added "Each can only be used once";
-        // nothing redeems them.
         printOut("\n{s}", .{mfa_not_enforced_note});
 
         return;

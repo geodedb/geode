@@ -1,9 +1,5 @@
-//! SONNY-6602 (1), offline CLI: `geode user mfa-setup` printed a TOTP secret
-//! and recovery codes ("Store these recovery codes securely. Each can only
-//! be used once."), and `geode user mfa enable` printed "MFA enabled for
-//! <user>." MFA is not enforced at login (HELLO never asks for a code;
-//! SONNY-6604), and the CLI does not even keep the recovery codes it prints.
-//! Both commands, and their help, now say so.
+//! SONNY-6603: enrollment and enablement commands and help must explain
+//! the second-factor requirement to operators before they enable MFA.
 //!
 //! Spawns the built geode binary against a bootstrapped offline store.
 //!
@@ -148,7 +144,7 @@ fn skipWithoutBinary() !void {
 }
 
 fn expectNotEnforcedWarning(what: []const u8, output: []const u8) !void {
-    for ([_][]const u8{ "not enforced at login", "SONNY-6604" }) |needle| {
+    for ([_][]const u8{ "HELLO requires", "TOTP code", "single-use recovery code", "SONNY-6603" }) |needle| {
         if (std.mem.indexOf(u8, output, needle) == null) {
             std.debug.print("SONNY-6602 (1): {s} does not say \"{s}\":\n{s}\n", .{ what, needle, output });
             return error.NoNotEnforcedWarning;
@@ -156,7 +152,7 @@ fn expectNotEnforcedWarning(what: []const u8, output: []const u8) !void {
     }
 }
 
-test "SONNY-6602 (1): geode user mfa-setup / mfa enable and their help say MFA is not enforced at login" {
+test "SONNY-6602 (1): geode user mfa-setup / mfa enable and their help say enabled MFA requires a login proof" {
     // SONNY-6770: raw Linux syscalls (SIGSYS on macOS).
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     try skipWithoutBinary();
