@@ -44,6 +44,11 @@ pub const AlgoScope = struct {
     /// The RLS scratch row `hop` evaluates each node and edge with.
     rls_row: std.StringHashMap(rls.Value),
     hop: match_operations.HopScope,
+    /// Optional exact integer predicate on the edge's application `version` property.
+    edge_version: ?i64 = null,
+    /// Keys are borrowed from the current CALL. Empty means no type filter.
+    relationship_types: std.StringHashMapUnmanaged(void) = .empty,
+    valid_at: ?i64 = null,
 
     /// The scope of one procedure call on `graph_name` for the session's
     /// tenant scope `tenant_scope` (null: all tenants) and its RLS policies.
@@ -60,6 +65,7 @@ pub const AlgoScope = struct {
     }
 
     pub fn destroy(self: *AlgoScope) void {
+        self.relationship_types.deinit(self.allocator);
         self.hop.deinit();
         self.rls_row.deinit();
         self.allocator.destroy(self);
@@ -111,6 +117,27 @@ pub const AlgoScope = struct {
     /// policies on its type, and both endpoints visible.
     pub fn edgeTraversable(self: *AlgoScope, store: *graph_store.GraphStore, edge: graph_store.Edge) bool {
         if (!self.hop.edgeVisible(&edge)) return false;
+        if (self.relationship_types.count() != 0 and !self.relationship_types.contains(edge.label)) return false;
+        if (self.valid_at) |tick| {
+            const from = edge.properties.get("valid_from") orelse return false;
+            const to = edge.properties.get("valid_to") orelse return false;
+            const start = switch (from) {
+                .Int => |value| value,
+                else => return false,
+            };
+            const end = switch (to) {
+                .Int => |value| value,
+                else => return false,
+            };
+            if (tick < start or tick >= end) return false;
+        }
+        if (self.edge_version) |version| {
+            const stored = edge.properties.get("version") orelse return false;
+            switch (stored) {
+                .Int => |value| if (value != version) return false,
+                else => return false,
+            }
+        }
         if (!self.restricts()) return true;
         return self.nodeIdVisible(store, edge.from_id) and self.nodeIdVisible(store, edge.to_id);
     }

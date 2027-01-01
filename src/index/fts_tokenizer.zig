@@ -11,6 +11,20 @@ pub const TermPosting = fts.TermPosting;
 // `../unicode/geode_unicode.zig` resolves to the SAME file instance lib.zig already
 // uses — no named module, no module diamond. geode_unicode imports only std.
 const geode_unicode = @import("../unicode/geode_unicode.zig");
+const strings = @import("strings");
+const normalizeNfc = @import("../unicode/normalization.zig").normalizeNfc;
+
+/// Version-2 term normalization. Not used for unversioned persisted indexes:
+/// changing their analyzer without rebuilding would silently miss old terms.
+/// Reject invalid UTF-8 and normalization-limit errors instead of storing a
+/// noncanonical fallback. The caller owns the returned bytes.
+pub fn normalizeTermV2(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    const nfc = try normalizeNfc(allocator, raw);
+    defer allocator.free(nfc);
+    const folded = try geode_unicode.foldCase(allocator, nfc);
+    defer allocator.free(folded);
+    return normalizeNfc(allocator, folded);
+}
 
 // CANARY: REQ=REQ-GQL-FTS-002; FEATURE="FTS Tokenizer"; ASPECT=Tokenize; STATUS=TESTED; TEST=test_fts_tokenizer; OWNER=index; UPDATED=2026-05-30
 //
@@ -102,17 +116,19 @@ pub fn tokenize(allocator: std.mem.Allocator, text: []const u8, field: ?[]const 
         const nfc = try geode_unicode.nfcNormalize(allocator, raw);
         defer allocator.free(nfc);
         const folded = try geode_unicode.foldCase(allocator, nfc);
-        defer allocator.free(folded);
+        var grouped = false;
+        defer if (!grouped) allocator.free(folded);
 
         if (folded.len == 0) continue; // dropped: normalizes to empty
 
         const gop = try groups.getOrPut(folded);
         if (!gop.found_existing) {
-            // Dupe the key so it survives `folded` being freed; record order.
-            const key = try allocator.dupe(u8, folded);
-            gop.key_ptr.* = key;
+            // The map now owns the normalized key. Initialize its list
+            // before the next fallible operation so cleanup can always
+            // visit every entry, including on allocation failure.
+            grouped = true;
             gop.value_ptr.* = .empty;
-            try order.append(allocator, key);
+            try order.append(allocator, folded);
         }
         try gop.value_ptr.append(allocator, position);
     }
@@ -135,13 +151,11 @@ pub fn tokenize(allocator: std.mem.Allocator, text: []const u8, field: ?[]const 
         // Positions are appended in raw-stream order, hence already strictly
         // ascending; sort defensively to satisfy the fts_storage contract.
         const positions = try allocator.dupe(u32, positions_list.items);
+        errdefer allocator.free(positions);
         std.mem.sort(u32, positions, {}, std.sort.asc(u32));
 
         const term_copy = try allocator.dupe(u8, key);
-        errdefer {
-            allocator.free(term_copy);
-            allocator.free(positions);
-        }
+        errdefer allocator.free(term_copy);
 
         var field_copy: ?[]const u8 = null;
         if (field) |f| {
@@ -187,6 +201,92 @@ pub const OrderedToken = struct {
     byte_start: usize,
     byte_end: usize,
 };
+
+/// Version-2 Unicode token stream for indexes with an on-disk V2 marker.
+/// Byte offsets always refer to the original UTF-8 input.
+pub fn tokenizeOrderedV2(allocator: std.mem.Allocator, text: []const u8) ![]OrderedToken {
+    const view = try std.unicode.Utf8View.init(text);
+    var iter = view.iterator();
+    var out: std.ArrayListUnmanaged(OrderedToken) = .empty;
+    errdefer {
+        for (out.items) |t| allocator.free(t.term);
+        out.deinit(allocator);
+    }
+    var start: ?usize = null;
+    var ordinal: u32 = 0;
+    while (true) {
+        const offset = iter.i;
+        const cp = iter.nextCodepoint();
+        const word = if (cp) |c| blk: {
+            const category = strings.categories.getCategory(c);
+            break :blk c == '_' or category.isLetter() or category.isNumber() or
+                (start != null and category.isMark());
+        } else false;
+        if (word) {
+            if (start == null) start = offset;
+        } else if (start) |begin| {
+            const term = try normalizeTermV2(allocator, text[begin..offset]);
+            if (term.len == 0 or isStopword(term)) {
+                allocator.free(term);
+            } else {
+                errdefer allocator.free(term);
+                try out.append(allocator, .{ .term = term, .ordinal = ordinal, .byte_start = begin, .byte_end = offset });
+            }
+            ordinal = std.math.add(u32, ordinal, 1) catch return error.TooManyTokens;
+            start = null;
+        }
+        if (cp == null) break;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Group by first appearance, using exact-size position lists. Growing a
+/// slice by one for every repeated word retained quadratic scratch space
+/// in an arena. The map borrows token text until the result is built.
+pub fn tokenizeV2(allocator: std.mem.Allocator, text: []const u8, field: ?[]const u8) ![]TermPosting {
+    const tokens = try tokenizeOrderedV2(allocator, text);
+    defer freeOrderedTokens(allocator, tokens);
+    if (tokens.len == 0) return &.{};
+
+    const Bucket = struct {
+        count: usize = 0,
+        filled: usize = 0,
+        positions: []u32 = &.{},
+    };
+    var groups = std.StringHashMap(Bucket).init(allocator);
+    defer groups.deinit();
+    for (tokens) |token| {
+        const entry = try groups.getOrPut(token.term);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        entry.value_ptr.count += 1;
+    }
+    const result = try allocator.alloc(TermPosting, groups.count());
+    var built: usize = 0;
+    errdefer {
+        for (result[0..built]) |posting| {
+            allocator.free(posting.term);
+            allocator.free(posting.positions);
+            if (posting.field) |f| allocator.free(f);
+        }
+        allocator.free(result);
+    }
+    for (tokens) |token| {
+        const bucket = groups.getPtr(token.term).?;
+        if (bucket.filled == 0) {
+            const term = try allocator.dupe(u8, token.term);
+            errdefer allocator.free(term);
+            const positions = try allocator.alloc(u32, bucket.count);
+            errdefer allocator.free(positions);
+            const tag = if (field) |f| try allocator.dupe(u8, f) else null;
+            result[built] = .{ .term = term, .positions = positions, .field = tag };
+            built += 1;
+            bucket.positions = positions;
+        }
+        bucket.positions[bucket.filled] = token.ordinal;
+        bucket.filled += 1;
+    }
+    return result;
+}
 
 /// Tokenize `text` into the ordered, non-stopword token stream with byte
 /// offsets. Same boundary, stopword, and normalization rules as `tokenize`,

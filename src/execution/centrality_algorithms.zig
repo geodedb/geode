@@ -483,12 +483,14 @@ pub fn executeClosenessCentrality(allocator: std.mem.Allocator, store: *graph_st
     defer deinitAdjacency(&adj, allocator);
 
     var rows = try allocator.alloc([]Value, node_list.items.len);
+    // Reuse BFS scratch across sources; each traversal still starts empty.
+    var distances = std.AutoHashMap(u64, u32).init(allocator);
+    defer distances.deinit();
+    var queue = std.ArrayList(u64).empty;
+    defer queue.deinit(allocator);
     for (node_list.items, 0..) |node_id, i| {
-        var distances = std.AutoHashMap(u64, u32).init(allocator);
-        defer distances.deinit();
-
-        var queue = std.ArrayList(u64).empty;
-        defer queue.deinit(allocator);
+        distances.clearRetainingCapacity();
+        queue.clearRetainingCapacity();
 
         try distances.put(node_id, 0);
         try queue.append(allocator, node_id);

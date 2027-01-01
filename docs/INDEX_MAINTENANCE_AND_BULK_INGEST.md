@@ -1,6 +1,6 @@
 # Index Maintenance and Bulk Ingest
 
-*Last updated: 2026-09-01*
+*Last updated: 2026-12-30*
 
 This page is the operator-facing truth about how Geode's **advanced indexes**
 (HNSW vector, spatial, network, signature, interval, JSONB, domain-trie) are
@@ -11,6 +11,32 @@ It is deliberately blunt about the gaps. Where a behaviour is a known
 architectural limitation rather than a bug, it says so and names the ticket.
 
 ---
+
+## Upgrading a full-text index
+
+New full-text indexes use version 2 of the analyzer. A search for café
+also finds the same word typed with a separate accent. The same rules
+apply to imported text, later edits and queries after a restart.
+
+Older indexes keep version 1 on both reads and writes. Opening a graph
+does not convert its stored terms. To upgrade an existing index, plan a
+maintenance window for a full scan. Back up the graph and check that
+the backup can be restored. Run the following command in the graph
+that owns the index, replacing `documents` with its name.
+
+```gql
+CALL geode.fts.rebuild('documents')
+```
+
+Check the reported coverage and repeat a representative search. If a
+rebuild fails, correct the underlying error and rebuild again before
+resuming searches. A rebuild replaces the old index.
+
+The `analyzer.version` file selects the matching rules. A legacy index
+without a marker uses version 1. Geode refuses an unreadable, malformed
+or unsupported marker. Keep the marker with the index during backup or
+restore. Never change it by hand, because that would leave the index
+with terms from a different analyzer.
 
 ## TL;DR for bulk loading
 

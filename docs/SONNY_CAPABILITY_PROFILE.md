@@ -95,14 +95,14 @@ the 36 profile additions are appended.
 | 42 | `bulk_delete_batch` | `false` | execution/storage |
 | 43 | `index_build_telemetry` | `false` | monitoring/index |
 | 44 | `retrieval_ready` | `false` | retrieval |
-| 45 | `traversal_multi_edge_type` | `false` | graph/traversal |
-| 46 | `traversal_bounded_nodes_cost_time` | `false` | graph/traversal |
-| 47 | `traversal_cycle_hub_control` | `false` | graph/traversal |
-| 48 | `traversal_cancellation` | `false` | graph/traversal |
-| 49 | `traversal_deterministic_ties` | `false` | graph/traversal |
-| 50 | `traversal_path_provenance` | `false` | graph/traversal |
-| 51 | `weighted_path_raw_property` | `false` | graph/traversal |
-| 52 | `temporal_traversal_predicates` | `false` | graph/traversal |
+| 45 | `traversal_multi_edge_type` | `true` | graph/traversal |
+| 46 | `traversal_bounded_nodes_cost_time` | `true` | graph/traversal |
+| 47 | `traversal_cycle_hub_control` | `true` | graph/traversal |
+| 48 | `traversal_cancellation` | `true` | graph/traversal |
+| 49 | `traversal_deterministic_ties` | `true` | graph/traversal |
+| 50 | `traversal_path_provenance` | `true` | graph/traversal |
+| 51 | `weighted_path_raw_property` | `true` | graph/traversal |
+| 52 | `temporal_traversal_predicates` | `true` | graph/traversal |
 | 53 | `cdc_ordered_resumable` | `false` | streaming/CDC |
 | 54 | `cdc_tenant_bound` | `true` | streaming/CDC |
 | 55 | `cdc_backpressure_dlq_observable` | `false` | streaming/CDC |
@@ -165,6 +165,16 @@ before and after a restart (`zig build test-sonny7103-knn-delete-liveness`).
 `traversal_path_provenance`, `weighted_path_raw_property`, and
 `temporal_traversal_predicates` cover tenant-bound algorithms and bounded,
 deterministic, attributable path traversal.
+
+SONNY-635 / ENG-4655 adds the eight traversal rows. The [procedure
+guide](GRAPH_ALGORITHMS_USAGE_GUIDE.md#find-a-path-without-downloading-the-graph)
+explains how to select edge types, time windows and versions, restrict the
+search, and request ordered edge IDs. Start with `zig build test-gap0883
+test-sonny635-traversal-wire` for procedure and real QUIC coverage. The
+transport test retries after a refused budget. Use `zig build
+test-sonny1318-procedure-tenancy test-sonny2685-algo-rls` to verify tenant
+and row visibility. These discovery rows keep the version 1 profile and
+all its existing requirements.
 
 ### Strict tenancy and verified identity binding
 

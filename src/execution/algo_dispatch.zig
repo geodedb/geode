@@ -11,6 +11,7 @@ const value_types = @import("../value_types.zig");
 
 const execution = @import("../execution.zig");
 const execution_helpers = @import("execution_helpers.zig");
+const traversal = @import("recursion_handler.zig");
 const filterYieldColumns = execution_helpers.filterYieldColumns;
 const extractMapParameter = execution_helpers.extractMapParameter;
 const extractU32FromMap = execution_helpers.extractU32FromMap;
@@ -318,75 +319,181 @@ fn handleKShell(allocator: std.mem.Allocator, store: *graph_store.GraphStore, _:
 
 // ==================== Traversal Handlers ====================
 
-fn handleBFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, call_stmt: ast.CallProcedure, context: ExecutionContext, scope: *AlgoScope) anyerror!ExecutionResult {
-    const args = switch (call_stmt.procedure) {
-        .Call => |call| call.args,
-        else => &[_]*ast.Expr{},
-    };
-    const start_id = execution_helpers.extractNodeId(args, 0, context) orelse return error.MissingStartNode;
-    const config_map = extractMapParameter(args, 1);
-    const max_depth = if (config_map) |map| extractU32FromMap(map, "maxDepth", 10) else 10;
+// CANARY: REQ=REQ-SONNY-635; FEATURE="Bounded traversal"; ASPECT=ProcedureOptions; STATUS=TESTED; TEST=tests/test_gap0883_algo_procedures.zig; OWNER=graph; UPDATED=2026-12-30
+// Parse once for all three procedures. A supplied constraint must either be
+// applied on every hop or rejected before traversal starts.
+const TraversalOptions = struct {
+    direction: traversal.TraversalDirection = .Both,
+    max_nodes: ?u32 = null,
+    max_neighbors: ?u32 = null,
+    max_depth: ?u32 = null,
+    max_time_ms: ?u32 = null,
+    max_cost: ?f64 = null,
+    simple_paths: bool = false,
+    provenance: bool = false,
+    weight: []const u8 = "weight",
 
-    const bfs_columns = try allocator.alloc([]const u8, 1);
-    bfs_columns[0] = try allocator.dupe(u8, "path");
-    var result = try execution.executeBFS(allocator, store, bfs_columns, start_id, max_depth, scope);
-
-    if (call_stmt.yield_items) |yield_items| {
-        result = try filterYieldColumns(allocator, result, yield_items);
+    fn addType(scope: *AlgoScope, label: []const u8) !void {
+        if (label.len == 0) return error.InvalidArgument;
+        try scope.relationship_types.put(scope.allocator, label, {});
     }
-    return result;
-}
-fn handleDFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, call_stmt: ast.CallProcedure, context: ExecutionContext, scope: *AlgoScope) anyerror!ExecutionResult {
-    const args = switch (call_stmt.procedure) {
-        .Call => |call| call.args,
-        else => &[_]*ast.Expr{},
-    };
-    const start_id = execution_helpers.extractNodeId(args, 0, context) orelse return error.MissingStartNode;
-    const config_map = extractMapParameter(args, 1);
-    const max_depth = if (config_map) |map| extractU32FromMap(map, "maxDepth", 10) else 10;
 
-    const columns = try allocator.alloc([]const u8, 1);
-    columns[0] = try allocator.dupe(u8, "path");
-    var result = try execution.executeDFS(allocator, store, columns, start_id, max_depth, scope);
-
-    if (call_stmt.yield_items) |yield_items| {
-        result = try filterYieldColumns(allocator, result, yield_items);
-    }
-    return result;
-}
-fn handleDijkstra(allocator: std.mem.Allocator, store: *graph_store.GraphStore, call_stmt: ast.CallProcedure, context: ExecutionContext, scope: *AlgoScope) anyerror!ExecutionResult {
-    const args = switch (call_stmt.procedure) {
-        .Call => |call| call.args,
-        else => &[_]*ast.Expr{},
-    };
-    const start_id = execution_helpers.extractNodeId(args, 0, context) orelse return error.MissingStartNode;
-    const end_id = execution_helpers.extractNodeId(args, 1, context) orelse return error.MissingEndNode;
-
-    var weight_property: []const u8 = "weight";
-    if (args.len > 2) {
-        if (args[2].* == .String) {
-            weight_property = args[2].String;
-        } else {
-            const config_map = execution_helpers.extractMapParameter(args, 2);
-            if (config_map) |map| {
-                for (map) |prop| {
-                    if (std.mem.eql(u8, prop.key, "relationshipWeightProperty")) {
-                        if (prop.value.* == .String) {
-                            weight_property = prop.value.String;
-                        }
-                    }
+    fn addTypes(scope: *AlgoScope, expr: *const ast.Expr, context: ExecutionContext) !void {
+        switch (expr.*) {
+            .List, .ArrayLit => |items| {
+                if (items.len == 0) return error.InvalidArgument;
+                for (items) |item| try addType(scope, try execution_helpers.extractTraversalString(item, context));
+            },
+            .Param => |param| {
+                const bound = try execution_helpers.traversalParameter(context, param);
+                if (bound != .List or bound.List.len == 0) return error.InvalidArgument;
+                for (bound.List) |item| {
+                    if (item != .Str) return error.InvalidArgument;
+                    try addType(scope, item.Str);
                 }
-            }
+            },
+            else => return error.InvalidArgument,
         }
     }
 
-    const columns = try allocTwoColumns(allocator, "path", "cost");
-    var result = try execution.executeDijkstra(allocator, store, columns, start_id, end_id, weight_property, scope);
+    fn parse(comptime weighted: bool, map: []const ast.Property, context: ExecutionContext, scope: *AlgoScope) !TraversalOptions {
+        var opts: TraversalOptions = .{};
+        for (map, 0..) |prop, i| {
+            // A valid map has a small fixed set of options. Reject duplicates
+            // even if the first occurrence used the default value.
+            for (map[0..i]) |earlier| {
+                if (std.mem.eql(u8, earlier.key, prop.key)) return error.InvalidArgument;
+            }
+            if (std.mem.eql(u8, prop.key, "maxDepth")) {
+                const depth = execution_helpers.extractTraversalInteger(prop.value, context) catch |err| switch (err) {
+                    error.InvalidArgument => return error.InvalidTraversalDepth,
+                    else => return err,
+                };
+                opts.max_depth = std.math.cast(u32, depth) orelse return error.InvalidTraversalDepth;
+            } else if (std.mem.eql(u8, prop.key, "validAt")) {
+                scope.valid_at = try execution_helpers.extractTraversalInteger(prop.value, context);
+            } else if (std.mem.eql(u8, prop.key, "edgeVersion")) {
+                scope.edge_version = try execution_helpers.extractTraversalInteger(prop.value, context);
+            } else if (std.mem.eql(u8, prop.key, "maxNeighbors")) {
+                opts.max_neighbors = try execution_helpers.extractTraversalNodeBudget(prop.value, context);
+            } else if (std.mem.eql(u8, prop.key, "provenance")) {
+                const name = try execution_helpers.extractTraversalString(prop.value, context);
+                if (!std.mem.eql(u8, name, "edges")) return error.InvalidArgument;
+                opts.provenance = true;
+            } else if (!weighted and std.mem.eql(u8, prop.key, "cyclePolicy")) {
+                const name = try execution_helpers.extractTraversalString(prop.value, context);
+                opts.simple_paths = if (std.mem.eql(u8, name, "simple")) true else if (std.mem.eql(u8, name, "walk")) false else return error.InvalidArgument;
+            } else if (std.mem.eql(u8, prop.key, "maxTimeMs")) {
+                const value = try execution_helpers.extractTraversalInteger(prop.value, context);
+                opts.max_time_ms = std.math.cast(u32, value) orelse return error.InvalidArgument;
+            } else if (std.mem.eql(u8, prop.key, "maxNodes")) {
+                opts.max_nodes = try execution_helpers.extractTraversalNodeBudget(prop.value, context);
+            } else if (std.mem.eql(u8, prop.key, "relationshipType")) {
+                if (scope.relationship_types.count() != 0) return error.InvalidArgument;
+                try addType(scope, try execution_helpers.extractTraversalString(prop.value, context));
+            } else if (std.mem.eql(u8, prop.key, "relationshipTypes")) {
+                if (scope.relationship_types.count() != 0) return error.InvalidArgument;
+                try addTypes(scope, prop.value, context);
+            } else if (std.mem.eql(u8, prop.key, "direction")) {
+                const name = try execution_helpers.extractTraversalString(prop.value, context);
+                opts.direction = if (std.mem.eql(u8, name, "outgoing")) .Outgoing else if (std.mem.eql(u8, name, "incoming")) .Incoming else if (std.mem.eql(u8, name, "both")) .Both else return error.InvalidArgument;
+            } else if (weighted and std.mem.eql(u8, prop.key, "maxCost")) {
+                opts.max_cost = try execution_helpers.extractTraversalCost(prop.value, context);
+            } else if (weighted and std.mem.eql(u8, prop.key, "relationshipWeightProperty")) {
+                opts.weight = try execution_helpers.extractTraversalString(prop.value, context);
+                if (opts.weight.len == 0) return error.InvalidArgument;
+            } else return error.InvalidArgument;
+        }
+        return opts;
+    }
+};
 
+fn traversalColumns(allocator: std.mem.Allocator, weighted: bool, provenance: bool) ![][]const u8 {
+    const len: usize = if (weighted) 2 else 1;
+    const columns = try allocator.alloc([]const u8, len + @as(usize, @intFromBool(provenance)));
+    errdefer allocator.free(columns);
+    for (columns, 0..) |*column, i| {
+        column.* = allocator.dupe(u8, if (i == 0) "path" else if (i == len) "edges" else "cost") catch |err| {
+            for (columns[0..i]) |done| allocator.free(done);
+            return err;
+        };
+    }
+    return columns;
+}
+
+fn runTraversal(comptime which: enum { bfs, dfs, dijkstra }, allocator: std.mem.Allocator, store: *graph_store.GraphStore, call_stmt: ast.CallProcedure, context: ExecutionContext, scope: *AlgoScope) anyerror!ExecutionResult {
+    const args = switch (call_stmt.procedure) {
+        .Call => |call| call.args,
+        else => &[_]*ast.Expr{},
+    };
+    const weighted = which == .dijkstra;
+    const offset = if (weighted) 2 else 1;
+    if (args.len > offset + 1) return error.InvalidArgument;
+    const start = execution_helpers.extractNodeId(args, 0, context) orelse return error.MissingStartNode;
+    const end = if (weighted) execution_helpers.extractNodeId(args, 1, context) orelse return error.MissingEndNode else 0;
+    var options: TraversalOptions = .{};
+    if (args.len > offset) {
+        if (weighted and (args[offset].* == .String or args[offset].* == .Param)) {
+            options.weight = try execution_helpers.extractTraversalString(args[offset], context);
+            if (options.weight.len == 0) return error.InvalidArgument;
+        } else {
+            const map = extractMapParameter(args, offset) orelse return error.InvalidArgument;
+            options = try TraversalOptions.parse(weighted, map, context, scope);
+        }
+    }
+    const previous_deadline = traversal.installTraversalDeadline(options.max_time_ms);
+    defer traversal.restoreTraversalDeadline(previous_deadline);
+    const columns = try traversalColumns(allocator, weighted, options.provenance);
+    var result = blk: {
+        errdefer {
+            for (columns) |name| allocator.free(name);
+            allocator.free(columns);
+        }
+        break :blk switch (which) {
+            .bfs, .dfs => try (if (which == .bfs) traversal.executeBFSDirected else traversal.executeDFSDirected)(
+                allocator,
+                store,
+                columns,
+                start,
+                options.max_depth orelse 10,
+                scope,
+                options.direction,
+                options.max_nodes,
+                options.simple_paths,
+                options.max_neighbors,
+            ),
+            .dijkstra => try traversal.executeDijkstraDirected(
+                allocator,
+                store,
+                columns,
+                start,
+                end,
+                options.weight,
+                scope,
+                options.direction,
+                options.max_nodes,
+                options.max_cost,
+                options.max_depth,
+                options.max_neighbors,
+            ),
+        };
+    };
     if (call_stmt.yield_items) |yield_items| {
         result = try filterYieldColumns(allocator, result, yield_items);
     }
     return result;
+}
+
+fn handleBFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, call_stmt: ast.CallProcedure, context: ExecutionContext, scope: *AlgoScope) anyerror!ExecutionResult {
+    return runTraversal(.bfs, allocator, store, call_stmt, context, scope);
+}
+
+fn handleDFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, call_stmt: ast.CallProcedure, context: ExecutionContext, scope: *AlgoScope) anyerror!ExecutionResult {
+    return runTraversal(.dfs, allocator, store, call_stmt, context, scope);
+}
+
+fn handleDijkstra(allocator: std.mem.Allocator, store: *graph_store.GraphStore, call_stmt: ast.CallProcedure, context: ExecutionContext, scope: *AlgoScope) anyerror!ExecutionResult {
+    return runTraversal(.dijkstra, allocator, store, call_stmt, context, scope);
 }
 
 /// Allocate a two-column header array. DRY helper for the common pattern.

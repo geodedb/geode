@@ -1,5 +1,97 @@
 # Graph Algorithms Usage Guide
 
+## Find a path without downloading the graph
+
+Use `algo.bfs.stream` to see nearby nodes first, `algo.dfs.stream` to follow
+each branch in turn, or `algo.dijkstra.stream` to find a least-cost route.
+Bind `$src` and `$dst` to integer node IDs from the current graph. The first
+two calls include the starting node. The third returns one row if a route
+fits the limits and no rows if none does.
+
+```gql
+CALL algo.bfs.stream($src, {
+  direction: 'outgoing', relationshipTypes: ['IMPORTS', 'CALLS'],
+  maxDepth: 2, maxNodes: 1000, maxNeighbors: 100,
+  maxTimeMs: 2000, cyclePolicy: 'simple', provenance: 'edges'
+})
+```
+
+```gql
+CALL algo.dfs.stream($src, {
+  direction: 'incoming', relationshipType: 'CALLS',
+  validAt: $tick, edgeVersion: 3, maxDepth: 3, cyclePolicy: 'simple'
+})
+```
+
+```gql
+CALL algo.dijkstra.stream($src, $dst, {
+  direction: 'outgoing', relationshipTypes: ['IMPORTS', $kind],
+  relationshipWeightProperty: 'units', maxCost: 5,
+  maxDepth: 3, maxNodes: 1000, maxNeighbors: 100,
+  maxTimeMs: 2000, validAt: $tick, edgeVersion: 3, provenance: 'edges'
+})
+```
+
+### Choose edges
+
+- Direction defaults to `both`. Choose `outgoing` to follow an edge from
+  source to target, or `incoming` to follow it in reverse. A self-loop
+  counts once in either case.
+- Omit the relationship filter for every type. Select one with
+  `relationshipType` or use a nonempty list of names with `relationshipTypes`.
+  A parameter can hold a name or the entire list. Supply only one filter.
+- `validAt` takes an integer tick. The edge must have integer properties
+  satisfying `valid_from <= tick < valid_to`. `edgeVersion` matches the integer
+  property `version` exactly. These optional filters apply to each visible
+  edge in the current query. They do not reconstruct a past graph.
+- Graph, tenant and row access rules apply before any edge can contribute
+  a weight, count against the hub limit or appear in a result.
+
+### Set limits
+
+All option values can be bound as parameters. An unknown or duplicate option,
+a missing binding, an empty property name or a value of the wrong type fails
+the call. Use integer limits from 0 through 4,294,967,295 for depth and
+milliseconds. Node and neighbor limits must be positive in that range.
+
+| Option | What it limits |
+| --- | --- |
+| `maxDepth` | Hops per path. Defaults to 10 for BFS and DFS. Dijkstra has no default depth limit. Zero allows only the starting node. |
+| `maxNodes` | Scheduled visits including the start. Distinct paths or improvements to a weighted prefix can use more than one visit to the same node. |
+| `maxNeighbors` | Eligible edges per expansion, including parallel edges. |
+| `maxTimeMs` | Elapsed time allowed for the traversal. Zero expires immediately. |
+| `cyclePolicy` | BFS and DFS allow repeated nodes by default (`walk`). Use `simple` to exclude ancestors in that path. |
+| `maxCost` | Dijkstra only. Includes paths exactly on the nonnegative cost ceiling. |
+
+Time, node or hub exhaustion and request cancellation stop the call without
+partial paths. For a budget error, narrow the edge filter or reduce the
+depth and retry. Omitting a limit leaves it unset except for the BFS and
+DFS depth default. Depth and cost filter out longer or more expensive routes.
+
+### Read the result
+
+`path` lists node IDs in visit order. Add `provenance: 'edges'` to return
+`edges` in the same order, one edge ID per hop, empty for the starting node.
+BFS and DFS order siblings by node ID then edge ID. Parallel edges can
+therefore give the same node path with different provenance.
+
+Dijkstra returns `path` and `cost`, with `edges` last if requested. The default
+weight property is `weight`. The short form `CALL algo.dijkstra.stream($src,
+$dst, 'units')` chooses another property. Missing weights cost one. The engine
+accepts finite nonnegative integer, floating-point and decimal weights.
+It compares cumulative costs in floating point before formatting the result
+with two decimal places. For exact thresholds prefer integer units. Parallel
+edges to one destination use the least cost and then the lowest edge ID.
+For equal costs the frontier visits the lowest node ID first and retains the
+first equal route to the same search state. A depth limit distinguishes
+states by depth so a shorter prefix can still reach a destination.
+
+To verify these examples and their limits use `zig build test-gap0883
+test-sonny635-traversal-wire test-sonny1318-procedure-tenancy
+test-sonny2685-algo-rls`. Before reverting to an older engine, remove calls
+using the new options and check its discovery rows. The stored graph and
+the profile requirements are unchanged.
+
 ## Real GQL Queries and Data Examples
 
 ## Table of Contents

@@ -71,9 +71,14 @@ pub const FullTextIndex = struct {
     // term) and writes the resulting postings to the backing engine.
     // CANARY: REQ=REQ-GQL-FTS-002; FEATURE="Document Indexing"; ASPECT=FTS; STATUS=TESTED; TEST=test_fulltext_facade; OWNER=index; UPDATED=2026-05-30
     pub fn indexDocument(self: *FullTextIndex, doc_id: u64, content: []const u8) !void {
-        const terms = try tokenizer.tokenize(self.allocator, content, null);
+        const lease = try self.adapter.acquireReadLease(self.index_name);
+        defer lease.deinit();
+        const terms = if (lease.analyzerVersion() == 2)
+            try tokenizer.tokenizeV2(self.allocator, content, null)
+        else
+            try tokenizer.tokenize(self.allocator, content, null);
         defer tokenizer.freeTermPostings(self.allocator, terms);
-        try self.adapter.indexNode(self.index_name, doc_id, terms);
+        try lease.indexNode(doc_id, terms);
     }
 
     // Search the backing engine for documents matching `query`.
@@ -92,7 +97,12 @@ pub const FullTextIndex = struct {
     pub fn search(self: *FullTextIndex, query: []const u8, max_results: usize) ![]SearchResult {
         // Tokenize the query with the same pipeline used at index time so query
         // terms match indexed terms exactly (normalization + stopword removal).
-        const query_terms = try tokenizer.tokenize(self.allocator, query, null);
+        const lease = try self.adapter.acquireReadLease(self.index_name);
+        defer lease.deinit();
+        const query_terms = if (lease.analyzerVersion() == 2)
+            try tokenizer.tokenizeV2(self.allocator, query, null)
+        else
+            try tokenizer.tokenize(self.allocator, query, null);
         defer tokenizer.freeTermPostings(self.allocator, query_terms);
 
         // Merge per-term hits by node id, summing score (OR semantics).
@@ -102,7 +112,7 @@ pub const FullTextIndex = struct {
         for (query_terms) |posting| {
             // 0 = unlimited at the per-term level; the cap is applied after the
             // cross-term merge below so a node strong on a later term is not lost.
-            const hits = try self.adapter.search(self.index_name, self.allocator, posting.term, 0);
+            const hits = try lease.search(self.allocator, posting.term, 0);
             defer self.allocator.free(hits);
             for (hits) |hit| {
                 const current = scores.get(hit.node_id) orelse 0;
@@ -224,7 +234,12 @@ pub const FullTextIndex = struct {
 
         // Ordered query tokens (normalized, raw ordinals, stopwords dropped
         // but their ordinal gaps preserved) — same pipeline as index time.
-        const q_tokens = try tokenizer.tokenizeOrdered(a, query);
+        const lease = try self.adapter.acquireReadLease(self.index_name);
+        defer lease.deinit();
+        const q_tokens = if (lease.analyzerVersion() == 2)
+            try tokenizer.tokenizeOrderedV2(a, query)
+        else
+            try tokenizer.tokenizeOrdered(a, query);
         defer tokenizer.freeOrderedTokens(a, q_tokens);
 
         switch (mode) {
@@ -251,7 +266,7 @@ pub const FullTextIndex = struct {
         }
         for (q_tokens) |t| {
             if (term_docs.contains(t.term)) continue;
-            const hits = try self.adapter.searchPositions(self.index_name, a, t.term);
+            const hits = try lease.searchPositions(a, t.term);
             errdefer adapter_mod.freePositionalHits(a, hits);
             try term_docs.put(t.term, .{ .hits = hits });
         }

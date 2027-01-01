@@ -251,24 +251,31 @@ pub fn evalMathFunction(
         }
     }
 
+    // CANARY: REQ=REQ-SONNY-6538-APPROXIMATERESULTS; FEATURE="NumericFunctions"; ASPECT=ApproximateResults; STATUS=TESTED; TEST=tests/test_sonny6518_builtin_errors.zig; OWNER=eval; UPDATED=2026-12-30
     // sqrt(x)
     if (std.mem.eql(u8, function_name, "sqrt")) {
         if (args.len != 1) return EvalError.WrongArgumentCount;
         const arg = try eval.evalExpr(allocator, args[0].*, env);
-        switch (arg) {
+        const sqrt_arg: Value = switch (arg) {
+            .SmallInt => |i| .{ .Double = @floatFromInt(i) },
+            .BigInt => |i| .{ .Double = @floatFromInt(i) },
+            .Real => |x| .{ .Double = x },
+            else => arg,
+        };
+        switch (sqrt_arg) {
             .Int => |i| {
                 if (i < 0) return EvalError.InvalidPowerArgument;
                 const f = @sqrt(@as(f64, @floatFromInt(i)));
-                return Value{ .Decimal = .{ .coeff = @intFromFloat(f * 1000000), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+                return Value{ .Double = f };
             },
             .Decimal => |d| {
                 if (d.coeff < 0) return EvalError.InvalidPowerArgument;
                 const f = @sqrt(@as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))));
-                return Value{ .Decimal = .{ .coeff = @intFromFloat(f * 1000000), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+                return Value{ .Double = f };
             },
             .Double => |x| {
                 if (x < 0) return EvalError.InvalidPowerArgument;
-                return Value{ .Decimal = .{ .coeff = try roundedScale6(@sqrt(x)), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+                return Value{ .Double = @sqrt(x) };
             },
             .Null => return Value{ .Null = {} },
             else => return EvalError.TypeMismatch,
@@ -276,13 +283,16 @@ pub fn evalMathFunction(
     }
 
     // pow(base, exp)
-    if (std.mem.eql(u8, function_name, "pow")) {
+    if (std.mem.eql(u8, function_name, "pow") or std.mem.eql(u8, function_name, "power")) {
         if (args.len != 2) return EvalError.WrongArgumentCount;
         const base_arg = try eval.evalExpr(allocator, args[0].*, env);
         const exp_arg = try eval.evalExpr(allocator, args[1].*, env);
 
         const base = switch (base_arg) {
+            .SmallInt => |i| @as(f64, @floatFromInt(i)),
             .Int => |i| @as(f64, @floatFromInt(i)),
+            .BigInt => |i| @as(f64, @floatFromInt(i)),
+            .Real => |x| @as(f64, x),
             .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))),
             .Double => |x| x,
             .Null => return Value{ .Null = {} },
@@ -290,7 +300,10 @@ pub fn evalMathFunction(
         };
 
         const exponent = switch (exp_arg) {
+            .SmallInt => |i| @as(f64, @floatFromInt(i)),
             .Int => |i| @as(f64, @floatFromInt(i)),
+            .BigInt => |i| @as(f64, @floatFromInt(i)),
+            .Real => |x| @as(f64, x),
             .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))),
             .Double => |x| x,
             .Null => return Value{ .Null = {} },
@@ -304,9 +317,7 @@ pub fn evalMathFunction(
         if (base < 0 and exponent != @trunc(exponent)) return EvalError.InvalidPowerArgument;
         const result = std.math.pow(f64, base, exponent);
         if (std.math.isNan(result) or std.math.isInf(result)) return EvalError.NumericOutOfRange;
-        const scaled = result * 1000000;
-        if (scaled < -1.7e38 or scaled > 1.7e38) return EvalError.NumericOutOfRange;
-        return Value{ .Decimal = .{ .coeff = @intFromFloat(scaled), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = result };
     }
 
     // sin(x)
@@ -314,7 +325,10 @@ pub fn evalMathFunction(
         if (args.len != 1) return EvalError.WrongArgumentCount;
         const arg = try eval.evalExpr(allocator, args[0].*, env);
         const val = switch (arg) {
+            .SmallInt => |i| @as(f64, @floatFromInt(i)),
             .Int => |i| @as(f64, @floatFromInt(i)),
+            .BigInt => |i| @as(f64, @floatFromInt(i)),
+            .Real => |x| @as(f64, x),
             .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))),
             .Double => |x| x,
             .Null => return Value{ .Null = {} },
@@ -322,7 +336,7 @@ pub fn evalMathFunction(
         };
         const result = @sin(val);
         if (std.math.isNan(result)) return EvalError.NumericOutOfRange;
-        return Value{ .Decimal = .{ .coeff = @intFromFloat(result * 1000000), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = result };
     }
 
     // cos(x)
@@ -330,7 +344,10 @@ pub fn evalMathFunction(
         if (args.len != 1) return EvalError.WrongArgumentCount;
         const arg = try eval.evalExpr(allocator, args[0].*, env);
         const val = switch (arg) {
+            .SmallInt => |i| @as(f64, @floatFromInt(i)),
             .Int => |i| @as(f64, @floatFromInt(i)),
+            .BigInt => |i| @as(f64, @floatFromInt(i)),
+            .Real => |x| @as(f64, x),
             .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))),
             .Double => |x| x,
             .Null => return Value{ .Null = {} },
@@ -338,7 +355,7 @@ pub fn evalMathFunction(
         };
         const result = @cos(val);
         if (std.math.isNan(result)) return EvalError.NumericOutOfRange;
-        return Value{ .Decimal = .{ .coeff = @intFromFloat(result * 1000000), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = result };
     }
 
     // tan(x)
@@ -346,7 +363,10 @@ pub fn evalMathFunction(
         if (args.len != 1) return EvalError.WrongArgumentCount;
         const arg = try eval.evalExpr(allocator, args[0].*, env);
         const val = switch (arg) {
+            .SmallInt => |i| @as(f64, @floatFromInt(i)),
             .Int => |i| @as(f64, @floatFromInt(i)),
+            .BigInt => |i| @as(f64, @floatFromInt(i)),
+            .Real => |x| @as(f64, x),
             .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))),
             .Double => |x| x,
             .Null => return Value{ .Null = {} },
@@ -354,9 +374,7 @@ pub fn evalMathFunction(
         };
         const result = @tan(val);
         if (std.math.isNan(result) or std.math.isInf(result)) return EvalError.NumericOutOfRange;
-        const scaled = result * 1000000;
-        if (scaled < -1.7e38 or scaled > 1.7e38) return EvalError.NumericOutOfRange;
-        return Value{ .Decimal = .{ .coeff = @intFromFloat(scaled), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = result };
     }
 
     // CANARY: REQ=REQ-MATH-TRIG-001; FEATURE="TrigonometricFunctions"; ASPECT=ATAN; STATUS=TESTED; TEST=geodetestlab/specs/geode_advanced_math_algorithms.yml; OWNER=math; UPDATED=2025-10-26
@@ -365,7 +383,10 @@ pub fn evalMathFunction(
         if (args.len != 1) return EvalError.WrongArgumentCount;
         const arg = try eval.evalExpr(allocator, args[0].*, env);
         const val = switch (arg) {
+            .SmallInt => |i| @as(f64, @floatFromInt(i)),
             .Int => |i| @as(f64, @floatFromInt(i)),
+            .BigInt => |i| @as(f64, @floatFromInt(i)),
+            .Real => |x| @as(f64, x),
             .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))),
             .Double => |x| x,
             .Null => return Value{ .Null = {} },
@@ -373,7 +394,7 @@ pub fn evalMathFunction(
         };
         const result = std.math.atan(val);
         if (std.math.isNan(result)) return EvalError.NumericOutOfRange;
-        return Value{ .Decimal = .{ .coeff = @intFromFloat(result * 1000000), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = result };
     }
 
     // CANARY: REQ=REQ-MATH-TRIG-002; FEATURE="TrigonometricFunctions"; ASPECT=ATAN2; STATUS=TESTED; TEST=geodetestlab/specs/geode_advanced_math_algorithms.yml; OWNER=math; UPDATED=2025-10-26
@@ -384,7 +405,10 @@ pub fn evalMathFunction(
         const arg_x = try eval.evalExpr(allocator, args[1].*, env);
 
         const val_y = switch (arg_y) {
+            .SmallInt => |i| @as(f64, @floatFromInt(i)),
             .Int => |i| @as(f64, @floatFromInt(i)),
+            .BigInt => |i| @as(f64, @floatFromInt(i)),
+            .Real => |x| @as(f64, x),
             .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))),
             .Double => |x| x,
             .Null => return Value{ .Null = {} },
@@ -392,7 +416,10 @@ pub fn evalMathFunction(
         };
 
         const val_x = switch (arg_x) {
+            .SmallInt => |i| @as(f64, @floatFromInt(i)),
             .Int => |i| @as(f64, @floatFromInt(i)),
+            .BigInt => |i| @as(f64, @floatFromInt(i)),
+            .Real => |x| @as(f64, x),
             .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))),
             .Double => |x| x,
             .Null => return Value{ .Null = {} },
@@ -401,7 +428,7 @@ pub fn evalMathFunction(
 
         const result = std.math.atan2(val_y, val_x);
         if (std.math.isNan(result)) return EvalError.NumericOutOfRange;
-        return Value{ .Decimal = .{ .coeff = @intFromFloat(result * 1000000), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = result };
     }
 
     // CANARY: REQ=REQ-MATH-TRIG-003; FEATURE="TrigonometricFunctions"; ASPECT=ASIN; STATUS=TESTED; TEST=geodetestlab/specs/geode_advanced_math_algorithms.yml; OWNER=math; UPDATED=2025-10-26
@@ -410,7 +437,10 @@ pub fn evalMathFunction(
         if (args.len != 1) return EvalError.WrongArgumentCount;
         const arg = try eval.evalExpr(allocator, args[0].*, env);
         const val = switch (arg) {
+            .SmallInt => |i| @as(f64, @floatFromInt(i)),
             .Int => |i| @as(f64, @floatFromInt(i)),
+            .BigInt => |i| @as(f64, @floatFromInt(i)),
+            .Real => |x| @as(f64, x),
             .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))),
             .Double => |x| x,
             .Null => return Value{ .Null = {} },
@@ -419,7 +449,7 @@ pub fn evalMathFunction(
         if (val < -1.0 or val > 1.0) return EvalError.NumericOutOfRange;
         const result = std.math.asin(val);
         if (std.math.isNan(result)) return EvalError.NumericOutOfRange;
-        return Value{ .Decimal = .{ .coeff = @intFromFloat(result * 1000000), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = result };
     }
 
     // CANARY: REQ=REQ-MATH-TRIG-004; FEATURE="TrigonometricFunctions"; ASPECT=ACOS; STATUS=TESTED; TEST=geodetestlab/specs/geode_advanced_math_algorithms.yml; OWNER=math; UPDATED=2025-10-26
@@ -428,7 +458,10 @@ pub fn evalMathFunction(
         if (args.len != 1) return EvalError.WrongArgumentCount;
         const arg = try eval.evalExpr(allocator, args[0].*, env);
         const val = switch (arg) {
+            .SmallInt => |i| @as(f64, @floatFromInt(i)),
             .Int => |i| @as(f64, @floatFromInt(i)),
+            .BigInt => |i| @as(f64, @floatFromInt(i)),
+            .Real => |x| @as(f64, x),
             .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))),
             .Double => |x| x,
             .Null => return Value{ .Null = {} },
@@ -437,26 +470,20 @@ pub fn evalMathFunction(
         if (val < -1.0 or val > 1.0) return EvalError.NumericOutOfRange;
         const result = std.math.acos(val);
         if (std.math.isNan(result)) return EvalError.NumericOutOfRange;
-        return Value{ .Decimal = .{ .coeff = @intFromFloat(result * 1000000), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = result };
     }
 
     // CANARY: REQ=REQ-FN-DISPATCH-PARITY; FEATURE="MathConstants"; ASPECT=PiAndE; STATUS=TESTED; TEST=tests/test_fn_dispatch_parity.zig; OWNER=math; UPDATED=2026-08-25
-    // FN-DISPATCH-PARITY: pi() and e() are advertised by
-    // src/gql/language_metadata.zig (and `degrees(pi())` is the documented
-    // example of degrees() right below), but neither was dispatched anywhere —
-    // both were error.UnknownFunction. They are exact, unambiguous constants,
-    // so they are implemented rather than un-advertised. The Decimal scale-6
-    // shape is the same one every other fractional result in this module uses
-    // (an f64 Double would not compose with degrees()/radians(), which accept
-    // Int and Decimal only).
+    // These advertised floating-point constants retain f64 precision and
+    // compose with the approximate numeric functions without scale-six rounding.
     if (std.mem.eql(u8, function_name, "pi")) {
         if (args.len != 0) return EvalError.WrongArgumentCount;
-        return Value{ .Decimal = .{ .coeff = @intFromFloat(@round(std.math.pi * 1000000)), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = std.math.pi };
     }
 
     if (std.mem.eql(u8, function_name, "e")) {
         if (args.len != 0) return EvalError.WrongArgumentCount;
-        return Value{ .Decimal = .{ .coeff = @intFromFloat(@round(std.math.e * 1000000)), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = std.math.e };
     }
 
     // CANARY: REQ=REQ-MATH-CONVERT-001; FEATURE="AngleConversion"; ASPECT=DEGREES; STATUS=TESTED; TEST=geodetestlab/specs/geode_advanced_math_algorithms.yml; OWNER=math; UPDATED=2025-12-27
@@ -465,7 +492,10 @@ pub fn evalMathFunction(
         if (args.len != 1) return EvalError.WrongArgumentCount;
         const arg = try eval.evalExpr(allocator, args[0].*, env);
         const val = switch (arg) {
+            .SmallInt => |i| @as(f64, @floatFromInt(i)),
             .Int => |i| @as(f64, @floatFromInt(i)),
+            .BigInt => |i| @as(f64, @floatFromInt(i)),
+            .Real => |x| @as(f64, x),
             .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))),
             .Double => |x| x,
             .Null => return Value{ .Null = {} },
@@ -473,7 +503,7 @@ pub fn evalMathFunction(
         };
         const result = val * (180.0 / std.math.pi);
         if (std.math.isNan(result) or std.math.isInf(result)) return EvalError.NumericOutOfRange;
-        return Value{ .Decimal = .{ .coeff = try roundedScale6(result), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = result };
     }
 
     // CANARY: REQ=REQ-MATH-CONVERT-002; FEATURE="AngleConversion"; ASPECT=RADIANS; STATUS=TESTED; TEST=geodetestlab/specs/geode_advanced_math_algorithms.yml; OWNER=math; UPDATED=2025-12-27
@@ -482,7 +512,10 @@ pub fn evalMathFunction(
         if (args.len != 1) return EvalError.WrongArgumentCount;
         const arg = try eval.evalExpr(allocator, args[0].*, env);
         const val = switch (arg) {
+            .SmallInt => |i| @as(f64, @floatFromInt(i)),
             .Int => |i| @as(f64, @floatFromInt(i)),
+            .BigInt => |i| @as(f64, @floatFromInt(i)),
+            .Real => |x| @as(f64, x),
             .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))),
             .Double => |x| x,
             .Null => return Value{ .Null = {} },
@@ -490,7 +523,7 @@ pub fn evalMathFunction(
         };
         const result = val * (std.math.pi / 180.0);
         if (std.math.isNan(result) or std.math.isInf(result)) return EvalError.NumericOutOfRange;
-        return Value{ .Decimal = .{ .coeff = try roundedScale6(result), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = result };
     }
 
     // log(x)
@@ -498,7 +531,10 @@ pub fn evalMathFunction(
         if (args.len != 1) return EvalError.WrongArgumentCount;
         const arg = try eval.evalExpr(allocator, args[0].*, env);
         const val = switch (arg) {
+            .SmallInt => |i| @as(f64, @floatFromInt(i)),
             .Int => |i| @as(f64, @floatFromInt(i)),
+            .BigInt => |i| @as(f64, @floatFromInt(i)),
+            .Real => |x| @as(f64, x),
             .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))),
             .Double => |x| x,
             .Null => return Value{ .Null = {} },
@@ -507,7 +543,7 @@ pub fn evalMathFunction(
         if (val <= 0) return EvalError.InvalidLogArgument;
         const result = @log(val);
         if (std.math.isNan(result) or std.math.isInf(result)) return EvalError.NumericOutOfRange;
-        return Value{ .Decimal = .{ .coeff = @intFromFloat(result * 1000000), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = result };
     }
 
     // exp(x)
@@ -515,7 +551,10 @@ pub fn evalMathFunction(
         if (args.len != 1) return EvalError.WrongArgumentCount;
         const arg = try eval.evalExpr(allocator, args[0].*, env);
         const val = switch (arg) {
+            .SmallInt => |i| @as(f64, @floatFromInt(i)),
             .Int => |i| @as(f64, @floatFromInt(i)),
+            .BigInt => |i| @as(f64, @floatFromInt(i)),
+            .Real => |x| @as(f64, x),
             .Decimal => |d| @as(f64, @floatFromInt(d.coeff)) / std.math.pow(f64, 10, @as(f64, @floatFromInt(d.scale))),
             .Double => |x| x,
             .Null => return Value{ .Null = {} },
@@ -523,9 +562,7 @@ pub fn evalMathFunction(
         };
         const result = @exp(val);
         if (std.math.isNan(result) or std.math.isInf(result)) return EvalError.NumericOutOfRange;
-        const scaled = result * 1000000;
-        if (scaled < -1.7e38 or scaled > 1.7e38) return EvalError.NumericOutOfRange;
-        return Value{ .Decimal = .{ .coeff = @intFromFloat(scaled), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = result };
     }
 
     // ceil(x)
@@ -672,7 +709,7 @@ pub fn evalMathFunction(
         return Value{ .Int = sign_value };
     }
 
-    // random() — returns decimal in [0, 1) using cryptographically secure source
+    // random() — returns DOUBLE in [0, 1) using cryptographically secure source
     if (std.mem.eql(u8, function_name, "random")) {
         if (args.len != 0) return EvalError.WrongArgumentCount;
         var rand_bytes: [8]u8 = undefined;
@@ -687,7 +724,7 @@ pub fn evalMathFunction(
         }
         const rand_u64 = std.mem.readInt(u64, &rand_bytes, .little);
         const value = @as(f64, @floatFromInt(rand_u64 >> 11)) / @as(f64, @floatFromInt(@as(u64, 1) << 53));
-        return Value{ .Decimal = .{ .coeff = @intFromFloat(value * 1000000), .scale = 6, .orig_scale = 6, .orig_repr = null } };
+        return Value{ .Double = value };
     }
 
     // Not a math function
@@ -816,6 +853,7 @@ pub fn evalStringFunction(
         return Value{ .Str = result };
     }
 
+    // CANARY: REQ=REQ-SONNY-6539-SPACEONLYTRIM; FEATURE="StringFunctions"; ASPECT=SpaceOnlyTrim; STATUS=TESTED; TEST=tests/test_sonny6518_builtin_errors.zig; OWNER=eval; UPDATED=2026-12-30
     // trim(str)
     if (std.mem.eql(u8, function_name, "trim")) {
         if (args.len != 1) return EvalError.WrongArgumentCount;
@@ -827,7 +865,7 @@ pub fn evalStringFunction(
             else => return EvalError.TypeMismatch,
         };
 
-        const trimmed = std.mem.trim(u8, str, " \t\n\r");
+        const trimmed = std.mem.trim(u8, str, " ");
         return Value{ .Str = trimmed };
     }
 
@@ -843,7 +881,7 @@ pub fn evalStringFunction(
             else => return EvalError.TypeMismatch,
         };
 
-        const trimmed = std.mem.trimStart(u8, str, " \t\n\r");
+        const trimmed = std.mem.trimStart(u8, str, " ");
         return Value{ .Str = trimmed };
     }
 
@@ -859,7 +897,7 @@ pub fn evalStringFunction(
             else => return EvalError.TypeMismatch,
         };
 
-        const trimmed = std.mem.trimEnd(u8, str, " \t\n\r");
+        const trimmed = std.mem.trimEnd(u8, str, " ");
         return Value{ .Str = trimmed };
     }
 
@@ -966,6 +1004,7 @@ pub fn evalStringFunction(
         return Value{ .List = parts };
     }
 
+    // CANARY: REQ=REQ-SONNY-6539-FULLUNICODECASING; FEATURE="StringFunctions"; ASPECT=FullUnicodeCasing; STATUS=TESTED; TEST=tests/test_sonny6518_builtin_errors.zig; OWNER=eval; UPDATED=2026-12-30
     // upper(str) / toupper(str)
     if (std.mem.eql(u8, function_name, "upper") or std.mem.eql(u8, function_name, "toupper")) {
         if (args.len != 1) return EvalError.WrongArgumentCount;
@@ -977,10 +1016,10 @@ pub fn evalStringFunction(
             else => return EvalError.TypeMismatch,
         };
 
-        var result = try allocator.alloc(u8, str.len);
-        for (str, 0..) |c, i| {
-            result[i] = std.ascii.toUpper(c);
-        }
+        const result = @import("../unicode/case_mapping.zig").convert(allocator, str, .upper) catch |err| switch (err) {
+            error.OutOfMemory => return EvalError.OutOfMemory,
+            else => return EvalError.TypeMismatch,
+        };
         return Value{ .Str = result };
     }
 
@@ -995,10 +1034,10 @@ pub fn evalStringFunction(
             else => return EvalError.TypeMismatch,
         };
 
-        var result = try allocator.alloc(u8, str.len);
-        for (str, 0..) |c, i| {
-            result[i] = std.ascii.toLower(c);
-        }
+        const result = @import("../unicode/case_mapping.zig").convert(allocator, str, .lower) catch |err| switch (err) {
+            error.OutOfMemory => return EvalError.OutOfMemory,
+            else => return EvalError.TypeMismatch,
+        };
         return Value{ .Str = result };
     }
 
@@ -1080,6 +1119,16 @@ pub fn castValue(allocator: std.mem.Allocator, source: Value, target_type: []con
         upper_buf[i] = std.ascii.toUpper(c);
     }
     const upper_type = upper_buf[0..type_len];
+
+    // CANARY: REQ=REQ-SONNY-6520-ZONEDTOLOCAL; FEATURE="Cast"; ASPECT=ZonedToLocal; STATUS=TESTED; TEST=tests/test_sonny6499_cast_matrix.zig; OWNER=eval; UPDATED=2026-12-30
+    // SONNY-6520: TimestampTZ renders with Z, so the displacement in
+    // ISO 20.8 GR k iii / l v / n vi is zero. Reuse local extraction.
+    if (value_arg == .TimestampTZ and (std.mem.eql(u8, upper_type, "DATE") or
+        std.mem.eql(u8, upper_type, "TIME") or std.mem.eql(u8, upper_type, "TIMESTAMP") or
+        std.mem.eql(u8, upper_type, "DATETIME")))
+    {
+        return castValue(allocator, .{ .Timestamp = .{ .micros_since_epoch = value_arg.TimestampTZ.micros_since_epoch_utc } }, target_type);
+    }
 
     // DECIMAL/NUMERIC conversion
     if (std.mem.eql(u8, upper_type, "DECIMAL") or std.mem.eql(u8, upper_type, "NUMERIC")) {
@@ -1249,6 +1298,12 @@ pub fn castValue(allocator: std.mem.Allocator, source: Value, target_type: []con
                 return Value{ .Time = time };
             },
             .Time => return value_arg,
+            .TimeTZ => |t| {
+                // ISO 20.8 GR l iii: local time plus signed displacement,
+                // wrapping across midnight as datetime interval addition does.
+                const shifted = @as(i128, t.time.micros_since_midnight) + @as(i128, t.offset_seconds) * std.time.us_per_s;
+                return .{ .Time = .{ .micros_since_midnight = @intCast(@mod(shifted, 86400 * @as(i128, std.time.us_per_s))) } };
+            },
             .Timestamp => |ts| {
                 const datetime_module = @import("../types/datetime.zig");
                 const micros = @rem(ts.micros_since_epoch, 24 * 3600 * @as(i64, 1_000_000));

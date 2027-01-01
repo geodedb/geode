@@ -401,14 +401,19 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         .{ .name = "bulk_delete_batch", .value = .{ .boolean = false } },
         .{ .name = "index_build_telemetry", .value = .{ .boolean = false } },
         .{ .name = "retrieval_ready", .value = .{ .boolean = false } },
-        .{ .name = "traversal_multi_edge_type", .value = .{ .boolean = false } },
-        .{ .name = "traversal_bounded_nodes_cost_time", .value = .{ .boolean = false } },
-        .{ .name = "traversal_cycle_hub_control", .value = .{ .boolean = false } },
-        .{ .name = "traversal_cancellation", .value = .{ .boolean = false } },
-        .{ .name = "traversal_deterministic_ties", .value = .{ .boolean = false } },
-        .{ .name = "traversal_path_provenance", .value = .{ .boolean = false } },
-        .{ .name = "weighted_path_raw_property", .value = .{ .boolean = false } },
-        .{ .name = "temporal_traversal_predicates", .value = .{ .boolean = false } },
+        // SONNY-635 / ENG-4655. See test-gap0883 for limits, cancellation,
+        // ties and weighted provenance and test-sonny635-traversal-wire for
+        // a parameterized QUIC call, refusal and retry. The same predicates
+        // run under the tenant and row rules in test-sonny1318-procedure-tenancy
+        // and test-sonny2685-algo-rls.
+        .{ .name = "traversal_multi_edge_type", .value = .{ .boolean = true } },
+        .{ .name = "traversal_bounded_nodes_cost_time", .value = .{ .boolean = true } },
+        .{ .name = "traversal_cycle_hub_control", .value = .{ .boolean = true } },
+        .{ .name = "traversal_cancellation", .value = .{ .boolean = true } },
+        .{ .name = "traversal_deterministic_ties", .value = .{ .boolean = true } },
+        .{ .name = "traversal_path_provenance", .value = .{ .boolean = true } },
+        .{ .name = "weighted_path_raw_property", .value = .{ .boolean = true } },
+        .{ .name = "temporal_traversal_predicates", .value = .{ .boolean = true } },
         .{ .name = "cdc_ordered_resumable", .value = .{ .boolean = false } },
         // SONNY-7111: flipped to `true` once CDC became tenant-bound:
         // committed changes are captured from the statement / transaction

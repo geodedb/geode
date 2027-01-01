@@ -82,8 +82,39 @@ fn checkDomain(s: *Session, f: *Failures) !void {
     try expectFail(s, f, "RETURN sqrt(-0.5) AS x", &.{}, error.InvalidPowerArgument);
     try expectFail(s, f, "RETURN pow(0, -1) AS x", &.{}, error.InvalidPowerArgument);
     try expectFail(s, f, "RETURN pow(-8, 0.5) AS x", &.{}, error.InvalidPowerArgument);
-    try expectValue(s, f, "RETURN pow(-2, 3) AS x", &.{}, "-8.000000m");
-    try expectValue(s, f, "RETURN pow(0, 0) AS x", &.{}, "1.000000m");
+    try expectValue(s, f, "RETURN pow(-2, 3) AS x", &.{}, "-8d");
+    try expectValue(s, f, "RETURN POWER(2, 3) AS x", &.{}, "8d");
+    try expectValue(s, f, "RETURN pow(0, 0) AS x", &.{}, "1d");
+    // SONNY-6538: approximate numeric results, including values beyond the
+    // former scale-six DECIMAL range. These run against both storage modes.
+    try expectValue(s, f, "RETURN sin(0) AS x", &.{}, "0d");
+    try expectValue(s, f, "RETURN cos(0) AS x", &.{}, "1d");
+    try expectValue(s, f, "RETURN tan(0) AS x", &.{}, "0d");
+    try expectValue(s, f, "RETURN asin(0) AS x", &.{}, "0d");
+    try expectValue(s, f, "RETURN acos(1) AS x", &.{}, "0d");
+    try expectValue(s, f, "RETURN atan(0) AS x", &.{}, "0d");
+    try expectValue(s, f, "RETURN degrees(0) AS x", &.{}, "0d");
+    try expectValue(s, f, "RETURN radians(0) AS x", &.{}, "0d");
+    try expectValue(s, f, "RETURN degrees(1e30) > 1e30 AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN radians(1e30) > 1e27 AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN log(1) AS x", &.{}, "0d");
+    try expectValue(s, f, "RETURN log10(100) AS x", &.{}, "2d");
+    try expectValue(s, f, "RETURN log10(100.0) AS x", &.{}, "2d");
+    try expectValue(s, f, "RETURN log10(CAST(100 AS FLOAT)) AS x", &.{}, "2d");
+    try expectValue(s, f, "RETURN exp(0) AS x", &.{}, "1d");
+    try expectValue(s, f, "RETURN atan2(0, 1) AS x", &.{}, "0d");
+    try expectValue(s, f, "RETURN atan2(0.0, 1.0) AS x", &.{}, "0d");
+    try expectValue(s, f, "RETURN atan2(CAST(0 AS FLOAT), CAST(1 AS FLOAT)) AS x", &.{}, "0d");
+    try expectValue(s, f, "RETURN atan2(1, 1) > 0.78539816 AND atan2(1, 1) < 0.78539817 AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN atan2(NULL, 1) AS x", &.{}, "null");
+    try expectValue(s, f, "RETURN atan2(1, NULL) AS x", &.{}, "null");
+    try expectFail(s, f, "RETURN atan2('wrong', 1) AS x", &.{}, error.TypeMismatch);
+    try expectValue(s, f, "RETURN exp(100) > 2.68811714e43 AND exp(100) < 2.68811715e43 AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN exp(100) - exp(100) AS x", &.{}, "0d");
+    try expectValue(s, f, "RETURN exp(-20) > 2.06115362e-9 AND exp(-20) < 2.06115363e-9 AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN degrees(radians(CAST(180 AS FLOAT))) AS x", &.{}, "180d");
+    try expectValue(s, f, "RETURN pow(10, 40) > 1e39 AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN sqrt(2) > 1.4142135 AS x", &.{}, "true");
     // 22003: ACOS / ASIN outside [-1, 1]; an EXP no number represents.
     try expectFail(s, f, "RETURN asin(2) AS x", &.{}, error.NumericOutOfRange);
     try expectFail(s, f, "RETURN acos(-1.5) AS x", &.{}, error.NumericOutOfRange);
@@ -101,18 +132,69 @@ fn checkDomain(s: *Session, f: *Failures) !void {
     try expectFail(s, f, "RETURN left('abc', -1) AS x", &.{}, error.IndexOutOfBounds);
     try expectFail(s, f, "RETURN right('abc', -1) AS x", &.{}, error.IndexOutOfBounds);
     try expectValue(s, f, "RETURN left('abc', 0) AS x", &.{}, "''");
+    // SONNY-6539 / ISO20.24: only U+0020 is trimmed by default.
+    try expectValue(s, f, "RETURN trim('  x  ') = 'x' AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN trim(' \t x \t ') = '\t x \t' AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN ltrim(' \t x ') = '\t x ' AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN rtrim(' x \t ') = ' x \t' AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN trim(' x ') = ' x ' AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN trim(' \r\nx\r\n ') = '\r\nx\r\n' AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN upper('Straße ﬃ') = 'STRASSE FFI' AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN lower('İ ΟΣ ΟΣΑ Σ') AS x", &.{}, "'i̇ ος οσα σ'");
+    try expectValue(s, f, "RETURN lower('ΟΣ’Α') AS x", &.{}, "'οσ’α'");
+    try expectValue(s, f, "RETURN lower('ΟΣ\u{301}Α') AS x", &.{}, "'οσ\u{301}α'");
+    for ([_][]const u8{ "\xff", "\xc0\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xe2\x82" }) |invalid| {
+        const params = [_]vs.Param{.{ .name = "text", .value = .{ .Text = invalid } }};
+        try expectFail(s, f, "RETURN upper($text) AS x", &params, error.TypeMismatch);
+        try expectFail(s, f, "RETURN lower($text) AS x", &params, error.TypeMismatch);
+    }
+    try expectValue(s, f, "RETURN lower('𐐀') = '𐐨' AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN upper('α\u{345}\u{301}') = 'ΆΙ' AS x", &.{}, "true");
+    try expectValue(s, f, "RETURN upper('e\u{301}') AS x", &.{}, "'É'");
     // 22007: a date string that is not a date.
     try expectFail(s, f, "RETURN date('garbage') AS x", &.{}, error.TimeParse);
 }
 
 fn checkApproximate(s: *Session, f: *Failures) !void {
+    try expectValue(s, f, "RETURN pi() AS x", &.{}, "3.141592653589793d");
+    try expectValue(s, f, "RETURN e() AS x", &.{}, "2.718281828459045d");
+    try expectValue(s, f, "RETURN random() * 0 AS x", &.{}, "0d");
+    try expectValue(s, f, "RETURN rand() * 0 AS x", &.{}, "0d");
+    // POWER accepts every numeric operand type, on either side.
+    for ([_][]const u8{ "BIGINT", "REAL", "FLOAT" }) |numeric_type| {
+        var buf: [128]u8 = undefined;
+        try expectValue(s, f, try std.fmt.bufPrint(&buf, "RETURN power(CAST(2 AS {s}), 2) AS x", .{numeric_type}), &.{}, "4d");
+        try expectValue(s, f, try std.fmt.bufPrint(&buf, "RETURN pow(2, CAST(2 AS {s})) AS x", .{numeric_type}), &.{}, "4d");
+    }
+    const typed_numbers = [_]vs.Value{ .{ .SmallInt = 2 }, .{ .BigInt = 2 }, .{ .Real = 2 } };
+    for (typed_numbers) |number| {
+        const params = [_]vs.Param{.{ .name = "n", .value = number }};
+        try expectValue(s, f, "RETURN power($n, 2) AS x", &params, "4d");
+        try expectValue(s, f, "RETURN pow(2, $n) AS x", &params, "4d");
+        try expectValue(s, f, "RETURN sqrt($n * $n) AS x", &params, "2d");
+        try expectValue(s, f, "RETURN sqrt($n) = sqrt(2) AS x", &params, "true");
+        inline for (.{ "sin", "cos", "tan", "atan", "degrees", "radians", "log", "exp", "log10" }) |name| {
+            try expectValue(s, f, "RETURN " ++ name ++ "($n) = " ++ name ++ "(2) AS x", &params, "true");
+        }
+        try expectValue(s, f, "RETURN atan2($n, 2) = atan2(2, 2) AS x", &params, "true");
+        try expectValue(s, f, "RETURN atan2(2, $n) = atan2(2, 2) AS x", &params, "true");
+        try expectFail(s, f, "RETURN asin($n) AS x", &params, error.NumericOutOfRange);
+        try expectFail(s, f, "RETURN acos($n) AS x", &params, error.NumericOutOfRange);
+    }
+    for ([_]vs.Value{ .{ .SmallInt = 0 }, .{ .BigInt = 0 }, .{ .Real = 0 } }) |number| {
+        const params = [_]vs.Param{.{ .name = "n", .value = number }};
+        try expectValue(s, f, "RETURN asin($n) AS x", &params, "0d");
+        try expectValue(s, f, "RETURN acos($n) = acos(0) AS x", &params, "true");
+    }
+    const overflow_params = [_]vs.Param{.{ .name = "n", .value = .{ .BigInt = std.math.maxInt(i64) } }};
+    try expectFail(s, f, "RETURN $n * $n AS x", &overflow_params, error.IntegerOverflow);
     // A DOUBLE argument (CAST(... AS FLOAT) gives one) is a number: it read
     // as NULL.
     try expectValue(s, f, "RETURN abs(CAST(-1.5 AS FLOAT)) AS x", &.{}, "1.5d");
     try expectValue(s, f, "RETURN ceil(CAST(1.2 AS FLOAT)) AS x", &.{}, "2d");
     try expectValue(s, f, "RETURN floor(CAST(-1.2 AS FLOAT)) AS x", &.{}, "-2d");
     try expectValue(s, f, "RETURN sign(CAST(-0.5 AS FLOAT)) AS x", &.{}, "-1");
-    try expectValue(s, f, "RETURN sqrt(CAST(4 AS FLOAT)) AS x", &.{}, "2.000000m");
+    try expectValue(s, f, "RETURN sqrt(CAST(4 AS FLOAT)) AS x", &.{}, "2d");
     try expectFail(s, f, "RETURN sqrt(CAST(-4 AS FLOAT)) AS x", &.{}, error.InvalidPowerArgument);
 }
 
@@ -124,7 +206,7 @@ fn checkDispatch(s: *Session, f: *Failures) !void {
     // interval_overlaps of a non-interval was NULL.
     try expectFail(s, f, "RETURN interval_overlaps(1, 2) AS x", &.{}, error.TypeMismatch);
     // A failing predicate argument fails the statement (it dropped the row).
-    try s.exec("CREATE (:B6518 {x: -4}), (:B6518 {x: 9})", &.{});
+    try s.exec("INSERT (:B6518 {x: -4}), (:B6518 {x: 9})", &.{});
     try expectFail(s, f, "MATCH (n:B6518) WHERE sqrt(n.x) > 1 RETURN n.x AS x", &.{}, error.InvalidPowerArgument);
 }
 
@@ -135,6 +217,20 @@ fn checkAll(s: *Session, f: *Failures) !void {
     try checkDomain(s, f);
     try checkApproximate(s, f);
     try checkDispatch(s, f);
+}
+
+test "SONNY-6539: public helpers use Unicode casing and space-only trim" {
+    const allocator = @import("std").testing.allocator;
+    const funcs = @import("geode").types.evaluator_functions;
+    const trimmed = try funcs.trim(allocator, .{ .Text = " \t x \n " });
+    defer allocator.free(trimmed.Text);
+    try @import("std").testing.expectEqualStrings("\t x \n", trimmed.Text);
+    const upper_text = try funcs.upper(allocator, .{ .Text = "Straße" });
+    defer allocator.free(upper_text.Text);
+    try @import("std").testing.expectEqualStrings("STRASSE", upper_text.Text);
+    const lower_text = try funcs.lower(allocator, .{ .Text = "ÉCOLE" });
+    defer allocator.free(lower_text.Text);
+    try @import("std").testing.expectEqualStrings("école", lower_text.Text);
 }
 
 test "SONNY-6518: built-in functions raise their argument errors; NULL in is NULL out" {

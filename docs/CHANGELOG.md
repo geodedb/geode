@@ -2,14 +2,42 @@
 
 ## [Unreleased] - Time-Series Audit and Gap Closure
 
+### Breaking changes
+
+- **Approximate numeric results (SONNY-6538).** Square root, power,
+  trigonometric, exponential and logarithmic functions, degree and
+  radian conversions, `pi()` and `e()` return `DOUBLE`. Update result
+  decoders that expect a decimal with six fractional digits. Exact
+  decimal arithmetic is unchanged.
+- **String functions (SONNY-6539).** `trim`, `ltrim` and `rtrim` remove
+  only U+0020 SPACE by default. `upper` and `lower` apply Unicode full
+  mappings and normalize the result. Allow for changes in output length
+  and review any saved values computed with ASCII casing.
+
 ### Fixed
 
+- **Correlated reads (SONNY-6537).** A nested `MATCH` can reuse an outer
+  node in `IN` and `NOT IN`. Pattern filters, iterations and result
+  windows apply to each incoming record. Defining an existing field
+  again in `LET`, `FOR` or `UNWIND` still raises an error.
+- **Zoned casts (SONNY-6520).** Date, time and timestamp casts extract
+  the stored UTC timestamp. Converting an offset time to a local time
+  applies its signed displacement and wraps across midnight.
+- **Unicode full-text search (SONNY-6500).** New and explicitly rebuilt
+  indexes use the same Unicode normalization and case folding for queries
+  and writes. Existing indexes keep their original terms until a rebuild.
+  See [upgrading a full-text index](INDEX_MAINTENANCE_AND_BULK_INGEST.md#upgrading-a-full-text-index).
 - **Document imports with combining marks (SONNY-3055).** Hash canonical
   strings directly after normalization. Repeating normalization on an
   already normalized combining sequence could exhaust the stack.
 - **Server restore status (SONNY-6300).** Use the returned job ID with
   `geode restore --server <addr> --job <id>` to check a staged restore
   after a timeout. See [server restore](USAGE.md) for retention limits.
+- **Full-text rebuilds (SONNY-779).** A document that gains its first
+  searchable text during a rebuild now appears once in the index and in
+  the coverage count. Creating or rebuilding an index reports errors
+  when processing documents or flushing the index fails. Retry the
+  operation after resolving the error.
 - **MERGE endpoint resolution (SONNY-3241, SONNY-2806).** Reuse a live
   holder's uniqueness check and invalidate reader snapshots on shard
   writes. See the [concurrency measurements](performance/2026-12-21-merge-readers.md).

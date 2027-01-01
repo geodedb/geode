@@ -2433,7 +2433,14 @@ pub fn build(b: *std.Build) void {
     string_func_tests.root_module.addImport("uuid", uuid_ext_mod);
     // Task 2 (FIPS seam): same reason as math_func_tests above.
     string_func_tests.root_module.addImport("crypto_backend", crypto_backend_mod);
+    // These standalone tests follow tests/types into the evaluator. Unicode
+    // case conversion shares the same normalization dependency as the engine.
+    string_func_tests.root_module.addImport("strings", strings_mod);
     const run_string_func_tests = b.addRunArtifact(string_func_tests);
+    const string_func_step = b.step("test-string-functions", "Run standalone string evaluator tests");
+    string_func_step.dependOn(&run_string_func_tests.step);
+    const math_func_step = b.step("test-math-functions", "Run standalone numeric evaluator tests");
+    math_func_step.dependOn(&run_math_func_tests.step);
 
     // Distributed cluster CLI flag tests (Task A1 of 2026-05-25-geode-distributed-cluster-testing).
     // Tests the new --cluster-port and --peers flags via parseArgsFromSlice. Imports cli_args
@@ -4610,6 +4617,11 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_capability_gate_tests.step, 1, test_shard_loads, test_shard_index);
     shardDep(test_step, &run_capability_gate_scanner_tests.step, 1, test_shard_loads, test_shard_index);
     shardDep(test_step, &run_lib_unit_tests.step, 10, test_shard_loads, test_shard_index);
+    const casing_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/unicode/case_mapping.zig"), .target = target, .optimize = optimize }) });
+    casing_tests.root_module.addImport("strings", strings_mod);
+    const run_casing_tests = b.addRunArtifact(casing_tests);
+    shardDep(test_step, &run_casing_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-sonny6539-unicode-casing", "Run full Unicode casing and NFC regression tests").dependOn(&run_casing_tests.step);
     // REQ-CLI-PORTABLE-ARGV-001: portable process-argv holder (declared near
     // cli_args_mod above). Cross-platform replacement for /proc/self/cmdline.
     shardDep(test_step, &run_process_args_tests.step, 1, test_shard_loads, test_shard_index);
@@ -14149,6 +14161,37 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_sonny7103_fts_multi_graph_tests.step, 1, test_shard_loads, test_shard_index);
     const sonny7103_fts_multi_graph_step = b.step("test-sonny7103-fts-multi-graph", "Run SONNY-7103 fts_multi_graph regression (a fulltext index is its graph's own: same-named indexes in two graphs are independent for CREATE, search, phrase, proximity, rebuild and DROP; geode.fts.* run on and lock the session's graph; no search answers another graph's node, even one in its engine; all of it after a restart, for writes after it too; gRPC in process)");
     sonny7103_fts_multi_graph_step.dependOn(&run_sonny7103_fts_multi_graph_tests.step);
+    const sonny6500_tokenizer_mod = b.createModule(.{ .root_source_file = b.path("tests/test_fts_tokenizer.zig"), .target = target, .optimize = optimize });
+    sonny6500_tokenizer_mod.link_libc = true;
+    sonny6500_tokenizer_mod.addImport("geode", root_mod);
+    const sonny6500_tokenizer_tests = b.addTest(.{ .root_module = sonny6500_tokenizer_mod });
+    const run_sonny6500_tokenizer = b.addRunArtifact(sonny6500_tokenizer_tests);
+    shardDep(test_step, &run_sonny6500_tokenizer.step, 1, test_shard_loads, test_shard_index);
+    const sonny6500_tokenizer_step = b.step("test-sonny6500-tokenizer", "Test legacy and Unicode full-text terms");
+    sonny6500_tokenizer_step.dependOn(&run_sonny6500_tokenizer.step);
+
+    const sonny6500_bm25_mod = b.createModule(.{ .root_source_file = b.path("tests/test_fulltext_bm25.zig"), .target = target, .optimize = optimize });
+    sonny6500_bm25_mod.link_libc = true;
+    sonny6500_bm25_mod.addImport("geode", root_mod);
+    const sonny6500_bm25_tests = b.addTest(.{ .root_module = sonny6500_bm25_mod });
+    const run_sonny6500_bm25 = b.addRunArtifact(sonny6500_bm25_tests);
+    shardDep(test_step, &run_sonny6500_bm25.step, 1, test_shard_loads, test_shard_index);
+    const sonny6500_bm25_step = b.step("test-sonny6500-bm25", "Test versioned terms in BM25 and phrase searches");
+    sonny6500_bm25_step.dependOn(&run_sonny6500_bm25.step);
+
+    const sonny779_fts_ingest_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny779_fts_ingest.zig"), .target = target, .optimize = optimize });
+    sonny779_fts_ingest_test_mod.link_libc = true;
+    sonny779_fts_ingest_test_mod.addImport("geode", root_mod);
+    sonny779_fts_ingest_test_mod.addImport("schema", schema_mod);
+    sonny779_fts_ingest_test_mod.addImport("protobuf", protobuf_mod);
+    sonny779_fts_ingest_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    sonny779_fts_ingest_test_mod.addImport("logging", logging_mod);
+    sonny779_fts_ingest_test_mod.addImport("transport/quic", transport_quic_mod);
+    const sonny779_fts_ingest_tests = b.addTest(.{ .root_module = sonny779_fts_ingest_test_mod });
+    const run_sonny779_fts_ingest_tests = b.addRunArtifact(sonny779_fts_ingest_tests);
+    shardDep(test_step, &run_sonny779_fts_ingest_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny779_fts_ingest_step = b.step("test-sonny779-fts-ingest", "Verify parameterized batch CREATE full-text coverage across graphs, rebuilds and restart");
+    sonny779_fts_ingest_step.dependOn(&run_sonny779_fts_ingest_tests.step);
     const sonny7103_knn_delete_liveness_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny7103_knn_delete_liveness.zig"), .target = target, .optimize = optimize });
     sonny7103_knn_delete_liveness_test_mod.link_libc = true;
     sonny7103_knn_delete_liveness_test_mod.addImport("geode", root_mod);
@@ -14190,6 +14233,20 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_sonny7103_embedding_pin_wire_tests.step, 1, test_shard_loads, test_shard_index);
     const sonny7103_embedding_pin_wire_step = b.step("test-sonny7103-embedding-pin-wire", "Run SONNY-7103 embedding_space_pinning wire matrix against a real server with QUIC and plaintext gRPC listeners: an index pinned by its first vector (since deleted) and one declared WITH (dimension = N) that never held a vector refuse a wrong-dimension vector (22000, nothing stored) and accept the pinned one on every write path (executor and fast-path CREATE, fast-path MERGE ON CREATE SET and SET, executor MERGE, /*+BATCH*/ bulk MERGE, MATCH ... SET, UNWIND ... CREATE), and knn() refuses a wrong-dimension query vector, before a restart, after a SIGKILL and after a checkpointed restart");
     sonny7103_embedding_pin_wire_step.dependOn(&run_sonny7103_embedding_pin_wire_tests.step);
+
+    // SONNY-635: exercise typed traversal through the production parser and QUIC handler.
+    const sonny635_traversal_wire_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny635_traversal_wire.zig"), .target = target, .optimize = optimize });
+    sonny635_traversal_wire_test_mod.link_libc = true;
+    sonny635_traversal_wire_test_mod.addImport("geode", root_mod);
+    sonny635_traversal_wire_test_mod.addImport("protobuf", protobuf_mod);
+    sonny635_traversal_wire_test_mod.addImport("schema", schema_mod);
+    sonny635_traversal_wire_test_mod.addImport("transport/quic", transport_quic_mod);
+    const sonny635_traversal_wire_tests = b.addTest(.{ .root_module = sonny635_traversal_wire_test_mod });
+    const run_sonny635_traversal_wire_tests = b.addRunArtifact(sonny635_traversal_wire_tests);
+    spawnsBuiltGeode(sonny635_traversal_wire_tests);
+    shardDep(test_step, &run_sonny635_traversal_wire_tests.step, 1, test_shard_loads, test_shard_index);
+    const sonny635_traversal_wire_step = b.step("test-sonny635-traversal-wire", "Check typed graph traversal, limits and re-use of a QUIC connection after refusal");
+    sonny635_traversal_wire_step.dependOn(&run_sonny635_traversal_wire_tests.step);
 
     // SONNY-7109: a SIGKILL right after DETACH DELETE of every node of a
     // label (a real server, QUIC and gRPC).

@@ -142,8 +142,8 @@ pub const FtsStorageAdapter = struct {
     /// skip that write on a `true` return. The rebuild's backfill phase does
     /// NOT consult this map (it re-reads current store state directly);
     /// only the POST-backfill drain in `fts_index_ops.rebuildFulltextIndex`
-    /// does, via `endRebuild`, reindexing every pending id NOT already
-    /// covered by the backfill snapshot with a plain `.create`-style write —
+    /// does. It asks indexNodeIfAbsent about every queued id. An id in the
+    /// label snapshot may have had no text until the queued write.
     /// NEVER delete-then-reindex (fts-storage tombstones are permanent per
     /// doc_id, so a stray delete on a doc_id backfill just wrote would
     /// permanently hide it). A node deleted mid-rebuild whose id ends up
@@ -191,6 +191,7 @@ pub const FtsStorageAdapter = struct {
 
     pub const IndexEngine = struct {
         engine: *fts.Engine,
+        analyzer_version: u8 = 1,
         /// `{base_dir}/<name>`. Opened by the adapter; closed in `deinit`.
         dir: std.Io.Dir,
         /// Owned copy of the index name.
@@ -309,18 +310,39 @@ pub const FtsStorageAdapter = struct {
     /// durably present on disk).
     const Intent = enum { create, open };
 
-    /// True if `{base_dir}/<name>` already exists on disk. Uses `access`, which
-    /// is a pure existence probe — no directory is created as a side effect.
-    fn indexDirExists(self: *FtsStorageAdapter, name: []const u8) bool {
-        self.base_dir.access(self.io, name, .{}) catch return false;
-        return true;
+    /// Missing metadata identifies the legacy analyzer; malformed/future
+    /// metadata must never silently fall back to incompatible tokenization.
+    fn readAnalyzerVersion(self: *FtsStorageAdapter, dir: std.Io.Dir) !u8 {
+        const file = dir.openFile(self.io, "analyzer.version", .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return 1,
+            else => return err,
+        };
+        defer file.close(self.io);
+        if ((try file.stat(self.io)).kind != .file) return error.UnsupportedAnalyzerVersion;
+        var bytes: [8]u8 = undefined;
+        const n = try file.readPositionalAll(self.io, &bytes, 0);
+        if (std.mem.eql(u8, bytes[0..n], "GFTA1\n")) return 1;
+        if (std.mem.eql(u8, bytes[0..n], "GFTA2\n")) return 2;
+        return error.UnsupportedAnalyzerVersion;
+    }
+
+    pub fn analyzerVersion(self: *FtsStorageAdapter, name: []const u8) !u8 {
+        const ie = try self.requireIndex(name);
+        defer self.releaseIndex(ie);
+        return ie.analyzer_version;
     }
 
     /// Create a brand-new index named `name`. Errors `IndexExists` if one is
     /// already registered in-memory OR already present on disk. Creates
     /// `{base_dir}/<name>/` and initializes a fresh engine over it.
     pub fn createIndex(self: *FtsStorageAdapter, name: []const u8) !void {
-        try self.openOrCreate(name, .create);
+        try self.openOrCreate(name, .create, 1);
+    }
+
+    /// Create an explicitly versioned full-NFC index. Callers must use the
+    /// v2 tokenizer for every query and posting written to this index.
+    pub fn createIndexV2(self: *FtsStorageAdapter, name: []const u8) !void {
+        try self.openOrCreate(name, .create, 2);
     }
 
     /// Open an EXISTING on-disk index named `name`, replaying its WAL/segments
@@ -329,34 +351,40 @@ pub const FtsStorageAdapter = struct {
     /// decides create-vs-open at the call site; both are implemented here so
     /// reopen-after-restart is exercised.
     pub fn openIndex(self: *FtsStorageAdapter, name: []const u8) !void {
-        try self.openOrCreate(name, .open);
+        try self.openOrCreate(name, .open, 1);
     }
 
-    /// Shared create/open path. `intent` gates on the on-disk dir's prior
-    /// existence (see `Intent`); both paths then `createDirPathOpen` the child
-    /// dir and `Engine.init` over it (Engine.init replays whatever is on disk,
-    /// so it is correct for both a fresh and an existing directory).
-    fn openOrCreate(self: *FtsStorageAdapter, name: []const u8, intent: Intent) !void {
-        // Pre-check the in-memory registry (brief lock) and the on-disk state
-        // before doing any allocation or directory I/O. The definitive
-        // duplicate-name guard is re-checked under the lock at insert time.
-        {
-            self.mu.lockUncancelable(self.io);
-            defer self.mu.unlock(self.io);
-            if (self.indexes.contains(name)) return Error.IndexExists;
+    /// The creating path owns its new directory until registration.
+    /// Opening an existing engine never creates or removes its directory.
+    fn openOrCreate(self: *FtsStorageAdapter, name: []const u8, intent: Intent, create_version: u8) !void {
+        // Serialize engine ownership before any disk I/O: concurrent opens
+        // must not replay/flush the same WAL through two independent engines.
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.indexes.contains(name)) return Error.IndexExists;
+        if (intent == .create) {
+            self.base_dir.createDir(self.io, name, .default_dir) catch |err| switch (err) {
+                error.PathAlreadyExists => return Error.IndexExists,
+                else => return err,
+            };
         }
-        const exists = self.indexDirExists(name);
-        switch (intent) {
-            .create => if (exists) return Error.IndexExists,
-            .open => if (!exists) return Error.IndexNotFound,
-        }
-
-        // Open (creating if needed) the per-index child dir base_dir-relative
-        // via std.Io.Dir.createDirPathOpen(dir, io, sub_path, options) — this
-        // is the same call the fts-storage example uses, but rooted at our
-        // base_dir instead of cwd so child paths stay tidy.
-        var child = try self.base_dir.createDirPathOpen(self.io, name, .{});
+        // error-policy: A — remove only our unpublished directory on an
+        // already-failing create. Preserve the original error.
+        errdefer if (intent == .create) self.base_dir.deleteTree(self.io, name) catch {};
+        var child = self.base_dir.openDir(self.io, name, .{}) catch |err| switch (err) {
+            error.FileNotFound => return Error.IndexNotFound,
+            else => return err,
+        };
         errdefer child.close(self.io);
+        const analyzer_version = if (intent == .create) create_version else try self.readAnalyzerVersion(child);
+        if (intent == .create) {
+            // Publish the descriptor before any postings.
+            var descriptor = try child.createFileAtomic(self.io, "analyzer.version", .{ .replace = false });
+            defer descriptor.deinit(self.io);
+            try descriptor.file.writeStreamingAll(self.io, if (analyzer_version == 2) "GFTA2\n" else "GFTA1\n");
+            try descriptor.file.sync(self.io);
+            try descriptor.link(self.io);
+        }
 
         // single_writer_thread_check = false: geode's QUIC server drives the engine
         // from a worker-thread pool, so init and a later flush/deinit/index/delete
@@ -388,27 +416,18 @@ pub const FtsStorageAdapter = struct {
         errdefer self.allocator.destroy(ie);
         ie.* = .{
             .engine = engine,
+            .analyzer_version = analyzer_version,
             .dir = child,
             .name = name_copy,
             .write_mu = .init,
         };
 
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        // Re-check under the lock to close the create/open race: another thread
-        // may have inserted the same name between our pre-check and here.
-        if (self.indexes.contains(name)) {
-            // Roll back everything we built optimistically.
-            engine.deinit();
-            child.close(self.io);
-            self.allocator.free(name_copy);
-            self.allocator.destroy(ie);
-            return Error.IndexExists;
-        }
+        // Ownership transfers only after insertion; errdefer releases each
+        // allocation exactly once if insertion fails.
         try self.indexes.put(self.allocator, name_copy, ie);
     }
 
-    /// Remove the registry entry, wait for every in-flight reference to
+    /// Reserve the registry entry, wait for every in-flight reference to
     /// drain, then flush + tear down the engine, close its dir, best-effort
     /// delete its on-disk tree, and free the wrapper. Errors `IndexNotFound`
     /// if no such index.
@@ -417,7 +436,7 @@ pub const FtsStorageAdapter = struct {
     /// that touches `ie.engine` — writers (`indexNode`, `indexNodeBatch`,
     /// `deleteNode`, `flush`) AND searches (`search`, `searchPositions`) —
     /// pins the wrapper via `requireIndex` (refs++ under `mu`) and releases it
-    /// only after the operation fully completes. After the map removal below,
+    /// only after the operation fully completes. After marking dropped below,
     /// `requireIndex` can hand out no NEW references; waiting for `refs == 0`
     /// therefore guarantees no thread holds (or will ever again obtain) this
     /// pointer before we deinit the engine and free the allocation. This is
@@ -435,13 +454,18 @@ pub const FtsStorageAdapter = struct {
     // CANARY: REQ=REQ-FTS-DROP-WRITER-RACE-001; FEATURE="FullText"; ASPECT=DropDrainsWriters; STATUS=TESTED; TEST=tests/test_fts_storage_adapter.zig; OWNER=fts; UPDATED=2026-08-29
     pub fn dropIndex(self: *FtsStorageAdapter, name: []const u8) !void {
         self.mu.lockUncancelable(self.io);
-        const kv = self.indexes.fetchRemove(name) orelse {
+        const ie = self.indexes.get(name) orelse {
             self.mu.unlock(self.io);
             return Error.IndexNotFound;
         };
-        const ie = kv.value;
+        if (ie.dropped.load(.acquire)) {
+            self.mu.unlock(self.io);
+            return Error.IndexNotFound;
+        }
+        // Keep the dropped entry as a name reservation until disk retirement.
+        // New references refuse it; open/create still see IndexExists.
         // Semantic refusal marker for stragglers that pinned `ie` before the
-        // removal above but haven't reached their `write_mu` section yet: they
+        // drop began but haven't reached their `write_mu` section yet: they
         // observe `dropped` and return `Error.IndexNotFound` instead of
         // applying a write to an index whose on-disk tree is about to be
         // deleted. (Their memory safety comes from the refcount, not this.)
@@ -452,20 +476,23 @@ pub const FtsStorageAdapter = struct {
         while (ie.refs != 0) self.drained.waitUncancelable(self.io, &self.mu);
         self.mu.unlock(self.io);
 
-        // Sole owner from here: the map entry is gone and refs drained to
-        // zero, so no other thread holds this pointer. Lock-free teardown.
+        // Sole owner from here: the reserved entry refuses new references and
+        // refs drained to zero. Other indexes remain usable during teardown.
         // error-policy: A — the index is being dropped and its on-disk tree
         // deleted below; a failed final flush cannot lose anything we keep.
         ie.engine.flush() catch {};
         ie.engine.deinit();
         ie.dir.close(self.io);
-        // error-policy: A — best-effort on-disk cleanup. std.Io.Dir.deleteTree
-        // exists, so we can recursively remove the child tree base_dir-relative.
-        // Failure (e.g. ENOENT, EACCES) is non-fatal: the index is already gone
-        // from the registry and a stale on-disk dir is harmless until next boot.
-        self.base_dir.deleteTree(self.io, name) catch {};
-        self.allocator.free(ie.name);
-        self.allocator.destroy(ie);
+        // A residual tree can still contain plaintext indexed content. Never
+        // report a successful DROP when its removal failed (SONNY-6469).
+        defer {
+            self.mu.lockUncancelable(self.io);
+            _ = self.indexes.remove(name);
+            self.mu.unlock(self.io);
+            self.allocator.free(ie.name);
+            self.allocator.destroy(ie);
+        }
+        try self.base_dir.deleteTree(self.io, name);
     }
 
     /// Resolve the engine wrapper for `name`, or null. Brief registry lookup.
@@ -477,7 +504,8 @@ pub const FtsStorageAdapter = struct {
     pub fn getIndex(self: *FtsStorageAdapter, name: []const u8) ?*IndexEngine {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        return self.indexes.get(name);
+        const ie = self.indexes.get(name) orelse return null;
+        return if (ie.dropped.load(.acquire)) null else ie;
     }
 
     /// Resolve the engine wrapper for `name` and pin it with an in-flight
@@ -491,6 +519,7 @@ pub const FtsStorageAdapter = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const ie = self.indexes.get(name) orelse return Error.IndexNotFound;
+        if (ie.dropped.load(.acquire)) return Error.IndexNotFound;
         ie.refs += 1;
         return ie;
     }
@@ -709,6 +738,10 @@ pub const FtsStorageAdapter = struct {
     ) !bool {
         const ie = try self.requireIndex(name);
         defer self.releaseIndex(ie);
+        return self.indexNodePinned(ie, node_id, terms, if_absent);
+    }
+
+    fn indexNodePinned(self: *FtsStorageAdapter, ie: *IndexEngine, node_id: u64, terms: []const fts.TermPosting, if_absent: bool) !bool {
         ie.write_mu.lockUncancelable(self.io);
         defer ie.write_mu.unlock(self.io);
         // Tail of the dropIndex/writer race (REQ-FTS-DROP-WRITER-RACE-001):
@@ -813,7 +846,10 @@ pub const FtsStorageAdapter = struct {
     ) ![]Hit {
         const ie = try self.requireIndex(name);
         defer self.releaseIndex(ie);
+        return searchPinned(ie, allocator, term, max_results);
+    }
 
+    fn searchPinned(ie: *IndexEngine, allocator: std.mem.Allocator, term: []const u8, max_results: usize) ![]Hit {
         var hits: std.ArrayListUnmanaged(Hit) = .empty;
         defer hits.deinit(allocator);
 
@@ -836,6 +872,41 @@ pub const FtsStorageAdapter = struct {
         const out = try allocator.alloc(Hit, n);
         @memcpy(out, hits.items[0..n]);
         return out;
+    }
+
+    /// Pins one engine generation across analyzer selection and every term of
+    /// a logical query. A concurrent drop waits until the lease is released.
+    pub const ReadLease = struct {
+        adapter: *FtsStorageAdapter,
+        index: *IndexEngine,
+
+        pub fn deinit(self: ReadLease) void {
+            self.adapter.releaseIndex(self.index);
+        }
+
+        pub fn analyzerVersion(self: ReadLease) u8 {
+            return self.index.analyzer_version;
+        }
+
+        pub fn indexNode(self: ReadLease, node_id: u64, terms: []const fts.TermPosting) !void {
+            _ = try self.adapter.indexNodePinned(self.index, node_id, terms, false);
+        }
+
+        pub fn indexNodeIfAbsent(self: ReadLease, node_id: u64, terms: []const fts.TermPosting) !bool {
+            return self.adapter.indexNodePinned(self.index, node_id, terms, true);
+        }
+
+        pub fn search(self: ReadLease, allocator: std.mem.Allocator, term: []const u8, max_results: usize) ![]Hit {
+            return searchPinned(self.index, allocator, term, max_results);
+        }
+
+        pub fn searchPositions(self: ReadLease, allocator: std.mem.Allocator, term: []const u8) ![]PositionalHit {
+            return searchPositionsPinned(self.index, allocator, term);
+        }
+    };
+
+    pub fn acquireReadLease(self: *FtsStorageAdapter, name: []const u8) !ReadLease {
+        return .{ .adapter = self, .index = try self.requireIndex(name) };
     }
 
     fn lessByScoreDesc(_: void, a: Hit, b: Hit) bool {
@@ -864,7 +935,10 @@ pub const FtsStorageAdapter = struct {
     ) ![]PositionalHit {
         const ie = try self.requireIndex(name);
         defer self.releaseIndex(ie);
+        return searchPositionsPinned(ie, allocator, term);
+    }
 
+    fn searchPositionsPinned(ie: *IndexEngine, allocator: std.mem.Allocator, term: []const u8) ![]PositionalHit {
         var hits: std.ArrayListUnmanaged(PositionalHit) = .empty;
         errdefer {
             for (hits.items) |h| allocator.free(h.positions);
