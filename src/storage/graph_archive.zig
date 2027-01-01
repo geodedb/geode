@@ -160,6 +160,12 @@ pub const Builder = struct {
     /// prefix). A missing directory adds nothing. Never an audit signing
     /// seed (`isExcludedNestedFile`). Returns the number of files added.
     pub fn appendTree(self: *Builder, allocator: std.mem.Allocator, root_path: []const u8, archive_prefix: []const u8) !u32 {
+        return visitTree(self, allocator, root_path, archive_prefix);
+    }
+
+    /// Keep iteration, path layout and file exclusions identical when a
+    /// caller needs to plan the archive before serializing it.
+    pub fn visitTree(visitor: anytype, allocator: std.mem.Allocator, root_path: []const u8, archive_prefix: []const u8) !u32 {
         var count: u32 = 0;
         const io = std.Io.Threaded.global_single_threaded.io();
         var dir = std.Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true }) catch |err| {
@@ -181,10 +187,10 @@ pub const Builder = struct {
             switch (entry.kind) {
                 .file => {
                     if (isExcludedNestedFile(entry.name)) continue;
-                    try self.appendFile(allocator, full_path, archive_name);
+                    try visitor.appendFile(allocator, full_path, archive_name);
                     count += 1;
                 },
-                .directory => count += try self.appendTree(allocator, full_path, archive_name),
+                .directory => count += try visitTree(visitor, allocator, full_path, archive_name),
                 else => {},
             }
         }

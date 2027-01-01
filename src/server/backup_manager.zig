@@ -127,6 +127,10 @@ pub const SimplifiedBackupManager = struct {
         return self.inner.createFullBackup();
     }
 
+    pub fn openFullBackup(self: *SimplifiedBackupManager, download_only: bool) !backup.BackupManager.Transfer {
+        return self.inner.openFullBackup(download_only);
+    }
+
     /// Ingest an uploaded backup artifact (header + payload bytes), verify
     /// integrity, persist it into the backup directory, and register it in
     /// the durable metadata log (GAP-0880).

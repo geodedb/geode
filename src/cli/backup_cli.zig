@@ -304,6 +304,7 @@ fn cmdBackupCreate(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usiz
     var username: ?[]const u8 = null;
     var password: ?[]const u8 = null;
     var backup_type: backup_types.BackupType = .full;
+    var download_only = false;
     // GAP-0137: TLS configuration options
     var tls_config = TlsConfig{};
     // A local data-directory backup runs only when asked for with --local.
@@ -327,6 +328,7 @@ fn cmdBackupCreate(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usiz
                 "  --user <username>      Username for authentication\n" ++
                 "  --password <password>  Password for authentication\n" ++
                 "  --compress             Compress backup file\n" ++
+                "  --download-only        Keep the full backup only at --output (remote server)\n" ++
                 "  --local                Back up a local data directory instead of a server\n" ++
                 "                         (no server is contacted)\n" ++
                 "  --data-dir <path>      Data directory for --local (default: $GEODE_DATA_DIR)\n" ++
@@ -395,6 +397,8 @@ fn cmdBackupCreate(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usiz
             password = argv[i];
         } else if (std.mem.eql(u8, argv[i], "--compress")) {
             compress = true;
+        } else if (std.mem.eql(u8, argv[i], "--download-only")) {
+            download_only = true;
         } else if (std.mem.eql(u8, argv[i], "--local")) {
             local = true;
         } else if (std.mem.eql(u8, argv[i], "--data-dir")) {
@@ -491,7 +495,13 @@ fn cmdBackupCreate(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usiz
         std.process.exit(@intFromEnum(ExitCode.usage_error));
     }
 
-    const backup_type_str: []const u8 = @tagName(backup_type);
+    if (local and download_only) {
+        std.debug.print("Error: --download-only requires a remote server. For --local backups, use --output alone.\n", .{});
+        std.process.exit(@intFromEnum(ExitCode.usage_error));
+    }
+    // A distinct wire value makes older servers reject the request before
+    // creating a retained copy. The backup itself is always a full backup.
+    const backup_type_str: []const u8 = if (download_only) "full-download" else @tagName(backup_type);
 
     if (local) {
         // Never default the data directory (the storage layer would read /tmp).
