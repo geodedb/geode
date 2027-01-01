@@ -6,7 +6,6 @@
 
 const std = @import("std");
 const testing = std.testing;
-const builtin = @import("builtin");
 const geode = @import("geode");
 const gs = @import("graph_storage");
 const adapter_mod = geode.graph_storage_adapter;
@@ -29,13 +28,6 @@ test "a full checkpoint writes every graph, however many there are" {
     const limit = try std.posix.getrlimit(.NOFILE);
     if (limit.max < graph_count * 200) return error.SkipZigTest;
     try std.posix.setrlimit(.NOFILE, .{ .cur = limit.max, .max = limit.max });
-    // macOS may set less than it was asked for (kern.maxfilesperproc).
-    if (builtin.os.tag == .macos) {
-        var per_process: c_int = 0;
-        var len: usize = @sizeOf(c_int);
-        if (std.c.sysctlbyname("kern.maxfilesperproc", &per_process, &len, null, 0) != 0) return error.SysctlFailed;
-        if (per_process < graph_count * 200) return error.SkipZigTest;
-    }
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
