@@ -1023,6 +1023,7 @@ fn authorizeAdminSession(session_id: []const u8, allocator: std.mem.Allocator) !
         .invalidated => return .invalidated,
     }
 
+    if (state.requiresFreshProof(profile_payload.monotonicNs(), .admin)) return .missing;
     const role_raw = state.authenticated_role orelse return .forbidden;
     const role = @as(user_mgmt.Role, @enumFromInt(role_raw));
     if (role != .Admin) return .forbidden;
@@ -4397,6 +4398,10 @@ pub fn handleCommit(request_bytes: []const u8, allocator: std.mem.Allocator) ![]
             const resp = schema.CommitResponse{ .success = false };
             return encodeMessage(allocator, resp);
         },
+    }
+
+    if (state.requiresFreshProof(profile_payload.monotonicNs(), .write)) {
+        return encodeMessage(allocator, schema.CommitResponse{ .success = false });
     }
 
     // SONNY-3348 (round 18, I2): COMMIT of an aborted transaction ends it,

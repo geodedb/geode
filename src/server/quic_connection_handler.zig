@@ -6868,6 +6868,7 @@ fn cdcFrameRefusal(gpa: std.mem.Allocator, state: *ServerState) !?execution.CdcR
         const role = state.authenticated_role orelse return .not_admin;
         if (state.authenticated_user == null or @as(user_mgmt.Role, @enumFromInt(role)) != .Admin) return .not_admin;
     }
+    if (state.requiresFreshProof(profile_payload.monotonicNs(), .admin)) return .unauthenticated;
     // SONNY-7102: CDC is not tenant-scoped; refused under strict tenancy.
     return execution.cdcTenancyRefusal();
 }
@@ -9551,6 +9552,10 @@ fn handleClientMessage(
                     return;
                 },
             }
+            if (state.requiresFreshProof(profile_payload.monotonicNs(), .write)) {
+                try sendQuicMessage(gpa, stream, .{ .commit = .{ .success = false } });
+                return;
+            }
             // SONNY-3348 (round 18, I2): COMMIT of an aborted transaction ends
             // it, and fails: it was rolled back.
             if (state.txn_aborted) {
@@ -9733,7 +9738,10 @@ fn handleClientMessage(
         },
         .backup => |backup_req| {
             switch (try validateSessionAuth(gpa, state)) {
-                .ok => {},
+                .ok => if (state.requiresFreshProof(profile_payload.monotonicNs(), .admin)) {
+                    try sendQuicMessage(gpa, stream, .{ .backup = .{ .success = false, .message = try gpa.dupe(u8, "Fresh MFA required: reconnect with a new proof") } });
+                    return;
+                },
                 .missing => {
                     try sendQuicMessage(gpa, stream, .{ .backup = .{ .success = false, .message = try gpa.dupe(u8, "Authentication required") } });
                     return;
@@ -9846,7 +9854,10 @@ fn handleClientMessage(
         },
         .restore => |restore_req| {
             switch (try validateSessionAuth(gpa, state)) {
-                .ok => {},
+                .ok => if (state.requiresFreshProof(profile_payload.monotonicNs(), .admin)) {
+                    try sendQuicMessage(gpa, stream, .{ .restore = .{ .success = false, .message = try gpa.dupe(u8, "Fresh MFA required: reconnect with a new proof") } });
+                    return;
+                },
                 .missing => {
                     try sendQuicMessage(gpa, stream, .{ .restore = .{ .success = false, .message = try gpa.dupe(u8, "Authentication required") } });
                     return;
@@ -9899,7 +9910,10 @@ fn handleClientMessage(
         },
         .upload_backup => |upload_req| {
             switch (try validateSessionAuth(gpa, state)) {
-                .ok => {},
+                .ok => if (state.requiresFreshProof(profile_payload.monotonicNs(), .admin)) {
+                    try sendQuicMessage(gpa, stream, .{ .upload_backup = .{ .success = false, .message = try gpa.dupe(u8, "Fresh MFA required: reconnect with a new proof") } });
+                    return;
+                },
                 .missing => {
                     try sendQuicMessage(gpa, stream, .{ .upload_backup = .{ .success = false, .message = try gpa.dupe(u8, "Authentication required") } });
                     return;

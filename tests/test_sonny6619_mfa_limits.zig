@@ -297,6 +297,7 @@ test "SONNY-6603 login policy uses stored enabled state and refuses missing proo
     const accepted = try fx.decodeProto(schema.HelloResponse, ga, try grpc.handleHandshake(try fx.encodeProto(ga, proved_request), &trans, ga));
     try testing.expect(accepted.success);
     try testing.expect(accepted.session_id.len != 0);
+    try fx.begin(ga, accepted.session_id);
     {
         const entry = w.sessions.acquire(accepted.session_id) orelse return error.SessionNotFound;
         defer w.sessions.release(entry);
@@ -304,6 +305,8 @@ test "SONNY-6603 login policy uses stored enabled state and refuses missing proo
         try testing.expect(entry.state.mfa_deadline_ns.? > geode.profile_payload.monotonicNs());
         entry.state.mfa_deadline_ns = 0;
     }
+    try testing.expect(!try fx.commit(ga, accepted.session_id));
+    try testing.expect(try fx.rollback(ga, accepted.session_id));
     try fx.expectRuns(ga, accepted.session_id, "RETURN 1 AS ok");
     const denied = try fx.expectRefused(ga, accepted.session_id, "CREATE (:ExpiredProof)", "28000");
     try testing.expect(std.mem.indexOf(u8, denied.message, "MFA") != null);

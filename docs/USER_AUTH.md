@@ -1020,9 +1020,10 @@ redeemed once. The embedded LSP accepts `totpCode` or `recoveryCode` in
 `initializationOptions.geode` over trusted loopback or a protected tunnel.
 Password-only clients cannot log in to these accounts. Confirm client support before enabling MFA.
 For MFA-enabled sessions, the proof is valid for five minutes for state-changing
-GQL statements and self-service password changes. After expiry, reconnect with
-a fresh proof before writing. Reads do not renew the window. This check does
-not cover every non-query protocol operation.
+GQL statements, self-service password changes, COMMIT, backup, restore,
+backup upload and CDC administrative frames. After expiry, roll back any
+open transaction and reconnect with a fresh proof before writing. Reads
+do not renew the window. Rollback remains available after expiry.
 
 For `geode query` over QUIC or gRPC, supply exactly one of `GEODE_TOTP_CODE`
 or `GEODE_RECOVERY_CODE` in the command's environment. Scope it to that
