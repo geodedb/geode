@@ -144,6 +144,12 @@ pub const ExecutionCallbacks = struct {
         }
         // A parameter of the name of a variable it reads, of another value:
         // `$n` and `n` would read one binding.
+        // Ancestor bindings can arrive via the parameter environment of an
+        // intervening MATCH. Keep these separate from actual request parameters.
+        var inherited_names: std.ArrayList([]const u8) = .empty;
+        defer inherited_names.deinit(allocator);
+        var inherited_values: std.ArrayList(Value) = .empty;
+        defer inherited_values.deinit(allocator);
         var correlated = outer > 0;
         for (param_names.items[outer..], param_values.items[outer..]) |name, value| {
             for (param_names.items[0..outer], param_values.items[0..outer]) |var_name, var_value| {
@@ -156,7 +162,15 @@ pub const ExecutionCallbacks = struct {
             // A name a nested scope bound (a FOR's, an initial WITH's) that
             // its own MATCH binds again.
             if (names.binds(name)) {
-                if (names.definitions.contains(name)) return error.UnsupportedQueryShape;
+                if (names.definitions.contains(name)) {
+                    if (!joinsDefinition(q, name)) return error.UnsupportedQueryShape;
+                    if (inherited_names.items.len == 0) {
+                        try inherited_names.appendSlice(allocator, param_names.items[0..outer]);
+                        try inherited_values.appendSlice(allocator, param_values.items[0..outer]);
+                    }
+                    try inherited_names.append(allocator, name);
+                    try inherited_values.append(allocator, value);
+                }
                 needs_binding_join = true;
             }
         }
@@ -165,8 +179,8 @@ pub const ExecutionCallbacks = struct {
             if (e.result) |r| return .{ .result = r, .cached = true };
         };
         var sub_ctx = ctx.*;
-        sub_ctx.correlated_names = param_names.items[0..outer];
-        sub_ctx.correlated_values = param_values.items[0..outer];
+        sub_ctx.correlated_names = if (inherited_names.items.len != 0) inherited_names.items else param_names.items[0..outer];
+        sub_ctx.correlated_values = if (inherited_values.items.len != 0) inherited_values.items else param_values.items[0..outer];
         sub_ctx.query_param_names = param_names.items;
         sub_ctx.query_param_values = param_values.items;
         subquery_cache.noteRun();
