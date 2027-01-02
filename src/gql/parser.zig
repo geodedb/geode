@@ -1952,14 +1952,15 @@ pub const Parser = struct {
                 self.advance();
                 if (self.cur.kind == .TRANSACTION) {
                     self.advance();
-                    // Parse optional transaction characteristics: READ ONLY | READ WRITE
+                    // One access mode, READ ONLY or READ WRITE. (The grammar
+                    // lists modes with commas for implementation-defined ones;
+                    // Geode has none.)
+                    var read_only = false;
                     if (self.cur.kind == .READ) {
                         self.advance();
-                        if (self.cur.kind == .ONLY) {
-                            self.advance();
-                        } else if (self.cur.kind == .WRITE) {
-                            self.advance();
-                        }
+                        read_only = self.cur.kind == .ONLY;
+                        if (!read_only and self.cur.kind != .WRITE) return self.unexpected("a transaction is READ ONLY or READ WRITE");
+                        self.advance();
                     }
 
                     // Parse optional transaction body: START TRANSACTION { statements }
@@ -1984,7 +1985,7 @@ pub const Parser = struct {
                         body = try statements.toOwnedSlice(self.arena.allocator());
                     }
 
-                    break :blk2 .{ .StartTransaction = .{ .body = body } };
+                    break :blk2 .{ .StartTransaction = .{ .body = body, .read_only = read_only } };
                 }
                 return error.UnexpectedToken;
             },

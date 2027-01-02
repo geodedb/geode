@@ -140,6 +140,9 @@ pub const ServerHandle = struct {
     /// when they are inherited, under GEODE_TEST_INHERIT_SERVER_STDERR).
     log_path_buf: [256]u8 = undefined,
     log_path_len: usize = 0,
+    /// Set by the first release. A second one (`defer deinit` beside
+    /// `stopGracefully`) joined the freed thread pool and hung for ever.
+    released: bool = false,
 
     pub fn logPath(self: *const ServerHandle) []const u8 {
         return self.log_path_buf[0..self.log_path_len];
@@ -179,6 +182,8 @@ pub const ServerHandle = struct {
     }
 
     pub fn deinit(self: *ServerHandle) void {
+        if (self.released) return;
+        self.released = true;
         // Zig 0.16: kill/wait take an Io parameter.  proto_test_util is
         // a synchronous test helper — the process-global single-threaded
         // io vtable is the right fit (same shape every other stdio site

@@ -15,10 +15,10 @@ Geode maintains comprehensive test coverage across multiple testing frameworks a
 
 ### Regression Test Suites
 
-- `comprehensive_regression_test.sh`: 34 scenarios
-- `limit_skip_regression_test.sh`: 23 scenarios
-- `property_ordering_regression_test.sh`: 10 scenarios
-- `count_aggregation_regression_test.sh`: 8 scenarios
+- `comprehensive_regression_test.sh`: 22 checks
+- `limit_skip_regression_test.sh`: 12 checks
+- `property_ordering_regression_test.sh`: 8 checks
+- `count_aggregation_regression_test.sh`: 6 checks
 
 ## Running Tests
 

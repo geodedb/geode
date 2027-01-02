@@ -2345,7 +2345,7 @@ pub fn pointWriteFastPath(
     }
     for (q.remove_clauses) |rc| {
         const pa = rc.Property; // gated above
-        property_mutation.removeNodeProperty(store, node_ptr, pa.property);
+        try property_mutation.removeNodeProperty(store, node_ptr, pa.property);
     }
 
     // --- Build the result exactly like the legacy loop ---
@@ -7032,7 +7032,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
             switch (remove_clause) {
                 .Property => |prop| {
                     if (binding.vars.get(prop.object)) |target_node| {
-                        property_mutation.removeNodeProperty(store, target_node, prop.property);
+                        try property_mutation.removeNodeProperty(store, target_node, prop.property);
                     } else if (binding.edge_vars.get(prop.object)) |target_edge| {
                         property_mutation.removeEdgeProperty(store, target_edge, prop.property);
                     }
@@ -7728,7 +7728,7 @@ fn applyPathEndWrites(
     for (remove_clauses) |rc| {
         switch (rc) {
             .Property => |prop| if (pathEnd(prop.object, left, right, left_var, right_var)) |node| {
-                property_mutation.removeNodeProperty(store, node, prop.property);
+                try property_mutation.removeNodeProperty(store, node, prop.property);
             },
             .Labels => |lr| if (pathEnd(lr.node, left, right, left_var, right_var)) |node| {
                 for (lr.labels) |label| try property_mutation.removeNodeLabel(store, node.id, label);
@@ -8071,11 +8071,11 @@ fn executeSingleHopEdgeTraversal(
                             property_mutation.removeEdgeProperty(store, edge_ptr, prop.property);
                         } else if (left_node_var != null and std.mem.eql(u8, prop.object, left_node_var.?)) {
                             if (try store.nodes.getOrHydratePtr(left_node.id)) |node_ptr| {
-                                property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                             }
                         } else if (right_node_var != null and std.mem.eql(u8, prop.object, right_node_var.?)) {
                             if (try store.nodes.getOrHydratePtr(right_node_ptr.id)) |node_ptr| {
-                                property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                             }
                         }
                     },
@@ -8842,7 +8842,7 @@ pub fn applySetRemoveOverRows(
                 .Node => |node| switch (rc) {
                     .Property => |prop| {
                         const node_ptr = (try store.nodes.getOrHydratePtr(node.id)) orelse return error.NodeNotFound;
-                        property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                        try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                     },
                     .Labels => |lr| for (lr.labels) |label| try property_mutation.removeNodeLabel(store, node.id, label),
                 },
@@ -10370,7 +10370,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                         .Property => |prop| {
                             if (std.mem.eql(u8, prop.object, match_variable orelse "")) {
                                 if (try store.nodes.getOrHydratePtr(node.id)) |node_ptr| {
-                                    property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                    try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                                 }
                             }
                         },
@@ -10890,7 +10890,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                                 // (post-warm-reopen) nodes. Safe: REMOVE runs on the
                                 // write path (per-graph EXCLUSIVE lock).
                                 if (try store.nodes.getOrHydratePtr(node.id)) |node_ptr| {
-                                    property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                    try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                                 }
                             }
                         },

@@ -171,6 +171,8 @@ const cmdFLE = fle_cli.cmdFLE;
 // CANARY: REQ=REQ-AUTH-INIT-CLI-002; FEATURE="AuthInitCLI"; ASPECT=DispatcherIntegration; STATUS=TESTED; TEST=geodetestlab/specs/auth_chain_cli_offline.yml; OWNER=cli; UPDATED=2026-06-11
 // Auth chain management CLI module (init, reseal, verify)
 const auth_init_cli = @import("auth_init_cli.zig");
+const auth_duplicates_cli = @import("auth_duplicates_cli.zig");
+const auth_sign_roles_cli = @import("auth_sign_roles_cli.zig");
 
 // SONNY-6560: the formats `geode query --format` renders.
 const transport_response = geode.cli_transport_response;
@@ -437,6 +439,8 @@ fn printAuthUsage() void {
         "  init                   Bootstrap admin user into graph store (offline)\n" ++
         "  reseal                 Recompute HMAC chain (offline)\n" ++
         "  verify                 Check HMAC chain integrity (offline)\n" ++
+        "  sign-roles             List every user's role and have the HMAC chain cover it (offline)\n" ++
+        "  duplicates             List security records stored in versions that differ, and keep one (offline)\n" ++
         "  prune-legacy-permissions  Remove the inert permission records the old offline grant stored (offline; --dry-run lists them)\n" ++
         "\n" ++
         "Login Options:\n" ++
@@ -461,7 +465,7 @@ fn printAuthUsage() void {
         "  geode auth login -U alice --password-file /dev/stdin\n" ++
         "  geode auth logout\n" ++
         "  geode auth init --data-dir /var/lib/geode\n" ++
-        "  geode auth reseal --data-dir /var/lib/geode\n" ++
+        "  geode auth reseal --data-dir /var/lib/geode   (lists what does not verify)\n" ++
         "  geode auth verify --data-dir /var/lib/geode\n" ++
         "\n", .{});
 }
@@ -3508,6 +3512,10 @@ fn cmdAuth(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !void
     } else if (std.mem.eql(u8, subcmd, "reseal")) {
         // CANARY: REQ=REQ-AUTH-INIT-CLI-004; FEATURE="AuthInitCLI"; ASPECT=Reseal; STATUS=TESTED; TEST=geodetestlab/specs/auth_chain_cli_offline.yml; OWNER=cli; UPDATED=2026-06-11
         try auth_init_cli.cmdAuthReseal(allocator, argv, subcmd_idx + 1);
+    } else if (std.mem.eql(u8, subcmd, "sign-roles")) {
+        try auth_sign_roles_cli.cmdAuthSignRoles(allocator, argv, subcmd_idx + 1);
+    } else if (std.mem.eql(u8, subcmd, "duplicates")) {
+        try auth_duplicates_cli.cmdAuthDuplicates(allocator, argv, subcmd_idx + 1);
     } else if (std.mem.eql(u8, subcmd, "prune-legacy-permissions")) {
         // SONNY-6647: remove the inert Permission records of the old offline grant.
         try auth_cli.cmdAuthPruneLegacyPermissions(allocator, argv, subcmd_idx + 1);

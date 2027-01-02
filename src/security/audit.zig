@@ -36,7 +36,7 @@ fn compat_microTimestamp() i64 {
 }
 
 // Zig 0.16 compat: std.process.getEnvVarOwned was removed.
-fn getEnvVarOwned(allocator: std.mem.Allocator, name: []const u8) error{ EnvironmentVariableNotFound, OutOfMemory }![]u8 {
+pub fn getEnvVarOwned(allocator: std.mem.Allocator, name: []const u8) error{ EnvironmentVariableNotFound, OutOfMemory }![]u8 {
     const name_z = allocator.dupeZ(u8, name) catch return error.OutOfMemory;
     defer allocator.free(name_z);
     const ptr = std.c.getenv(name_z) orelse return error.EnvironmentVariableNotFound;

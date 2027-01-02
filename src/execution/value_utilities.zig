@@ -10,7 +10,7 @@ const std = @import("std");
 const ast_mod = @import("../gql/ast.zig");
 const eval = @import("../eval.zig");
 const graph_store = @import("../graph_store.zig");
-const fle_integration = @import("../fle_integration.zig");
+const fle_values = @import("../fle_values.zig");
 const property_codec = @import("../property_value_codec.zig");
 const execution = @import("../execution.zig");
 const value_types = @import("../value_types.zig");
@@ -687,6 +687,30 @@ pub fn freeValue(allocator: std.mem.Allocator, value: Value) void {
     }
 }
 
+/// A node's or edge's property as JSON. (`anyerror`: it and `writeValue` call
+/// each other.)
+fn writePropertyJson(allocator: std.mem.Allocator, writer: anytype, value: graph_store.PropertyValue) anyerror!void {
+    switch (value) {
+        .String => |s| {
+            try writer.writeByte('"');
+            try writeJsonEscapedString(writer, s);
+            try writer.writeByte('"');
+        },
+        .Int => |i| try writer.print("{d}", .{i}),
+        .Float => |f| try writer.print("{d}", .{f}),
+        // SONNY-2769: at any scale (`divisor *= 10` overflowed past 38; a
+        // value between -1 and 0 lost its sign).
+        .Decimal => |d| try decimal_text.write(writer, d.coeff, d.scale),
+        .Bool => |b| try writer.writeAll(if (b) "true" else "false"),
+        .Null => try writer.writeAll("null"),
+        .ExtValue => {
+            const projected = try property_codec.propertyValueToProjectedValue(allocator, value);
+            defer property_codec.freeValue(allocator, projected);
+            try writeValue(allocator, writer, projected);
+        },
+    }
+}
+
 /// P2-3: Now accepts allocator parameter for temporary allocations
 /// CANARY: REQ=REQ-LIB-MIGRATION-JSON-021; FEATURE="JSON Library Migration"; ASPECT=WriteValue; STATUS=TESTED; OWNER=execution; UPDATED=2026-01-24
 pub fn writeValue(allocator: std.mem.Allocator, writer: anytype, value: Value) !void {
@@ -751,33 +775,12 @@ pub fn writeValue(allocator: std.mem.Allocator, writer: anytype, value: Value) !
                     try writer.writeByte('"');
                     try writer.writeAll(entry.key_ptr.*);
                     try writer.writeAll("\":");
-                    switch (entry.value_ptr.*) {
-                        .String => |s| {
-                            // CANARY: REQ=REQ-PERF-FLE-SKIP-003; FEATURE="FLESkipOptimization"; ASPECT=NodePropertyWrite; STATUS=IMPL; OWNER=perf; UPDATED=2026-01-27
-                            // SONNY-6327: the shared FLE read policy (lock-free
-                            // with no FLE field configured). A decrypt failure is
-                            // an error, never the stored bytes; the value is
-                            // JSON-escaped (decrypted text was written raw).
-                            const type_name = if (node.labels.len > 0) node.labels[0] else "Unknown";
-                            const shown = try fle_integration.readStoredStringForEntity(allocator, .node, type_name, entry.key_ptr.*, s, node.id, node.tenant_id);
-                            defer allocator.free(shown);
-                            try writer.writeByte('"');
-                            try writeJsonEscapedString(writer, shown);
-                            try writer.writeByte('"');
-                        },
-                        .Int => |i| try writer.print("{d}", .{i}),
-                        .Float => |f| try writer.print("{d}", .{f}),
-                        // SONNY-2769: at any scale (`divisor *= 10` overflowed
-                        // past 38; a value between -1 and 0 lost its sign).
-                        .Decimal => |d| try decimal_text.write(writer, d.coeff, d.scale),
-                        .Bool => |b| try writer.writeAll(if (b) "true" else "false"),
-                        .Null => try writer.writeAll("null"),
-                        .ExtValue => {
-                            const projected = try property_codec.propertyValueToProjectedValue(allocator, entry.value_ptr.*);
-                            defer property_codec.freeValue(allocator, projected);
-                            try writeValue(allocator, writer, projected);
-                        },
-                    }
+                    // SONNY-6327: the shared FLE read policy (lock-free with
+                    // no FLE field configured). A decrypt failure is an error,
+                    // never the stored bytes.
+                    const shown = try fle_values.readForEntity(allocator, fle_values.nodeOwner(node), entry.key_ptr.*, entry.value_ptr.*);
+                    defer shown.deinit(allocator);
+                    try writePropertyJson(allocator, writer, shown.value);
                 }
                 try writer.writeAll("}");
             }
@@ -798,30 +801,9 @@ pub fn writeValue(allocator: std.mem.Allocator, writer: anytype, value: Value) !
                     try writer.writeByte('"');
                     try writer.writeAll(entry.key_ptr.*);
                     try writer.writeAll("\":");
-                    const prop_value = entry.value_ptr.*;
-                    switch (prop_value) {
-                        .String => |s| {
-                            // CANARY: REQ=REQ-PERF-FLE-SKIP-004; FEATURE="FLESkipOptimization"; ASPECT=EdgePropertyWrite; STATUS=IMPL; OWNER=perf; UPDATED=2026-01-27
-                            // SONNY-6327: the same policy as a node's property.
-                            const shown = try fle_integration.readStoredStringForEntity(allocator, .edge, edge.label, entry.key_ptr.*, s, edge.id, edge.tenant_id);
-                            defer allocator.free(shown);
-                            try writer.writeByte('"');
-                            try writeJsonEscapedString(writer, shown);
-                            try writer.writeByte('"');
-                        },
-                        .Int => |i| try writer.print("{d}", .{i}),
-                        .Float => |f| try writer.print("{d}", .{f}),
-                        // SONNY-2769: at any scale (`divisor *= 10` overflowed
-                        // past 38; a value between -1 and 0 lost its sign).
-                        .Decimal => |d| try decimal_text.write(writer, d.coeff, d.scale),
-                        .Bool => |b| try writer.writeAll(if (b) "true" else "false"),
-                        .Null => try writer.writeAll("null"),
-                        .ExtValue => {
-                            const projected = try property_codec.propertyValueToProjectedValue(allocator, prop_value);
-                            defer property_codec.freeValue(allocator, projected);
-                            try writeValue(allocator, writer, projected);
-                        },
-                    }
+                    const shown = try fle_values.readForEntity(allocator, fle_values.edgeOwner(edge), entry.key_ptr.*, entry.value_ptr.*);
+                    defer shown.deinit(allocator);
+                    try writePropertyJson(allocator, writer, shown.value);
                 }
                 try writer.writeAll("}");
             }

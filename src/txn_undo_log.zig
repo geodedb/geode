@@ -5,8 +5,7 @@ const graph_store = @import("graph_store.zig");
 const property_codec = @import("property_value_codec.zig");
 const statement_undo = @import("statement_undo.zig");
 const txn_durable_undo = @import("txn_durable_undo.zig");
-// CANARY: REQ=REQ-TXN-UNDO-SERVER-014; FEATURE="TransactionUndoLog"; ASPECT=GraphCommonImport; STATUS=TESTED; TEST=geodetestlab/specs/transaction_state_basic.yml; OWNER=engine; UPDATED=2025-12-23
-const graph_common = @import("types/graph_common.zig");
+const undo_conflicts = @import("undo_conflicts.zig");
 
 // CANARY: REQ=REQ-TXN-UNDO-001; FEATURE="TransactionUndoLog"; ASPECT=UndoLogCore; STATUS=TESTED; TEST=geodetestlab/specs/transaction_state_basic.yml; OWNER=engine; UPDATED=2025-12-23
 // Transaction undo log for proper ROLLBACK support in CLI mode
@@ -196,12 +195,20 @@ pub const Savepoint = struct {
 // contract.
 // ---------------------------------------------------------------------------
 
-const ThreadTxnState = struct {
+pub const ThreadTxnState = struct {
     txn_id: u64 = 0,
     active: bool = false,
 };
 
 threadlocal var t_txn_state: ThreadTxnState = .{};
+
+/// Put `state` in place of the thread's transaction, which is returned: a
+/// security change inside BEGIN .. COMMIT is not part of the transaction
+/// (`security/security_unit.zig`).
+pub fn swapThreadTxn(state: ThreadTxnState) ThreadTxnState {
+    defer t_txn_state = state;
+    return t_txn_state;
+}
 
 var g_next_txn_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
 
@@ -325,6 +332,7 @@ pub const UndoLog = struct {
     }
 
     pub fn clear(self: *UndoLog) void {
+        undo_conflicts.live.clear();
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         self.clearLocked();
@@ -446,6 +454,7 @@ pub const UndoLog = struct {
     pub fn discardTxn(self: *UndoLog, txn_id: u64) void {
         if (txn_id == 0) return;
         notifyCdcTxnTruncated(txn_id, 0); // SONNY-7111: uncommitted events go too
+        undo_conflicts.live.end(txn_id);
         self.purgeEntriesForTxn(txn_id);
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -502,6 +511,8 @@ pub const UndoLog = struct {
     /// undone, silently skipping the rest of the transaction. Afterwards
     /// `error.RollbackIncomplete` reports that the transaction is partly
     /// applied.
+    ///
+    /// No other session has changed what they changed (`undo_conflicts`).
     fn undoAndFree(self: *UndoLog, store: *graph_store.GraphStore, entries: []const UndoEntry) error{RollbackIncomplete}!void {
         // SONNY-3348 (round 18, I1): the undo's own writes are neither
         // recorded in a statement's undo record nor refused by the write
@@ -514,7 +525,7 @@ pub const UndoLog = struct {
         defer repair.finish(store);
         var complete = true;
         for (entries) |entry| {
-            (if (statement_undo.takeTestUndoFailure()) error.InjectedUndoFailure else self.undoEntry(store, entry, &repair)) catch |err| {
+            (if (statement_undo.takeTestUndoFailure()) error.InjectedUndoFailure else undoEntryLogged(store, entry, &repair)) catch |err| {
                 complete = false;
                 _ = statement_undo.replay_failures_total.fetchAdd(1, .monotonic);
                 undo_log.err("transaction undo: an entry could not be undone; the transaction is partly applied", &.{logging.Attr.string("error", @errorName(err))});
@@ -554,6 +565,7 @@ pub const UndoLog = struct {
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
 
+        undo_conflicts.live.savepoint(txn_id);
         const own = self.countOwnLocked(txn_id);
         for (self.savepoints.items) |*sp| {
             if (sp.txn_id == txn_id and std.mem.eql(u8, sp.name, name)) {
@@ -610,7 +622,11 @@ pub const UndoLog = struct {
         self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
 
         notifyCdcTxnTruncated(txn_id, keep); // SONNY-7111
-        try self.undoAndFree(store, undo_now.items);
+        const graphs = txn_durable_undo.Graphs.of(store, undo_now.items);
+        self.undoAndFree(store, undo_now.items) catch |err| {
+            txn_durable_undo.keepThreadTxnForRestart(graphs, err);
+            return err;
+        };
     }
 
     /// Append an already-constructed undo entry under the list mutex and
@@ -627,9 +643,11 @@ pub const UndoLog = struct {
         try self.entry_txns.append(self.allocator, txn_id);
     }
 
-    /// Log creation of a node (undo = delete it)
+    /// Log creation of a node (undo = delete it).
+    /// The record of an open statement has it, and joins this log with it.
     pub fn logCreateNode(self: *UndoLog, node_id: u64, graph_name: ?[]const u8) !void {
         if (threadTxn() == 0) return; // SONNY-2799: only inside a transaction
+        if (statement_undo.capturing()) return;
         const gname = graph_name orelse "default";
         const entry: UndoEntry = .{ .CreateNode = .{
             .node_id = node_id,
@@ -638,9 +656,10 @@ pub const UndoLog = struct {
         try self.appendEntryLocked(entry);
     }
 
-    /// Log creation of an edge (undo = delete it)
+    /// Log creation of an edge (undo = delete it). As `logCreateNode`.
     pub fn logCreateEdge(self: *UndoLog, edge_id: u64, graph_name: ?[]const u8) !void {
         if (threadTxn() == 0) return; // SONNY-2799: only inside a transaction
+        if (statement_undo.capturing()) return;
         const gname = graph_name orelse "default";
         const entry: UndoEntry = .{ .CreateEdge = .{
             .edge_id = edge_id,
@@ -773,6 +792,7 @@ pub const UndoLog = struct {
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         var owned_entries = self.takeNewestOwnLocked(txn_id, self.countOwnLocked(txn_id)) catch |err| {
             self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+            txn_durable_undo.keepThreadTxnForRestart(.ofTxn(txn_id), err);
             return err;
         };
         defer owned_entries.deinit(self.allocator);
@@ -783,60 +803,17 @@ pub const UndoLog = struct {
         notifyCdcTxnTruncated(txn_id, 0); // SONNY-7111
         // SONNY-3348 (round 19, m3): the transaction is over either way.
         defer t_txn_state = .{};
+        defer undo_conflicts.live.end(txn_id);
         // SONNY-2979: then its undo is committed in the engine and the
         // durable undo log records the rollback (before the line above).
         defer txn_durable_undo.markThreadRolledBack();
-        try self.undoAndFree(store, owned_entries.items);
-    }
-
-    // CANARY: REQ=REQ-TXN-UNDO-SERVER-015; FEATURE="TransactionUndoLog"; ASPECT=RollbackGraphStore; STATUS=TESTED; TEST=geodetestlab/specs/transaction_state_basic.yml; OWNER=engine; UPDATED=2025-12-23
-    /// Rollback all changes using GraphStore (for server-side execution)
-    /// The storage parameter is kept for API compatibility but each entry looks up its own graph
-    pub fn rollbackGraphStore(self: *UndoLog, storage: *graph_common.GraphStore) void {
-        _ = storage; // Kept for API compatibility, but we look up per-entry graph
-        // SONNY-2799: as `rollback`: this thread's transaction, and none for 0.
-        const txn_id = threadTxn();
-        if (txn_id == 0) return;
-        // SONNY-3348 (round 18): see `rollback`.
-        statement_undo.suspendCapture();
-        defer statement_undo.resumeCapture();
-
-        self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        var owned_entries = self.takeNewestOwnLocked(txn_id, self.countOwnLocked(txn_id)) catch {
-            self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-            std.log.err("rollbackGraphStore: out of memory; the transaction is left as it was", .{});
-            return;
+        const graphs = txn_durable_undo.Graphs.of(store, owned_entries.items);
+        self.undoAndFree(store, owned_entries.items) catch |err| {
+            txn_durable_undo.keepThreadTxnForRestart(graphs, err);
+            return err;
         };
-        defer owned_entries.deinit(self.allocator);
-        self.dropSavepointsLocked(txn_id, 0);
-        if (self.entries.items.len == 0) self.active = false;
-        self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-
-        notifyCdcTxnTruncated(txn_id, 0); // SONNY-7111
-        // SONNY-3381: the indexes kept beside the store, after the undo.
-        const store = graph_store.getGlobalStore(self.allocator);
-        var repair = IndexRepair.init(self.allocator);
-        defer repair.finish(store);
-        for (owned_entries.items) |entry| {
-            self.undoEntryGraphStore(store, entry, &repair);
-            self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            self.freeEntry(entry);
-            self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-        }
-
-        txn_durable_undo.markThreadRolledBack(); // SONNY-2979: as in `rollback`
-        t_txn_state = .{};
-    }
-
-    fn undoEntryGraphStore(self: *UndoLog, store: *graph_store.GraphStore, entry: UndoEntry, repair: *IndexRepair) void {
-        self.undoEntry(store, entry, repair) catch |err| {
-            std.log.err("rollbackGraphStore failed: {}", .{err});
-        };
-    }
-
-    fn undoEntry(self: *UndoLog, store: *graph_store.GraphStore, entry: UndoEntry, repair: ?*IndexRepair) !void {
-        _ = self;
-        try undoEntryLogged(store, entry, repair);
+        // A failed statement, or a savepoint's rollback, was not undone whole.
+        if (txn_durable_undo.threadTxnKept()) return error.RollbackIncomplete;
     }
 
     // CANARY: REQ=REQ-SONNY-3059-UNDO-ALL-CHANGES; FEATURE="TransactionUndoLog"; ASPECT=AdoptStatementRecord; STATUS=TESTED; TEST=tests/test_sonny3348_statement_undo.zig; OWNER=engine; UPDATED=2026-09-29
@@ -1030,9 +1007,10 @@ pub fn cloneEntry(allocator: std.mem.Allocator, entry: UndoEntry) !UndoEntry {
 /// setters, which change the in-memory store only: the engine kept the
 /// transaction's value, and the next start read it back.) An entity the
 /// change was on that no longer exists (a node an earlier undo deleted) is
-/// skipped, and so is a delete whose entity is still there (the delete
-/// never happened). The caller suspends the statement record and the write
-/// fence (`statement_undo.suspendCapture`).
+/// skipped, and so is a deleted relationship one of whose nodes no longer
+/// exists. A deleted entity that is there (the delete never happened, or an
+/// earlier undo of it was cut short) gets what it lacks. The caller suspends
+/// the statement record and the write fence (`statement_undo.suspendCapture`).
 ///
 /// SONNY-6594 (1): an entity whose body cannot be READ is neither: the undo
 /// fails with the read's error (the caller reports the rollback incomplete,
@@ -1085,7 +1063,7 @@ pub fn undoEntryLogged(store: *graph_store.GraphStore, entry: UndoEntry, repair:
             try store.setEdgeProperty(e.edge_id, e.old_value.key, pv);
         },
         .DeleteNode => |e| {
-            if (try store.nodeExistsForUndo(e.node_id)) return;
+            if (try store.nodeExistsForUndo(e.node_id)) return completeNode(store, e);
             const tenant = if (e.tenant_id.len > 0) e.tenant_id else graph_store.DEFAULT_TENANT_ID;
             try store.createNodeWithReservedIdGraphAndTenant(e.node_id, e.labels, e.graph_name, tenant);
             for (e.properties) |prop| {
@@ -1095,8 +1073,14 @@ pub fn undoEntryLogged(store: *graph_store.GraphStore, entry: UndoEntry, repair:
             }
         },
         .DeleteEdge => |e| {
-            if (try store.edgeExistsForUndo(e.edge_id)) return;
             const tenant = if (e.tenant_id.len > 0) e.tenant_id else graph_store.DEFAULT_TENANT_ID;
+            if (try store.edgeExistsForUndo(e.edge_id)) {
+                const edge = (try store.getEdgeHydratedChecked(e.edge_id)) orelse return;
+                if (std.mem.eql(u8, edge.tenant_id, tenant)) return completeEdge(store, e);
+                // Its tenant is written after its id: restored again whole.
+                try store.deleteEdgeChecked(e.edge_id);
+            }
+            if (!(try store.nodeExistsForUndo(e.from_id)) or !(try store.nodeExistsForUndo(e.to_id))) return;
             try store.restoreDeletedEdge(e.edge_id, e.from_id, e.to_id, e.label, e.graph_name, tenant);
             for (e.properties) |prop| {
                 const pv = try prop.toPropertyValue(store.allocator);
@@ -1112,6 +1096,35 @@ pub fn undoEntryLogged(store: *graph_store.GraphStore, entry: UndoEntry, repair:
             if (!(try store.nodeExistsForUndo(e.node_id))) return;
             try store.addNodeLabel(e.node_id, e.label);
         },
+    }
+}
+
+/// Deleted node `e` is there: add the labels and properties it lacks (its
+/// restore was cut short by a crash).
+fn completeNode(store: *graph_store.GraphStore, e: @FieldType(UndoEntry, "DeleteNode")) !void {
+    for (e.labels) |label| {
+        const node = (try store.getNodePtrHydratedChecked(e.node_id)) orelse return;
+        for (node.labels) |l| {
+            if (std.mem.eql(u8, l, label)) break;
+        } else try store.addNodeLabel(e.node_id, label);
+    }
+    for (e.properties) |prop| {
+        const node = (try store.getNodePtrHydratedChecked(e.node_id)) orelse return;
+        if (node.properties.get(prop.key) != null) continue;
+        const pv = try prop.toPropertyValue(store.allocator);
+        defer if (prop.value_type == 5) property_codec.freePropertyValue(store.allocator, pv);
+        try store.setNodeProperty(e.node_id, prop.key, pv);
+    }
+}
+
+/// `completeNode` for a deleted relationship.
+fn completeEdge(store: *graph_store.GraphStore, e: @FieldType(UndoEntry, "DeleteEdge")) !void {
+    for (e.properties) |prop| {
+        const edge = (try store.getEdgeHydratedChecked(e.edge_id)) orelse return;
+        if (edge.properties.get(prop.key) != null) continue;
+        const pv = try prop.toPropertyValue(store.allocator);
+        defer if (prop.value_type == 5) property_codec.freePropertyValue(store.allocator, pv);
+        try store.setEdgeProperty(e.edge_id, prop.key, pv);
     }
 }
 

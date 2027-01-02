@@ -21,6 +21,8 @@
 ///
 /// CANARY: REQ=REQ-RLS-DDL-001; FEATURE="RLS deny-policy procedure"; ASPECT=AddDenyPolicy; STATUS=TESTED; TEST=geode-test-harness/geodetestlab-cli/specs/rls_cross_tenant_query_shapes.yml; OWNER=security; UPDATED=2026-05-22
 const std = @import("std");
+const auth_ddl_lock = @import("../security/auth_ddl_lock.zig");
+const StorageAdapter = @import("../storage/graph_storage_adapter.zig").StorageAdapter;
 
 const ast = @import("../gql/ast.zig");
 const value_types = @import("../value_types.zig");
@@ -138,6 +140,10 @@ pub fn execute(
     }
 
     if (dispatch_table.get(proc_name)) |handler| {
+        // One security change at a time, as `auth_dispatch.execute`.
+        const ddl_guard: ?auth_ddl_lock.Guard = if (read_only_set.has(proc_name)) null else auth_ddl_lock.acquire();
+        defer if (ddl_guard) |g| g.release();
+        if (ddl_guard != null) try StorageAdapter.refuseBusySecurityGraph();
         return try handler(allocator, proc_name, call_stmt, context);
     }
     return null;

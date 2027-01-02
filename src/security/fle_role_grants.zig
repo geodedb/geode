@@ -15,9 +15,11 @@
 //! Locking: `map_mutex` is a leaf (it guards the map only and nothing is
 //! acquired under it). `change_mutex` serializes grant/revoke so memory and
 //! the store agree; it is held while the persistence writes the security
-//! graph, and nothing that holds a graph or catalog lock ever takes it.
+//! graph. `auth_ddl_lock` is taken before it: a grant and a revoke are
+//! security changes like the others, one at a time.
 
 const std = @import("std");
+const auth_ddl_lock = @import("auth_ddl_lock.zig");
 
 const alloc: std.mem.Allocator = std.heap.c_allocator;
 
@@ -38,6 +40,9 @@ pub const Persistence = struct {
     ctx: ?*anyopaque,
     grant_fn: *const fn (ctx: ?*anyopaque, username: []const u8, role: []const u8) anyerror!void,
     revoke_fn: *const fn (ctx: ?*anyopaque, username: []const u8, role: []const u8) anyerror!bool,
+    /// Refuses a change while another writer has the security graph
+    /// (`auth_ddl_lock.refuseBusy`: null refuses every change, but in tests).
+    refuse_busy_fn: ?*const fn () anyerror!void = null,
 };
 
 var persistence: ?Persistence = null;
@@ -89,8 +94,11 @@ fn unload(username: []const u8, role: []const u8) bool {
 /// Grant: stored first (when the server installed persistence), then in
 /// memory; a store failure is the caller's error and nothing changes.
 pub fn grant(username: []const u8, role: []const u8) !void {
+    const ddl_guard = auth_ddl_lock.acquire();
+    defer ddl_guard.release();
     change_mutex.lockUncancelable(io());
     defer change_mutex.unlock(io());
+    try auth_ddl_lock.refuseBusy(if (persistence) |p| p.refuse_busy_fn else null);
     if (persistence) |p| try p.grant_fn(p.ctx, username, role);
     try load(username, role);
 }
@@ -100,8 +108,11 @@ pub fn grant(username: []const u8, role: []const u8) !void {
 /// failure leaves the revoke in force in this process and is returned
 /// (`FleRoleRevokeNotPersisted`): the caller must report it.
 pub fn revoke(username: []const u8, role: []const u8) !bool {
+    const ddl_guard = auth_ddl_lock.acquire();
+    defer ddl_guard.release();
     change_mutex.lockUncancelable(io());
     defer change_mutex.unlock(io());
+    try auth_ddl_lock.refuseBusy(if (persistence) |p| p.refuse_busy_fn else null);
     const in_memory = unload(username, role);
     var stored = false;
     if (persistence) |p| {

@@ -79,6 +79,7 @@ const NonceTracker = nonce_tracker_mod.NonceTracker;
 
 const cluster_auth = @import("cluster_auth.zig");
 const raft_apply = @import("raft_apply.zig");
+const fle_log_fence = @import("fle_log_fence.zig");
 const cluster_replication = @import("cluster_replication.zig");
 
 const logging = @import("logging");
@@ -2528,11 +2529,17 @@ pub const ClusterCoordinator = struct {
     /// SONNY-6844: `proposeWrite`, returning the entry's term with its
     /// index, for `waitForProposalCommitted`.
     pub fn proposeWriteTracked(self: *ClusterCoordinator, command: raft_consensus.Command) !raft_consensus.Proposal {
+        return self.proposeWriteFenced(command, null);
+    }
+
+    /// Audit GD-2: `proposeWriteTracked` with what the write does to
+    /// protected fields (`fle_log_fence`).
+    pub fn proposeWriteFenced(self: *ClusterCoordinator, command: raft_consensus.Command, claim: ?fle_log_fence.Claim) !raft_consensus.Proposal {
         // SONNY-6547 (4): the graph the entry's apply writes is hydrated
         // here, on the proposing thread, before `inner_mutex` is taken: the
         // apply would otherwise hydrate it under `inner_mutex`.
         raft_apply.prehydrateForApply(command);
-        return self.raft.proposeCommandTracked(command);
+        return self.raft.proposeCommandFenced(command, claim);
     }
 
     // CANARY: REQ=REQ-DIST-CLUSTER-WAIT-APPLIED; FEATURE="ClusterCoordinator Public Propose"; ASPECT=WaitForApplied; STATUS=TESTED; TEST=tests/test_cluster_propose_write.zig; OWNER=distributed; UPDATED=2026-05-26

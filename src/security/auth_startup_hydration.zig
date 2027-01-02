@@ -22,6 +22,14 @@ const fle_role_grants = geode.security.fle_role_grants;
 const auth_dispatch = geode.auth_dispatch;
 const geode_cb = @import("crypto_backend");
 const AuthGraphManager = auth_graph_manager.AuthGraphManager;
+const logging = @import("logging");
+const Attr = logging.Attr;
+const log = logging.scoped("auth");
+
+/// Before any grant is loaded (`AuthGraphManager.removeOrphanedUserRecords`).
+pub fn removeOrphanedUserRecords(_: std.mem.Allocator, agm: *AuthGraphManager) !usize {
+    return agm.removeOrphanedUserRecords(&agm.hmac_key);
+}
 
 /// Load every stored per-graph grant into `policy`. Returns how many.
 pub fn hydrateGraphGrants(
@@ -39,22 +47,43 @@ pub fn hydrateGraphGrants(
     // server_init.zig) sliced a per-iteration stack copy, so every entry's
     // graph name was whatever that stack slot held at `loadGraphGrants`: a
     // grant was loaded under another graph's name (or garbage) at startup.
-    for (grants, 0..) |*g, i| {
-        entries[i] = .{ .user_id = g.user_id, .graph_name = g.getGraphName(), .action = g.action };
+    // CANARY: REQ=REQ-AUDIT-SECWC-DROPPED-USER; FEATURE="GQL Auth DDL Persistence"; ASPECT=OlderGrantNotInForce; STATUS=TESTED; TEST=tests/test_audit_dropped_user_grants.zig; OWNER=security; UPDATED=2026-12-24
+    var n: usize = 0;
+    for (grants) |*g| {
+        if (g.in_force) {
+            entries[n] = .{ .user_id = g.user_id, .graph_name = g.getGraphName(), .action = g.action };
+            n += 1;
+            continue;
+        }
+        const confirmed = for (grants) |*o| {
+            if (o.in_force and o.id == g.id) break true;
+        } else false;
+        if (!confirmed) logNotInForce(agm, g.user_id, &.{ Attr.string("graph", g.getGraphName()), Attr.string("privilege", auth_dispatch.grantActionName(g.action)), Attr.int("granted_at", g.granted_at) });
     }
-    try policy.loadGraphGrants(entries);
-    return grants.len;
+    try policy.loadGraphGrants(entries[0..n]);
+    return n;
+}
+
+fn logNotInForce(agm: *AuthGraphManager, user_id: u64, what: []const Attr) void {
+    const user = agm.storage.getUser(user_id) orelse return;
+    log.warn("a grant is older than its user and is not in force: another user, since dropped, may have had it. GRANT it again if it is meant for this user, or REVOKE it", &.{ Attr.string("user", user.getUsername()), what[0], what[1], what[2] });
 }
 
 /// Load every stored FLE role grant into `fle_role_grants`. Returns how many.
 /// A grant whose user no longer exists is not loaded: it names no one (the
 /// user's deletion is what removed them; it is not a read failure).
 pub fn hydrateFleRoleGrants(allocator: std.mem.Allocator, agm: *AuthGraphManager) !usize {
+    const hold = try agm.holdRecordsForRead();
+    defer hold.release();
     const list = try agm.listFleRoleGrants(allocator);
     defer allocator.free(list);
     var loaded: usize = 0;
     for (list) |g| {
         const user = agm.storage.getUser(g.user_id) orelse continue;
+        if (!g.in_force) {
+            logNotInForce(agm, g.user_id, &.{ Attr.string("graph", "(every graph)"), Attr.string("privilege", "FLE role"), Attr.string("role", g.role) });
+            continue;
+        }
         try fle_role_grants.load(user.getUsername(), g.role);
         loaded += 1;
     }

@@ -95,6 +95,23 @@ pub fn removeAttribute(username: []const u8, key: []const u8, allocator: std.mem
 }
 
 /// Lookup all attributes for a username. Returns null if none set.
+// CANARY: REQ=REQ-AUDIT-SECWC-REUSED-NAME; FEATURE="ABAC user attribute store"; ASPECT=ForgetDroppedUser; STATUS=TESTED; TEST=tests/test_audit_reused_user_name.zig; OWNER=security; UPDATED=2026-12-24
+/// Drops every attribute of `username`: the user is gone, and one made again
+/// under the name has none.
+pub fn forgetUser(username: []const u8) void {
+    g_attrs_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    defer g_attrs_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    if (!g_attrs_init) return;
+    var gone = g_attrs.fetchRemove(username) orelse return;
+    var it = gone.value.iterator();
+    while (it.next()) |kv| {
+        store_alloc.free(kv.key_ptr.*);
+        store_alloc.free(kv.value_ptr.*);
+    }
+    gone.value.deinit();
+    store_alloc.free(gone.key);
+}
+
 pub fn get(username: []const u8) ?*const std.StringHashMap([]const u8) {
     g_attrs_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer g_attrs_mu.unlock(std.Io.Threaded.global_single_threaded.io());

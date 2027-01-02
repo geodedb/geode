@@ -94,6 +94,8 @@ fn posixGetenv(name: [*:0]const u8) ?[]const u8 {
     return if (std.c.getenv(name)) |p| std.mem.span(p) else null;
 }
 
+/// `cli_args` has refused a value that is not a number in its range
+/// (`env_numbers.settings`) or said which one is used instead.
 fn envUsize(allocator: std.mem.Allocator, name: []const u8, default_value: usize, min_value: usize, max_value: usize) usize {
     const raw = getEnvVarOwned(allocator, name) catch return default_value;
     defer allocator.free(raw);
@@ -176,6 +178,7 @@ const quic_connection_handler = @import("quic_connection_handler.zig");
 const quic_metrics = @import("quic_connection_metrics.zig");
 const leaked_conn_reaper = @import("leaked_conn_reaper.zig");
 const acceptor_watchdog = @import("acceptor_watchdog.zig");
+const StallWatch = @import("stall_watch.zig").StallWatch;
 const proto_reader_metrics = @import("buffered_proto_reader_metrics.zig");
 const quic_response_metrics = @import("quic_response_metrics");
 // CANARY: REQ=REQ-ABAC-WIRE-017; FEATURE="ABAC Enforcement"; ASPECT=AsyncConnection; STATUS=TESTED; TEST=tests/test_gap0514_repl_dispatch.zig; OWNER=server; UPDATED=2026-06-11
@@ -918,13 +921,8 @@ const LspBootstrapConfig = struct {
 fn parseLspBootstrapConfig(allocator: std.mem.Allocator) LspBootstrapConfig {
     var cfg: LspBootstrapConfig = .{};
     if (posixGetenv("GEODE_LSP_PORT")) |v| {
-        cfg.port = std.fmt.parseUnsigned(u16, v, 10) catch blk: {
-            log.warn("GEODE_LSP_PORT is not a port number; using the default", &.{
-                Attr.string("value", v),
-                Attr.int("port", @as(i64, cfg.port)),
-            });
-            break :blk cfg.port;
-        };
+        // cli_args refused a malformed port, here and below; a blank one is unset.
+        cfg.port = std.fmt.parseUnsigned(u16, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.port;
     }
     const args = process_args.getArgs(allocator) catch return cfg;
     defer allocator.free(args);
@@ -1546,7 +1544,7 @@ pub fn main() !void {
     // usage error (exit 2, as `geode backup create`); the parser has printed
     // which argument.
     const config_opt = cli_args.parseArgs(gpa) catch |err| switch (err) {
-        error.UnknownServeOption, error.MissingArgument => std.process.exit(2),
+        error.UnknownServeOption, error.MissingArgument, error.InvalidServeOptionValue => std.process.exit(2),
         // SONNY-1336: a --listen-grpc address the listener cannot bind as given.
         error.InvalidGrpcListenPort, error.GrpcListenAddressNotIpv4, error.GrpcPortOnlyListenNotIpv4 => std.process.exit(2),
         else => return err,
@@ -2024,12 +2022,15 @@ pub fn main() !void {
 
     // Initialize server components using modularized server_init (M3.2 Phase 3 initialization extraction)
     phase_start = compat_milliTimestamp();
-    var init_ctx = try server_init.initialize(
+    var init_ctx = server_init.initialize(
         gpa,
         order_keys_mode_expr,
         data_dir,
         &memcurve_profile,
-    );
+    ) catch |err| switch (err) {
+        error.SecurityGraphUnreadable => std.process.exit(server_init.unreadable_exit_code),
+        else => return err,
+    };
     // GAP-0426: Fix dangling self-referential pointers after struct return.
     // initialize() sets shared_ast_cache = &shared_ast_cache_storage.? internally,
     // but returning the struct by value copies it to this stack frame, making those
@@ -2067,6 +2068,7 @@ pub fn main() !void {
         .has_users_fn = persistentAuthUsersExist,
         .list_fn = listPersistentAuthUsers,
         .auth_version_fn = lookupPersistentAuthVersion,
+        .identity_fn = persistent_auth_resolver.lookupPersistentIdentity,
     });
     // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-036; FEATURE="AuthDDLPersistence"; ASPECT=StartupWiring; STATUS=TESTED; TEST=tests/test_auth_persistence.zig; OWNER=security; UPDATED=2026-06-11
     // P7: Install write-through callbacks for user/role/grant DDL and hydrate
@@ -2428,7 +2430,7 @@ pub fn main() !void {
     // Default port is 9090 for Prometheus metrics endpoint
     const metrics_port_env = getEnvVarOwned(gpa, "GEODE_METRICS_PORT") catch null;
     defer if (metrics_port_env) |p| gpa.free(p);
-    const metrics_port: ?u16 = if (metrics_port_env) |p| std.fmt.parseInt(u16, p, 10) catch 9090 else null;
+    const metrics_port: ?u16 = if (metrics_port_env) |p| std.fmt.parseInt(u16, p, 10) catch null else null;
     if (metrics_port) |port| {
         _ = metrics_server.initGlobalMetrics(gpa, port) catch |err| {
             log.warn("Failed to initialize metrics server", &.{
@@ -2733,6 +2735,7 @@ pub fn main() !void {
             .shared_optimizer = init_ctx.shared_optimizer,
             // SONNY-3032: session lifetimes (the reaper `start` runs).
             .idle_in_transaction_timeout_ms = config.grpc_idle_in_transaction_timeout_ms,
+            .transaction_timeout_ms = config.transaction_timeout_ms,
             .session_idle_timeout_ms = config.grpc_session_idle_timeout_ms,
             .max_sessions_per_principal = config.grpc_max_sessions_per_principal,
         };
@@ -2804,6 +2807,8 @@ pub fn main() !void {
         // GAP-0927: wire --idle-timeout into the per-connection idle-reap
         // deadline too (previously hardcoded 300000ms, decoupled from the flag).
         quic_connection_handler.BufferedProtoReader.setIdleReapDeadlineMs(@intCast(config.idle_timeout_ms));
+        quic_connection_handler.setIdleInTransactionTimeoutMs(config.grpc_idle_in_transaction_timeout_ms);
+        quic_connection_handler.setTransactionTimeoutMs(config.transaction_timeout_ms);
         // CANARY: REQ=REQ-QUIC-HC-021; FEATURE="HighFanoutConnectionLimit"; ASPECT=ServerEnv; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-05-26
         quic_init_cfg.max_connections = if (config.max_connections > 0)
             config.max_connections
@@ -3646,18 +3651,6 @@ pub fn main() !void {
         // futexWait returns void on timeout, signal, OR spurious wake, and
         // the caller is responsible for differentiating via the predicate.
         const metricsLoop = struct {
-            // #864 frozen-counter observability: threshold beyond which
-            // a proto-reader stall is logged at error level so operators
-            // get a non-silent signal.  60 s is well past the longest
-            // expected handler hop (large query + storage commit) and
-            // sub-300 s (QUIC idle reap) so the alert fires before
-            // clients see CONNECTION_CLOSE.
-            const stall_threshold_ns: u64 = 60 * std.time.ns_per_s;
-            // Suppress repeat-fire of the same stall: only log when the
-            // stall starts (idle crosses the threshold) and every 30 s
-            // thereafter while it persists.
-            const stall_relog_interval_ns: u64 = 30 * std.time.ns_per_s;
-
             fn run(ctx_ptr: *anyopaque) void {
                 const ctx: *MetricsCtx = @ptrCast(@alignCast(ctx_ptr));
                 const io = std.Io.Threaded.global_single_threaded.io();
@@ -3665,7 +3658,7 @@ pub fn main() !void {
                     .raw = std.Io.Duration.fromSeconds(5),
                     .clock = .awake,
                 } };
-                var last_stall_log_idle_ns: u64 = 0;
+                var stall_watch = StallWatch.init(ctx.conn_stall_threshold_ns);
                 var last_metrics_delivered: u64 = 0;
                 const metrics_full_dump = std.c.getenv("GEODE_METRICS_LOG_FULL") != null;
                 // Accept-path wedge watchdog config (parsed once). See
@@ -3723,36 +3716,26 @@ pub fn main() !void {
                     // to seconds.
                     const idle_ns = proto_reader_metrics.getIdleNs();
                     const pending = quic_connection_handler.getGlobalStreamThreadCount();
-                    if (idle_ns >= stall_threshold_ns and pending > 0) {
-                        const since_last_log = if (idle_ns > last_stall_log_idle_ns)
-                            idle_ns - last_stall_log_idle_ns
-                        else
-                            0;
-                        const fresh_stall = last_stall_log_idle_ns < stall_threshold_ns;
-                        if (fresh_stall or since_last_log >= stall_relog_interval_ns) {
-                            // GAP-ENT-0045: ABORT the wedged executors, don't
-                            // just log. Every registered reader's counters are
-                            // frozen with handlers pending — each in-flight
-                            // executor gets its cancel flag set; the read
-                            // budget/cancel polls abort it at the next
-                            // row/batch boundary with SQLSTATE 57014 and the
-                            // handler thread returns to its read loop. The
-                            // 2026-07-05 OOM proof: two abandoned GROUP BYs
-                            // ran ~50 min unbounded because this watchdog only
-                            // logged. Cancellation is read-only w.r.t. data
-                            // (aborts BETWEEN rows); a wedged WRITE handler is
-                            // untouched (write paths don't install the read
-                            // scope), preserving the old mid-transaction
-                            // safety stance for mutations.
-                            const cancel_requested_n = quic_connection_handler.getProtoReaderRegistry().cancelAll();
-                            std.log.err(
-                                "proto_reader stall detected: idle_ms={d} pending_handlers={d} (handlers wedged downstream of BufferedProtoReader.nextMessage; requested executor cancellation for {d} in-flight readers — SQLSTATE 57014 at the next row boundary; restart pod if the stall persists)",
-                                .{ idle_ns / std.time.ns_per_ms, pending, cancel_requested_n },
-                            );
-                            last_stall_log_idle_ns = idle_ns;
-                        }
-                    } else {
-                        last_stall_log_idle_ns = 0;
+                    if (stall_watch.due(idle_ns, pending)) {
+                        // GAP-ENT-0045: ABORT the wedged executors, don't
+                        // just log. Every registered reader's counters are
+                        // frozen with handlers pending — each in-flight
+                        // executor gets its cancel flag set; the read
+                        // budget/cancel polls abort it at the next
+                        // row/batch boundary with SQLSTATE 57014 and the
+                        // handler thread returns to its read loop. The
+                        // 2026-07-05 OOM proof: two abandoned GROUP BYs
+                        // ran ~50 min unbounded because this watchdog only
+                        // logged. Cancellation is read-only w.r.t. data
+                        // (aborts BETWEEN rows); a wedged WRITE handler is
+                        // untouched (write paths don't install the read
+                        // scope), preserving the old mid-transaction
+                        // safety stance for mutations.
+                        const cancel_requested_n = quic_connection_handler.getProtoReaderRegistry().cancelAll();
+                        std.log.err(
+                            "proto_reader stall detected: idle_ms={d} pending_handlers={d} (handlers wedged downstream of BufferedProtoReader.nextMessage; requested executor cancellation for {d} in-flight readers — SQLSTATE 57014 at the next row boundary; restart pod if the stall persists)",
+                            .{ idle_ns / std.time.ns_per_ms, pending, cancel_requested_n },
+                        );
                     }
 
                     // #864 §10 per-stream stall watchdog (GAP-0895): only

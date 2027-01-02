@@ -23,6 +23,7 @@ const audit = @import("../security/audit.zig");
 const ts_mod = @import("../timeseries/timeseries.zig");
 const fulltext = @import("../index/fulltext.zig");
 const adapter_mod = @import("fts_storage_adapter.zig");
+const hydration_snapshot = @import("hydration_snapshot.zig");
 const label_dict_divergence = @import("label_dict_divergence.zig");
 const graph_restore_intent = @import("graph_restore_intent.zig");
 const txn_durable_undo = @import("../txn_durable_undo.zig");
@@ -2450,7 +2451,8 @@ fn noteAbortFailure(mg: *ManagedGraph, err: anyerror, site: []const u8) void {
 /// quarantined (`quarantineAfterTxnFailure`, `.commit_failed`). The commit
 /// error is returned.
 fn commitMirroredTxn(mg: *ManagedGraph, txn: gs.TxnId, site: []const u8) !void {
-    mg.engine.commitTxn(txn) catch |err| {
+    statement_undo.testKillAt(statement_undo.commit_kill_key);
+    (if (statement_undo.test_unit_faults.take()) error.InjectedCommitFailure else mg.engine.commitTxn(txn)) catch |err| {
         failMirroredTxn(mg, txn, err, site);
         return err;
     };
@@ -2480,11 +2482,46 @@ pub const SecurityWriteHold = struct {
     }
 };
 
+/// Is an engine transaction open on `mg` that is not this thread's? Caller
+/// holds the graph's write lock.
+fn foreignTxnOpen(mg: *const ManagedGraph) bool {
+    for (mg.engine.shards, 0..) |shard, si| {
+        const open = shard.txn_manager.activeCount();
+        if (open > @intFromBool(threadHasTxnOn(mg, si))) return true;
+    }
+    return false;
+}
+
+fn threadHasTxnOn(mg: *const ManagedGraph, shard: usize) bool {
+    for ([_]?*StatementTxn{ t_current_statement_txn, t_failed_statement_txn, t_auto_statement_txn, t_session_engine_txn }) |slot| {
+        const txn = slot orelse continue;
+        if (txn.mg == mg and shardedTxnShard(txn.txn_id) == shard) return true;
+    }
+    const auto = t_auto_statement_txn orelse return false;
+    return auto.mg == mg and t_auto_shard_txns[shard] != null;
+}
+
+/// RD-6: see `StorageAdapter.holdSecurityGraphForRead`.
+pub const SecurityReadHold = struct {
+    adapter: ?*StorageAdapter = null,
+    acq: ReadLockAcquisition = undefined,
+
+    pub fn release(self: SecurityReadHold) void {
+        if (self.adapter) |adapter| adapter.releaseGraphReadLock(self.acq.mg, self.acq.hold_start_ns, .point_read);
+    }
+};
+
 /// SONNY-6523: refuse a write to a quarantined graph before it reaches the
 /// engine. The graph's hydration found its store damaged (REQ-GQL-028); a
 /// write would build on it, and its WAL records would be replayed onto it.
 /// Called by every adapter write entry point once it has the graph.
-fn refuseQuarantinedWrite(mg: *const ManagedGraph) graph_store.GraphQuarantineError!void {
+///
+/// Also refused (40000): a write while a finished rollback is missing from
+/// the durable undo log (`txn_durable_undo.ensureSealed`). The rollback's own
+/// compensating writes are let through.
+fn refuseQuarantinedWrite(mg: *const ManagedGraph) (graph_store.GraphQuarantineError || error{RollbackNotRecorded})!void {
+    if (statement_undo.test_unit_faults.take()) return error.GraphQuarantined;
+    if (!statement_undo.undoing()) try txn_durable_undo.ensureSealed();
     const q: Quarantine = @enumFromInt(mg.quarantine.load(.acquire));
     // SONNY-6529: a graph quarantined after a failed commit still takes the
     // compensating writes of the rollback that follows it (the undo log's
@@ -2492,7 +2529,7 @@ fn refuseQuarantinedWrite(mg: *const ManagedGraph) graph_store.GraphQuarantineEr
     // sound (the failed transaction was undone there), and the rollback
     // undoes the transaction's earlier, committed requests, which would
     // otherwise stay durable.
-    if (q == .commit_failed and statement_undo.suspended()) return;
+    if (q == .commit_failed and statement_undo.undoing()) return;
     if (q.toError()) |err| return err;
 }
 
@@ -2720,6 +2757,11 @@ pub const ManagedGraph = struct {
     /// and exclusive acquirers themselves NEVER consult the backoff, so two
     /// exclusives never wedge each other — they just race `tryLock` normally.
     exclusive_waiting: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Set by `requestScrub`: the next FULL checkpoint scrubs the dead space.
+    scrub_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Audit SR-2: set by a scrub that found the resident merge index may
+    /// still name a superseded value: this run writes no snapshot of it.
+    keeps_scrubbed_keys: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     /// SONNY-6783: bumped when the per-graph lock is let go while an exclusive
     /// acquirer waits (`wakeExclusiveWaiter`). The contended slow path of
@@ -3989,7 +4031,7 @@ fn ensureExactNodePropertyIndexBuilt(adapter: *StorageAdapter, mg: *ManagedGraph
 /// No such index can be made now (SONNY-6335), but one made before its field
 /// was encrypted holds ciphertext (a seek never matched: a read returned no
 /// rows) or values from before. Any type, as MERGE's refusal does (a value
-/// is encrypted under its node's first label, which the pattern may not
+/// is encrypted under a label of its node the pattern may not
 /// name); true when the catalog cannot be read.
 fn refuseIndexOverEncryptedField(property_key: []const u8) error{IndexOverEncryptedField}!void {
     if (fle_integration.fieldEncryptedInAnyType(property_key)) return error.IndexOverEncryptedField;
@@ -4263,7 +4305,7 @@ const AutoStatement = struct {
     /// Commit the transactions on the other shards now, the statement's undo
     /// on disk first.
     fn settle(self: AutoStatement) !void {
-        if (!self.spansShards()) return;
+        if (!self.spansShards() or statement_undo.replayIsAborted()) return;
         try statement_undo.beforeOwnEngineCommit();
         try self.commitShardTxns();
     }
@@ -4272,6 +4314,7 @@ const AutoStatement = struct {
     fn shardTxn(self: AutoStatement, shard: usize) !gs.TxnId {
         if (shard == shardedTxnShard(self.txn.txn_id)) return shardedTxnLocal(self.txn.txn_id);
         if (self.shards[shard]) |t| return shardedTxnLocal(t);
+        if (statement_undo.test_unit_faults.take()) return error.InjectedBeginFailure;
         const local = try self.txn.mg.engine.shards[shard].beginTxn();
         self.shards[shard] = encodeShardedTxn(shard, local);
         return local;
@@ -4412,12 +4455,116 @@ fn isAutoStatementTxn(txn: *const StatementTxn) bool {
 /// shards commit first, and all of them are ended even when one fails.
 pub fn commitAutoStatementTxn() !void {
     const txn = t_auto_statement_txn orelse return;
+    // The security graph is not the statement's own, whose lock it holds: its
+    // engine is ended under its write lock, as it is written.
+    const hold = holdSecurityGraphForCommit(txn.mg) catch |err| {
+        dropAutoStatementTxns(txn, err);
+        return err;
+    };
+    defer hold.release();
     const shards_result = (AutoStatement{ .txn = txn, .shards = &t_auto_shard_txns, .writes = &t_auto_shard_writes }).commitShardTxns();
+    forgetAutoStatementTxn(txn);
+    try commitMirroredTxn(txn.mg, txn.txn_id, "auto-commit statement");
+    try shards_result;
+}
+
+/// Abort the auto-commit statement's engine transactions, whose writes the
+/// store's in-memory copy still holds: its graph is quarantined.
+pub fn abortAutoStatementTxn() void {
+    const txn = t_auto_statement_txn orelse return;
+    const site = "an incomplete undo";
+    const hold = holdSecurityGraphForCommit(txn.mg) catch |err| return dropAutoStatementTxns(txn, err);
+    defer hold.release();
+    for (&t_auto_shard_txns) |*slot| {
+        const t = slot.* orelse continue;
+        slot.* = null;
+        failMirroredTxn(txn.mg, t, error.StatementUndoIncomplete, site);
+    }
+    t_auto_shard_writes = 0;
+    forgetAutoStatementTxn(txn);
+    failMirroredTxn(txn.mg, txn.txn_id, error.StatementUndoIncomplete, site);
+}
+
+/// The graph's write lock cannot be had to end the transactions: they stay
+/// open in the engine, which never commits them, and the graph is refused
+/// until the restart.
+fn dropAutoStatementTxns(txn: *const StatementTxn, err: anyerror) void {
+    t_auto_shard_txns = @splat(null);
+    t_auto_shard_writes = 0;
+    forgetAutoStatementTxn(txn);
+    quarantineAfterTxnFailure(txn.mg, .commit_failed, err, "the end of a statement without its graph's write lock");
+}
+
+fn forgetAutoStatementTxn(txn: *const StatementTxn) void {
     statement_undo.publishEngineTxns(null);
     t_auto_statement_txn = null;
     if (t_current_statement_txn == txn) t_current_statement_txn = null;
-    try commitMirroredTxn(txn.mg, txn.txn_id, "auto-commit statement");
-    try shards_result;
+}
+
+/// The engine transactions of the thread's statement and session, which
+/// `setTxnsAside` took off the thread.
+pub const TxnsAside = struct {
+    current: ?*StatementTxn,
+    failed: ?*StatementTxn,
+    failed_storage: StatementTxn,
+    auto: ?*StatementTxn,
+    auto_storage: StatementTxn,
+    shards: @TypeOf(t_auto_shard_txns),
+    writes: u32,
+    published: AutoStatement,
+    session: ?*StatementTxn,
+    slot: ?*SessionEngineTxn,
+};
+
+/// A security change writes in engine transactions of its own
+/// (`security/security_unit.zig`): until `restoreTxns` the thread has none.
+pub fn setTxnsAside(aside: *TxnsAside) void {
+    aside.* = .{
+        .current = t_current_statement_txn,
+        .failed = t_failed_statement_txn,
+        .failed_storage = t_failed_statement_txn_storage,
+        .auto = t_auto_statement_txn,
+        .auto_storage = t_auto_statement_txn_storage,
+        .shards = t_auto_shard_txns,
+        .writes = t_auto_shard_writes,
+        .published = t_auto_published,
+        .session = t_session_engine_txn,
+        .slot = t_session_engine_slot,
+    };
+    t_current_statement_txn = null;
+    t_failed_statement_txn = null;
+    t_auto_statement_txn = null;
+    t_auto_shard_txns = @splat(null);
+    t_auto_shard_writes = 0;
+    t_session_engine_txn = null;
+    t_session_engine_slot = null;
+}
+
+pub fn restoreTxns(aside: *const TxnsAside) void {
+    settleFailedStatementTxn();
+    settleAutoStatementTxn();
+    t_current_statement_txn = aside.current;
+    t_failed_statement_txn = aside.failed;
+    t_failed_statement_txn_storage = aside.failed_storage;
+    t_auto_statement_txn = aside.auto;
+    t_auto_statement_txn_storage = aside.auto_storage;
+    t_auto_shard_txns = aside.shards;
+    t_auto_shard_writes = aside.writes;
+    t_auto_published = aside.published;
+    t_session_engine_txn = aside.session;
+    t_session_engine_slot = aside.slot;
+}
+
+/// Has this thread's auto-commit statement an engine transaction open?
+pub fn autoStatementTxnOpen() bool {
+    return t_auto_statement_txn != null;
+}
+
+fn holdSecurityGraphForCommit(mg: *const ManagedGraph) !SecurityWriteHold {
+    const adapter = graph_store.getGlobalAdapter() orelse return .{};
+    if (!std.mem.eql(u8, mg.name, graph_store.SECURITY_GRAPH_NAME)) return .{};
+    if (adapter.threadHoldsGraphWriteLock(mg.name)) return .{};
+    return .{ .adapter = adapter, .mg = try adapter.acquireGraphWriteLock(mg.name) };
 }
 
 /// SONNY-6658: the end of a request with an auto-commit statement's engine
@@ -4915,6 +5062,17 @@ pub fn threadHoldsAnyGraphLock() bool {
         if (held != null) return true;
     }
     return t_held_graph_locks_overflow.items.len > 0;
+}
+
+/// Does this thread hold no graph's `rwlock` but that of `mg` (null: none),
+/// once?
+pub fn threadHoldsOnlyGraphLock(mg: ?*const ManagedGraph) bool {
+    var own: usize = 0;
+    for (t_held_graph_locks) |held| if (held) |h| {
+        if (h != mg) return false;
+        own += 1;
+    };
+    return own <= 1 and t_held_graph_locks_overflow.items.len == 0;
 }
 
 // CANARY: REQ=REQ-SONNY-6541-DROP-APPLY-NO-DEADLOCK; FEATURE="DistributedCluster"; ASPECT=HolderYieldsToReplicatedDrop; STATUS=TESTED; TEST=tests/test_sonny6541_drop_apply_deadlock.zig; OWNER=distributed; UPDATED=2026-11-14
@@ -5677,7 +5835,91 @@ pub const StorageAdapter = struct {
     pub fn holdSecurityGraphForWrite(self: *StorageAdapter, mg: *const ManagedGraph) !SecurityWriteHold {
         if (!std.mem.eql(u8, mg.name, graph_store.SECURITY_GRAPH_NAME)) return .{};
         if (self.threadHoldsGraphWriteLock(mg.name)) return .{};
-        return .{ .adapter = self, .mg = try self.acquireGraphWriteLock(mg.name) };
+        const hold: SecurityWriteHold = .{ .adapter = self, .mg = try self.acquireGraphWriteLock(mg.name) };
+        errdefer hold.release();
+        if (!statement_undo.undoing() and foreignTxnOpen(mg)) return error.WriteConflict;
+        return hold;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-SECWC-CHAIN-HOLDS-GRAPH; FEATURE="GQL Auth DDL Persistence"; ASPECT=BoundedWriteHold; STATUS=TESTED; TEST=tests/test_audit_auth_chain_checkpoint.zig; OWNER=security; UPDATED=2026-12-24
+    /// `holdSecurityGraphForWrite` for a caller that reads a stored record
+    /// and writes by what it read. `error.Deadline` after `timeout_ns`.
+    pub fn holdSecurityGraphForWriteWithin(self: *StorageAdapter, timeout_ns: u64) !SecurityWriteHold {
+        const mg = self.pinGraph(graph_store.SECURITY_GRAPH_NAME) orelse return .{};
+        defer self.unpinGraph(mg);
+        if (self.threadHoldsGraphWriteLock(mg.name)) return .{};
+        const hold: SecurityWriteHold = .{ .adapter = self, .mg = self.acquireGraphWriteLockCancelable(mg.name, monoNanosNow() + timeout_ns) catch |err| switch (err) {
+            error.GraphNotFound => return .{},
+            else => return err,
+        } };
+        errdefer hold.release();
+        if (!statement_undo.undoing() and foreignTxnOpen(mg)) return error.WriteConflict;
+        return hold;
+    }
+
+    // CANARY: REQ=REQ-RD-6-LOGIN-CHECKPOINT; FEATURE="GQLAuthDDL"; ASPECT=SecurityGraphReadLock; STATUS=TESTED; TEST=tests/test_audit_auth_chain_checkpoint.zig; OWNER=security; UPDATED=2026-12-24
+    /// RD-6: hold the security graph for a read of its records: a checkpoint
+    /// of it frees nodes and edges that its caches evicted, so a reader that
+    /// has a pointer to one excludes it. Taken last, as
+    /// `holdSecurityGraphForWrite` is; a thread that holds the graph already
+    /// holds nothing more. `ReadQueryCancelled` after `timeout_ns`.
+    pub fn holdSecurityGraphForRead(self: *StorageAdapter, timeout_ns: u64) !SecurityReadHold {
+        const mg = self.pinGraph(graph_store.SECURITY_GRAPH_NAME) orelse return .{};
+        defer self.unpinGraph(mg);
+        if (threadHoldsGraphLock(mg)) return .{};
+        const acq = self.acquireGraphReadLockWithin(graph_store.SECURITY_GRAPH_NAME, timeout_ns) catch |err| switch (err) {
+            error.GraphNotFound => return .{},
+            else => return err,
+        };
+        return .{ .adapter = self, .acq = acq };
+    }
+
+    /// `acquireGraphReadLock` that gives up after `timeout_ns`
+    /// (`ReadQueryCancelled`). It stands back for a waiting exclusive holder
+    /// for the first half of that time.
+    fn acquireGraphReadLockWithin(self: *StorageAdapter, graph_name: []const u8, timeout_ns: u64) !ReadLockAcquisition {
+        const sio = std.Io.Threaded.global_single_threaded.io();
+        try reserveGraphLockSlot();
+        const mg = self.pinGraph(graph_name) orelse return error.GraphNotFound;
+        errdefer self.unpinGraph(mg);
+        const start_ns = monoNanosNow();
+        while (true) {
+            const waited = monoNanosNow() -| start_ns;
+            const stand_back = mg.exclusive_waiting.load(.acquire) > 0 and waited < timeout_ns / 2;
+            if (!stand_back and mg.rwlock.tryLockShared(sio)) break;
+            if (waited >= timeout_ns) return error.ReadQueryCancelled;
+            sio.sleep(.fromMicroseconds(200), .awake) catch {};
+        }
+        const hold_start_ns = monoNanosNow();
+        _ = mg.rwlock_shared_wait_ns_total.fetchAdd(hold_start_ns -| start_ns, .monotonic);
+        _ = mg.rwlock_shared_acquired_total.fetchAdd(1, .monotonic);
+        if (mg.isDropped()) {
+            mg.rwlock.unlockShared(sio);
+            return error.GraphNotFound;
+        }
+        noteGraphLockTaken(mg);
+        noteReadLockTaken(mg);
+        return .{ .mg = mg, .hold_start_ns = hold_start_ns };
+    }
+
+    // CANARY: REQ=REQ-AUDIT-SECWC-CONFLICT-CLEAN; FEATURE="GQL Auth DDL Persistence"; ASPECT=ForeignTxnRefusedFirst; STATUS=TESTED; TEST=tests/test_audit_security_ddl_concurrency.zig; OWNER=storage; UPDATED=2026-12-23
+    /// `error.WriteConflict` (40001) when another writer has an engine
+    /// transaction open on the security graph. Asked at the start of a
+    /// security change, before it changes anything: graph-storage refuses a
+    /// write to a page of an open transaction only once its bytes are on the
+    /// page, and a transaction refused so can never commit.
+    /// `auth_ddl_lock` keeps geode's own changes from meeting here.
+    pub fn refuseBusySecurityGraph() !void {
+        const self = graph_store.getGlobalAdapter() orelse return;
+        const mg = blk: {
+            self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+            defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+            break :blk self.engines.get(graph_store.SECURITY_GRAPH_NAME) orelse return;
+        };
+        if (self.threadHoldsGraphWriteLock(mg.name)) return;
+        const hold: SecurityWriteHold = .{ .adapter = self, .mg = try self.acquireGraphWriteLock(mg.name) };
+        defer hold.release();
+        if (foreignTxnOpen(mg)) return error.WriteConflict;
     }
 
     /// SONNY-6523: the graph's first-touch hydration failed with `err`
@@ -5807,6 +6049,13 @@ pub const StorageAdapter = struct {
             try self.dropped_graph_names.put(self.allocator, owned, {});
         }
         if (pos != data.len) return error.InvalidData;
+    }
+
+    /// The graph `name`, if it is open.
+    pub fn openedGraph(self: *StorageAdapter, name: []const u8) ?*ManagedGraph {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        return self.engines.get(name);
     }
 
     /// Open an existing graph by name and UUID. Uses `GraphEngine.open()` to
@@ -6743,6 +6992,7 @@ pub const StorageAdapter = struct {
         _ = mg.rwlock_shared_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
         _ = mg.rwlock_shared_acquired_total.fetchAdd(1, .monotonic);
         defer mg.rwlock.unlockShared(io);
+        try refuseQuarantinedWrite(mg); // a ROLLBACK may have held the lock
         // SONNY-6472 (2): a DROP GRAPH that ran between the lookup above and
         // this lock left `mg` dropped (its files deleted): GraphNotFound, as
         // the bulk MERGE helpers answer (SONNY-3121), not a write into it.
@@ -7068,6 +7318,8 @@ pub const StorageAdapter = struct {
         _ = mg.rwlock_shared_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
         _ = mg.rwlock_shared_acquired_total.fetchAdd(1, .monotonic);
         defer mg.rwlock.unlockShared(io);
+        try refuseQuarantinedWrite(mg); // a ROLLBACK may have held the lock
+        try graph_store.refuseIfClaimed(graph_name);
         const _hold_start = monoNanosNow();
         defer {
             const _hold_ns = monoNanosNow() -| _hold_start;
@@ -7228,6 +7480,8 @@ pub const StorageAdapter = struct {
         _ = mg.rwlock_shared_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
         _ = mg.rwlock_shared_acquired_total.fetchAdd(1, .monotonic);
         defer mg.rwlock.unlockShared(io);
+        try refuseQuarantinedWrite(mg); // a ROLLBACK may have held the lock
+        try graph_store.refuseIfClaimed(graph_name);
         // SONNY-3121: a DROP GRAPH that ran while this op waited for the lock.
         if (mg.isDropped()) return error.GraphNotFound;
         const _hold_start = monoNanosNow();
@@ -7418,6 +7672,8 @@ pub const StorageAdapter = struct {
         _ = mg.rwlock_shared_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
         _ = mg.rwlock_shared_acquired_total.fetchAdd(1, .monotonic);
         defer mg.rwlock.unlockShared(io);
+        try refuseQuarantinedWrite(mg); // a ROLLBACK may have held the lock
+        try graph_store.refuseIfClaimed(graph_name);
         const _hold_start = monoNanosNow();
         defer {
             const _hold_ns = monoNanosNow() -| _hold_start;
@@ -7634,6 +7890,8 @@ pub const StorageAdapter = struct {
         _ = mg.rwlock_shared_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
         _ = mg.rwlock_shared_acquired_total.fetchAdd(1, .monotonic);
         defer mg.rwlock.unlockShared(io);
+        try refuseQuarantinedWrite(mg); // a ROLLBACK may have held the lock
+        try graph_store.refuseIfClaimed(graph_name);
         try graph_store.refuseIfUniqueFenced(graph_name); // SONNY-2846: under the graph lock (see `uniqueFenced`)
         try graph_store.refuseIfFleConfigured(); // SONNY-6327: before any engine write
         const _hold_start = monoNanosNow();
@@ -7815,6 +8073,8 @@ pub const StorageAdapter = struct {
         _ = mg.rwlock_shared_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
         _ = mg.rwlock_shared_acquired_total.fetchAdd(1, .monotonic);
         defer mg.rwlock.unlockShared(io);
+        try refuseQuarantinedWrite(mg); // a ROLLBACK may have held the lock
+        try graph_store.refuseIfClaimed(graph_name);
         // SONNY-3121: a DROP GRAPH that ran while this op waited for the lock.
         if (mg.isDropped()) return error.GraphNotFound;
         try graph_store.refuseIfUniqueFenced(graph_name); // SONNY-2846: under the graph lock (see `uniqueFenced`)
@@ -7960,6 +8220,7 @@ pub const StorageAdapter = struct {
         txn_id_opt: ?u64,
     ) !u64 {
         try graph_store.refuseIfFleConfigured(); // SONNY-6327: before any engine write
+        try graph_store.refuseIfClaimed(graph_name);
         _ = txn_id_opt; // thread-local statement-txn slots are source of truth.
 
         const store = graph_store.getGlobalStore(graph_store.global_allocator());
@@ -8182,6 +8443,7 @@ pub const StorageAdapter = struct {
         txn_id_opt: ?u64,
     ) !u64 {
         try graph_store.refuseIfFleConfigured(); // SONNY-6327: before any engine write
+        try graph_store.refuseIfClaimed(graph_name);
         _ = txn_id_opt; // thread-local statement-txn slots are source of truth.
 
         const store = graph_store.getGlobalStore(graph_store.global_allocator());
@@ -8399,6 +8661,7 @@ pub const StorageAdapter = struct {
     ) !MergeResult {
         try graph_store.refuseIfUniqueFenced(graph_name); // SONNY-2846: under the graph lock (see `uniqueFenced`)
         try graph_store.refuseIfFleConfigured(); // SONNY-6327: before any engine write
+        try graph_store.refuseIfClaimed(graph_name);
         _ = txn_id_opt; // reserved for future extensions; thread-local is source of truth.
 
         // GAP-0046 / GAP-0900 Layer-3 (Fix 2): in lean-index mode the merge key
@@ -12205,8 +12468,23 @@ pub const StorageAdapter = struct {
         // SONNY-6692: dead space overwritten first, so the checkpoint below
         // writes the cleared pages and truncates the WAL that held the old
         // images.
+        const scrub_due = !light and mg.scrub_requested.load(.acquire);
+        var scrubbed = false;
         if (extras.scrub) |out| {
-            if (mg.engine.scrubDeadSpace()) |r| out.report = r else |err| out.err = err;
+            if (mg.engine.scrubDeadSpace()) |r| {
+                out.report = r;
+                scrubbed = true;
+            } else |err| out.err = err;
+        } else if (scrub_due) {
+            if (mg.engine.scrubDeadSpace()) |_| {
+                scrubbed = true;
+            } else |err| {
+                // The request stands: the next full checkpoint tries again.
+                slog.warn("dead space not scrubbed after a label protected stored values", &.{
+                    SAttr.string("graph", mg.name),
+                    SAttr.string("error", @errorName(err)),
+                });
+            }
         }
         if (light) {
             mg.engine.checkpointLight() catch |err| {
@@ -12223,6 +12501,17 @@ pub const StorageAdapter = struct {
                 self.noteCheckpointFailure(mg.name, err, .full);
                 engine_ok = false;
             };
+        }
+        if (scrubbed and !light and engine_ok) {
+            if (self.removeValueSnapshots(mg)) {
+                mg.scrub_requested.store(false, .release);
+            } else |err| {
+                slog.err("a hydration snapshot holding property values could not be removed after a scrub", &.{
+                    SAttr.string("graph", mg.name),
+                    SAttr.string("error", @errorName(err)),
+                });
+                if (extras.scrub) |out| out.err = err;
+            }
         }
         // Persist the exact property index alongside the engine checkpoint.
         // This is a FULL O(graph) re-serialize, so the light (periodic) path
@@ -12756,6 +13045,40 @@ pub const StorageAdapter = struct {
         }
         if (scrub.err) |err| return err;
         return scrub.report;
+    }
+
+    /// Audit GS-2: a stored plaintext of `graph_name` was replaced by its FLE
+    /// envelope outside a migration: its next FULL checkpoint (an explicit
+    /// one, or a clean shutdown) overwrites the dead space holding it. Not
+    /// remembered across a crash (`CALL geode.storage.scrub()` does the same).
+    pub fn requestScrub(self: *StorageAdapter, graph_name: []const u8) void {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        const mg = self.requireExistingGraphLocked(graph_name) catch return;
+        mg.scrub_requested.store(true, .release);
+    }
+
+    /// Audit SR-2: remove `mg`'s hydration snapshot of property values. The
+    /// caller holds the graph EXCLUSIVE, so no value changes meanwhile.
+    fn removeValueSnapshots(self: *StorageAdapter, mg: *ManagedGraph) !void {
+        const sio = std.Io.Threaded.global_single_threaded.io();
+        const dir_path = try graphDirPath(self.allocator, self.data_dir, mg.uuid);
+        defer self.allocator.free(dir_path);
+        hydration_snapshot.merge_file_mutex.lockUncancelable(sio);
+        defer hydration_snapshot.merge_file_mutex.unlock(sio);
+        if (graph_store.getCurrentGlobalStore()) |store| {
+            if (store.mayKeepSupersededMergeKeys(mg.name)) mg.keeps_scrubbed_keys.store(true, .release);
+        }
+        try hydration_snapshot.removeMergeFiles(dir_path);
+    }
+
+    /// `ManagedGraph.keeps_scrubbed_keys` of `graph_name`.
+    pub fn graphKeepsScrubbedKeys(self: *StorageAdapter, graph_name: []const u8) bool {
+        const sio = std.Io.Threaded.global_single_threaded.io();
+        self.mutex.lockUncancelable(sio);
+        defer self.mutex.unlock(sio);
+        const mg = self.requireExistingGraphLocked(graph_name) catch return true;
+        return mg.keeps_scrubbed_keys.load(.acquire);
     }
 
     pub fn checkpointGraph(self: *StorageAdapter, graph_name: []const u8) !void {

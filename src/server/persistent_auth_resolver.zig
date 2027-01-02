@@ -38,9 +38,12 @@ fn duplicatePersistentUser(allocator: std.mem.Allocator, store: *geode.graph_sto
         .active = record.is_active,
         .password_reset_required = record.password_reset_required,
         .auth_version = record.auth_version,
+        .user_id = record.id,
         .is_superuser = record.is_superuser,
     };
 }
+
+const store_lock_wait_ns = 2 * std.time.ns_per_s;
 
 /// ENG-3979: obtain synchronized read access to the global store for a
 /// resolver callback.
@@ -58,8 +61,17 @@ fn duplicatePersistentUser(allocator: std.mem.Allocator, store: *geode.graph_sto
 /// ANOTHER thread yields `.unavailable`, which every callback reports as
 /// `SecurityStoreUnavailable` rather than reading the store unsynchronized or
 /// answering "no such user".
+// CANARY: REQ=REQ-AUDIT-SECWC-RESOLVER-WAIT; FEATURE="AuthOutcomeClassification"; ASPECT=WaitsForStoreLock; STATUS=TESTED; TEST=tests/test_auth_unavailable_classification.zig; OWNER=security; UPDATED=2026-12-23
+/// The periodic chain verification holds the lock exclusively while it runs,
+/// and a statement whose session was checked meanwhile was refused. The read
+/// waits, bounded: the caller may hold a graph lock the holder needs.
 fn beginResolverRead() error{SecurityStoreUnavailable}!geode.graph_store.StoreReadAccess {
-    const access = geode.graph_store.beginStoreRead();
+    const deadline = geode.graph_store.monoNanosNowPub() + store_lock_wait_ns;
+    var access = geode.graph_store.beginStoreRead();
+    while (access == .unavailable and geode.graph_store.monoNanosNowPub() < deadline) {
+        std.Io.sleep(std.Io.Threaded.global_single_threaded.io(), .fromMilliseconds(1), .awake) catch break;
+        access = geode.graph_store.beginStoreRead();
+    }
     if (access == .unavailable) {
         // ENG-3954 RC-4 (latent): count store-unavailable resolver reads so an
         // operator can SEE the "we could not check" outcomes the rate limiter
@@ -126,6 +138,16 @@ pub fn lookupPersistentAuthVersion(_: ?*anyopaque, username: []const u8) anyerro
 
     const store = geode.graph_store.getLiveGlobalStore(std.heap.c_allocator);
     return user_storage.UserStorageBackend.findUserAuthVersionByUsernameInGraph(store, username);
+}
+
+/// AZ-01: whose auth version it is, too.
+pub fn lookupPersistentIdentity(_: ?*anyopaque, username: []const u8) anyerror!?geode.user_management.AccountIdentity {
+    const access = try beginResolverRead();
+    defer geode.graph_store.endStoreRead(access);
+
+    const store = geode.graph_store.getLiveGlobalStore(std.heap.c_allocator);
+    const record = user_storage.UserStorageBackend.findUserByUsernameInGraph(store, username) orelse return null;
+    return .{ .user_id = record.id, .auth_version = @max(@as(u64, 1), record.auth_version) };
 }
 
 pub fn listPersistentAuthUsers(_: ?*anyopaque, allocator: std.mem.Allocator) anyerror![]geode.user_management.User {

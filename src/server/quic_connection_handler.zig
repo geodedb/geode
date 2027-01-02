@@ -945,6 +945,7 @@ fn executeBulkMatchCreateEdge(
             // SONNY-3241: an endpoint key more nodes may hold: nothing was
             // written; the executor makes an edge per matched pair.
             if (err == error.MergeKeyNotUnique) return false;
+            if (err == error.TransactionConflict) return false; // the executor checks change by change
             const info = proto_util.mapError(err);
             try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
             return true;
@@ -1049,7 +1050,6 @@ fn executeBulkMatchCreateEdge(
             return err;
         };
         mut_sample.markLockAcquired();
-
         const edge_id_res = adapter.bulkInsertEdgeWithIds(
             query_graph_name,
             source_id,
@@ -1061,6 +1061,7 @@ fn executeBulkMatchCreateEdge(
         _ = edge_id_res catch |err| {
             graph_store.releaseGraphLock(lock_handle);
             switch (err) {
+                error.TransactionConflict => return false, // the executor checks change by change
                 error.SourceNodeNotFound, error.TargetNodeNotFound => {
                     try sendBulkEdgeSuccessResponse(gpa, stream, .{});
                     mut_sample.record("bulk_match_create_edge_skipped_race");
@@ -1241,6 +1242,7 @@ fn executeBulkMatchMergeEdge(
             .result = .{},
         } };
         const merged_edge_id = coord.submit(&op) catch |err| {
+            if (err == error.TransactionConflict) return false; // the executor checks change by change
             const info = proto_util.mapError(err);
             try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
             return true;
@@ -1255,6 +1257,7 @@ fn executeBulkMatchMergeEdge(
         // endpoint shards EXCLUSIVE itself.
         mut_sample.markLockAcquired();
         _ = adapter.bulkMergeEdgeWithIdsShardLockedReportingCreate(query_graph_name, source_id, target_id, spec.rel_type, kvs, &edge_created) catch |err| switch (err) {
+            error.TransactionConflict => return false, // the executor checks change by change
             error.SourceNodeNotFound, error.TargetNodeNotFound => {
                 try sendBulkEdgeSuccessResponse(gpa, stream, .{});
                 mut_sample.record("bulk_match_merge_edge_skipped_race");
@@ -1455,7 +1458,7 @@ fn executeBulkSimpleMerge(
     spec: geode.bulk_ingest.SimpleNodeMergeSpec,
     query_graph_name: []const u8,
     ctx: execution.ExecutionContext,
-) !void {
+) !bool {
     const geode_eval = geode.eval;
     const property_codec = geode.property_value_codec;
 
@@ -1511,18 +1514,18 @@ fn executeBulkSimpleMerge(
     refuseNullBulkMergeKey(merge_kvs) catch |err| { // SONNY-6433
         const info = proto_util.mapError(err);
         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
-        return;
+        return true;
     };
     const spec_labels = [_][]const u8{spec.label};
     checkBulkVectorDims(eval_allocator, query_graph_name, &spec_labels, merge_kvs) catch |err| {
         const info = proto_util.mapError(err);
         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
-        return;
+        return true;
     };
     checkBulkVectorDims(eval_allocator, query_graph_name, &spec_labels, kvs) catch |err| {
         const info = proto_util.mapError(err);
         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
-        return;
+        return true;
     };
 
     var mut_sample = mutation_timing.begin();
@@ -1530,7 +1533,7 @@ fn executeBulkSimpleMerge(
     const adapter_opt = graph_store.getGlobalAdapter();
     if (adapter_opt == null) {
         try sendExecuteError(gpa, stream, "XX000", "bulk fast-path: no adapter registered", &.{}, &.{});
-        return;
+        return true;
     }
     const adapter = adapter_opt.?;
 
@@ -1559,6 +1562,8 @@ fn executeBulkSimpleMerge(
     if (!spec.apply_on_match and merge_kvs.len == 1) {
         const read_handle = graph_store.acquireGraphReadLockTagged(query_graph_name, .bulk_merge);
         defer graph_store.releaseGraphLock(read_handle);
+        // A hit may be another transaction's uncommitted node.
+        graph_store.refuseIfClaimed(query_graph_name) catch return false;
         // SONNY-2976: a hit counts only in the session's tenant; another
         // tenant's node with this key would end the MERGE with no node of
         // the session's own.
@@ -1579,7 +1584,7 @@ fn executeBulkSimpleMerge(
             else => {
                 const info = proto_util.mapError(err);
                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
-                return;
+                return true;
             },
         }
     }
@@ -1600,7 +1605,7 @@ fn executeBulkSimpleMerge(
             ) catch |err| {
                 const info = proto_util.mapError(err);
                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
-                return;
+                return true;
             };
             mut_sample.markLockAcquired();
 
@@ -1622,9 +1627,10 @@ fn executeBulkSimpleMerge(
                     .apply_on_match = spec.apply_on_match,
                 } };
             merged_node_id = coord.submit(&op) catch |err| {
+                if (err == error.TransactionConflict) return false; // the executor checks change by change
                 const info = proto_util.mapError(err);
                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
-                return;
+                return true;
             };
             mut_sample.markExecuteDone();
             mut_sample.markLockReleased();
@@ -1648,9 +1654,10 @@ fn executeBulkSimpleMerge(
                 spec.apply_on_match,
             );
             const merge_result = node_id_res catch |err| {
+                if (err == error.TransactionConflict) return false; // the executor checks change by change
                 const info = proto_util.mapError(err);
                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
-                return;
+                return true;
             };
             merged_node_id = merge_result.id;
             mut_sample.markExecuteDone();
@@ -1672,18 +1679,17 @@ fn executeBulkSimpleMerge(
                         Attr.uint("timeout_ns", write_lock_timeout_ns),
                     });
                     try sendExecuteError(gpa, stream, "40001", "Write lock acquisition timed out", &.{}, &.{});
-                    return;
+                    return true;
                 }
                 // SONNY-3122: as in executeBulkSimpleCreate.
                 if (err == error.GraphNotFound) {
                     const info = proto_util.mapError(err);
                     try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
-                    return;
+                    return true;
                 }
                 return err;
             };
             mut_sample.markLockAcquired();
-
             const node_id_res = adapter.bulkMergeNode(
                 query_graph_name,
                 spec.label,
@@ -1695,9 +1701,10 @@ fn executeBulkSimpleMerge(
             );
             const merge_result = node_id_res catch |err| {
                 graph_store.releaseGraphLock(lock_handle);
+                if (err == error.TransactionConflict) return false; // the executor checks change by change
                 const info = proto_util.mapError(err);
                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
-                return;
+                return true;
             };
             merged_node_id = merge_result.id;
 
@@ -1772,6 +1779,7 @@ fn executeBulkSimpleMerge(
     execution.ensureAutoIndexes(gpa, &.{spec.label});
     syncGraphFromSession(state);
     updateTxnStateFromProgram(state, program, query_graph_name);
+    return true;
 }
 
 /// GAP-0900 lever (c): concurrent batch-write fast path.
@@ -2094,6 +2102,43 @@ fn writeServerPacket(allocator: std.mem.Allocator, stream: *quic_transport.QuicS
     _ = quic_response_metrics.response_messages_completed_total.fetchAdd(1, .monotonic);
 }
 
+// CANARY: REQ=REQ-AUDIT-2026-12-22-QUIC-IDLE-TXN; FEATURE="Transactions"; ASPECT=QuicIdleInTransactionTimeout; STATUS=TESTED; TEST=tests/test_audit_txn_wire.zig; OWNER=transport; UPDATED=2026-12-22
+/// `--idle-in-transaction-timeout`, as for gRPC sessions (0 = never). An open
+/// transaction makes other sessions' writes fail and holds back the undo log,
+/// so one its client left is rolled back.
+var g_idle_in_transaction_timeout_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(600_000);
+
+pub fn setIdleInTransactionTimeoutMs(ms: u64) void {
+    g_idle_in_transaction_timeout_ms.store(std.math.cast(i64, ms) orelse std.math.maxInt(i64), .monotonic);
+}
+
+/// `--transaction-timeout` (0 = never, the default): how long a transaction
+/// may be open, however busy its client is.
+var g_transaction_timeout_ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
+pub fn setTransactionTimeoutMs(ms: u64) void {
+    g_transaction_timeout_ms.store(ms, .monotonic);
+}
+
+/// May a waiting session's transaction be ended for its age? No statement of
+/// it runs, whatever the client has yet to pull.
+fn openTooLong(state: *const ServerState) bool {
+    return state.txnPastLimit(g_transaction_timeout_ms.load(.monotonic));
+}
+
+/// A waiting session's open transaction ends when its user was dropped or
+/// changed since (the session with it), or when `expired`.
+fn endLeftTransaction(gpa: std.mem.Allocator, state: *ServerState, expired: bool) void {
+    _ = validateSessionAuth(gpa, state) catch |err|
+        log.warn("could not check the user of an idle transaction", &.{Attr.string("error", @errorName(err))});
+    if (expired) state.abortExpiredTransaction();
+}
+
+fn idleInTransactionExpired(idle_ms: i64) bool {
+    const timeout_ms = g_idle_in_transaction_timeout_ms.load(.monotonic);
+    return timeout_ms > 0 and idle_ms >= timeout_ms;
+}
+
 // CANARY: REQ=REQ-PERF-QUIC-READLINE-001; FEATURE="BufferedProtoReader"; ASPECT=TransportHotPath; STATUS=TESTED; TEST=tests/test_gap0514_repl_dispatch.zig; OWNER=wire; UPDATED=2026-06-11
 /// Buffered Protobuf reader that handles Length-Prefixed messages.
 pub const BufferedProtoReader = struct {
@@ -2125,7 +2170,7 @@ pub const BufferedProtoReader = struct {
     /// per-connection stall watchdog groups and cancels readers by this,
     /// not by `peer_addr` (an IP shared by every client on one host).
     conn_id: usize = 0,
-    /// GAP-ENT-0045: per-stream executor cancel flag. Set by the stall
+    /// GAP-ENT-0045: the stall watchdog's executor cancel flag. Set by the
     /// watchdog (via the registry's requestCancel) when this stream's
     /// handler is wedged; the executor polls it at row/batch boundaries
     /// (read_budget.check()) and aborts with SQLSTATE 57014 instead of
@@ -2133,6 +2178,10 @@ pub const BufferedProtoReader = struct {
     /// connection-level `stream.shutdown_requested` (client disconnect),
     /// which the handler wires as the primary cancel source.
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// The connection's read generation when the watchdog last cancelled.
+    stall_cancel_generation: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// The statement in flight, which a client CANCEL may cancel.
+    statement: read_budget.StatementCancel = read_budget.StatementCancel.init(.idle),
     /// SONNY-1837: per-reader idle-reap deadline override (ms). When > 0 it
     /// supersedes the connection-scoped `g_idle_reap_deadline_ms` for THIS
     /// stream, so an idle-OPEN sibling (additional) stream can be reaped — and
@@ -2142,6 +2191,10 @@ pub const BufferedProtoReader = struct {
     /// other streams. 0 = fall back to the connection-scoped deadline (default,
     /// no behavior change).
     idle_reap_deadline_override_ms: i64 = 0,
+    /// The stream's session, whose transaction `nextMessage` rolls back once
+    /// it has been idle for `g_idle_in_transaction_timeout_ms`, or open for
+    /// `g_transaction_timeout_ms`.
+    session: ?*ServerState = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -2195,10 +2248,39 @@ pub const BufferedProtoReader = struct {
     }
 
     /// GAP-ENT-0045 registry callback: the stall watchdog requests abort of
-    /// this reader's in-flight executor (set-once; polled by read_budget).
+    /// this reader's executors, until the peer sends again (`beginStatement`).
     fn registryRequestCancel(ptr: *anyopaque) void {
         const self: *BufferedProtoReader = @ptrCast(@alignCast(ptr));
+        self.stall_cancel_generation.store(self.stream.readGeneration(), .release);
         self.cancel_requested.store(true, .release);
+    }
+
+    /// Registry callback for a client CANCEL: one compare-and-swap, so it
+    /// cannot land on a statement that starts after the check. A statement
+    /// already cancelled and still unwinding counts too.
+    fn registryCancelStatement(ptr: *anyopaque) bool {
+        const self: *BufferedProtoReader = @ptrCast(@alignCast(ptr));
+        const found = self.statement.cmpxchgStrong(.running, .cancelled, .acq_rel, .acquire) orelse return true;
+        return found == .cancelled;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-SI1-CANCEL-SCOPE; FEATURE="QUIC CANCEL"; ASPECT=StatementState; STATUS=TESTED; TEST=tests/test_audit_si1_cancel_scope.zig; OWNER=transport; UPDATED=2026-12-22
+    /// Only an EXECUTE runs a statement that polls for cancellation. A stall
+    /// cancel outlives it: messages already buffered must not get a new stall
+    /// window from a client that has vanished, so only data received since
+    /// the cancel clears it.
+    fn beginStatement(self: *BufferedProtoReader, msg: schema.QuicClientMessage) void {
+        if (msg != .execute) return;
+        if (self.cancel_requested.load(.acquire) and
+            self.stream.readGeneration() != self.stall_cancel_generation.load(.acquire))
+        {
+            self.cancel_requested.store(false, .release);
+        }
+        self.statement.store(.running, .release);
+    }
+
+    fn endStatement(self: *BufferedProtoReader) void {
+        self.statement.store(.idle, .release);
     }
 
     /// Build a registry handle pointing at this reader.  The caller is
@@ -2213,6 +2295,7 @@ pub const BufferedProtoReader = struct {
             .getPeerAddr = registryGetPeerAddr,
             .getConnId = registryGetConnId,
             .requestCancel = registryRequestCancel,
+            .cancelStatement = registryCancelStatement,
         };
     }
 
@@ -2407,6 +2490,9 @@ pub const BufferedProtoReader = struct {
                         break :blk now;
                     };
                     const elapsed_ms = compat_milliTimestamp() - start_ms;
+                    if (self.session) |s| {
+                        if (s.in_txn) endLeftTransaction(self.allocator, s, idleInTransactionExpired(elapsed_ms) or openTooLong(s));
+                    }
                     // SONNY-1837: an idle-OPEN sibling stream is reaped on the
                     // tighter of its per-reader override / the sibling-stream
                     // global / the connection deadline, so its stream-pool
@@ -2749,6 +2835,8 @@ pub const SharedConnState = struct {
     authenticated_role: ?u8 = null,
     /// Authenticated auth_version captured at HELLO.
     authenticated_auth_version: u64 = 0,
+    /// The account logged in to (AZ-01).
+    authenticated_account_id: u64 = 0,
     /// Auth invalidation epoch observed after the last successful validation.
     authenticated_auth_validation_epoch: u64 = 0,
     /// Whether the user must reset their password.
@@ -2807,6 +2895,7 @@ pub const SharedConnState = struct {
         }
         self.authenticated_role = state.authenticated_role;
         self.authenticated_auth_version = state.authenticated_auth_version;
+        self.authenticated_account_id = state.authenticated_account_id;
         self.authenticated_auth_validation_epoch = state.authenticated_auth_validation_epoch;
         self.password_reset_required = state.password_reset_required;
         if (state.session_config) |cfg| {
@@ -2951,6 +3040,7 @@ pub const SharedConnState = struct {
         }
         self.authenticated_role = state.authenticated_role;
         self.authenticated_auth_version = state.authenticated_auth_version;
+        self.authenticated_account_id = state.authenticated_account_id;
         self.authenticated_auth_validation_epoch = state.authenticated_auth_validation_epoch;
         self.password_reset_required = state.password_reset_required;
         try replaceOwnedOptionalString(
@@ -3329,6 +3419,7 @@ fn handleAdditionalStream(ctx_ptr: *anyopaque) void {
     }
     state.authenticated_role = cs.authenticated_role;
     state.authenticated_auth_version = cs.authenticated_auth_version;
+    state.authenticated_account_id = cs.authenticated_account_id;
     state.authenticated_auth_validation_epoch = cs.authenticated_auth_validation_epoch;
     state.password_reset_required = cs.password_reset_required;
     if (cs.tenant_id) |tid| {
@@ -4051,6 +4142,8 @@ fn runStreamQueryLoopWithReader(
     read_budget.setWatchdogCancelSource(&line_reader.cancel_requested);
     defer read_budget.setStreamCancelSource(null);
     defer read_budget.setWatchdogCancelSource(null);
+    line_reader.session = state;
+    defer line_reader.session = null;
     while (true) {
         const packet_opt = line_reader.nextMessage() catch |err| {
             if (isIdleStreamReadError(err)) return;
@@ -4102,7 +4195,7 @@ fn runStreamQueryLoopWithReader(
             // src/storage/graph_storage_adapter.zig:2237 and
             // tests/test_bsp_race_regression.zig.
 
-            handleClientMessage(gpa, state, stream, msg, disable_estimates, compact_profile, memcurve_profile, peer_ip) catch |err| {
+            dispatchStatement(line_reader, gpa, state, stream, msg, disable_estimates, compact_profile, memcurve_profile, peer_ip) catch |err| {
                 const dur_s = duration.seconds();
                 om.recordTransportRequest(op_name, dur_s, .error_, @errorName(err));
                 log.err("Protobuf process error", &.{Attr.string("error", @errorName(err))});
@@ -4241,6 +4334,11 @@ const FirstStreamOwnerContext = struct {
     cooperative_force_ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     cooperative_generation_seen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     cooperative_enqueued_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// `monoNsFromHandler` at which the sweep wakes the session to roll
+    /// back its idle transaction (maxInt = never); 0 outside one.
+    txn_deadline_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// The user changes seen when its user was last checked.
+    txn_auth_epoch: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     cooperative_mutation_waiting: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     cooperative_mutation_wait_class: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(CooperativeMutationAdmissionClass.none)),
     pending_packet: ?schema.ClientPacket = null,
@@ -4313,6 +4411,14 @@ const FirstStreamOwnerContext = struct {
     /// (`g_first_stream_cleanup_test_barrier` defaults to null), so this is a
     /// no-op on the hot path.
     test_cleanup_reached: ?*FirstStreamTestGate = null,
+
+    /// The waiting session's transaction is past its idle timeout, or its
+    /// user may have been dropped or changed.
+    fn transactionLeft(self: *const FirstStreamOwnerContext) bool {
+        const deadline = self.txn_deadline_ns.load(.acquire);
+        if (deadline == 0) return false;
+        return self.txn_auth_epoch.load(.acquire) != user_mgmt.authInvalidationEpoch() or monoNsFromHandler() >= deadline;
+    }
 
     /// Bump the lifetime refcount. Paired with a later `releaseOwnerRef`.
     /// Safe from any thread holding a live ref (the notifier / read loop).
@@ -4767,7 +4873,7 @@ fn processFirstStreamPacket(
         defer om.decTransportInflight(op_name);
         const duration = om.DurationTimer.start();
 
-        handleClientMessage(gpa, state, stream, msg, disable_estimates, compact_profile, memcurve_profile, peer_ip) catch |err| {
+        dispatchStatement(line_reader, gpa, state, stream, msg, disable_estimates, compact_profile, memcurve_profile, peer_ip) catch |err| {
             const dur_s = duration.seconds();
             om.recordTransportRequest(op_name, dur_s, .error_, @errorName(err));
             log.err("Protobuf process error", &.{Attr.string("error", @errorName(err))});
@@ -5269,7 +5375,7 @@ pub const FirstStreamScheduler = struct {
             if (include_generation) {
                 const current_generation = ctx.stream.readGeneration();
                 const seen_generation = ctx.cooperative_generation_seen.load(.acquire);
-                if (current_generation != seen_generation) {
+                if (current_generation != seen_generation or ctx.transactionLeft()) {
                     self.next_index = idx;
                     return ctx;
                 }
@@ -5784,7 +5890,22 @@ fn processCooperativeFirstStreamPacket(ctx: *FirstStreamOwnerContext, packet: *s
         );
     };
     quic_response_metrics.recordFirstStreamPacketComplete(monoNsFromHandler() -| packet_process_start_ns);
+    ctx.txn_auth_epoch.store(ctx.state.authenticated_auth_validation_epoch, .release);
+    ctx.txn_deadline_ns.store(txnDeadlineNs(&ctx.state), .release);
     return packet_processed;
+}
+
+/// When the waiting session's transaction ends by a timeout; 0 with none open.
+fn txnDeadlineNs(state: *const ServerState) u64 {
+    if (!state.in_txn) return 0;
+    const now = monoNsFromHandler();
+    var deadline: u64 = std.math.maxInt(u64);
+    const idle_ms = g_idle_in_transaction_timeout_ms.load(.monotonic);
+    if (idle_ms > 0) deadline = now +| @as(u64, @intCast(idle_ms)) *| std.time.ns_per_ms;
+    const total_ms = g_transaction_timeout_ms.load(.monotonic);
+    // As `openTooLong`.
+    if (total_ms > 0 and !state.txn_aborted) deadline = @min(deadline, now +| (total_ms -| state.txnAgeMs()) *| std.time.ns_per_ms);
+    return deadline;
 }
 
 fn processCooperativeMutationOffload(task_ptr: *anyopaque) void {
@@ -5835,6 +5956,12 @@ fn processCooperativeFirstStream(ctx: *FirstStreamOwnerContext) CooperativeFirst
             const read_generation = ctx.stream.readGeneration();
             const packet_opt = ctx.reader.nextMessageNonBlocking() catch |err| {
                 if (err == error.WouldBlock) {
+                    if (ctx.transactionLeft()) {
+                        const expired = monoNsFromHandler() >= ctx.txn_deadline_ns.load(.acquire);
+                        ctx.txn_auth_epoch.store(user_mgmt.authInvalidationEpoch(), .release);
+                        endLeftTransaction(gpa, &ctx.state, expired);
+                        if (!ctx.state.in_txn) ctx.txn_deadline_ns.store(0, .release);
+                    }
                     ctx.cooperative_generation_seen.store(read_generation, .release);
                     return .keep;
                 }
@@ -6191,7 +6318,7 @@ pub fn handleQuicConnection(
             };
 
             // Process the message (should be HELLO, but handleClientMessage handles all types).
-            handleClientMessage(gpa, &state, stream, msg, disable_estimates, compact_profile, memcurve_profile, peer_ip) catch |err| {
+            dispatchStatement(&line_reader, gpa, &state, stream, msg, disable_estimates, compact_profile, memcurve_profile, peer_ip) catch |err| {
                 log.err("HELLO processing error", &.{Attr.string("error", @errorName(err))});
                 sendExecuteError(gpa, stream, "58000", "Internal Server Error", &.{}, &.{}) catch {
                     pre_hello_exit = .hello_processing_error;
@@ -6571,6 +6698,7 @@ fn noteTxnStatement(state: *ServerState, stmt: *const gql_ast.Statement, write_g
             if (st.body == null and !state.in_txn) {
                 state.clearTxnGraph();
                 state.in_txn = true;
+                state.txn_read_only = st.read_only;
             }
         },
         .Commit, .Rollback => state.endTransaction(),
@@ -6764,7 +6892,7 @@ fn handleAlterUserSetPassword(
 
     user_mgmt.updateUserPassword(gpa, username, new_password) catch |err| {
         // SONNY-3038: not saved (58030); the user is locked out.
-        const info: proto_util.ErrorInfo = if (err == error.UserNotPersisted) proto_util.mapError(err) else .{ .code = "28P01", .message = switch (err) {
+        const info: proto_util.ErrorInfo = if (err == error.UserNotPersisted or err == error.WriteConflict or err == error.SecurityCheckNotInstalled) proto_util.mapError(err) else .{ .code = "28P01", .message = switch (err) {
             error.PasswordReuse => "New password must not match the current password",
             else => if (geode_auth.PasswordPolicy.violationOf(err)) |v| geode_auth.PasswordPolicy.geodeSecure().message(v) else "Failed to update password",
         } };
@@ -6829,6 +6957,7 @@ fn invalidateAuthenticatedSession(gpa: std.mem.Allocator, state: *ServerState) v
     }
     state.authenticated_role = null;
     state.authenticated_auth_version = 0;
+    state.authenticated_account_id = 0;
     state.authenticated_auth_validation_epoch = 0;
     state.password_reset_required = false;
     if (state.fle_user_role) |role| {
@@ -6857,7 +6986,7 @@ fn validateSessionAuth(gpa: std.mem.Allocator, state: *ServerState) !SessionAuth
     if (!user_mgmt.isAuthEnabled()) return .ok;
     const username = state.authenticated_user orelse return .missing;
     if (state.authenticated_auth_version == 0) return .ok;
-    if (try user_mgmt.isSessionAuthCurrentCached(username, state.authenticated_auth_version, &state.authenticated_auth_validation_epoch)) {
+    if (try user_mgmt.isSessionAuthCurrentCached(username, state.authenticated_account_id, state.authenticated_auth_version, &state.authenticated_auth_validation_epoch)) {
         return .ok;
     }
     invalidateAuthenticatedSession(gpa, state);
@@ -7143,6 +7272,26 @@ fn readServedEngineDirect(
         planned_read_runtime.isStorageNativeReadShape(&target.Query);
 }
 
+/// `handleClientMessage` with the stream's statement marked in flight, so a
+/// client CANCEL reaches it. The statement is idle again on every return.
+fn dispatchStatement(
+    line_reader: *BufferedProtoReader,
+    gpa: std.mem.Allocator,
+    state: *ServerState,
+    stream: *quic_transport.QuicStream,
+    msg: schema.QuicClientMessage,
+    disable_estimates: bool,
+    compact_profile: bool,
+    memcurve_profile: bool,
+    peer_ip: []const u8,
+) !void {
+    line_reader.beginStatement(msg);
+    defer line_reader.endStatement();
+    read_budget.setStatementCancelSource(&line_reader.statement);
+    defer read_budget.setStatementCancelSource(null);
+    return handleClientMessage(gpa, state, stream, msg, disable_estimates, compact_profile, memcurve_profile, peer_ip);
+}
+
 fn handleClientMessage(
     gpa: std.mem.Allocator,
     state: *ServerState,
@@ -7161,9 +7310,9 @@ fn handleClientMessage(
     // when auth is disabled (no authentication concept to enforce).
     if (user_mgmt.isAuthEnabled() and state.authenticated_user == null) {
         const pre_auth_allowed = switch (msg) {
-            // SONNY-1841: CANCEL only flips an existing per-stream cancel flag on
-            // a stream this connection already owns; it exposes no data, so it is
-            // permitted pre-auth alongside the handshake and liveness probe.
+            // CANCEL reaches only streams of this same connection
+            // (`requestCancelStream`), so before authentication there is no
+            // statement it could stop.
             .hello, .ping, .cancel => true,
             else => false,
         };
@@ -7174,6 +7323,9 @@ fn handleClientMessage(
     }
     // CANARY: REQ=REQ-SONNY-2799-SESSION-UNDO-TXN; FEATURE="TransactionUndoLog"; ASPECT=QuicPerMessage; STATUS=TESTED; TEST=tests/test_sonny2805_txn_sessions.zig; OWNER=engine; UPDATED=2026-09-26
     // CANARY: REQ=REQ-SONNY-2823-SESSION-ENGINE-TXN; FEATURE="TransactionManagement"; ASPECT=QuicPerMessage; STATUS=TESTED; TEST=tests/test_sonny2823_session_engine_txn.zig; OWNER=storage; UPDATED=2026-09-26
+    // Past its time the transaction ends before the client's next message, a
+    // COMMIT or a PULL too.
+    if (state.txnPastLimit(g_transaction_timeout_ms.load(.monotonic))) state.abortExpiredTransaction();
     // SONNY-2799, SONNY-2823: the session's undo-log and engine transactions
     // are this thread's for the message, and the thread holds neither between
     // messages. The cooperative scheduler and the mutation offload pool serve
@@ -7296,7 +7448,8 @@ fn handleClientMessage(
                 state.authenticated_user = try gpa.dupe(u8, hello_req.username);
                 state.authenticated_role = @intFromEnum(auth_result.role);
                 state.authenticated_auth_version = auth_result.auth_version;
-                state.authenticated_auth_validation_epoch = user_mgmt.authInvalidationEpoch();
+                state.authenticated_account_id = auth_result.user_id;
+                state.authenticated_auth_validation_epoch = auth_result.auth_epoch;
                 state.password_reset_required = auth_result.password_reset_required;
                 // GAP-0293: Zero plaintext password immediately after successful auth.
                 // Authentication has already completed — no need to retain password in memory.
@@ -7375,6 +7528,7 @@ fn handleClientMessage(
                         .tenant_id = if (state.session_config) |cfg| cfg.tenant_id else null,
                         .active_graph = requested_graph,
                         .auth_version = state.authenticated_auth_version,
+                        .account_id = state.authenticated_account_id,
                         .auth_method = .password,
                         .source = .quic_handler,
                     });
@@ -7619,6 +7773,10 @@ fn handleClientMessage(
                             try sendExecuteError(gpa, stream, "42501", "Read-only request: data modification rejected", &.{}, &.{});
                             return;
                         }
+                        if (state.txn_read_only) {
+                            try sendExecuteError(gpa, stream, query_traits.read_only_txn_code, query_traits.read_only_txn_message, &.{}, &.{});
+                            return;
+                        }
                         try handleAlterUserSetPassword(gpa, state, stream, parsed.username, parsed.new_password);
                         return;
                     }
@@ -7789,6 +7947,12 @@ fn handleClientMessage(
                 return;
             }
 
+            // CANARY: REQ=REQ-AUDIT-QR8-READ-ONLY-TXN; FEATURE="TransactionManagement"; ASPECT=QuicReadOnlyTransaction; STATUS=TESTED; TEST=tests/test_audit_txn_wire.zig; OWNER=engine; UPDATED=2026-12-22
+            if (query_traits.changesStateInReadOnlyTxn(&parse_result.program, state.txn_read_only)) {
+                try sendExecuteError(gpa, stream, query_traits.read_only_txn_code, query_traits.read_only_txn_message, &.{}, &.{});
+                return;
+            }
+
             const role = if (state.authenticated_role) |role_u8|
                 @as(user_mgmt.Role, @enumFromInt(role_u8))
             else
@@ -7898,6 +8062,7 @@ fn handleClientMessage(
                     .tenant_id = if (state.session_config) |cfg| cfg.tenant_id else null,
                     .active_graph = if (state.exec_session) |s| s.graph else null,
                     .auth_version = state.authenticated_auth_version,
+                    .account_id = state.authenticated_account_id,
                     .auth_method = .password,
                     .source = .quic_handler,
                 });
@@ -8158,7 +8323,14 @@ fn handleClientMessage(
             // CDC engine captures, every write fast path declines and the
             // executor records (and so captures) the write.
             const fle_fast_paths_ok = !geode.fle_integration.hasEncryptedFields() and !geode.cdc_capture.isCapturing();
-            const key_resolved_writes_ok = is_mutation and fle_fast_paths_ok and keyResolvedWriteFastPathServes(state, &exec_context);
+            // CANARY: REQ=REQ-AUDIT-QR3-UNDO-CONFLICTS; FEATURE="TransactionManagement"; ASPECT=QuicFastPathDecline; STATUS=TESTED; TEST=tests/test_audit_txn_wire.zig; OWNER=transport; UPDATED=2026-12-22
+            // Nor does a fast path check the claims of the transactions open
+            // on the graph (`undo_conflicts`): the paths that write to, or
+            // link, an existing node decline while there is one, here and
+            // again under the lock that covers their write
+            // (`graph_store.refuseIfClaimed`).
+            const no_open_undo = !geode.undo_conflicts.live.openIn(query_graph_name);
+            const key_resolved_writes_ok = is_mutation and fle_fast_paths_ok and no_open_undo and keyResolvedWriteFastPathServes(state, &exec_context);
             // CANARY: REQ=REQ-SONNY-2846-UNIQUE-ENFORCEMENT; FEATURE="ConstraintEnforcement"; ASPECT=QuicFastPathDecline; STATUS=TESTED; TEST=tests/test_sonny2846_unique_fast_paths_wire.zig; OWNER=transport; UPDATED=2026-11-11
             // SONNY-2846: the node-writing fast paths (simple CREATE, bulk
             // MERGE, `/*+BATCH*/`, `USE GRAPH g; MERGE`) skip the executor's
@@ -8170,7 +8342,7 @@ fn handleClientMessage(
             // SONNY-2724: the node MERGE fast paths (node, graph-selector and
             // /*+BATCH*/ MERGE) match only within the session's tenant
             // (SONNY-2976), so they also serve a tenant-scoped session.
-            const node_merge_writes_ok = is_mutation and fle_fast_paths_ok and nodeMergeFastPathServes(state, &exec_context);
+            const node_merge_writes_ok = is_mutation and fle_fast_paths_ok and no_open_undo and nodeMergeFastPathServes(state, &exec_context);
 
             // GAP-0900 lever (c): opt-in concurrent batch-merge fast path.
             // A client signals "this program is a batch of independent simple
@@ -8423,8 +8595,8 @@ fn handleClientMessage(
                 }
                 if (bulk_shape == .simple_node_merge and node_merge_writes_ok and node_fast_paths_ok) {
                     if (geode.bulk_ingest.matchSimpleNodeMergeSpec(&parse_result.program)) |merge_spec| {
-                        try executeBulkSimpleMerge(gpa, stream, state, &parse_result.program, merge_spec, query_graph_name, exec_context);
-                        return;
+                        // False = declined, nothing written.
+                        if (try executeBulkSimpleMerge(gpa, stream, state, &parse_result.program, merge_spec, query_graph_name, exec_context)) return;
                     }
                     // Same fallthrough semantics as the edge path — if the
                     // spec helper disagrees with `matchSingleStatement`,
@@ -8477,8 +8649,8 @@ fn handleClientMessage(
                 }
                 if (bulk_shape == .simple_node_merge and node_merge_writes_ok and node_fast_paths_ok) {
                     if (geode.bulk_ingest.matchSimpleNodeMergeSpec(&parse_result.program)) |merge_spec| {
-                        try executeBulkSimpleMerge(gpa, stream, state, &parse_result.program, merge_spec, query_graph_name, exec_context);
-                        return;
+                        // False = declined, nothing written.
+                        if (try executeBulkSimpleMerge(gpa, stream, state, &parse_result.program, merge_spec, query_graph_name, exec_context)) return;
                     }
                     // Spec/detector disagreement — fall through to the
                     // general executor as the original block does.
@@ -8503,8 +8675,8 @@ fn handleClientMessage(
             if (is_mutation and node_merge_writes_ok and node_fast_paths_ok and !state.in_txn and !cluster_active and graph_store.getGlobalAdapter() != null) {
                 if (geode.bulk_ingest.matchGraphSelectorThenMerge(&parse_result.program)) |gs| {
                     if (std.mem.eql(u8, gs.graph_name, query_graph_name)) {
-                        try executeBulkSimpleMerge(gpa, stream, state, &parse_result.program, gs.merge, query_graph_name, exec_context);
-                        return;
+                        // False = declined, nothing written.
+                        if (try executeBulkSimpleMerge(gpa, stream, state, &parse_result.program, gs.merge, query_graph_name, exec_context)) return;
                     }
                 }
             }
@@ -8534,6 +8706,14 @@ fn handleClientMessage(
             // therefore only started (and only costs a clock_gettime) on the
             // mutation path.
             var mut_sample: ?mutation_timing.Sample = null;
+            // A statement may let go of the lock before it reads (audit GD-2).
+            var request_lock: graph_store.RequestWriteLock = .{
+                .handle = &graph_lock_handle,
+                .lock_graph = lock_graph,
+                .session_graph = query_graph_name,
+                .timeout_ns = mutationWriteLockTimeoutNs(state),
+            };
+            defer graph_store.setRequestWriteLock(null);
             if (needs_store_lock) {
                 if (write_locked) {
                     mut_sample = mutation_timing.begin();
@@ -8551,6 +8731,7 @@ fn handleClientMessage(
                     // SONNY-2749: the graph the program writes, not the session's.
                     if (graph_store.acquireProgramWriteLockCancelable(lock_graph, query_graph_name, deadline)) |h| {
                         graph_lock_handle = h;
+                        graph_store.setRequestWriteLock(&request_lock);
                         if (mut_sample) |*s| s.markLockAcquired();
                     } else |err| {
                         if (err == error.Deadline) {
@@ -9247,7 +9428,8 @@ fn handleClientMessage(
                         const ra = response_arena.allocator();
 
                         const status = try proto_util.buildStatus(ra, "00000", exec_result.flags.items);
-                        const schema_def = try proto_util.buildSchemaDefinition(ra, &exec_result);
+                        var schema_def = try proto_util.buildSchemaDefinition(ra, &exec_result);
+                        try node_scan_stream.declareEmptyNodeColumn(ra, &schema_def, &exec_result, analysis.target);
                         const schema_resp = schema.ExecutionResponse{
                             .status = status,
                             .payload = .{ .schema = schema_def },
@@ -9307,6 +9489,14 @@ fn handleClientMessage(
                     try sendPullError(gpa, stream, "28000", "Session invalidated due to credential or role change", &.{}, &.{});
                     return;
                 },
+            }
+
+            // The transaction ended: its rows would now show what it undid.
+            if (state.txn_aborted) {
+                state.resetResult();
+                const info = proto_util.mapError(error.TransactionAborted);
+                try sendPullError(gpa, stream, info.code, info.message, &.{}, &.{});
+                return;
             }
 
             const page_size = pull_req.page_size;
@@ -9472,7 +9662,6 @@ fn handleClientMessage(
             try sendQuicMessage(gpa, stream, .{ .ping = .{ .ok = true } });
         },
         .begin => |bg| {
-            _ = bg;
             switch (try validateSessionAuth(gpa, state)) {
                 .ok => {},
                 else => {
@@ -9488,6 +9677,7 @@ fn handleClientMessage(
 
             state.clearTxnGraph();
             state.in_txn = true;
+            state.txn_read_only = bg.read_only;
             state.session_snapshot_ts = state.global_commit_ts;
             // SONNY-2799: the transaction's id is its undo-log transaction's,
             // which the session keeps across messages (`leaveSessionTxn`).
@@ -9931,9 +10121,9 @@ fn handleClientMessage(
         },
         .cancel => |cancel_req| {
             // SONNY-1841: per-stream statement cancellation on the QUIC wire.
-            // Map the target stream id to its BufferedProtoReader's existing
-            // `cancel_requested` atomic (GAP-ENT-0045 plumbing). The executor /
-            // write-lock waiter polls it at the next row/batch boundary and
+            // Map the target stream id, on this connection, to its reader and
+            // cancel the statement it is running, if any. The executor /
+            // write-lock waiter polls that state at the next row/batch boundary and
             // aborts with SQLSTATE 57014, RELEASING the per-graph write lock so
             // the next writer on another connection is not blocked for the full
             // ~120s lock timeout. stream_id 0 targets this stream (self-cancel).
@@ -9942,7 +10132,7 @@ fn handleClientMessage(
             // runStreamQueryLoopWithReader (setStreamCancelSource); this message
             // is the explicit, still-connected cancel.
             const target: u64 = if (cancel_req.stream_id != 0) cancel_req.stream_id else stream.stream_id;
-            const n = g_proto_reader_registry.requestCancelByStreamId(target);
+            const n = g_proto_reader_registry.requestCancelStream(@intFromPtr(stream.connection), target);
             _ = g_stream_cancel_requests.fetchAdd(1, .monotonic);
             log.info("QUIC per-stream CANCEL", &.{
                 Attr.int("target_stream_id", @intCast(target)),
@@ -9950,10 +10140,28 @@ fn handleClientMessage(
             });
             try sendQuicMessage(gpa, stream, .{ .cancel = .{
                 .cancelled = n > 0,
-                .message = try gpa.dupe(u8, if (n > 0) "cancel requested" else "no matching in-flight stream"),
+                .message = try gpa.dupe(u8, if (n > 0) "cancel requested" else "no matching in-flight statement"),
             } });
         },
     }
+}
+
+test "SI-1 a repeated CANCEL of an unwinding statement still answers true" {
+    const dummy_transport: *quic_transport.QuicTransport = @ptrFromInt(0xDEAD_F00D_1000);
+    var stream: quic_transport.QuicStream = undefined;
+    stream.connection = @ptrFromInt(0xDEAD_F00D_2000);
+    var reader = try BufferedProtoReader.init(std.testing.allocator, dummy_transport, &stream);
+    defer reader.deinit();
+    const handle = reader.registryHandle();
+    const cancel = handle.cancelStatement.?;
+
+    try std.testing.expect(!cancel(handle.self)); // idle
+    reader.statement.store(.running, .release);
+    try std.testing.expect(cancel(handle.self));
+    try std.testing.expect(cancel(handle.self));
+    try std.testing.expectEqual(read_budget.StatementState.cancelled, reader.statement.load(.acquire));
+    reader.endStatement();
+    try std.testing.expect(!cancel(handle.self));
 }
 
 test "SharedConnState syncGraphFromState updates inherited graph" {

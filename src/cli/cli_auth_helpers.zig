@@ -230,6 +230,49 @@ var g_resolved_data_dir_alloc: ?std.mem.Allocator = null;
 /// `deinitAndSaveCliAuth` seals the command's change with it.
 var g_verified_key: ?[32]u8 = null;
 
+// CANARY: REQ=REQ-AUDIT-SECWC-OFFLINE-UNIT; FEATURE="OfflineAuthStoreSafety"; ASPECT=CommandCommitsWhole; STATUS=TESTED; TEST=tests/test_audit_offline_security_commit.zig; OWNER=security; UPDATED=2026-12-23
+/// The running command's change, from `requireIntactChain` until
+/// `deinitAndSaveCliAuth` seals and commits it: every record it writes and
+/// the seal are stored together. A command that was killed left records the
+/// chain did not cover, and the server refused to start.
+var g_change: ?AuthGraphManager.Change = null;
+
+fn commitChange(mgr: *AuthGraphManager, key: *const [32]u8) !void {
+    const change = if (g_change) |*c| c else return mgr.sealChain(key);
+    defer {
+        change.close();
+        g_change = null;
+    }
+    try mgr.sealChain(key);
+    try change.commit();
+    for (g_said.items) |line| line.write(line.text);
+    g_said.clearRetainingCapacity();
+}
+
+/// Roll the command's change back; nothing it said about it is printed.
+pub fn dropChange() void {
+    if (g_change) |*c| c.close();
+    g_change = null;
+    g_said.clearRetainingCapacity();
+}
+
+/// What the command said about its change, printed once it is stored.
+const Said = struct { write: *const fn ([]const u8) void, text: []const u8 };
+var g_said: std.ArrayList(Said) = .empty;
+
+/// Keep a command's message until its change is stored. False: no change is
+/// open (or no memory), print it now.
+pub fn sayOnceStored(write: *const fn ([]const u8) void, comptime fmt: []const u8, args: anytype) bool {
+    if (g_change == null) return false;
+    const gpa = std.heap.smp_allocator;
+    const text = std.fmt.allocPrint(gpa, fmt, args) catch return false;
+    g_said.append(gpa, .{ .write = write, .text = text }) catch {
+        gpa.free(text);
+        return false;
+    };
+    return true;
+}
+
 /// Why the last `verifyChainBeforeChange` refused (for the message).
 var g_verify_failure: ?anyerror = null;
 
@@ -298,13 +341,46 @@ pub fn changeKey(allocator: std.mem.Allocator) ![32]u8 {
     return kr.key;
 }
 
+/// As a server's start: undo what a server or a command that was killed had
+/// not finished, and log this command's changes.
+fn openUndoLog(allocator: std.mem.Allocator, store: *graph_store.GraphStore) !void {
+    const adapter = graph_store.getGlobalAdapter() orelse return error.StorageAdapterUnavailable;
+    const undo = geode.txn_durable_undo;
+    const l = try undo.Log.open(allocator, adapter.data_dir, adapter.config.encryption_key);
+    errdefer l.close();
+    const report = try undo.recoverAtStartup(l, store);
+    if (report.txns > 0) std.debug.print(
+        "Undid {d} change(s) left unfinished when the server or a command was last stopped, as the server's start does ({d} could not be undone).\n",
+        .{ report.txns, report.failed_entries },
+    );
+    undo.install(l);
+}
+
+/// As a Debug `geode serve` does (`statement_undo.armTestKill`).
+fn armTestKill(allocator: std.mem.Allocator) void {
+    if (comptime !geode.statement_undo.kill_hook_available) return;
+    const getEnv = geode.security.audit.getEnvVarOwned;
+    const key = getEnv(allocator, "GEODE_TEST_STATEMENT_KILL_KEY") catch return;
+    defer allocator.free(key);
+    const after = getEnv(allocator, "GEODE_TEST_STATEMENT_KILL_AFTER") catch return;
+    defer allocator.free(after);
+    const n = std.fmt.parseInt(u32, after, 10) catch return;
+    geode.statement_undo.armTestKill(key, n) catch return;
+}
+
+fn closeUndoLog() void {
+    if (geode.txn_durable_undo.uninstall()) |l| l.close();
+}
+
 /// SONNY-6614: seal the command's change into the chain and write it out
 /// NOW (before a step that may end the process with `std.process.exit`,
 /// which runs no defer, so `deinitAndSaveCliAuth` would not). The chain
 /// must have verified first (`requireIntactChain`).
 pub fn sealAndSaveNow(allocator: std.mem.Allocator, mgr: *AuthGraphManager) !void {
     const key = try changeKey(allocator);
-    try mgr.sealChain(&key);
+    const more = g_change != null;
+    try commitChange(mgr, &key);
+    if (more) g_change = try mgr.beginChange();
     graph_store.getGlobalStore(allocator).saveIfDirty();
 }
 
@@ -329,7 +405,7 @@ pub fn requireIntactChain(allocator: std.mem.Allocator, mgr: *AuthGraphManager, 
                 "Error: refusing to run '{s} {s}': the __geode_security HMAC chain does not verify ({s}); nothing was changed.\n" ++
                     "A security record was changed or added without the HMAC key, or the key is not the one the chain was sealed with\n" ++
                     "(set GEODE_AUTH_HMAC_KEY or GEODE_TDE_KEY as the server does). Check the records ('geode auth verify', 'geode user list',\n" ++
-                    "'geode auth policy list'); then accept them with 'geode auth reseal', or restore the data directory from a backup.\n",
+                    "'geode auth policy list'); then accept them with 'geode auth reseal' (it lists what does not verify first), or restore the data directory from a backup.\n",
                 .{ command, subcommand, why },
             ),
             error.AuthChainUnverifiable => std.debug.print(
@@ -343,6 +419,10 @@ pub fn requireIntactChain(allocator: std.mem.Allocator, mgr: *AuthGraphManager, 
                 .{ command, subcommand, why },
             ),
         }
+        std.process.exit(1);
+    };
+    if (g_change == null) g_change = mgr.beginChange() catch |err| {
+        std.debug.print("Error: '{s} {s}' could not start its change ({s}); nothing was changed.\n", .{ command, subcommand, @errorName(err) });
         std.process.exit(1);
     };
 }
@@ -445,7 +525,16 @@ pub fn initCliAuthManager(allocator: std.mem.Allocator, data_dir: ?[]const u8) !
         std.debug.print("Error: cannot open the data directory {s} ({s}); nothing was changed.\n", .{ resolved_dir, @errorName(err) });
         return err;
     };
-    return AuthGraphManager.init(allocator, store);
+    openUndoLog(allocator, store) catch |err| {
+        std.debug.print("Error: cannot recover the undo log (txn_undo.wal) in {s} ({s}); nothing was changed.\n", .{ resolved_dir, @errorName(err) });
+        return err;
+    };
+    errdefer closeUndoLog();
+    armTestKill(allocator);
+    return AuthGraphManager.init(allocator, store) catch |err| {
+        if (AuthGraphManager.isUnreadable(err)) AuthGraphManager.printUnreadable(resolved_dir, err);
+        return err;
+    };
 }
 
 /// Persist any dirty graph-store state and deinitialise the CLI auth manager.
@@ -464,27 +553,25 @@ pub fn deinitAndSaveCliAuth(allocator: std.mem.Allocator, mgr: *AuthGraphManager
     // SONNY-6358: on a store that had no auth records there was no chain to
     // verify and no key; what the command stored was left unsealed, and the
     // server refused to start (no chain root). Seal it with the server's key.
+    var failure: ?anyerror = null;
     if (g_verified_key == null and g_empty_store and mgr.countAuthRecords() > 0) {
         _ = changeKey(allocator) catch |err| {
-            std.debug.print(
-                "Warning: the change was saved but could not be sealed into the __geode_security HMAC chain: no HMAC key ({s}); set GEODE_AUTH_HMAC_KEY or GEODE_TDE_KEY as the server does, then run 'geode auth reseal'.\n",
-                .{@errorName(err)},
-            );
+            std.debug.print("Error: no HMAC key ({s}); set GEODE_AUTH_HMAC_KEY or GEODE_TDE_KEY as the server does.\n", .{@errorName(err)});
+            failure = err;
         };
     }
     g_empty_store = false;
     if (g_verified_key) |key| {
         g_verified_key = null;
-        mgr.sealChain(&key) catch |err| {
-            std.debug.print(
-                "Warning: the change was saved but could not be sealed into the __geode_security HMAC chain ({s}); check it with 'geode auth verify'.\n",
-                .{@errorName(err)},
-            );
+        commitChange(mgr, &key) catch |err| {
+            failure = err;
         };
     }
+    dropChange();
     // Flush any in-memory changes to disk before tearing down.
     graph_store.getGlobalStore(allocator).saveIfDirty();
     mgr.deinit();
+    closeUndoLog();
     // ENG-3921: drop the data-dir lock only after the flush has landed, so a
     // server starting up behind us never reads a half-written store.
     releaseCliDataDirLock();
@@ -492,6 +579,10 @@ pub fn deinitAndSaveCliAuth(allocator: std.mem.Allocator, mgr: *AuthGraphManager
         if (g_resolved_data_dir) |d| a.free(d);
         g_resolved_data_dir = null;
         g_resolved_data_dir_alloc = null;
+    }
+    if (failure) |err| {
+        std.debug.print("Error: the change could not be stored ({s}); nothing was changed.\n", .{@errorName(err)});
+        std.process.exit(1);
     }
 }
 
@@ -504,7 +595,9 @@ pub fn deinitCliAuthWithoutSaving(allocator: std.mem.Allocator, mgr: *AuthGraphM
     _ = allocator;
     g_verified_key = null;
     g_empty_store = false;
+    dropChange();
     mgr.deinit();
+    closeUndoLog();
     releaseCliDataDirLock();
     if (g_resolved_data_dir_alloc) |a| {
         if (g_resolved_data_dir) |d| a.free(d);

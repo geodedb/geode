@@ -228,7 +228,7 @@ def test_ordinary_release_images_keep_their_requirement() -> None:
         "release_binary.glibc_required must stay the ordinary release binary's measured 2.36"
     )
     generated = [s for s in manifest["dockerfiles"] if not s.get("manual")]
-    assert any(s["base_image"] == BOOKWORM_BASE for s in generated), (
+    assert any(s["base_image"].split("@")[0] == BOOKWORM_BASE for s in generated), (
         "ordinary release images must stay on debian:bookworm-slim"
     )
 

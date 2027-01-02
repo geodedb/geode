@@ -58,6 +58,7 @@ fn makeRecord(username: []const u8, is_superuser: bool) user_storage.UserStorage
 /// when it is given, and none (no stored role) when it is null.
 fn plantUser(store: *graph_store.GraphStore, username: []const u8, role_name: ?[]const u8) !void {
     const uid = try store.createNodeWithGraph(&[_][]const u8{"User"}, SECURITY_GRAPH);
+    try store.setNodeProperty(uid, "id", .{ .Int = 1 }); // as makeRecord
     try store.setNodeProperty(uid, "username", .{ .String = username });
     const name = role_name orelse return;
     const rid = try store.createNodeWithGraph(&[_][]const u8{"Role"}, SECURITY_GRAPH);

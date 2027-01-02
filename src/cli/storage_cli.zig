@@ -164,10 +164,32 @@ fn cmdStorageVerify(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usi
     }
 }
 
+/// Reads every graph; an error, before anything is written, when one is damaged.
+fn requireReadableGraphs(store: *graph_store.GraphStore, json_output: bool) !void {
+    const allocator = std.heap.smp_allocator;
+    const adapter = graph_store.getGlobalAdapter() orelse return;
+    const names = try adapter.listGraphNames(allocator);
+    defer {
+        for (names) |name| allocator.free(name);
+        allocator.free(names);
+    }
+    var first: ?anyerror = null;
+    for (names) |name| store.requireGraphHydrated(name) catch |err| {
+        std.debug.print("graph {s} cannot be read ({s})\n", .{ name, @errorName(err) });
+        if (first == null) first = err;
+    };
+    const err = first orelse return;
+    if (json_output) try printTo(try getStdOut(), "{{\"graph_store_ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
+    return err;
+}
+
 fn runCheck(store: *graph_store.GraphStore, check_name: []const u8, json_output: bool) !void {
     const stdout = getStdOut() catch return error.StdioUnavailable;
 
     if (std.mem.eql(u8, check_name, "graph_store")) {
+        // Audit 2026-12-22, SEC-WC: a graph that cannot be read counted as
+        // empty, and the check passed.
+        try requireReadableGraphs(store, json_output);
         const node_count = store.getNodeCount();
         // Checkpoint via adapter (no more graph_store.dat)
         store.saveToFile() catch |err| {

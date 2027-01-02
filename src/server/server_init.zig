@@ -56,6 +56,39 @@ fn printHmacKeyUnusable(data_dir: []const u8, err: anyerror) void {
     });
 }
 
+// CANARY: REQ=REQ-AUDIT-SECWC-REFUSAL-SAYS-HOW; FEATURE="GQL Auth DDL Persistence"; ASPECT=DamagedChainRecovery; STATUS=TESTED; TEST=tests/test_audit_security_ddl_concurrency.zig; OWNER=security; UPDATED=2026-12-23
+/// The auth chain does not verify: the server refuses to start, and says what
+/// the operator can do. Its log line alone ("AUTH TAMPER DETECTED") did not.
+fn printAuthChainDamaged(allocator: std.mem.Allocator, agm: *auth_graph_manager.AuthGraphManager, data_dir: []const u8, err: anyerror) void {
+    if (err == error.DuplicateAuthRecord) return printRecordCopies(allocator, agm, data_dir);
+    std.debug.print(
+        "[startup] the __geode_security HMAC chain does not verify ({s}). Refusing to start; nothing was changed. " ++
+            "A security record was changed without the HMAC key, the key is not the one the chain was sealed with, or an older " ++
+            "version stopped after a security change it could not undo (\"could not be undone\" in its log). To recover, copy the data directory " ++
+            "and run 'geode auth reseal --data-dir {s}': it lists what does not verify and changes nothing until you accept the records " ++
+            "(docs/GQL_AUTH_DDL.md, \"When the chain does not verify\"). Or restore a backup.\n",
+        .{ @errorName(err), data_dir },
+    );
+}
+
+fn printRecordCopies(allocator: std.mem.Allocator, agm: *auth_graph_manager.AuthGraphManager, data_dir: []const u8) void {
+    std.debug.print("[startup] the same security record is stored in versions that differ. Refusing to start; nothing was changed.\n", .{});
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    defer text.deinit();
+    if (auth_graph_manager.record_copies.find(allocator, agm.storage.store)) |found| {
+        var copies = found;
+        defer copies.deinit(allocator);
+        copies.write(&text.writer) catch |err| log.warn("the copies could not be listed", &.{Attr.string("error", @errorName(err))});
+        std.debug.print("{s}", .{text.written()});
+    } else |err| std.debug.print("[startup] the copies could not be listed ({s})\n", .{@errorName(err)});
+    std.debug.print(
+        "[startup] Somebody who writes the data files leaves this, and an old version that could not read a record and stored it again. The server cannot tell " ++
+            "which version is right and picks none. Copy the data directory, then run 'geode auth duplicates --data-dir {s}': it shows both versions and " ++
+            "changes nothing until you name the one to keep (docs/GQL_AUTH_DDL.md, \"A record stored twice\"). Or restore a backup.\n",
+        .{data_dir},
+    );
+}
+
 // CANARY: REQ=REQ-SONNY-6386-TDE-KEY-FAIL-CLOSED; FEATURE="TDE baseline"; ASPECT=ServerStartupRefusal; STATUS=TESTED; TEST=tests/test_sonny6386_tde_key_fail_closed.zig; OWNER=security; UPDATED=2026-11-12
 /// SONNY-6386: refuse to start when GEODE_TDE_KEY is set (non-empty) but is
 /// not 64 hex characters. The store used to open with no page-encryption
@@ -242,6 +275,82 @@ fn printAuthStateUnavailable(data_dir: []const u8, what: []const u8, err: anyerr
         Attr.string("data_dir", data_dir),
         Attr.string("error", @errorName(err)),
     });
+}
+
+/// The exit code of a start refused because the stored users, roles, grants
+/// and policies are damaged (`error.SecurityGraphUnreadable`).
+pub const unreadable_exit_code: u8 = 65;
+
+// CANARY: REQ=REQ-AUDIT-SECWC-UNREADABLE; FEATURE="AuthGraphManager Integration"; ASPECT=StartupRefusal; STATUS=TESTED; TEST=tests/test_audit_auth_unreadable.zig; OWNER=security; UPDATED=2026-12-24
+/// Says why the start is refused; returns the error to refuse it with. A
+/// damaged security graph was read as one without records: the server ran with
+/// no users and without its policies.
+fn authStateRefusal(data_dir: []const u8, what: []const u8, err: anyerror) error{ SecurityGraphUnreadable, AuthGraphUnavailable } {
+    printAuthStateUnavailable(data_dir, what, err);
+    if (!auth_graph_manager.AuthGraphManager.isUnreadable(err) and err != error.PersistedAdminExists) return error.AuthGraphUnavailable;
+    auth_graph_manager.AuthGraphManager.printUnreadable(data_dir, err);
+    return error.SecurityGraphUnreadable;
+}
+
+fn envTruthy(allocator: std.mem.Allocator, name: []const u8) bool {
+    const v = getEnvVarOwned(allocator, name) catch return false;
+    defer allocator.free(v);
+    return std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "yes");
+}
+
+// CANARY: REQ=REQ-AUDIT-SECWC-RESEAL-CONFIRMED; FEATURE="AuthGraphManager Integration"; ASPECT=StartupReseal; STATUS=TESTED; TEST=tests/test_audit_security_ddl_concurrency.zig; OWNER=security; UPDATED=2026-12-23
+/// The reseal of a start with GEODE_AUTH_RESEAL_CHAIN=1, guarded as `geode
+/// auth reseal`: it shows what does not verify, signs it only with
+/// GEODE_AUTH_RESEAL_ACCEPT_UNVERIFIED=1 and only once the audit log has it.
+/// It signed whatever was there (a planted superuser) with a warning in the
+/// log. An error: nothing was changed.
+fn resealAtStartup(allocator: std.mem.Allocator, agm: *auth_graph_manager.AuthGraphManager, key: *const [32]u8, data_dir: []const u8) !void {
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    defer text.deinit();
+    {
+        var d = try agm.diagnoseChain(key);
+        defer d.deinit(allocator);
+        try d.write(&text.writer);
+    }
+    std.debug.print("[startup] GEODE_AUTH_RESEAL_CHAIN is set and the __geode_security HMAC chain does not verify:\n{s}", .{text.written()});
+    if (!envTruthy(allocator, "GEODE_AUTH_RESEAL_ACCEPT_UNVERIFIED")) {
+        std.debug.print(
+            "[startup] Refusing to start; nothing was changed. Somebody who writes the data files leaves this too. Check these records against the server's log and " ++
+                "its audit log (docs/GQL_AUTH_DDL.md, \"When the chain does not verify\"); then sign them as they are with GEODE_AUTH_RESEAL_ACCEPT_UNVERIFIED=1, or restore a backup.\n",
+            .{},
+        );
+        return error.UnverifiedRecordsNotAccepted;
+    }
+    // SONNY-2791: a policy record without a kind whose HMAC does not verify is
+    // signed or deleted by its id only.
+    var accept_buf: [64]u64 = undefined;
+    var drop_buf: [64]u64 = undefined;
+    const decisions: auth_graph_manager.AuthGraphManager.LegacyPolicyDecisions = .{
+        .accept = parseLegacyPolicyIds(allocator, "GEODE_AUTH_RESEAL_ACCEPT_LEGACY", &accept_buf),
+        .drop = parseLegacyPolicyIds(allocator, "GEODE_AUTH_RESEAL_DROP_LEGACY", &drop_buf),
+    };
+    const record = geode.security.reseal_audit.ResealAudit.open(allocator, data_dir) catch |err| {
+        std.debug.print("[startup] the audit log cannot be opened ({s}), so the reseal cannot be recorded. Refusing to start; nothing was changed.\n", .{@errorName(err)});
+        return err;
+    };
+    defer record.close(allocator);
+    record.accepted(allocator, text.written()) catch |err| {
+        std.debug.print("[startup] the reseal could not be recorded in the audit log. Refusing to start; nothing was changed.\n", .{});
+        return err;
+    };
+    resealAndVerify(agm, key, decisions) catch |err| {
+        record.ended(allocator, text.written(), err);
+        if (err == error.UnsignedLegacyPolicyRecord) {
+            std.debug.print("[startup] AUTH CHAIN RESEAL REFUSED: policy records without a kind do not verify (see the log for their ids). After checking each one, list its id in GEODE_AUTH_RESEAL_DROP_LEGACY (delete it) or GEODE_AUTH_RESEAL_ACCEPT_LEGACY (sign it).\n", .{});
+        }
+        return err;
+    };
+    record.ended(allocator, text.written(), null);
+}
+
+fn resealAndVerify(agm: *auth_graph_manager.AuthGraphManager, key: *const [32]u8, decisions: auth_graph_manager.AuthGraphManager.LegacyPolicyDecisions) !void {
+    try agm.resealChain(key, decisions);
+    try agm.verifyChain(key);
 }
 
 /// SONNY-2791: the policy record ids `env_name` lists (comma-separated):
@@ -678,8 +787,7 @@ pub fn initialize(
             },
         }
         const has_records = storeHasAuthRecords(allocator, store) catch |err| {
-            printAuthStateUnavailable(data_dir, "initializing the auth graph manager", err);
-            return error.AuthGraphUnavailable;
+            return authStateRefusal(data_dir, "initializing the auth graph manager", err);
         };
         if (has_records) {
             printHmacKeyRequired(data_dir);
@@ -695,8 +803,7 @@ pub fn initialize(
         {
             const kr = &hmac_key_result;
             var agm = auth_graph_manager.AuthGraphManager.init(allocator, store) catch |err| {
-                printAuthStateUnavailable(data_dir, "initializing the auth graph manager", err);
-                return error.AuthGraphUnavailable;
+                return authStateRefusal(data_dir, "initializing the auth graph manager", err);
             };
 
             // SONNY-6708: a first boot killed before it sealed the chain left the
@@ -704,9 +811,8 @@ pub fn initialize(
             // discarded so this start runs as a first boot again; a missing root
             // over real auth state still falls through to the tamper verdict.
             const interrupted_first_boot = agm.recoverInterruptedBootstrap() catch |err| {
-                printAuthStateUnavailable(data_dir, "recovering an interrupted first boot", err);
                 agm.deinit();
-                return error.AuthGraphUnavailable;
+                return authStateRefusal(data_dir, "recovering an interrupted first boot", err);
             };
             if (interrupted_first_boot) {
                 std.debug.print("[startup] the previous first start was interrupted before it finished creating the admin user; discarding that partial admin and bootstrapping again\n", .{});
@@ -751,101 +857,45 @@ pub fn initialize(
                         agm.deinit();
                         return error.AuthChainUnverifiable;
                     }
-                    // Operator escape hatch: GEODE_AUTH_RESEAL_CHAIN=1 forces a
-                    // re-seal of the chain from the currently-loaded records.
-                    // Use this after offline maintenance (e.g. an out-of-band
-                    // password reset that bypassed the HMAC update path) when
-                    // the operator is confident the records on disk are
-                    // authentic and only the seal/per-record HMAC is stale.
-                    // Logs a loud warning so audit trails capture the reseal.
-                    const reseal_env = getEnvVarOwned(allocator, "GEODE_AUTH_RESEAL_CHAIN") catch null;
-                    if (reseal_env) |env_val| {
-                        defer allocator.free(env_val);
-                        const truthy = std.mem.eql(u8, env_val, "1") or
-                            std.ascii.eqlIgnoreCase(env_val, "true") or
-                            std.ascii.eqlIgnoreCase(env_val, "yes");
-                        if (truthy) {
-                            log.warn("AUTH CHAIN RESEAL REQUESTED - re-signing all records (manual operator override)", &.{
+                    // Operator escape hatch: GEODE_AUTH_RESEAL_CHAIN=1 signs the
+                    // records as they are, as `geode auth reseal` does.
+                    // It never chooses between two versions of a record.
+                    if (err != error.DuplicateAuthRecord and envTruthy(allocator, "GEODE_AUTH_RESEAL_CHAIN")) {
+                        resealAtStartup(allocator, &agm, &kr.key, data_dir) catch |seal_err| {
+                            log.err("AUTH CHAIN NOT RESEALED - refusing to start", &.{
                                 Attr.string("verify_error", @errorName(err)),
+                                Attr.string("error", @errorName(seal_err)),
                                 Attr.string("key_source", kr.key_id),
                             });
-                            // SONNY-2791: refuses to sign a policy record without a
-                            // kind whose HMAC does not verify, unless its id is in
-                            // GEODE_AUTH_RESEAL_ACCEPT_LEGACY (signed) or
-                            // GEODE_AUTH_RESEAL_DROP_LEGACY (deleted).
-                            var accept_buf: [64]u64 = undefined;
-                            var drop_buf: [64]u64 = undefined;
-                            const decisions: auth_graph_manager.AuthGraphManager.LegacyPolicyDecisions = .{
-                                .accept = parseLegacyPolicyIds(allocator, "GEODE_AUTH_RESEAL_ACCEPT_LEGACY", &accept_buf),
-                                .drop = parseLegacyPolicyIds(allocator, "GEODE_AUTH_RESEAL_DROP_LEGACY", &drop_buf),
-                            };
-                            agm.resealChain(&kr.key, decisions) catch |seal_err| {
-                                log.err("AUTH CHAIN RESEAL FAILED", &.{
-                                    Attr.string("error", @errorName(seal_err)),
-                                });
-                                if (seal_err == error.UnsignedLegacyPolicyRecord) {
-                                    std.debug.print("[startup] AUTH CHAIN RESEAL REFUSED: policy records without a kind do not verify (see the log for their ids). After checking each one, list its id in GEODE_AUTH_RESEAL_DROP_LEGACY (delete it) or GEODE_AUTH_RESEAL_ACCEPT_LEGACY (sign it).\n", .{});
-                                }
-                                agm.deinit();
-                                return error.AuthChainTampered;
-                            };
-                            log.warn("AUTH CHAIN RESEALED - unset GEODE_AUTH_RESEAL_CHAIN before next start", &.{});
-                            // Re-verify so we fail loudly if the reseal is
-                            // still wrong (e.g. records mutated by another
-                            // process between seal and verify).
-                            agm.verifyChain(&kr.key) catch |verify_err| {
-                                log.err("AUTH CHAIN RESEAL DID NOT REPAIR CHAIN", &.{
-                                    Attr.string("error", @errorName(verify_err)),
-                                });
-                                agm.deinit();
-                                return error.AuthChainTampered;
-                            };
-                            log.info("Auth HMAC chain verified successfully after reseal", &.{
-                                Attr.string("key_source", kr.key_id),
-                            });
-                            break :agm_blk agm;
-                        }
+                            agm.deinit();
+                            return error.AuthChainTampered;
+                        };
+                        log.warn("AUTH CHAIN RESEALED - unset GEODE_AUTH_RESEAL_CHAIN and GEODE_AUTH_RESEAL_ACCEPT_UNVERIFIED before next start", &.{
+                            Attr.string("key_source", kr.key_id),
+                        });
+                        break :agm_blk agm;
                     }
                     log.err("AUTH TAMPER DETECTED - auth chain verification failed", &.{
                         Attr.string("error", @errorName(err)),
                         Attr.string("key_source", kr.key_id),
                     });
+                    printAuthChainDamaged(allocator, &agm, data_dir, err);
                     agm.deinit();
                     return error.AuthChainTampered;
                 };
                 log.info("Auth HMAC chain verified successfully", &.{
                     Attr.string("key_source", kr.key_id),
                 });
+                if (!agm.storage.roles_signed)
+                    std.debug.print("[startup] WARNING: the auth chain of this store does not cover the users' roles: a role changed in the data files is not noticed. 'geode auth sign-roles' (offline) lists the roles and signs them.\n", .{});
             } else {
                 // First boot: bootstrap default admin user
                 const result = agm.bootstrapDefaultAdmin(&kr.key) catch |err| {
-                    if (err == error.PersistedAdminExists) {
-                        // 2026-07-01 incident guard: the in-memory load saw
-                        // zero auth records, but the engine still holds
-                        // persisted :User records on disk. Re-seeding from
-                        // GEODE_ADMIN_PASSWORD here is what silently rotated
-                        // a live server's admin credential to the env value.
-                        // Fail CLOSED instead: keep the auth graph manager
-                        // (so the persistent resolver stays wired and we
-                        // never fall through to the in-memory env-seeded
-                        // `ensureDefaultUser` path) and skip bootstrap. The
-                        // persisted credential remains authoritative; admin
-                        // login may fail this session until the operator
-                        // repairs the store — strictly better than silently
-                        // destroying the persisted credential.
-                        // (Review-0016: `PersistedAdminExists` is also the
-                        // fail-closed mapping for engine errors during the
-                        // persisted-record check — the AGM already logged the
-                        // precise underlying error; the breadcrumb wording
-                        // covers both refusal reasons.)
-                        log.err("ADMIN BOOTSTRAP SKIPPED: persisted admin records exist on disk but none were loaded (or the engine check failed); GEODE_ADMIN_PASSWORD/GEODE_DEFAULT_PASSWORD are IGNORED (persisted credential wins). Investigate __geode_security storage health, then restart.", &.{});
-                        std.debug.print("[startup] admin bootstrap SKIPPED: persisted admin records exist on disk but failed to load (or the engine check failed); GEODE_ADMIN_PASSWORD env ignored (persisted credential wins)\n", .{});
-                        agm.hmac_key = kr.key;
-                        break :agm_blk agm;
-                    }
+                    // `PersistedAdminExists`: users are stored and none was
+                    // loaded. Never seeded again from GEODE_ADMIN_PASSWORD
+                    // (2026-07-01: it replaced a live server's credential).
                     agm.deinit();
-                    printAuthStateUnavailable(data_dir, "bootstrapping the default admin user", err);
-                    return error.AuthGraphUnavailable;
+                    return authStateRefusal(data_dir, "bootstrapping the default admin user", err);
                 };
                 // SEC: never print the generated admin password to stderr.
                 // When neither `GEODE_ADMIN_PASSWORD` nor the documented
@@ -930,7 +980,7 @@ pub fn initialize(
     const ast_cache_size = blk: {
         if (getEnvVarOwned(allocator, "GEODE_AST_CACHE_SIZE")) |v| {
             defer allocator.free(v);
-            const parsed = std.fmt.parseInt(usize, v, 10) catch 0;
+            const parsed = std.fmt.parseInt(usize, v, 10) catch 2048;
             break :blk parsed;
         } else |_| {}
         break :blk 2048;
@@ -956,7 +1006,7 @@ pub fn initialize(
     const plan_cache_size = blk: {
         if (getEnvVarOwned(allocator, "GEODE_PLAN_CACHE_SIZE")) |v| {
             defer allocator.free(v);
-            const parsed = std.fmt.parseInt(usize, v, 10) catch 0;
+            const parsed = std.fmt.parseInt(usize, v, 10) catch 512;
             break :blk parsed;
         } else |_| {}
         break :blk 512;
@@ -1271,6 +1321,12 @@ pub fn wireAuthDDLCallbacks(agm: *auth_graph_manager.AuthGraphManager, allocator
     // 1. Publish the global AGM pointer (used by graphGrantCheck).
     auth_graph_manager.AuthGraphManager.setGlobal(agm);
 
+    const orphans = auth_startup_hydration.removeOrphanedUserRecords(allocator, agm) catch |err| {
+        log.err("Auth DDL startup: the records of removed users could not be removed; refusing to start", &.{Attr.string("error", @errorName(err))});
+        return err;
+    };
+    if (orphans > 0) log.warn("Auth DDL startup: removed records of users that no longer exist", &.{Attr.uint("count", orphans)});
+
     // 2. User-mutation write-through.
     user_mgmt.setPersistentUserWriter(.{
         .ctx = @ptrCast(agm),
@@ -1280,6 +1336,7 @@ pub fn wireAuthDDLCallbacks(agm: *auth_graph_manager.AuthGraphManager, allocator
         .rehash_password_fn = &writerRehashPassword,
         .set_role_fn = &writerSetRole,
         .set_active_fn = &writerSetActive,
+        .refuse_busy_fn = &geode.graph_storage_adapter.StorageAdapter.refuseBusySecurityGraph,
     });
 
     // 3. Role DDL persistence.
@@ -1305,6 +1362,7 @@ pub fn wireAuthDDLCallbacks(agm: *auth_graph_manager.AuthGraphManager, allocator
         .ctx = @ptrCast(agm),
         .grant_fn = &fleRoleGrantPersist,
         .revoke_fn = &fleRoleRevokePersist,
+        .refuse_busy_fn = &geode.graph_storage_adapter.StorageAdapter.refuseBusySecurityGraph,
     });
     // SONNY-6567 (5): every stored FLE role grant, or startup fails.
     const fle_loaded = auth_startup_hydration.hydrateFleRoleGrants(allocator, agm) catch |err| {

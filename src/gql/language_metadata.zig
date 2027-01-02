@@ -404,7 +404,7 @@ pub const functions = [_]FunctionInfo{
         .return_type = "INTEGER",
         .params = &[_]FunctionParam{.{ .name = "x", .type_name = "FLOAT" }},
         .compliance = .iso_gql,
-        .doc = "Round to nearest integer",
+        .doc = "Round to the nearest integer, or to a multiple of 10^-digits; half away from zero",
         .example = "RETURN round(3.5)",
     },
     .{

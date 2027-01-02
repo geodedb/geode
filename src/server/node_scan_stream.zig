@@ -1450,6 +1450,23 @@ const stream_fields = [_][]const u8{
     "offset_param",
 };
 
+// CANARY: REQ=REQ-AUDIT-QR9-EMPTY-NODE-TYPE; FEATURE="ResultMetadata"; ASPECT=EmptyNodeColumn; STATUS=TESTED; TEST=tests/test_audit_txn_functions.zig; OWNER=engine; UPDATED=2026-12-22
+/// The executor answered a query this stream could have served in `.node`
+/// mode (row-level security, a tenant scope or gRPC's authenticated sessions
+/// decline the stream) and no row matched: with no value to infer from, its
+/// column was declared NULL. The stream declares it NODE, and so does this.
+pub fn declareEmptyNodeColumn(allocator: std.mem.Allocator, def: *schema.SchemaDefinition, result: *const ExecutionResult, target: ?*const ast.Statement) !void {
+    if (result.rows.len != 0 or def.columns.items.len != 1) return;
+    const stmt = target orelse return;
+    if (stmt.* != .Query) return;
+    const eligibility = eligibleQuery(&stmt.Query) orelse return;
+    if (eligibility.mode != .node) return;
+    const col = &def.columns.items[0];
+    const declared = try allocator.dupe(u8, "NODE");
+    allocator.free(col.type);
+    col.type = declared;
+}
+
 fn eligibleQuery(q: *const ast.Query) ?Eligibility {
     if (!write_shape.onlyFields(q.*, &stream_fields)) return null;
     if (!write_shape.plainMatchClauses(q.*)) return null;

@@ -209,9 +209,13 @@ log_level: 'info'
 ```
 
 The others are `idle_timeout`, `persist_interval`,
-`idle_in_transaction_timeout`, `grpc_session_idle_timeout`,
+`idle_in_transaction_timeout`, `transaction_timeout` (how long a transaction may
+be open in all; `--transaction-timeout`, 0 = never), `grpc_session_idle_timeout`,
 `grpc_max_sessions_per_principal` and `require_capability_profile`
-(`src/server/cli_args.zig` `mergeFileConfig`).
+(`src/server/cli_args.zig` `mergeFileConfig`). Timeouts and limits are whole
+numbers, quoted or not, times in milliseconds; `geode serve` refuses to start
+(exit 2) on any other value, such as `10s`, and on one past the option's maximum,
+which the error names, here and on the command line.
 
 ### Environment Variables (Updated Set)
 
@@ -225,6 +229,10 @@ GEODE_DATA_DIR=/var/lib/geode
 # Transparent Data Encryption
 GEODE_TDE_KEY=<64 hex chars>   # Encrypts pages and the WAL of new data
 ```
+
+The number variables, with their defaults and ranges, are listed in
+[SERVER_FEATURES.md](SERVER_FEATURES.md#number-variables). `geode serve` refuses
+to start (exit 2) on a value that is malformed or out of range.
 
 ## Monitoring
 

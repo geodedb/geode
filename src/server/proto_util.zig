@@ -12,7 +12,7 @@ const eval = @import("../eval.zig");
 const property_codec = @import("../property_value_codec.zig");
 const unique_constraints = @import("../execution/unique_constraints.zig");
 const storage_dispatch = @import("../execution/storage_dispatch.zig");
-const fle_integration = @import("../fle_integration.zig");
+const fle_values = @import("../fle_values.zig");
 
 pub const ParamBindings = struct {
     names: []const []const u8,
@@ -227,7 +227,10 @@ pub fn mapError(err: anyerror) ErrorInfo {
         error.SessionCommitFailed => .{ .code = "40000", .message = "The transaction's changes could not be committed to storage; the transaction was rolled back" },
         // SONNY-6658: an auto-commit statement's undo could not be written
         // to the durable undo log before a change; the statement was undone.
-        error.StatementUndoNotDurable => .{ .code = "40000", .message = "The statement's undo could not be written to the durable undo log; its changes were rolled back" },
+        // An earlier rollback's end is not in that log yet; the change can
+        // succeed once the log can be written.
+        error.RollbackNotRecorded => .{ .code = "40000", .message = "The end of an earlier rollback could not be written to the durable undo log, and changes are refused until it is; the statement's changes were rolled back. Check the data directory's free space" },
+        error.StatementUndoNotDurable => .{ .code = "40000", .message = "The statement's undo could not be written to the durable undo log; the statement's changes were rolled back. Check the data directory's free space" },
         error.StatementCommitFailed => .{ .code = "40000", .message = "The statement's changes could not be committed to storage; it was rolled back" },
         error.NoActiveTransaction => .{ .code = "25000", .message = "No active transaction" },
         // SONNY-3348 (round 18, I2): COMMIT of a transaction a failed
@@ -279,6 +282,11 @@ pub fn mapError(err: anyerror) ErrorInfo {
         error.GraphLockOrder => .{ .code = "0A000", .message = "geode.fle.migrateEncrypt of another graph than the session's: USE GRAPH <graph> first" },
         error.MigrationInterrupted => .{ .code = "58030", .message = "The FLE migration stopped part way; the batches done are kept. Run it again to finish" },
         error.MergeOnEncryptedField => .{ .code = "0A000", .message = "MERGE on an FLE-encrypted property is not supported: the stored value is randomized ciphertext, so a pattern value never matches it and MERGE would create a duplicate. MERGE on an unencrypted key and set the encrypted property with ON CREATE SET / SET" },
+        error.EncryptedFieldNotReplicable => .{ .code = "0A000", .message = "In cluster mode a CREATE or MERGE cannot set an FLE-encrypted property: the Raft log would hold its plaintext. Nothing was written; create the node without it, then set it with MATCH ... SET (not available for a relationship)" },
+        error.FleValueNotEncodable => .{ .code = "0A000", .message = "A value of this type cannot be stored in an FLE-encrypted property; nothing was written" },
+        error.FieldAnnotationNotSupported => .{ .code = "0A000", .message = "Field annotations (@encrypted, @searchable, @visible, ...) are not supported and would protect nothing; the graph type was not created. To encrypt a property: CALL geode.fle.configureField('<label>', '<property>', {visibility: ['<role>']})" },
+        error.FleRemovalNotPermitted => .{ .code = "42501", .message = "Removing an FLE-encrypted property value needs an FLE role on the visibility list of the property (an Admin too); removing a label that encrypts properties needs an Admin acting under a role on the list of each of them; nothing was written" },
+        error.FleValueTooLarge => .{ .code = "22001", .message = "The value is too large for an FLE-encrypted property, which holds at most 64 KiB (65536 bytes); nothing was written" },
         error.IndexOnEncryptedField => .{ .code = "0A000", .message = "The field is FLE-encrypted: an index or UNIQUE / NODE KEY constraint over it would hold ciphertext (or plaintext); none can be created. Equality search over an encrypted field is not available; index or constrain an unencrypted property instead" },
         error.EncryptedFieldIndexed => .{ .code = "0A000", .message = "The field has an index or a UNIQUE / NODE KEY constraint over it; drop it before encrypting the field" },
         // SONNY-6341: CALL geode.fle.grantRole / revokeRole.
@@ -286,7 +294,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         error.FleRoleRevokeNotPersisted => .{ .code = "58030", .message = "The FLE role revoke is in effect but could not be saved to the security graph; the role may return at the next start. Retry it" },
         error.FleRoleUserNotFound => .{ .code = "42002", .message = "User does not exist" },
         error.InvalidFleRole => .{ .code = "22023", .message = "An FLE role name is non-empty and uses only letters, digits, '_' and '-'" },
-        error.FleCatalogUnavailable => .{ .code = "58030", .message = "The FLE catalog could not be loaded, so which fields are encrypted is unknown; string property writes and reads are refused until it is restored (see the server log)" },
+        error.FleCatalogUnavailable => .{ .code = "58030", .message = "The FLE catalog could not be loaded, so which fields are encrypted is unknown; property writes and property reads, of any type, are refused until it is restored (see the server log)" },
         // SONNY-6327: an encrypted value the principal may read does not
         // decrypt (damaged, or written under another key or identity).
         error.FleDecryptionFailed => .{ .code = "58030", .message = "An encrypted property value could not be decrypted (damaged, or written under another FLE key); the read is refused (see the server log)" },
@@ -298,6 +306,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // is unchanged; a delete, a disable, a password change or a role
         // downgrade locks the user out until a change to it is saved or the
         // next start.
+        error.SecurityCheckNotInstalled => .{ .code = "58000", .message = "This process was started without the check that keeps a security change apart from other writers of the security graph; nothing was changed. Report this as a defect" },
         error.UserNotPersisted => .{ .code = "58030", .message = "The change to the user could not be saved to the security graph and was not made; a delete, disable, password change or role downgrade locks the user out until a change to it is saved. Retry it" },
         // SONNY-3038: CREATE ROLE (not created) or DROP ROLE (removed now,
         // but its stored record returns at the next start).
@@ -372,6 +381,13 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // statement undone; 40001 = serialization_failure, retry it. Matched
         // by name, so it compiles against engines without the error.
         error.WriteConflict => .{ .code = "40001", .message = "WriteConflict: another open transaction was writing the same storage page; the write was not applied, retry it" },
+        // First writer wins (`undo_conflicts`). Any failed statement of an
+        // explicit transaction rolls it back (SONNY-2799).
+        error.TransactionConflict => .{ .code = "40001", .message = "TransactionConflict: another open transaction has changed the same data, and holds it until it ends. Nothing was applied: retry the statement, or, if it was in a transaction, which was rolled back, the whole transaction" },
+        error.TransactionTooLarge => .{ .code = "53200", .message = "TransactionTooLarge: the transaction has changed more data than one transaction may hold (the transaction's limit); it was rolled back. Commit in smaller transactions" },
+        error.UserTransactionsTooLarge => .{ .code = "53200", .message = "UserTransactionsTooLarge: this user's open transactions together have changed more data than one user's may hold (the user's limit); this transaction was rolled back. Retry it once the user's others have ended, or in smaller transactions" },
+        error.OpenTransactionsTooLarge => .{ .code = "53200", .message = "OpenTransactionsTooLarge: the open transactions together have changed more data than the server tracks (the server's limit); this transaction was rolled back. Retry it once others have ended, or in smaller transactions" },
+        error.ConstraintAfterOwnChange => .{ .code = "25001", .message = "CREATE CONSTRAINT cannot follow changes of its label or properties in the same transaction: ROLLBACK would undo them, but not the constraint. Commit them first" },
         // GAP-0923: ABAC policy DDL validation (duplicate name rejected).
         error.PolicyAlreadyExists => .{ .code = "42710", .message = "Duplicate policy name" },
         error.IncompatibleIndexDataType => .{ .code = "42804", .message = "Incompatible index data type" },
@@ -623,7 +639,9 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // hash being unusable, which a retry does not cure: 58000, the class
         // of the other damaged-stored-data errors (DataCorruption, ...).
         // Neither is 28000: the credential was not checked.
-        error.AuthUnavailable => .{ .code = "53000", .message = auth_unavailable_message },
+        // SecurityStoreUnavailable: the check of the statement's user waited
+        // for the store and gave up; it answered 58000.
+        error.AuthUnavailable, error.SecurityStoreUnavailable => .{ .code = "53000", .message = auth_unavailable_message },
         error.AuthCredentialInvalid => .{ .code = "58000", .message = auth_credential_invalid_message },
         error.Unauthorized => .{ .code = "42501", .message = "Permission denied" },
         // GAP-0840: strict-tenancy rejected a tenant-scoped operation with no
@@ -733,6 +751,9 @@ pub fn mapError(err: anyerror) ErrorInfo {
         error.Timeout => .{ .code = "08006", .message = "Timeout: cluster write outcome unknown — the entry may have committed but local apply could not be confirmed in time; retry ONLY with an idempotency key" },
         error.ClusterNotLeader => .{ .code = "40001", .message = "ClusterNotLeader: cluster write not applied here — this node is not the leader; retry against the current leader" },
         error.ClusterWriteNotReplicable => .{ .code = "40001", .message = "ClusterWriteNotReplicable: cluster write not applied here — the leader could not replicate this write shape; retry against the current leader" },
+        // Audit GD-2: another write changed the node's labels or protected
+        // values meanwhile, or the leader's store is behind its log.
+        error.ClusterFleStateNotCurrent => .{ .code = "40001", .message = "ClusterFleStateNotCurrent: cluster write not applied: the labels or FLE-encrypted values of a node it writes changed meanwhile, or this leader has not applied its log yet; retry" },
         // SONNY-3348 (round 19): the leader could not propose a statement's
         // entry (nothing was proposed; nothing applied).
         error.ClusterProposeFailed => .{ .code = "40001", .message = "ClusterProposeFailed: cluster write not applied — the leader could not propose the statement's entry; retry against the current leader" },
@@ -1146,9 +1167,9 @@ fn nodeToProto(allocator: std.mem.Allocator, node: graph_store.Node) !schema.Nod
     var it = node.properties.iterator();
     while (it.next()) |entry| {
         const key = try allocator.dupe(u8, entry.key_ptr.*);
-        // SONNY-6327: a string through the FLE read policy (RETURN n sent
-        // the stored bytes: ciphertext, to every principal).
-        const val = try entityPropertyToProto(allocator, .node, if (node.labels.len > 0) node.labels[0] else "Unknown", node.id, node.tenant_id, entry.key_ptr.*, entry.value_ptr.*);
+        // SONNY-6327: through the FLE read policy (RETURN n sent the stored
+        // bytes: ciphertext, to every principal).
+        const val = try entityPropertyToProto(allocator, fle_values.nodeOwner(&node), entry.key_ptr.*, entry.value_ptr.*);
         try props.append(allocator, .{ .key = key, .value = val });
     }
     return .{
@@ -1163,7 +1184,7 @@ fn edgeToProto(allocator: std.mem.Allocator, edge: graph_store.Edge) !schema.Edg
     var it = edge.properties.iterator();
     while (it.next()) |entry| {
         const key = try allocator.dupe(u8, entry.key_ptr.*);
-        const val = try entityPropertyToProto(allocator, .edge, edge.label, edge.id, edge.tenant_id, entry.key_ptr.*, entry.value_ptr.*);
+        const val = try entityPropertyToProto(allocator, fle_values.edgeOwner(&edge), entry.key_ptr.*, entry.value_ptr.*);
         try props.append(allocator, .{ .key = key, .value = val });
     }
     return .{
@@ -1176,23 +1197,17 @@ fn edgeToProto(allocator: std.mem.Allocator, edge: graph_store.Edge) !schema.Edg
 }
 
 // CANARY: REQ=REQ-SONNY-6327-FLE-READ-POLICY; FEATURE="FieldLevelEncryption"; ASPECT=WireEncoding; STATUS=TESTED; TEST=tests/test_sonny6327_fle_read_gaps.zig; OWNER=security; UPDATED=2026-11-11
-/// SONNY-6327: a property of a whole node, edge or path on the wire. A
-/// string goes through the shared FLE read policy for a whole entity
-/// (`fle_integration.readStoredStringForEntity`).
+/// SONNY-6327: a property of a whole node, edge or path on the wire, through
+/// the shared FLE read policy for a whole entity (`fle_values.readForEntity`).
 fn entityPropertyToProto(
     allocator: std.mem.Allocator,
-    kind: fle_integration.EntityKind,
-    type_name: []const u8,
-    id: u64,
-    record_tenant: []const u8,
+    owner: fle_values.Owner,
     key: []const u8,
     value: graph_store.PropertyValue,
 ) !schema.Value {
-    if (value == .String) {
-        const shown = try fle_integration.readStoredStringForEntity(allocator, kind, type_name, key, value.String, id, record_tenant);
-        return .{ .kind = .{ .string_val = .{ .value = shown, .kind = .STRING } } };
-    }
-    return propertyValueToProto(allocator, value);
+    const shown = try fle_values.readForEntity(allocator, owner, key, value);
+    defer shown.deinit(allocator);
+    return propertyValueToProto(allocator, shown.value);
 }
 
 fn propertyValueToProto(allocator: std.mem.Allocator, value: graph_store.PropertyValue) !schema.Value {

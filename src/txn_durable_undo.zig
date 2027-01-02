@@ -21,6 +21,8 @@
 //!   * ROLLBACK. When a rollback has undone the transaction and the undo's
 //!     changes have committed in the engine, a ROLLED_BACK record is appended
 //!     and fsynced.
+//!     When it cannot be written, no change is accepted until it is
+//!     (`ensureSealed`).
 //!   * RECOVERY. At startup, once the store is open and before any request
 //!     is served (`recoverAtStartup`), every transaction with entries and
 //!     neither record is undone: its entries, newest first across all such
@@ -39,7 +41,7 @@
 //! holds property values. A sealed body that does not authenticate refuses
 //! the start.
 //!
-//! `boot` is a random number drawn when the log opens: transaction ids
+//! `boot` is a number drawn when the log opens, half of it random (`with_claims`): transaction ids
 //! (`txn_undo_log`'s) restart at 1 in every process, and a log that recovery
 //! could not empty still holds the previous process's.
 //!
@@ -52,6 +54,8 @@ const gs = @import("graph_storage");
 const txn_undo_log = @import("txn_undo_log.zig");
 const graph_store = @import("graph_store.zig");
 const statement_undo = @import("statement_undo.zig");
+const undo_conflicts = @import("undo_conflicts.zig");
+const gsa = @import("storage/graph_storage_adapter.zig");
 const logging = @import("logging");
 const log = logging.scoped("txn_durable_undo");
 const Attr = logging.Attr;
@@ -581,17 +585,48 @@ pub fn losersNewestFirst(allocator: std.mem.Allocator, parsed: *const Parsed) ![
 // The process's log
 // ---------------------------------------------------------------------------
 
+// CANARY: REQ=REQ-AUDIT-QR3-OLD-LOG-WARNING; FEATURE="TransactionManagement"; ASPECT=EarlierVersionLog; STATUS=TESTED; TEST=tests/test_audit_txn_claims.zig; OWNER=storage; UPDATED=2026-12-22
+/// The high half of a run's `boot` since open transactions keep each other's
+/// data apart (`undo_conflicts`). An earlier version's is random, and it reads
+/// this one as any other. Its log lacks auto-commit statements on one shard,
+/// so their changes over a lost transaction's cannot be told, and go with it.
+const with_claims: u64 = 0x67_65_6f_31 << 32;
+
+fn byEarlierVersion(boot: u64) bool {
+    return boot & (std.math.maxInt(u32) << 32) != with_claims;
+}
+
 pub const Log = struct {
     allocator: std.mem.Allocator,
     path: []u8,
     file: std.Io.File,
     cipher: ?Cipher,
     boot: u64,
+    /// The graphs of the transactions an earlier version left open, which
+    /// `recoverAtStartup` undid. Empty: none.
+    earlier_version_graphs: []const u8 = "",
     mutex: std.Io.Mutex = std.Io.Mutex.init,
     /// Bytes in the file; the next record is written here.
     end: u64 = 0,
     /// Transactions of this process with entries and no end record yet.
-    open_txns: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    open_txns: std.AutoHashMapUnmanaged(u64, TxnState) = .empty,
+    /// How many of `open_txns` are `.rolled_back`.
+    unsealed: std.atomic.Value(u32) = .init(0),
+    /// A `.kept` transaction's graph is not known, so no graph may commit.
+    kept_unknown_graph: std.atomic.Value(bool) = .init(false),
+    /// The file has a transaction of an earlier run that recovery could not
+    /// undo whole (`keepFailed`): it is not emptied before the next start.
+    keeps_earlier: bool = false,
+
+    const TxnState = enum {
+        open,
+        /// Undone and over, but its ROLLED_BACK record could not be written:
+        /// a restart undoes it again (`sealPendingLocked`).
+        rolled_back,
+        /// Its undo could not undo every change (`keepForRestart`): never
+        /// recorded as ended, so the next start undoes it.
+        kept,
+    };
 
     fn lock(self: *Log) void {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -615,7 +650,7 @@ pub const Log = struct {
             .permissions = std.Io.File.Permissions.fromMode(0o600),
         });
         errdefer file.close(io);
-        var boot_bytes: [8]u8 = undefined;
+        var boot_bytes: [4]u8 = undefined;
         try io.randomSecure(&boot_bytes);
         const cipher = try cipherForDataDir(allocator, data_dir, encryption_key);
         self.* = .{
@@ -623,7 +658,7 @@ pub const Log = struct {
             .path = path,
             .file = file,
             .cipher = cipher,
-            .boot = std.mem.readInt(u64, &boot_bytes, .little),
+            .boot = with_claims | std.mem.readInt(u32, &boot_bytes, .little),
             .end = try file.length(io),
         };
         return self;
@@ -634,6 +669,7 @@ pub const Log = struct {
         self.file.close(io);
         if (self.cipher) |*c| c.deinit();
         self.open_txns.deinit(self.allocator);
+        self.allocator.free(self.earlier_version_graphs);
         self.allocator.free(self.path);
         self.allocator.destroy(self);
     }
@@ -644,6 +680,7 @@ pub const Log = struct {
     fn writeSyncedLocked(self: *Log, bytes: []const u8) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         errdefer self.file.setLength(io, self.end) catch {};
+        if (statement_undo.test_unit_faults.take()) return error.InjectedUndoLogFailure;
         try self.file.writePositionalAll(io, bytes, self.end);
         try self.file.sync(io);
         self.end += bytes.len;
@@ -666,27 +703,61 @@ pub const Log = struct {
         }
         self.lock();
         defer self.unlock();
+        try self.sealPendingLocked();
         try self.open_txns.ensureUnusedCapacity(self.allocator, 1);
         try self.writeSyncedLocked(out.items);
-        self.open_txns.putAssumeCapacity(txn, {});
+        const state = self.open_txns.getOrPutAssumeCapacity(txn);
+        // A `.kept` one stays kept.
+        if (!state.found_existing) state.value_ptr.* = .open;
         _ = records_written_total.fetchAdd(entries.len, .monotonic);
     }
 
     /// Transaction `txn` ended (`kind`: committed or rolled back). A
     /// transaction that wrote no entry needs no record. When none of this
     /// process's transactions is open any more, the log is emptied.
+    ///
+    /// A ROLLED_BACK record that cannot be written stays due: its transaction
+    /// is undone, but the log still reads as if it were open. A `.kept`
+    /// transaction, partly undone, cannot commit.
     pub fn markEnded(self: *Log, txn: u64, kind: RecordKind) !void {
         std.debug.assert(kind != .entry);
         self.lock();
         defer self.unlock();
-        if (!self.open_txns.contains(txn)) return;
+        const state = self.open_txns.getPtr(txn) orelse return;
+        if (state.* == .kept) return if (kind == .committed) error.TransactionPartlyUndone;
+        if (kind == .rolled_back and state.* == .open) {
+            state.* = .rolled_back;
+            _ = self.unsealed.fetchAdd(1, .release);
+        }
+        try self.sealPendingLocked();
+        if (kind == .rolled_back) return;
+        try self.writeEndLocked(txn, kind);
+    }
+
+    // CANARY: REQ=REQ-AUDIT-QR3-ROLLBACK-SEAL; FEATURE="TransactionManagement"; ASPECT=PendingSeals; STATUS=TESTED; TEST=tests/test_audit_txn_functions.zig; OWNER=storage; UPDATED=2026-12-22
+    /// Write the ROLLED_BACK records that are due. Until they are on disk
+    /// nothing may commit (`ensureSealed`): the next start would undo those
+    /// transactions again, over it. `self` locked.
+    fn sealPendingLocked(self: *Log) !void {
+        while (self.unsealed.load(.monotonic) != 0) {
+            const txn = blk: {
+                var it = self.open_txns.iterator();
+                while (it.next()) |e| if (e.value_ptr.* == .rolled_back) break :blk e.key_ptr.*;
+                unreachable;
+            };
+            try self.writeEndLocked(txn, .rolled_back);
+            _ = self.unsealed.fetchSub(1, .release);
+        }
+    }
+
+    fn writeEndLocked(self: *Log, txn: u64, kind: RecordKind) !void {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         defer out.deinit(self.allocator);
         try appendRecord(self.allocator, &out, if (self.cipher) |*c| c else null, kind, self.boot, txn, &.{});
         try self.writeSyncedLocked(out.items);
         _ = self.open_txns.remove(txn);
         _ = records_written_total.fetchAdd(1, .monotonic);
-        if (self.open_txns.count() == 0) self.truncateLocked();
+        if (self.open_txns.count() == 0 and !self.keeps_earlier) self.truncateLocked();
     }
 
     /// Empty the file. Every record in it is of an ended transaction, so a
@@ -741,7 +812,14 @@ pub const RecoveryReport = struct {
 /// back (see the module doc), then empty the log. Runs at startup, after
 /// the store opened and before any request is served; nothing else writes.
 /// An entry that cannot be undone is logged and counted, and the rest are
-/// still undone (as at ROLLBACK, where it answers 40003).
+/// still undone (as at ROLLBACK, where it answers 40003); its transaction
+/// stays in the log for the next start, and until then its graphs are
+/// quarantined, as after an incomplete ROLLBACK.
+///
+/// Transactions never change the same data while both are open
+/// (`undo_conflicts`), but a log an earlier version wrote can have a
+/// committed change after a lost one: such an entry is not undone over it.
+/// One that the log lacks (see `with_claims`) is undone; the graphs are named.
 pub fn recoverAtStartup(l: *Log, store: *graph_store.GraphStore) !RecoveryReport {
     const allocator = l.allocator;
     var report: RecoveryReport = .{};
@@ -759,23 +837,43 @@ pub fn recoverAtStartup(l: *Log, store: *graph_store.GraphStore) !RecoveryReport
 
     const order = try losersNewestFirst(allocator, &parsed);
     defer allocator.free(order);
+    var seen: std.AutoHashMapUnmanaged(TxnKey, void) = .empty;
+    defer seen.deinit(allocator);
+    // Transactions with an entry that could not be undone.
+    var failed: std.AutoHashMapUnmanaged(TxnKey, void) = .empty;
+    defer failed.deinit(allocator);
     if (order.len > 0) {
-        var seen: std.AutoHashMapUnmanaged(TxnKey, void) = .empty;
-        defer seen.deinit(allocator);
         for (order) |i| {
             const r = parsed.records.items[i];
             try seen.put(allocator, .{ .boot = r.boot, .txn = r.txn }, {});
         }
         report.txns = seen.count();
         report.entries = order.len;
+        const advice = "transaction undo log: an earlier version stopped with transactions open. Undoing them can also undo changes that other sessions committed over theirs: check the data of these graphs. To avoid this, end all transactions and stop the server cleanly before an upgrade";
+        // Without memory for the names the start goes on, and names none.
+        if (earlierVersionGraphs(test_names_allocator orelse allocator, store, &parsed, order)) |earlier| {
+            allocator.free(l.earlier_version_graphs);
+            l.earlier_version_graphs = earlier;
+            if (earlier.len > 0) log.warn(advice, &.{Attr.string("graphs", earlier)});
+        } else |err| log.warn(advice, &.{ Attr.string("graphs", "(not listed)"), Attr.string("error", @errorName(err)) });
 
         statement_undo.suspendCapture();
         defer statement_undo.resumeCapture();
         var repair = txn_undo_log.IndexRepair.init(allocator);
         defer repair.finish(store);
+
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var ends: Ended = .empty;
+        for (parsed.records.items) |r| if (r.kind != .entry) try ends.put(a, .{ .boot = r.boot, .txn = r.txn }, r.kind == .committed);
+        const overwritten = try undo_conflicts.overwritten(a, store, parsed.records.items, &ends, endedOf);
         for (order) |i| {
-            txn_undo_log.undoEntryLogged(store, parsed.records.items[i].entry.?, &repair) catch |err| {
+            if (overwritten.contains(i)) continue;
+            const r = parsed.records.items[i];
+            recoverEntry(store, r.entry.?, &repair) catch |err| {
                 report.failed_entries += 1;
+                try failed.put(allocator, .{ .boot = r.boot, .txn = r.txn }, {});
                 log.err("transaction undo log: an entry of a transaction open at the crash could not be undone; it is partly applied", &.{Attr.string("error", @errorName(err))});
             };
         }
@@ -789,12 +887,123 @@ pub fn recoverAtStartup(l: *Log, store: *graph_store.GraphStore) !RecoveryReport
     _ = recovered_entries_total.fetchAdd(report.entries, .monotonic);
     _ = recovery_failures_total.fetchAdd(report.failed_entries, .monotonic);
 
+    if (failed.count() > 0) {
+        try keepFailed(l, store, &parsed, &seen, &failed);
+        return report;
+    }
     // The undo's changes were committed by the engine as they ran (no
     // transaction is open here), so the log can go.
     l.lock();
     defer l.unlock();
     if (l.end != 0 or raw.len != 0) l.truncateLocked();
     return report;
+}
+
+/// A test's: the allocator that names the graphs.
+pub var test_names_allocator: ?std.mem.Allocator = null;
+
+/// The graphs, sorted, of the entries `order` that an earlier version wrote.
+fn earlierVersionGraphs(allocator: std.mem.Allocator, store: *graph_store.GraphStore, parsed: *const Parsed, order: []const usize) error{OutOfMemory}![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (order) |i| {
+        const r = parsed.records.items[i];
+        if (!byEarlierVersion(r.boot)) continue;
+        openGraphOf(store, r.entry.?);
+        const name = graphOf(store, r.entry.?) catch |err| blk: {
+            log.warn("transaction undo log: the graph of an entry could not be read", &.{Attr.string("error", @errorName(err))});
+            break :blk "(unknown)";
+        } orelse continue;
+        if (!names.contains(name)) try names.put(a, try a.dupe(u8, name), {});
+    }
+    std.mem.sort([]const u8, names.keys(), {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
+    return std.mem.join(allocator, ", ", names.keys());
+}
+
+/// At the start `entry`'s graph may not be open yet, for `graphOf`, which
+/// reports what stays unread.
+fn openGraphOf(store: *graph_store.GraphStore, entry: UndoEntry) void {
+    switch (entry) {
+        inline .CreateEdge, .SetEdgeProperty, .RemoveEdgeProperty => |e| _ = store.edgeExistsForUndo(e.edge_id) catch {},
+        inline .CreateNode, .SetNodeProperty, .RemoveNodeProperty, .AddNodeLabel, .RemoveNodeLabel => |e| _ = store.nodeExistsForUndo(e.node_id) catch {},
+        .DeleteNode, .DeleteEdge => {},
+    }
+}
+
+/// `entry`'s graph. It names it, or its node or relationship is read; null for
+/// one that is gone: a later entry deleted it, and names it.
+fn graphOf(store: *graph_store.GraphStore, entry: UndoEntry) !?[]const u8 {
+    switch (entry) {
+        inline .CreateNode, .CreateEdge, .DeleteNode, .DeleteEdge => |e| if (e.graph_name.len > 0) return e.graph_name,
+        else => {},
+    }
+    switch (entry) {
+        inline .CreateEdge, .SetEdgeProperty, .RemoveEdgeProperty => |e| {
+            const edge = (try store.getEdgeHydratedChecked(e.edge_id)) orelse return null;
+            return edge.graph_name;
+        },
+        inline .CreateNode, .SetNodeProperty, .RemoveNodeProperty, .AddNodeLabel, .RemoveNodeLabel => |e| {
+            const node = (try store.getNodePtrHydratedChecked(e.node_id)) orelse return null;
+            return node.graph_name;
+        },
+        .DeleteNode, .DeleteEdge => return null,
+    }
+}
+
+/// How each ended transaction ended: true, it committed.
+const Ended = std.AutoHashMapUnmanaged(TxnKey, bool);
+
+fn endedOf(ends: *const Ended, r: Record) ?bool {
+    return ends.get(.{ .boot = r.boot, .txn = r.txn });
+}
+
+/// Undo one entry. A created node that still has relationships is kept: they
+/// are committed (an earlier version did not log every change it let follow
+/// an open transaction's).
+fn recoverEntry(store: *graph_store.GraphStore, entry: UndoEntry, repair: *txn_undo_log.IndexRepair) !void {
+    if (statement_undo.takeTestUndoFailure()) return error.InjectedUndoFailure;
+    if (entry == .CreateNode) {
+        const id = entry.CreateNode.node_id;
+        if (try store.nodeExistsForUndo(id)) {
+            const links = (try store.getOutgoingEdgeIdsChecked(id)).len + (try store.getIncomingEdgeIdsChecked(id)).len;
+            if (links > 0) return log.warn("transaction undo log: a node of a transaction open at the last stop is kept: committed relationships use it", &.{Attr.uint("relationships", links)});
+        }
+    }
+    return txn_undo_log.undoEntryLogged(store, entry, repair);
+}
+
+/// Recovery undid the transactions `undone`, but not all of `failed`: those
+/// stay in the log for the next start, and no commit may reach their graphs
+/// before it. The others are recorded as rolled back.
+fn keepFailed(l: *Log, store: *graph_store.GraphStore, parsed: *const Parsed, undone: *const std.AutoHashMapUnmanaged(TxnKey, void), failed: *const std.AutoHashMapUnmanaged(TxnKey, void)) !void {
+    var graphs: Graphs = .{};
+    for (parsed.records.items) |r| if (r.entry) |entry| if (failed.contains(.{ .boot = r.boot, .txn = r.txn })) {
+        openGraphOf(store, entry);
+        graphs.resolve(store, entry);
+    };
+    if (graphs.unknown or graphs.len == 0) l.kept_unknown_graph.store(true, .release);
+    for (graphs.items[0..graphs.len]) |mg| gsa.quarantineAfterTxnFailure(mg, .commit_failed, error.RollbackIncomplete, "an incomplete undo at the start");
+    l.lock();
+    defer l.unlock();
+    l.keeps_earlier = true;
+    // After a torn record nothing written would be read.
+    l.end = parsed.valid_len;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(l.allocator);
+    var it = undone.keyIterator();
+    while (it.next()) |k| if (!failed.contains(k.*)) try appendRecord(l.allocator, &out, if (l.cipher) |*c| c else null, .rolled_back, k.boot, k.txn, &.{});
+    try l.file.setLength(std.Io.Threaded.global_single_threaded.io(), l.end);
+    try l.writeSyncedLocked(out.items);
+    log.err("transaction undo log: some changes of transactions open at the last stop could not be undone; their graphs refuse reads and writes until a restart undoes them", &.{
+        Attr.uint("transactions", failed.count()),
+        Attr.uint("graphs", graphs.len),
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -839,7 +1048,14 @@ pub fn noteCreateIntent(entry: UndoEntry) !void {
 
 /// Does a create about to be made need its intent noted? Inside an explicit
 /// transaction, or an auto-commit statement (SONNY-6658).
+///
+/// Not while an undo is replayed: the DELETE it undoes is in the log already
+/// (or its statement's record was never due), and undoing that again after a
+/// crash in the middle completes the entity it finds
+/// (`txn_undo_log.undoEntryLogged`). So a rollback writes nothing to the log
+/// but its end, and a full disk does not make it incomplete.
 pub fn wantsCreateIntents() bool {
+    if (statement_undo.suspended()) return false;
     return active() or statement_undo.wantsCreateIntents();
 }
 
@@ -847,7 +1063,7 @@ pub fn wantsCreateIntents() bool {
 /// ids increasing): one record each, one fsync. In an auto-commit statement
 /// (SONNY-6658) they are kept in its record until it next writes the log.
 pub fn noteCreateIntents(entries: []const UndoEntry) !void {
-    if (entries.len == 0) return;
+    if (entries.len == 0 or statement_undo.suspended()) return;
     if (!active()) return statement_undo.noteCreateIntents(entries);
     try logForThread(entries);
     t_intent_lo = entryId(entries[0]);
@@ -888,6 +1104,114 @@ pub fn markStatementEnded(id: u64, kind: RecordKind) !void {
     try l.markEnded(id, kind);
 }
 
+/// Before a change is committed: is every finished rollback recorded in the
+/// log? One that is not would be undone again at the next start, over the
+/// change. The missing records are written now; when that fails too, the
+/// change is refused (40000) and the next one tries again.
+///
+/// `error.RollbackNotRecorded` is this refusal's alone. It is local to the
+/// node: the same change can succeed on it when it is run again, once the log
+/// can be written.
+pub fn ensureSealed() error{RollbackNotRecorded}!void {
+    const l = g_log orelse return;
+    if (l.kept_unknown_graph.load(.acquire)) return error.RollbackNotRecorded;
+    if (l.unsealed.load(.acquire) == 0) return;
+    l.lock();
+    defer l.unlock();
+    l.sealPendingLocked() catch |err| {
+        log.err("transaction undo log: a rollback is still not recorded; writes are refused until it is", &.{Attr.string("error", @errorName(err))});
+        return error.RollbackNotRecorded;
+    };
+}
+
+/// The graphs an undo's entries changed. Null fields, and no graph at all,
+/// say that some graph is not known.
+pub const Graphs = struct {
+    items: [8]*gsa.ManagedGraph = undefined,
+    len: usize = 0,
+    unknown: bool = false,
+    last: u64 = 0,
+
+    /// The calling thread's transaction's, or, outside one, those `entries`
+    /// (an auto-commit statement's) changed.
+    pub fn of(store: *graph_store.GraphStore, entries: []const UndoEntry) Graphs {
+        var self: Graphs = .{};
+        if (g_log == null) return self;
+        const txn = txn_undo_log.currentThreadTxnId();
+        if (txn != 0) return ofTxn(txn);
+        for (entries) |entry| self.resolve(store, entry);
+        return self;
+    }
+
+    /// Every graph transaction `txn` has a claim in.
+    pub fn ofTxn(txn: u64) Graphs {
+        var self: Graphs = .{};
+        if (g_log != null) undo_conflicts.live.forGraphs(txn, &self, addName) catch self.setUnknown();
+        return self;
+    }
+
+    /// `entry`'s graph (`graphOf`).
+    fn resolve(self: *Graphs, store: *graph_store.GraphStore, entry: UndoEntry) void {
+        const name = graphOf(store, entry) catch return self.setUnknown();
+        if (name) |n| self.addName(n);
+    }
+
+    fn setUnknown(self: *Graphs) void {
+        self.unknown = true;
+    }
+
+    fn addName(self: *Graphs, name: []const u8) void {
+        const hash = std.hash.Wyhash.hash(0, name);
+        if (name.len == 0 or (self.len > 0 and self.last == hash)) return;
+        self.last = hash;
+        const ad = graph_store.getGlobalAdapter() orelse return;
+        const mg = ad.openedGraph(name) orelse return self.setUnknown();
+        if (std.mem.indexOfScalar(*gsa.ManagedGraph, self.items[0..self.len], mg) != null) return;
+        if (self.len == self.items.len) {
+            self.unknown = true;
+            return;
+        }
+        self.items[self.len] = mg;
+        self.len += 1;
+    }
+};
+
+/// Undoing `txn` (a transaction, or an auto-commit statement's durable id)
+/// failed for some change. If the log has it, its entries stay for the next
+/// start, which undoes it; until then `graphs` are quarantined (when one is
+/// not known, every write is refused), or that undo would reach later
+/// commits.
+pub fn keepForRestart(txn: u64, graphs: Graphs, err: anyerror) void {
+    const l = g_log orelse return;
+    const unknown = graphs.unknown or graphs.len == 0;
+    {
+        l.lock();
+        defer l.unlock();
+        const state = l.open_txns.getPtr(txn) orelse return;
+        if (state.* == .rolled_back) return;
+        state.* = .kept;
+        if (unknown) l.kept_unknown_graph.store(true, .release);
+    }
+    if (unknown) log.err("an undo is incomplete and its graph is not known; writes are refused until the restart that undoes it", &.{Attr.string("error", @errorName(err))});
+    for (graphs.items[0..graphs.len]) |mg| gsa.quarantineAfterTxnFailure(mg, .commit_failed, err, "an incomplete undo");
+}
+
+/// `keepForRestart` for the calling thread's transaction.
+pub fn keepThreadTxnForRestart(graphs: Graphs, err: anyerror) void {
+    const txn = txn_undo_log.currentThreadTxnId();
+    if (txn != 0) keepForRestart(txn, graphs, err);
+}
+
+/// Is an earlier undo of the calling thread's transaction incomplete?
+pub fn threadTxnKept() bool {
+    const l = g_log orelse return false;
+    const txn = txn_undo_log.currentThreadTxnId();
+    if (txn == 0) return false;
+    l.lock();
+    defer l.unlock();
+    return l.open_txns.get(txn) == .kept;
+}
+
 /// The calling thread's transaction committed: its engine transactions have
 /// committed (the caller ran them first). The COMMITTED record is its commit
 /// point; a failure fails the COMMIT.
@@ -901,8 +1225,8 @@ pub fn markThreadCommitted() !void {
 /// The calling thread's transaction was rolled back. The undo's changes are
 /// committed in the engine first (they joined the session's engine
 /// transaction, or a failed statement's), then ROLLED_BACK is written. A
-/// failure is logged: the next start undoes the transaction again (each
-/// entry checks what is there).
+/// failure is logged, and no change is accepted until the record is written
+/// (`ensureSealed`): the next start would undo the transaction again.
 pub fn markThreadRolledBack() void {
     const l = g_log orelse return;
     const txn = txn_undo_log.currentThreadTxnId();
@@ -911,13 +1235,12 @@ pub fn markThreadRolledBack() void {
     const has = l.open_txns.contains(txn);
     l.unlock();
     if (!has) return;
-    const gsa = @import("storage/graph_storage_adapter.zig");
     gsa.settleFailedStatementTxn();
     gsa.commitThreadSessionTxn() catch |err| {
         log.err("transaction undo log: the rollback's engine transaction did not commit; the transaction stays open in the log and is undone again at the next start", &.{Attr.string("error", @errorName(err))});
         return;
     };
     l.markEnded(txn, .rolled_back) catch |err| {
-        log.err("transaction undo log: could not record a rollback; the next start undoes the transaction again", &.{Attr.string("error", @errorName(err))});
+        log.err("transaction undo log: could not record a rollback; writes are refused until it is recorded", &.{Attr.string("error", @errorName(err))});
     };
 }

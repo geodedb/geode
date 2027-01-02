@@ -249,6 +249,7 @@ pub const statement_undo = @import("statement_undo.zig");
 pub const update_counts = @import("update_counts.zig");
 /// SONNY-2979: the durable transaction undo log (`txn_undo.wal`).
 pub const txn_durable_undo = @import("txn_durable_undo.zig");
+pub const undo_conflicts = @import("undo_conflicts.zig");
 
 // Machine Learning and Analytics
 pub const ml = struct {
@@ -306,6 +307,7 @@ pub const bulk_ingest = @import("execution/bulk_ingest.zig");
 // the 'geode' module (avoids putting the file in two modules at once — see
 // Zig-0.16 "file exists in modules" error).
 pub const property_value_codec = @import("property_value_codec.zig");
+pub const value_equality = @import("execution/value_equality.zig");
 // Re-export heap for test_integration and other modules
 pub const heap = @import("storage/heap.zig");
 // Re-export catalog for tests
@@ -487,6 +489,8 @@ pub const security = struct {
     pub const policy_catalog = @import("security/policy_catalog.zig");
     /// SONNY-6329: one auth / policy DDL operation at a time.
     pub const auth_ddl_lock = @import("security/auth_ddl_lock.zig");
+    pub const security_unit = @import("security/security_unit.zig");
+    pub const reseal_audit = @import("security/reseal_audit.zig");
     // SONNY-6586: the per-graph grant rule (online GRANT and offline geode grant).
     pub const graph_grant_rules = @import("security/graph_grant_rules.zig");
     // GPS Phase 5 (Task 5-4): minimal expression compiler for GPS policy predicates.

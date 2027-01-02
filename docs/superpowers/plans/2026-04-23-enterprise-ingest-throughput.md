@@ -19,7 +19,7 @@ All R6–R13 commits are on `main` (see `git log --oneline -14`). The work in th
   Run:
 
   ```bash
-  pkill -9 -f "geode serve --data-dir /tmp/geode-" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf /tmp/geode-plan-baseline && mkdir -p /tmp/geode-plan-baseline
   zig build -Doptimize=ReleaseFast install 2>&1 | tail -3
   GEODE_ADMIN_PASSWORD="Geode1234Abc" nohup zig-out/bin/geode serve \
@@ -256,7 +256,7 @@ The goal: opt-in mutation-path timing that logs one structured line per mutation
 - [ ] **Step 2.2: Run a 1-minute sample of msft-graph ingest with timing enabled.**
 
   ```bash
-  pkill -9 -f "geode serve --data-dir /tmp/geode-plan-" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf /tmp/geode-plan-phase1 && mkdir -p /tmp/geode-plan-phase1
   GEODE_ADMIN_PASSWORD="Geode1234Abc" GEODE_MUTATION_TIMING_LOG=1 \
       nohup zig-out/bin/geode serve --data-dir /tmp/geode-plan-phase1 \
@@ -270,7 +270,7 @@ The goal: opt-in mutation-path timing that logs one structured line per mutation
       env GEODE_DSN="quic://127.0.0.1:3142/abs_eagleg?user=geode&pass=Geode1234Abc&insecure=true" \
       msft-graph seed --input /home/benji/eagleg-topology-data-16 \
       --parallel --workers 16 --chunk-size 1000 2>&1 > /dev/null || true
-  pkill -9 -f "geode serve --data-dir /tmp/geode-plan-phase1"
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   ```
 
 - [ ] **Step 2.3: Aggregate the samples.**
@@ -674,7 +674,7 @@ Every CREATE today queues a label into `pending_index_rebuilds` under the write 
 - [ ] **Step 9.2: Full msft-graph rerun.**
 
   ```bash
-  pkill -9 -f "geode serve --data-dir /tmp/geode-plan" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf /tmp/geode-plan-phase2 && mkdir -p /tmp/geode-plan-phase2
   GEODE_ADMIN_PASSWORD="Geode1234Abc" GEODE_BULK_INGEST=1 \
       nohup zig-out/bin/geode serve --data-dir /tmp/geode-plan-phase2 \
@@ -1089,7 +1089,7 @@ Option (b) is lower-risk. The adapter maintains a `GroupCommit` struct with a mu
 - [ ] **Step 21.1: Clean server + full ingest, timing captured.**
 
   ```bash
-  pkill -9 -f "geode serve --data-dir /tmp/geode-plan" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf /tmp/geode-plan-final && mkdir -p /tmp/geode-plan-final
   zig build -Doptimize=ReleaseFast install 2>&1 | tail -3
   GEODE_ADMIN_PASSWORD="Geode1234Abc" GEODE_BULK_INGEST=1 \

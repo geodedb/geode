@@ -1,14 +1,14 @@
 // Context-aware GQL recommendation engine
 // Analyzes parsed GQL AST and produces Information/Hint diagnostics suggesting
-// Geode-specific features (FLE annotations, indexes, graph algorithms, functions).
+// Geode-specific features (field-level encryption, indexes, graph algorithms, functions).
 
 const std = @import("std");
 const ast = @import("ast.zig");
 const Allocator = std.mem.Allocator;
 
 pub const SensitivityLevel = enum {
-    high, // password, secret, token, etc. → suggest @encrypted
-    medium, // email, phone, address, etc. → suggest @searchable
+    high, // password, secret, token, etc. → suggest encrypting it
+    medium, // email, phone, address, etc. → suggest encrypting it
 };
 
 pub const Severity = enum {
@@ -288,7 +288,7 @@ pub const RecommendationEngine = struct {
             if (isSensitivePropertyName(prop.key)) |level| {
                 switch (level) {
                     .high => {
-                        const msg = try std.fmt.allocPrint(self.allocator, "Property '{s}' may contain sensitive data. Consider using @encrypted annotation for field-level encryption.", .{prop.key});
+                        const msg = try std.fmt.allocPrint(self.allocator, "Property '{s}' may contain sensitive data. Encrypt it with CALL geode.fle.configureField('<label>', '{s}', {{visibility: ['<role>']}}).", .{ prop.key, prop.key });
                         try self.appendOwned(.{
                             .line = 0,
                             .column = 0,
@@ -299,7 +299,7 @@ pub const RecommendationEngine = struct {
                         });
                     },
                     .medium => {
-                        const msg = try std.fmt.allocPrint(self.allocator, "Property '{s}' may contain personal data. Consider using @searchable annotation for encrypted but searchable storage.", .{prop.key});
+                        const msg = try std.fmt.allocPrint(self.allocator, "Property '{s}' may contain personal data. Encrypt it with CALL geode.fle.configureField('<label>', '{s}', {{visibility: ['<role>']}}).", .{ prop.key, prop.key });
                         try self.appendOwned(.{
                             .line = 0,
                             .column = 0,
@@ -349,7 +349,7 @@ pub const RecommendationEngine = struct {
 
                 switch (level) {
                     .high => {
-                        const msg = try std.fmt.allocPrint(self.allocator, "Field '{s}' in graph type '{s}' may contain sensitive data. Consider adding @encrypted annotation.", .{ field.name, cgt.name });
+                        const msg = try std.fmt.allocPrint(self.allocator, "Field '{s}' in graph type '{s}' may contain sensitive data. Encrypt it with CALL geode.fle.configureField('<label>', '{s}', {{visibility: ['<role>']}}).", .{ field.name, cgt.name, field.name });
                         try self.appendOwned(.{
                             .line = 0,
                             .column = 0,
@@ -360,7 +360,7 @@ pub const RecommendationEngine = struct {
                         });
                     },
                     .medium => {
-                        const msg = try std.fmt.allocPrint(self.allocator, "Field '{s}' in graph type '{s}' may contain personal data. Consider adding @searchable annotation.", .{ field.name, cgt.name });
+                        const msg = try std.fmt.allocPrint(self.allocator, "Field '{s}' in graph type '{s}' may contain personal data. Encrypt it with CALL geode.fle.configureField('<label>', '{s}', {{visibility: ['<role>']}}).", .{ field.name, cgt.name, field.name });
                         try self.appendOwned(.{
                             .line = 0,
                             .column = 0,

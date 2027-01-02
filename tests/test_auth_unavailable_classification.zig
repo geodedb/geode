@@ -609,6 +609,26 @@ test "persistent resolver still fails closed while ANOTHER thread holds the stor
     holder.release.store(true, .release);
 }
 
+// Audit 2026-12-22, SEC-WC review: the periodic chain verification holds the
+// store lock exclusively while it runs. A statement whose session was checked
+// meanwhile was refused with 58000.
+test "persistent resolver waits for a store lock that is let go" {
+    try requireNoGlobalAdapter();
+    try seedGlobalSecurityUser("brieflyheld");
+    var holder = ForeignExclusiveHolder{};
+    const thread = try std.Thread.spawn(.{}, ForeignExclusiveHolder.run, .{&holder});
+    defer thread.join();
+    while (!holder.acquired.load(.acquire)) compat_sleep(200 * std.time.ns_per_us);
+    const releaser = try std.Thread.spawn(.{}, struct {
+        fn run(h: *ForeignExclusiveHolder) void {
+            compat_sleep(300 * std.time.ns_per_ms);
+            h.release.store(true, .release);
+        }
+    }.run, .{&holder});
+    defer releaser.join();
+    try testing.expect((try persistent_auth_resolver.lookupPersistentAuthVersion(null, "brieflyheld")) != null);
+}
+
 test "store-lock hold accounting balances across both modes (ENG-3979)" {
     try testing.expect(!graph_store.storeLockHeldByCurrentThread());
 

@@ -6,6 +6,8 @@ const property_codec = @import("../property_value_codec.zig");
 const value_types = @import("../value_types.zig");
 const distinct_set = @import("distinct_set.zig");
 const decimal128 = @import("../types/decimal128.zig");
+const fle_values = @import("../fle_values.zig");
+const value_utilities = @import("value_utilities.zig");
 
 // Import from parent execution module
 const execution = @import("../execution.zig");
@@ -133,6 +135,14 @@ fn extractNodeVariableFromExpr(expr: ast.Expr) ?[]const u8 {
     return null;
 }
 
+/// The node's `field` as an aggregate may see it, through the FLE read
+/// policy (`n.field` reads the same). What it decrypts is lent from the
+/// statement's scratch arena.
+fn readable(allocator: std.mem.Allocator, node: *const graph_store.Node, field: []const u8) !?graph_store.PropertyValue {
+    const stored = node.properties.get(field) orelse return null;
+    return (try fle_values.read(value_utilities.lentAllocator(allocator), fle_values.nodeOwner(node), field, stored)).value;
+}
+
 pub fn evaluateGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, nodes: []*graph_store.Node) !Value {
     switch (expr) {
         .Call => |call| {
@@ -154,7 +164,7 @@ pub fn evaluateGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, no
                             const prop_access = call.args[0].PropertyAccess;
                             var count: i64 = 0;
                             for (nodes) |node| {
-                                if (node.properties.get(prop_access.property)) |prop_val| {
+                                if ((try readable(allocator, node, prop_access.property))) |prop_val| {
                                     if (prop_val != .Null) {
                                         count += 1;
                                     }
@@ -165,7 +175,7 @@ pub fn evaluateGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, no
                             const member = call.args[0].Member;
                             var count: i64 = 0;
                             for (nodes) |node| {
-                                if (node.properties.get(member.field)) |prop_val| {
+                                if ((try readable(allocator, node, member.field))) |prop_val| {
                                     if (prop_val != .Null) {
                                         count += 1;
                                     }
@@ -192,14 +202,14 @@ pub fn evaluateGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, no
                         if (call.args[0].* == .PropertyAccess) {
                             const prop_access = call.args[0].PropertyAccess;
                             for (nodes) |node| {
-                                if (node.properties.get(prop_access.property)) |prop_val| {
+                                if ((try readable(allocator, node, prop_access.property))) |prop_val| {
                                     _ = try distinct_set.addProperty(&distinct, prop_val);
                                 }
                             }
                         } else if (call.args[0].* == .Member) {
                             const member = call.args[0].Member;
                             for (nodes) |node| {
-                                if (node.properties.get(member.field)) |prop_val| {
+                                if ((try readable(allocator, node, member.field))) |prop_val| {
                                     _ = try distinct_set.addProperty(&distinct, prop_val);
                                 }
                             }
@@ -232,7 +242,7 @@ pub fn evaluateGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, no
                             var sum_float: f64 = 0;
                             var has_float = false;
                             for (nodes) |node| {
-                                if (node.properties.get(field)) |val| {
+                                if ((try readable(allocator, node, field))) |val| {
                                     if (val == .Int) {
                                         sum_int.add(val.Int);
                                     } else if (val == .Float) {
@@ -314,7 +324,7 @@ pub fn evaluateGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, no
                             var sum: f64 = 0;
                             var count: f64 = 0;
                             for (nodes) |node| {
-                                if (node.properties.get(field)) |val| {
+                                if ((try readable(allocator, node, field))) |val| {
                                     // CANARY: REQ=REQ-AGGREGATION-AVG-DECIMAL-001; FEATURE="AvgAggregation"; ASPECT=DecimalPropertySupport; STATUS=TESTED; TEST=geodetestlab/specs/gap_0123_0136_regression.yml; OWNER=engine; UPDATED=2026-01-25
                                     if (getPropertyAsFloat(val)) |f| {
                                         sum += f;
@@ -343,7 +353,7 @@ pub fn evaluateGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, no
                             var min_int: ?i64 = null;
                             var min_str: ?[]const u8 = null;
                             for (nodes) |node| {
-                                if (node.properties.get(field)) |val| {
+                                if ((try readable(allocator, node, field))) |val| {
                                     if (getPropertyAsInt(val)) |i| {
                                         if (min_int == null or i < min_int.?) min_int = i;
                                     } else if (getPropertyAsString(val)) |s| {
@@ -370,7 +380,7 @@ pub fn evaluateGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, no
                             var max_int: ?i64 = null;
                             var max_str: ?[]const u8 = null;
                             for (nodes) |node| {
-                                if (node.properties.get(field)) |val| {
+                                if ((try readable(allocator, node, field))) |val| {
                                     if (getPropertyAsInt(val)) |i| {
                                         if (max_int == null or i > max_int.?) max_int = i;
                                     } else if (getPropertyAsString(val)) |s| {
@@ -395,7 +405,7 @@ pub fn evaluateGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, no
                                 if (call.args[0].* == .Ident) {
                                     // collect(n) - collect node references
                                     try list.append(allocator, Value{ .Node = node });
-                                } else if (node.properties.get(field)) |val| {
+                                } else if ((try readable(allocator, node, field))) |val| {
                                     // collect(n.prop) - collect property values using helper
                                     try list.append(allocator, propertyToValue(val));
                                 }
@@ -414,7 +424,7 @@ pub fn evaluateGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, no
                             var sum: f64 = 0;
                             var count: f64 = 0;
                             for (nodes) |node| {
-                                if (node.properties.get(field)) |val| {
+                                if ((try readable(allocator, node, field))) |val| {
                                     if (val == .Int) {
                                         sum += @floatFromInt(val.Int);
                                         count += 1;
@@ -435,7 +445,7 @@ pub fn evaluateGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, no
                                 // Second pass: calculate sum of squared deviations
                                 var sum_squared_dev: f64 = 0;
                                 for (nodes) |node| {
-                                    if (node.properties.get(field)) |val| {
+                                    if ((try readable(allocator, node, field))) |val| {
                                         var value: f64 = undefined;
                                         if (val == .Int) {
                                             value = @floatFromInt(val.Int);
@@ -479,7 +489,7 @@ pub fn evaluateGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, no
                             var sum: f64 = 0;
                             var count: f64 = 0;
                             for (nodes) |node| {
-                                if (node.properties.get(field)) |val| {
+                                if ((try readable(allocator, node, field))) |val| {
                                     if (val == .Int) {
                                         sum += @floatFromInt(val.Int);
                                         count += 1;
@@ -500,7 +510,7 @@ pub fn evaluateGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, no
                                 // Second pass: calculate sum of squared deviations
                                 var sum_squared_dev: f64 = 0;
                                 for (nodes) |node| {
-                                    if (node.properties.get(field)) |val| {
+                                    if ((try readable(allocator, node, field))) |val| {
                                         var value: f64 = undefined;
                                         if (val == .Int) {
                                             value = @floatFromInt(val.Int);

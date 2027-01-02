@@ -102,6 +102,11 @@ pub const Record = struct {
     /// SONNY-6658: the statement runs outside an explicit transaction (set
     /// when it opens).
     auto_commit: bool = false,
+    /// The explicit transaction it runs in (0 outside one): its claims are
+    /// that transaction's (`undo_conflicts`), on a joined thread too.
+    txn: u64 = 0,
+    /// Whose claims they are (`userId`).
+    user: u64 = 0,
     /// SONNY-6658: its id in the durable undo log once a change of it
     /// committed an engine transaction of its own (`beforeOwnEngineCommit`),
     /// else 0; `entries[0..logged]` are on disk.
@@ -137,6 +142,12 @@ threadlocal var t_record: ?*Record = null;
 /// scope it opens is nested in that one.
 threadlocal var t_attached: bool = false;
 threadlocal var t_suspended: u32 = 0;
+threadlocal var t_in_unit: bool = false;
+/// A Raft entry is being applied on this thread (nesting depth).
+threadlocal var t_applying: u32 = 0;
+threadlocal var t_lost_write: bool = false;
+/// The engine transactions of the replay running are aborted after it.
+threadlocal var t_replay_aborted: bool = false;
 
 /// SONNY-3348: counters for tests and diagnostics (exported as
 /// `statement_undo_*` by the metrics registry, `registerAll`).
@@ -176,13 +187,19 @@ pub fn armTestKill(key: []const u8, after: u32) error{ KillHookUnavailable, Name
 }
 
 fn testKillPoint(entry: UndoEntry) void {
+    switch (entry) {
+        .SetNodeProperty => |e| testKillAt(e.key),
+        else => {},
+    }
+}
+
+/// `commit_kill_key`: the engine commits of statements and security changes.
+pub const commit_kill_key = "$commit";
+
+pub fn testKillAt(key: []const u8) void {
     if (comptime !kill_hook_available) return;
     const after = kill_after.load(.acquire);
     if (after == 0) return;
-    const key = switch (entry) {
-        .SetNodeProperty => |e| e.key,
-        else => return,
-    };
     if (!std.mem.eql(u8, key, kill_key_buf[0..kill_key_len])) return;
     if (kill_seen.fetchAdd(1, .acq_rel) < after) return;
     log.warn("TEST HOOK: killing the process at a statement's change (Debug build only)", &.{Attr.uint("changes_made", after)});
@@ -198,6 +215,28 @@ pub fn takeTestUndoFailure() bool {
     }
     return false;
 }
+
+/// Test seam (test builds only): the engine calls of a security change (its
+/// writes, transaction begins and commits, and undo log records) are counted,
+/// and `count` of them from the `first`th on fail before they do anything.
+pub const test_unit_faults = struct {
+    pub var first: std.atomic.Value(u32) = .init(0);
+    pub var count: std.atomic.Value(u32) = .init(0);
+    pub var seen: std.atomic.Value(u32) = .init(0);
+
+    pub fn arm(at: u32, n: u32) void {
+        seen.store(0, .release);
+        count.store(n, .release);
+        first.store(at, .release);
+    }
+
+    pub fn take() bool {
+        if (!builtin.is_test or !t_in_unit) return false;
+        const at = first.load(.acquire);
+        const n = seen.fetchAdd(1, .acq_rel) + 1;
+        return at != 0 and n >= at and n - at < count.load(.acquire);
+    }
+};
 
 /// Called from main.zig after the metrics registry is created.
 pub fn registerAll(registry: anytype) !void {
@@ -256,6 +295,7 @@ fn entryBytes(entry: UndoEntry) u64 {
 /// Would `extra` more bytes of `rec` take the statement past its write
 /// budget (the record plus the write executor's working set)? `rec` locked.
 fn overBudget(rec: *const Record, extra: u64) bool {
+    if (t_in_unit) return false;
     const budget = write_budget.budgetBytes();
     if (budget == write_budget.unlimited) return false;
     const live: u64 = if (write_budget.activeScope()) |scope| scope.live_bytes else 0;
@@ -275,7 +315,33 @@ fn refuseOverBudget(rec: *Record) error{OutOfMemory}!void {
 /// Is a statement's record open on this thread (its own, or one it joined),
 /// and not suspended? The store records a change only then.
 pub fn capturing() bool {
-    return t_record != null and t_suspended == 0;
+    return t_record != null and !suspended();
+}
+
+/// The transaction this thread changes data for (0: none): that of the
+/// statement it works for, else its own.
+pub fn txnId() u64 {
+    if (t_record) |rec| return rec.txn;
+    return txn_undo_log.currentThreadTxnId();
+}
+
+/// The user this thread serves (a hash of the name; 0: none), whose open
+/// transactions share a limit (`undo_conflicts.max_user_claims`).
+threadlocal var t_user: u64 = 0;
+
+/// Set for one request (`ServerState.enterSessionTxn`). Returns the last one.
+pub fn setThreadUser(name: ?[]const u8) u64 {
+    return swapThreadUser(if (name) |n| std.hash.Wyhash.hash(0, n) else 0);
+}
+
+pub fn swapThreadUser(user: u64) u64 {
+    defer t_user = user;
+    return t_user;
+}
+
+/// The user of the statement this thread works for, else its own.
+pub fn userId() u64 {
+    return if (t_record) |rec| rec.user else t_user;
 }
 
 /// SONNY-6362: the record of the statement this thread works for, for a
@@ -303,10 +369,24 @@ pub fn detach() void {
     t_attached = false;
 }
 
-/// A replay or a transaction undo is running on this thread: nothing is
-/// recorded, and the statement write fence is down.
+/// A replay, a transaction undo or a Raft apply is running on this thread:
+/// nothing is recorded, and the statement write fence is down.
 pub fn suspended() bool {
+    return t_suspended != 0 or t_applying != 0;
+}
+
+/// A replay or a transaction undo, whose writes a quarantined graph and an
+/// unrecorded rollback let through.
+pub fn undoing() bool {
     return t_suspended != 0;
+}
+
+pub fn beginApply() void {
+    t_applying += 1;
+}
+
+pub fn endApply() void {
+    if (t_applying > 0) t_applying -= 1;
 }
 
 pub fn suspendCapture() void {
@@ -324,7 +404,9 @@ pub fn begin(owns: bool) void {
     if (!owns or t_attached) return;
     discardAll();
     t_own.budget_exceeded = false;
-    t_own.auto_commit = !txn_undo_log.threadInTxn();
+    t_own.txn = txn_undo_log.currentThreadTxnId();
+    t_own.user = t_user;
+    t_own.auto_commit = t_own.txn == 0;
     t_record = &t_own;
 }
 
@@ -355,7 +437,8 @@ fn autoCommitRecord() ?*Record {
 /// Is an auto-commit statement of this thread's own open (the thread that
 /// ends it), with the durable undo log installed?
 pub fn autoCommitStatementOpen() bool {
-    return t_record == &t_own and t_suspended == 0 and t_own.auto_commit and txn_durable_undo.current() != null;
+    if (t_replay_aborted) return true;
+    return t_record == &t_own and !suspended() and t_own.auto_commit and txn_durable_undo.current() != null;
 }
 
 /// Does a create about to be made need its intent noted
@@ -463,13 +546,23 @@ pub fn finishSucceeded(owns: bool) error{ OutOfMemory, StatementUndoIncomplete }
     const cdc_hooks = txn_undo_log.cdcHooks();
     const txn_pos = if (cdc_hooks != null) undo_log.threadTxnEntryCount() else 0;
     undo_log.adoptStatementEntries(t_own.entries.items) catch |err| {
-        if (!replay()) return error.StatementUndoIncomplete;
+        const graphs = changedGraphs();
+        if (!replay()) {
+            txn_durable_undo.keepThreadTxnForRestart(graphs, error.StatementUndoIncomplete);
+            return error.StatementUndoIncomplete;
+        }
         return err;
     };
     // SONNY-7111: change capture holds its events until the COMMIT.
     if (cdc_hooks) |h| h.statement_committed(t_own.store, t_own.entries.items, txn_undo_log.currentThreadTxnId(), txn_pos);
     discardAll();
     update_counts.noteCommitted(counts);
+}
+
+/// The graphs the open statement changed (`txn_durable_undo.keepForRestart`).
+pub fn changedGraphs() txn_durable_undo.Graphs {
+    const store = t_own.store orelse return .{};
+    return .of(store, t_own.entries.items);
 }
 
 /// Room for `n` more entries, so a create can record itself after it
@@ -523,6 +616,9 @@ pub fn append(store: *graph_store.GraphStore, entry: UndoEntry) error{OutOfMemor
 /// (the graph's name is not kept: the undo deletes by id).
 pub fn appendCreated(store: *graph_store.GraphStore, entry: UndoEntry) void {
     if (!capturing()) return;
+    // Unclaimed, another transaction could change it, and the undo of the
+    // create would take that change with it.
+    std.debug.assert(@import("undo_conflicts.zig").createdIsClaimed(entry));
     // SONNY-2979: a create path that logged no intent before the create
     // (`txn_durable_undo.noteCreateIntent`) logs the create now.
     txn_durable_undo.noteCreated(entry) catch |err| {
@@ -569,10 +665,15 @@ pub fn noteCreatedNodeLabels(n: usize) void {
 }
 
 /// Undo the record newest first, through the store's logged write methods,
-/// then empty it. An entry that cannot be undone is logged, counted and
-/// skipped, and the rest are undone; false when one could not be.
+/// then empty it (its durable id stays, for the caller). An entry that cannot
+/// be undone is logged, counted and skipped, and the rest are undone; false
+/// when one could not be.
 fn replay() bool {
-    defer discardAll();
+    defer {
+        const id = t_own.durable_id;
+        discardAll();
+        t_own.durable_id = id;
+    }
     if (t_own.entries.items.len == 0) return true;
     const store = t_own.store orelse return true;
     suspendCapture();
@@ -587,6 +688,7 @@ fn replay() bool {
     var repair = txn_undo_log.IndexRepair.init(allocator);
     defer repair.finish(store);
     var complete = true;
+    t_lost_write = false;
     var i: usize = t_own.entries.items.len;
     while (i > 0) {
         i -= 1;
@@ -595,6 +697,13 @@ fn replay() bool {
             _ = replay_failures_total.fetchAdd(1, .monotonic);
             log.err("statement undo: an entry could not be undone; the failed statement is partly applied", &.{Attr.string("error", @errorName(err))});
         };
+    }
+    if (t_in_unit and t_lost_write) complete = false;
+    // The next start undoes it, so the log needs all of it.
+    if (!complete and t_own.auto_commit and txn_durable_undo.current() != null) {
+        t_own.lock();
+        defer t_own.unlock();
+        flushLocked(&t_own) catch {};
     }
     return complete;
 }
@@ -610,6 +719,67 @@ fn discardAll() void {
     t_own.logged = 0;
     t_own.counts = .{}; // SONNY-2822
     t_own.engine_txns = null; // SONNY-6942
+}
+
+/// What `beginUnit` set aside of the thread's statement.
+pub const SetAside = struct { own: Record, record: ?*Record, attached: bool, suspended: u32 };
+
+/// A security change opens a record of its own beside the thread's statement
+/// (`security/security_unit.zig`), outside any transaction. Until `endUnit`
+/// the write fence and the statement's budget do not refuse its writes: what
+/// it does or puts back is done whole.
+pub fn beginUnit(aside: *SetAside) void {
+    aside.* = .{ .own = t_own, .record = t_record, .attached = t_attached, .suspended = t_suspended };
+    t_own = .{};
+    t_attached = false;
+    t_suspended = 0;
+    t_in_unit = true;
+    t_lost_write = false;
+    begin(true);
+}
+
+/// What the unit recorded has committed.
+pub fn clearUnit() void {
+    discardAll();
+}
+
+/// The unit failed: undo what it recorded. False when an entry could not be.
+/// `memory_only`: the engine has undone some of it already, so the replay is
+/// for the store's copy; what it writes joins engine transactions the caller
+/// aborts.
+pub fn rollBackUnit(memory_only: bool) bool {
+    t_record = null;
+    t_replay_aborted = memory_only;
+    defer t_replay_aborted = false;
+    return replay();
+}
+
+pub fn replayIsAborted() bool {
+    return t_replay_aborted;
+}
+
+/// A store write that returns no error (`removeNodeProperty`, `deleteNode`)
+/// failed on this thread: the unit it is in cannot commit, and an undo it is
+/// in is incomplete.
+pub fn noteLostWrite() void {
+    t_lost_write = true;
+}
+
+pub fn unitLostWrite() bool {
+    return t_lost_write;
+}
+
+pub fn endUnit(aside: *const SetAside) void {
+    discardAll();
+    t_own = aside.own;
+    t_record = aside.record;
+    t_attached = aside.attached;
+    t_suspended = aside.suspended;
+    t_in_unit = false;
+}
+
+pub fn inUnit() bool {
+    return t_in_unit;
 }
 
 /// SONNY-6942: publish (or, null, withdraw) the engine transactions of the

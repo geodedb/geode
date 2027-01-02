@@ -44,9 +44,7 @@ pub fn authRoleFromRecord(record: user_storage.UserStorageBackend.UserRecord) ge
 pub fn resolveRoleFromGraph(store: *geode.graph_store.GraphStore, record: user_storage.UserStorageBackend.UserRecord) geode.user_management.Role {
     if (record.is_superuser) return .Admin;
 
-    const SECURITY_GRAPH = "__geode_security";
     const USER_LABEL = "User";
-    const HAS_ROLE = "HAS_ROLE";
 
     // Locate the user node by scanning User-labelled nodes in the security graph.
     const user_nodes_opt = store.getNodesByLabel(SECURITY_GRAPH, USER_LABEL);
@@ -61,13 +59,25 @@ pub fn resolveRoleFromGraph(store: *geode.graph_store.GraphStore, record: user_s
             .String => |s| s,
             else => continue,
         };
-        if (std.mem.eql(u8, name_str, username)) {
-            user_node_id = nid;
-            break;
-        }
+        if (!std.mem.eql(u8, name_str, username)) continue;
+        // The node of this record: another one, also one that holds no
+        // record at all, may carry the name and a role.
+        const id_prop = (store.getNodePropertyOrError(nid, "id") catch return .None) orelse continue;
+        if (id_prop != .Int or id_prop.Int < 0 or @as(u64, @intCast(id_prop.Int)) != record.id) continue;
+        user_node_id = nid;
+        break;
     }
     const uid = user_node_id orelse return authRoleFromRecord(record);
+    return (builtinRoleOfNode(store, uid, null, null) catch return .None) orelse authRoleFromRecord(record);
+}
 
+const SECURITY_GRAPH = "__geode_security";
+const HAS_ROLE = "HAS_ROLE";
+
+/// The built-in role the HAS_ROLE edges of user node `uid` give, or null.
+/// `role_ids` (with `allocator`) gets the record id of every node they lead
+/// to, -1 for one that has none.
+pub fn builtinRoleOfNode(store: *geode.graph_store.GraphStore, uid: u64, allocator: ?std.mem.Allocator, role_ids: ?*std.ArrayList(i64)) !?geode.user_management.Role {
     // Traverse outgoing HAS_ROLE edges and pick the role from the most
     // recently created edge (highest edge_id, which is monotonic).
     //
@@ -89,19 +99,24 @@ pub fn resolveRoleFromGraph(store: *geode.graph_store.GraphStore, record: user_s
     // SONNY-6607 (1): an adjacency list that cannot be read is not "no
     // HAS_ROLE edges" (that fell back to the record's role, which a newer
     // edge may have demoted). Fail closed: no global role.
-    const edge_ids = (store.getOutgoingEdgeIdsOrError(uid) catch return .None) orelse return authRoleFromRecord(record);
+    const edge_ids = (try store.getOutgoingEdgeIdsOrError(uid)) orelse return null;
     var best_role: ?geode.user_management.Role = null;
     var best_eid: u64 = 0;
     for (edge_ids) |eid| {
         // SONNY-6567 (2): a HAS_ROLE edge that cannot be read may be the
         // newest one (a demotion): resolving from the others could grant an
         // older, higher role. Fail closed: no global role.
-        const edge = (store.getEdgePtrHydratedChecked(eid) catch return .None) orelse continue;
+        const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
         if (!std.mem.eql(u8, edge.graph_name, SECURITY_GRAPH)) continue;
         if (!std.mem.eql(u8, edge.label, HAS_ROLE)) continue;
 
+        const role_node = edge.to_id;
+        if (role_ids) |list| {
+            const id = try store.getNodePropertyOrError(role_node, "id");
+            try list.append(allocator.?, if (id) |p| (if (p == .Int) p.Int else -1) else -1);
+        }
         // SONNY-6607 (1): an unreadable role node fails closed, as above.
-        const role_name_prop = (store.getNodePropertyOrError(edge.to_id, "name") catch return .None) orelse continue;
+        const role_name_prop = (try store.getNodePropertyOrError(role_node, "name")) orelse continue;
         const role_name = switch (role_name_prop) {
             .String => |s| s,
             else => continue,
@@ -113,5 +128,5 @@ pub fn resolveRoleFromGraph(store: *geode.graph_store.GraphStore, record: user_s
         }
     }
 
-    return best_role orelse authRoleFromRecord(record);
+    return best_role;
 }

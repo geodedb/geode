@@ -6,8 +6,12 @@ const stdio_util = @import("../utils/stdio.zig");
 
 // CANARY: REQ=REQ-QUALITY-GAP-406-006; FEATURE="SafeStdioHandles"; ASPECT=ErrorHandling; STATUS=TESTED; OWNER=quality; UPDATED=2026-01-30
 fn printOut(comptime fmt: []const u8, args: anytype) void {
+    if (cli_auth.sayOnceStored(writeOut, fmt, args)) return;
     var buf: [512]u8 = undefined;
-    const msg = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    writeOut(std.fmt.bufPrint(&buf, fmt, args) catch return);
+}
+
+fn writeOut(msg: []const u8) void {
     const stdout = stdio_util.getStdout() catch return;
     const io = std.Io.Threaded.global_single_threaded.io();
     stdout.writeStreamingAll(io, msg) catch {};
@@ -79,6 +83,7 @@ pub fn cmdPolicy(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize)
         std.process.exit(@intFromEnum(ExitCode.general_error));
     };
     defer cli_auth.deinitAndSaveCliAuth(allocator, &mgr);
+    errdefer cli_auth.dropChange();
     // SONNY-2798: verify the chain before a change, and seal the change.
     if (std.mem.eql(u8, subcmd, "create") or std.mem.eql(u8, subcmd, "delete")) {
         cli_auth.requireIntactChain(allocator, &mgr, "policy", subcmd);
@@ -290,6 +295,7 @@ pub fn cmdGrant(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) 
         std.process.exit(@intFromEnum(ExitCode.general_error));
     };
     defer cli_auth.deinitAndSaveCliAuth(allocator, &mgr);
+    errdefer cli_auth.dropChange();
     // SONNY-2798: verify the chain before the change.
     cli_auth.requireIntactChain(allocator, &mgr, "grant", args.privilege);
 
@@ -322,6 +328,7 @@ pub fn cmdRevoke(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize)
         std.process.exit(@intFromEnum(ExitCode.general_error));
     };
     defer cli_auth.deinitAndSaveCliAuth(allocator, &mgr);
+    errdefer cli_auth.dropChange();
     // SONNY-2798: verify the chain before the change.
     cli_auth.requireIntactChain(allocator, &mgr, "revoke", args.privilege);
 
@@ -333,9 +340,8 @@ pub fn cmdRevoke(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize)
     var held = false;
     for (actions) |action| {
         const was = mgr.revokeGraphPermissionWriteThrough(&key, null, uid, args.graph, action) catch |err| {
-            // What was revoked before this action is saved below.
-            std.debug.print("Error: the revoke could not be stored ({s}); revoke again.\n", .{@errorName(err)});
-            cli_auth.deinitAndSaveCliAuth(allocator, &mgr);
+            std.debug.print("Error: the revoke could not be stored ({s}); nothing was revoked.\n", .{@errorName(err)});
+            cli_auth.deinitCliAuthWithoutSaving(allocator, &mgr);
             std.process.exit(@intFromEnum(ExitCode.general_error));
         };
         held = held or was;
@@ -373,6 +379,7 @@ pub fn cmdAuthPruneLegacyPermissions(allocator: std.mem.Allocator, argv: [][:0]u
         std.process.exit(@intFromEnum(ExitCode.general_error));
     };
     defer cli_auth.deinitAndSaveCliAuth(allocator, &mgr);
+    errdefer cli_auth.dropChange();
 
     var ids = std.ArrayList(u64).empty;
     defer ids.deinit(allocator);
@@ -399,8 +406,8 @@ pub fn cmdAuthPruneLegacyPermissions(allocator: std.mem.Allocator, argv: [][:0]u
     cli_auth.requireIntactChain(allocator, &mgr, "auth", "prune-legacy-permissions");
     for (ids.items) |id| {
         mgr.storage.removePermission(id) catch |err| {
-            std.debug.print("Error: could not remove permission record {d} ({s}); the records removed before it are saved.\n", .{ id, @errorName(err) });
-            cli_auth.deinitAndSaveCliAuth(allocator, &mgr);
+            std.debug.print("Error: could not remove permission record {d} ({s}); none was removed.\n", .{ id, @errorName(err) });
+            cli_auth.deinitCliAuthWithoutSaving(allocator, &mgr);
             std.process.exit(@intFromEnum(ExitCode.general_error));
         };
     }

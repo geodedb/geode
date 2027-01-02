@@ -56,7 +56,12 @@ const is_production_build = builtin.mode == .ReleaseSafe or builtin.mode == .Rel
 
 fn printOut(comptime fmt: []const u8, args: anytype) void {
     // Write to STDERR for help/info text to keep stdout clean for data output (pipe-friendly).
+    if (cli_auth.sayOnceStored(writeErr, fmt, args)) return;
     std.debug.print(fmt, args);
+}
+
+fn writeErr(text: []const u8) void {
+    std.debug.print("{s}", .{text});
 }
 
 fn printOutRaw(data: []const u8) void {
@@ -503,6 +508,7 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
     };
     defer cli_auth.deinitAndSaveCliAuth(allocator, &mgr);
     // SONNY-2798: verify the chain before a change, and seal the change.
+    errdefer cli_auth.dropChange();
     if (subcommandMutatesAuthStore(subcommand)) cli_auth.requireIntactChain(allocator, &mgr, "user", subcommand);
 
     if (std.mem.eql(u8, subcommand, "create")) {
@@ -904,7 +910,7 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
                     2 => "SCHEMA",
                     else => "UNKNOWN",
                 };
-                printOut("{s}{s}", .{ if (first) "" else ", ", name });
+                printOut("{s}{s}{s}", .{ if (first) "" else ", ", name, if (grants[i].in_force) "" else " (not in force: older than the user; GRANT it again or REVOKE it)" });
                 first = false;
             }
             printOut("\n", .{});
@@ -1417,6 +1423,7 @@ pub fn cmdRole(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
         std.process.exit(@intFromEnum(ExitCode.general_error));
     };
     defer cli_auth.deinitAndSaveCliAuth(allocator, &mgr);
+    errdefer cli_auth.dropChange();
     // SONNY-2798: verify the chain before a change, and seal the change.
     if (std.mem.eql(u8, subcommand, "create") or std.mem.eql(u8, subcommand, "delete")) {
         cli_auth.requireIntactChain(allocator, &mgr, "role", subcommand);

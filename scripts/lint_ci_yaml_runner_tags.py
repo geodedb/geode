@@ -35,6 +35,13 @@ from typing import Any
 CI_YAML = Path(".gitlab-ci.yml")
 
 
+# The `docker` repository by tag, by digest, or bare, from any registry or mirror.
+REGISTRY = r"(?:[^\s@]*/)?"
+DOCKER_IMAGE = re.compile(REGISTRY + r"docker(?=[:@\s]|$)")
+# A digest-only service reference cannot be told apart from dind, so it counts.
+DIND = re.compile(REGISTRY + r"docker(?::[\w.-]*dind|@)")
+
+
 def parse_yaml(text: str) -> dict[str, Any]:
     """Parse via PyYAML if available; fall back to a tolerant degraded
     walker that just captures top-level job blocks."""
@@ -109,25 +116,25 @@ def uses_docker(body: Any) -> bool:
     `docker:` OR a services entry containing `docker:dind`."""
     if isinstance(body, dict):
         image = body.get("image")
-        if isinstance(image, str) and image.startswith("docker:"):
+        if isinstance(image, str) and DOCKER_IMAGE.match(image):
             return True
         if isinstance(image, dict):
             name = image.get("name", "")
-            if isinstance(name, str) and name.startswith("docker:"):
+            if isinstance(name, str) and DOCKER_IMAGE.match(name):
                 return True
         services = body.get("services") or []
         for svc in services:
-            if isinstance(svc, str) and "docker:dind" in svc:
+            if isinstance(svc, str) and DIND.match(svc):
                 return True
             if isinstance(svc, dict):
                 name = svc.get("name", "")
-                if isinstance(name, str) and "docker:dind" in name:
+                if isinstance(name, str) and DIND.match(name):
                     return True
         return False
     if isinstance(body, str):
-        if re.search(r"^\s*image\s*:\s*docker:", body, re.MULTILINE):
+        if re.search(r"^\s*image\s*:\s*" + DOCKER_IMAGE.pattern, body, re.MULTILINE):
             return True
-        if re.search(r"^\s*-\s*docker:dind", body, re.MULTILINE):
+        if re.search(r"^\s*-\s*(?:name:\s*)?" + DIND.pattern, body, re.MULTILINE):
             return True
     return False
 

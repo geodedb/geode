@@ -239,11 +239,19 @@ variables:
   GEODE_VERIFY_ON: "github"
   DOCKER_BUILDKIT: 1
   ZIG_VERSION: "0.16.0"
+  # zig-x86_64-linux-${ZIG_VERSION}.tar.xz, from ziglang.org/download/index.json; bump with the version.
+  ZIG_SHA256: "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
+  # zig-aarch64-macos-${ZIG_VERSION}.tar.xz, same index; the macOS runners are aarch64.
+  ZIG_MACOS_SHA256: "b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
   ZIG_GLOBAL_CACHE_DIR: "${CI_PROJECT_DIR}/zig-cache"
   ZIG_LOCAL_CACHE_DIR: "${CI_PROJECT_DIR}/.zig-cache"
   ZIG_IMAGE: "registry.devnw.com/geode/geode/zig:${ZIG_VERSION}"
   GORELEASER_VERSION: "v2.13.3"
+  # goreleaser_Linux_x86_64.tar.gz, from the release's checksums.txt; bump with the version.
+  GORELEASER_SHA256: "4b66f2f78f78561330350651ade557b70328664718490f37834749073af21d20"
   GEODE_TEST_HARNESS_REF: "ef26959d8a448d47345d8181e51e6dbb0831f855"
+  # BuildKit that builds the published images (`docker buildx create`).
+  BUILDKIT_IMAGE: "moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c"
   # Docker Hub and Homebrew credentials are read from Bao by the release jobs (.bao_release_env).
 
 # Pre-populate Zig package cache from vendored packages to avoid network
@@ -502,6 +510,10 @@ governance-ci-yaml-lint:
       python3 -m unittest discover -s scripts/ci -p test_unit_capacity.py
       python3 -m unittest discover -s scripts/ci -p test_workflow_rules.py
       python3 -m unittest discover -s scripts/ci -p test_runner_tags.py
+      python3 -m unittest discover -s scripts/ci -p test_docker_refs.py
+      python3 -m unittest discover -s scripts/ci -p test_throwaway_server.py
+      python3 -m unittest discover -s scripts/ci -p test_dataset_loader.py
+      python3 -m unittest discover -s scripts/ci -p test_throwaway_library.py
       echo "✓ CI YAML lints passed"
 
 governance-cross-gate-status:
@@ -1126,22 +1138,23 @@ test-macos-unit:
       git config --global credential.helper ""
       git config --global "url.https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_FQDN}/.insteadOf" "https://${CI_SERVER_FQDN}/"
       git config --global "url.https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_FQDN}/.insteadOf" "git+https://${CI_SERVER_FQDN}/"
-    # Install Zig via zvm (https://zig.sh)
+    # The official aarch64 tarball, verified before it is unpacked. The
+    # directory is named by the checksum, so only verified content lands there.
     - |
-      if ! command -v jq >/dev/null 2>&1; then
-        if command -v brew >/dev/null 2>&1; then
-          brew install jq
-        else
-          echo "jq is required for zvm installation on macOS"
-          exit 1
-        fi
+      ZIG_DIR="$HOME/.geode-zig/${ZIG_MACOS_SHA256}"
+      if [ ! -x "$ZIG_DIR/zig" ]; then
+        mkdir -p "$HOME/.geode-zig"
+        zig_tmp="$(mktemp -d "$HOME/.geode-zig/tmp.XXXXXX")"
+        curl -fsSL --retry 3 --retry-all-errors -o "$zig_tmp/zig.tar.xz" \
+          "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz"
+        echo "${ZIG_MACOS_SHA256}  $zig_tmp/zig.tar.xz" | shasum -a 256 -c - || exit 1
+        mkdir "$zig_tmp/zig"
+        tar -xJf "$zig_tmp/zig.tar.xz" -C "$zig_tmp/zig" --strip-components=1
+        # Another shard on this runner may have installed it meanwhile.
+        mv "$zig_tmp/zig" "$ZIG_DIR" 2>/dev/null || [ -x "$ZIG_DIR/zig" ] || exit 1
+        rm -rf "$zig_tmp"
       fi
-      export ZVM_NO_MODIFY=1
-      export PATH="$HOME/bin:$PATH"
-      curl -fsSL https://zig.sh/install.sh | bash
-      eval "$(zvm env)"
-      zvm install "${ZIG_VERSION}"
-      zvm use "${ZIG_VERSION}"
+      export PATH="$ZIG_DIR:$PATH"
       zig version
     # Native macOS executables need Homebrew's keg-only OpenSSL libraries.
     # Supply their prefix explicitly to Zig, including test-owned executables.
@@ -1179,11 +1192,7 @@ test-macos-unit:
         cp -rn docker/zig-packages/* "${ZIG_GLOBAL_CACHE_DIR}/p/" 2>/dev/null || true
       fi
   script:
-    - |
-      export PATH="$HOME/bin:$PATH"
-      eval "$(zvm env)"
-      zvm use "${ZIG_VERSION}"
-      zig version
+    - zig version
     # Native Debug coverage uses the same complete weighted partition as Linux.
     # The single aggregate run exceeded two hours before reaching every test.
     # ReleaseSafe target compilation remains in test-cross-build.
@@ -1760,8 +1769,7 @@ test-code-coverage:
     ZIG_BUILD_JOBS: "1"
     GIT_SUBMODULE_STRATEGY: recursive
     TEST_SHARD_TOTAL: "16"
-    ZIG_DIST_URL: "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz"
-    ZIG_DIST_SHA256: "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
+    ZIG_DIST_URL: "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
   allow_failure: true  # informational lane; test-zig-unit is the blocking gate
   before_script:
     - |
@@ -1774,7 +1782,7 @@ test-code-coverage:
       apt-get update -qq
       apt-get install -y -qq --no-install-recommends ca-certificates curl xz-utils libssl-dev pkg-config strace openssl >/dev/null
       curl -fsSL --retry 3 --retry-all-errors -o /tmp/zig.tar.xz "${ZIG_DIST_URL}"
-      echo "${ZIG_DIST_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
+      echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
       mkdir -p /opt/zig && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
       ln -sf /opt/zig/zig /usr/local/bin/zig
       zig version
@@ -1987,7 +1995,7 @@ security-trivy:
 # =============================================================================
 github-verify-gate:
   stage: test
-  image: alpine:3.24
+  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
   tags: [container-build, linux, amd64]
   cache: []
   needs: []
@@ -2167,10 +2175,11 @@ snapshot:
   # 2026-10-27: `lab` -> `dedicated` (+ `docker`); the lab runners left the
   # company pool. See the pool tag map at the top of this file.
   tags: [container-build, linux, amd64]
-  image: docker:latest
+  image: docker:29.10.2@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
   timeout: 2h  # Cross-compilation of 8 targets + packaging takes >1h
   services:
-    - docker:dind
+    - name: docker:29.10.2-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
+      alias: docker
   variables:
     DOCKER_TLS_CERTDIR: "/certs"
     GIT_DEPTH: 0
@@ -2194,7 +2203,7 @@ snapshot:
     # fetching libssl-dev_3.5.6-1~deb13u2_amd64.deb) — v0.8.10 build-release.
     - apk add --no-cache curl git bash tar xz zstd coreutils jq python3 binutils
     # 2026-10-11: the checkout on the Lab Servers runner is owned by a
-    # different uid than the docker:latest job user, so git >= 2.35.2 refuses
+    # different uid than the job image's user, so git >= 2.35.2 refuses
     # every command with "detected dubious ownership" (v0.8.23 build-release
     # job 17083726482 died at `git clean`, exit 128). Trust the project dir for
     # this job's git and GoReleaser's git calls.
@@ -2204,12 +2213,13 @@ snapshot:
     - git clean -fdx -e .zig-cache/ -e zig-cache/
     # Install Zig while Docker daemon starts up
     - |
-      export ZVM_NO_MODIFY=1
-      export PATH="$HOME/bin:$PATH"
-      curl -fsSL https://zig.sh/install.sh | bash
-      eval "$(zvm env)"
-      zvm install "${ZIG_VERSION}"
-      zvm use "${ZIG_VERSION}"
+      ZIG_DIR="$HOME/.zvm/${ZIG_VERSION}"
+      curl -fsSL --retry 3 --retry-all-errors -o /tmp/zig.tar.xz \
+        "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+      echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c - || exit 1
+      mkdir -p "$ZIG_DIR"
+      tar -xJf /tmp/zig.tar.xz -C "$ZIG_DIR" --strip-components=1
+      export PATH="$ZIG_DIR:$PATH"
       zig version
     # Provision the validated OpenSSL FIPS provider for the geode-fips build
     # (-Dopenssl_path=/usr/local/ssl): extract /usr/local/ssl (libs + headers +
@@ -2235,7 +2245,7 @@ snapshot:
     # which pre-seeds the protoc BLOB from the project package-registry
     # mirror (with a `zig fetch` GitHub fallback), then fetches the dependency
     # closure with bounded retries before offline cross-builds. zig is on PATH
-    # here (zvm install runs earlier in this before_script).
+    # here (Zig is installed earlier in this before_script).
     - *zig-vendor-cache
   script:
     - *bao_release_env
@@ -2256,7 +2266,7 @@ snapshot:
       docker info || { echo "Docker daemon not available"; exit 1; }
 
       # Login to GitLab Container Registry
-      docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+      echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
 
       # Login to Docker Hub if credentials are available
       # Note: If variables are "protected", they're only available on protected branches/tags
@@ -2280,14 +2290,19 @@ snapshot:
 
       # Setup Docker buildx
       echo "Setting up Docker buildx..."
-      docker buildx create --name multiarch-builder --driver docker-container --use 2>/dev/null || \
-        docker buildx use multiarch-builder 2>/dev/null || true
-      docker buildx inspect --bootstrap || true
+      if docker buildx inspect multiarch-builder >/dev/null 2>&1; then
+        docker buildx use multiarch-builder
+      else
+        docker buildx create --name multiarch-builder --driver docker-container \
+          --driver-opt "image=${BUILDKIT_IMAGE}" --use || exit 1
+      fi
+      docker buildx inspect --bootstrap || exit 1
 
       # Install GoReleaser (pinned version, no pipe-to-shell execution)
       GORELEASER_TARBALL="goreleaser_Linux_x86_64.tar.gz"
       GORELEASER_URL="https://github.com/goreleaser/goreleaser/releases/download/${GORELEASER_VERSION}/${GORELEASER_TARBALL}"
       curl -fsSL "${GORELEASER_URL}" -o /tmp/goreleaser.tar.gz
+      echo "${GORELEASER_SHA256}  /tmp/goreleaser.tar.gz" | sha256sum -c - || exit 1
       tar -xzf /tmp/goreleaser.tar.gz -C /tmp goreleaser
       install -m 0755 /tmp/goreleaser /usr/local/bin/goreleaser
       goreleaser --version
@@ -2417,9 +2432,10 @@ dev-image:
   # docker:dind only runs on Linux runners (see the snapshot job note above).
   # Docker-in-Docker requires the privileged AWS runner pool.
   tags: [container-build, linux, amd64]
-  image: docker:latest
+  image: docker:29.10.2@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
   services:
-    - docker:dind
+    - name: docker:29.10.2-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
+      alias: docker
   needs:
     - job: dev-image-build
       artifacts: true
@@ -2434,6 +2450,8 @@ dev-image:
       - script_failure
   variables:
     DOCKER_TLS_CERTDIR: "/certs"
+  after_script:
+    - rm -f /tmp/skopeo-auth.json
   before_script:
     - apk add --no-cache curl bash coreutils
   script:
@@ -2456,7 +2474,7 @@ dev-image:
       # daemon/buildkit, so neither can use the deploy token.
       #
       # skopeo talks to the registry DIRECTLY (not via the dind daemon) using
-      # EXPLICIT --dest-creds, so it DOES honour the deploy token. We therefore
+      # an EXPLICIT auth file, so it DOES honour the deploy token. We therefore
       # build a multi-arch OCI archive locally (no registry push, so buildkit
       # needs no push auth — the base-image pull is anonymous) and skopeo-copy
       # the archive to each tag. Deploy-token vars fall back to the job token
@@ -2472,9 +2490,10 @@ dev-image:
       # Multi-arch amd64+arm64. Register QEMU so the arm64 base-image apt steps
       # run under emulation (the geode binary itself is pre-cross-compiled, not
       # emulated, so the build stays fast).
-      docker run --privileged --rm tonistiigi/binfmt --install arm64,amd64 || true
+      docker run --privileged --rm tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64,amd64 || true
       docker buildx rm devimage-builder >/dev/null 2>&1 || true
-      docker buildx create --name devimage-builder --driver docker-container --use
+      docker buildx create --name devimage-builder --driver docker-container \
+        --driver-opt "image=${BUILDKIT_IMAGE}" --use
       docker buildx inspect --bootstrap
 
       # Build BOTH arches into a local OCI archive (a real manifest list). No
@@ -2492,16 +2511,18 @@ dev-image:
       # skopeo copy the OCI archive (multi-arch manifest list) straight to the
       # registry with explicit creds — bypasses the dind daemon entirely.
       publish_devimage() {
-        repo="$1"; creds="$2"
+        repo="$1"
         for t in $DEV_TAGS; do
-          skopeo copy --multi-arch all --dest-creds "$creds" \
+          skopeo copy --multi-arch all --authfile /tmp/skopeo-auth.json \
             "oci-archive:/tmp/geode-devimage-oci.tar" "docker://${repo}:${t}"
           echo "✓ pushed ${repo}:${t} (multi-arch amd64+arm64)"
         done
       }
-      publish_devimage "${CI_REGISTRY_IMAGE}" "${REG_USER}:${REG_PASS}"
+      printf '%s' "$REG_PASS" | skopeo login --authfile /tmp/skopeo-auth.json --username "$REG_USER" --password-stdin "$CI_REGISTRY"
+      publish_devimage "${CI_REGISTRY_IMAGE}"
       if [ "$PUSH_DOCKERHUB" = "true" ]; then
-        publish_devimage "docker.io/geodedb/geode" "${DOCKERHUB_USERNAME}:${DOCKERHUB_TOKEN}"
+        printf '%s' "$DOCKERHUB_TOKEN" | skopeo login --authfile /tmp/skopeo-auth.json --username "$DOCKERHUB_USERNAME" --password-stdin docker.io
+        publish_devimage "docker.io/geodedb/geode"
       fi
       echo "✓ pushed geode dev image tags [${DEV_TAGS}] (no latest)"
 
@@ -2620,9 +2641,10 @@ dev-image-fips:
   stage: release
   # Docker-in-Docker requires the privileged AWS runner pool.
   tags: [container-build, linux, amd64]
-  image: docker:latest
+  image: docker:29.10.2@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
   services:
-    - docker:dind
+    - name: docker:29.10.2-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
+      alias: docker
   needs:
     - job: dev-image-build-fips
       artifacts: true
@@ -2637,6 +2659,8 @@ dev-image-fips:
       - script_failure
   variables:
     DOCKER_TLS_CERTDIR: "/certs"
+  after_script:
+    - rm -f /tmp/skopeo-auth.json
   before_script:
     - apk add --no-cache curl bash coreutils
   script:
@@ -2654,7 +2678,7 @@ dev-image-fips:
       # See dev-image for the full rationale: this runner's dind daemon ignores
       # our deploy-token credential and pushes with the pull-only CI_JOB_TOKEN,
       # so `docker push` is denied. We build the (amd64-only) FIPS image into the
-      # local daemon and publish it with skopeo + EXPLICIT --dest-creds, which
+      # local daemon and publish it with skopeo + an EXPLICIT auth file, which
       # talks to the registry directly and honours the write_registry token.
       # Fall back to the job token when the deploy-token vars are absent.
       REG_USER="${DEV_IMAGE_REGISTRY_USER:-$CI_REGISTRY_USER}"
@@ -2675,16 +2699,18 @@ dev-image-fips:
         --tag geode-fips-devimage-stage:amd64 \
         .
       publish_fips() {
-        repo="$1"; creds="$2"
+        repo="$1"
         for t in $FIPS_TAGS; do
-          skopeo copy --dest-creds "$creds" \
+          skopeo copy --authfile /tmp/skopeo-auth.json \
             "docker-daemon:geode-fips-devimage-stage:amd64" "docker://${repo}:${t}"
           echo "✓ pushed ${repo}:${t}"
         done
       }
-      publish_fips "${CI_REGISTRY_IMAGE}" "${REG_USER}:${REG_PASS}"
+      printf '%s' "$REG_PASS" | skopeo login --authfile /tmp/skopeo-auth.json --username "$REG_USER" --password-stdin "$CI_REGISTRY"
+      publish_fips "${CI_REGISTRY_IMAGE}"
       if [ "$PUSH_DOCKERHUB" = "true" ]; then
-        publish_fips "docker.io/geodedb/geode" "${DOCKERHUB_USERNAME}:${DOCKERHUB_TOKEN}"
+        printf '%s' "$DOCKERHUB_TOKEN" | skopeo login --authfile /tmp/skopeo-auth.json --username "$DOCKERHUB_USERNAME" --password-stdin docker.io
+        publish_fips "docker.io/geodedb/geode"
       fi
       echo "✓ pushed geode FIPS dev image tags [${FIPS_TAGS}] (no latest)"
 
@@ -2711,7 +2737,7 @@ verify-packages:
     - job: build-release
       artifacts: true
   tags: [container-build, linux, amd64]
-  image: debian:trixie-slim
+  image: debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v?\d+\.\d+\.\d+(-alpha\.\d+|-beta\.\d+|-rc\.\d+)?$/'
   script:
@@ -2769,7 +2795,9 @@ verify-packages:
     expire_in: 1 week
 
 build-release:
-  after_script: *zig-tmp-cleanup-after-script
+  after_script:
+    - *zig-tmp-cleanup-after-script
+    - rm -f /tmp/skopeo-auth.json
   id_tokens:
     BAO_ID_TOKEN:
       aud: https://bao.devnw.com
@@ -2820,10 +2848,11 @@ build-release:
   # 2026-10-27: `lab` -> `dedicated` (+ `docker`); the lab runners left the
   # company pool. See the pool tag map at the top of this file.
   tags: [container-build, linux, amd64]
-  image: docker:latest
+  image: docker:29.10.2@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
   timeout: 2h  # Cross-compilation of 8 targets + packaging takes >1h
   services:
-    - docker:dind
+    - name: docker:29.10.2-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
+      alias: docker
   variables:
     DOCKER_TLS_CERTDIR: "/certs"
     GIT_DEPTH: 0
@@ -2847,7 +2876,7 @@ build-release:
     # fetching libssl-dev_3.5.6-1~deb13u2_amd64.deb) — v0.8.10 build-release.
     - apk add --no-cache curl git bash tar xz zstd coreutils jq python3 binutils
     # 2026-10-11: the checkout on the Lab Servers runner is owned by a
-    # different uid than the docker:latest job user, so git >= 2.35.2 refuses
+    # different uid than the job image's user, so git >= 2.35.2 refuses
     # every command with "detected dubious ownership" (v0.8.23 build-release
     # job 17083726482 died at `git clean`, exit 128). Trust the project dir for
     # this job's git and GoReleaser's git calls.
@@ -2857,12 +2886,13 @@ build-release:
     - git clean -fdx -e .zig-cache/ -e zig-cache/
     # Install Zig while Docker daemon starts up
     - |
-      export ZVM_NO_MODIFY=1
-      export PATH="$HOME/bin:$PATH"
-      curl -fsSL https://zig.sh/install.sh | bash
-      eval "$(zvm env)"
-      zvm install "${ZIG_VERSION}"
-      zvm use "${ZIG_VERSION}"
+      ZIG_DIR="$HOME/.zvm/${ZIG_VERSION}"
+      curl -fsSL --retry 3 --retry-all-errors -o /tmp/zig.tar.xz \
+        "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+      echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c - || exit 1
+      mkdir -p "$ZIG_DIR"
+      tar -xJf /tmp/zig.tar.xz -C "$ZIG_DIR" --strip-components=1
+      export PATH="$ZIG_DIR:$PATH"
       zig version
     # Provision the validated OpenSSL FIPS provider for the geode-fips build
     # (-Dopenssl_path=/usr/local/ssl): extract /usr/local/ssl (libs + headers +
@@ -2888,7 +2918,7 @@ build-release:
     # which pre-seeds the protoc BLOB from the project package-registry
     # mirror (with a `zig fetch` GitHub fallback), then fetches the dependency
     # closure with bounded retries before offline cross-builds. zig is on PATH
-    # here (zvm install runs earlier in this before_script).
+    # here (Zig is installed earlier in this before_script).
     - *zig-vendor-cache
   script:
     - *bao_release_env
@@ -2910,7 +2940,7 @@ build-release:
       docker version
 
       # Login to GitLab Container Registry
-      docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+      echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
 
       # Login to Docker Hub if credentials are available
       # Note: If variables are "protected", they're only available on protected branches/tags
@@ -2934,9 +2964,13 @@ build-release:
 
       # Setup Docker buildx
       echo "Setting up Docker buildx..."
-      docker buildx create --name multiarch-builder --driver docker-container --use 2>/dev/null || \
-        docker buildx use multiarch-builder 2>/dev/null || true
-      docker buildx inspect --bootstrap || true
+      if docker buildx inspect multiarch-builder >/dev/null 2>&1; then
+        docker buildx use multiarch-builder
+      else
+        docker buildx create --name multiarch-builder --driver docker-container \
+          --driver-opt "image=${BUILDKIT_IMAGE}" --use || exit 1
+      fi
+      docker buildx inspect --bootstrap || exit 1
       docker buildx ls
 
       # Install GoReleaser (pinned version, no pipe-to-shell execution)
@@ -2944,6 +2978,7 @@ build-release:
       GORELEASER_TARBALL="goreleaser_Linux_x86_64.tar.gz"
       GORELEASER_URL="https://github.com/goreleaser/goreleaser/releases/download/${GORELEASER_VERSION}/${GORELEASER_TARBALL}"
       curl -fsSL "${GORELEASER_URL}" -o /tmp/goreleaser.tar.gz
+      echo "${GORELEASER_SHA256}  /tmp/goreleaser.tar.gz" | sha256sum -c - || exit 1
       tar -xzf /tmp/goreleaser.tar.gz -C /tmp goreleaser
       install -m 0755 /tmp/goreleaser /usr/local/bin/goreleaser
       goreleaser --version
@@ -2998,10 +3033,10 @@ build-release:
       # internal `docker push` / `docker manifest push` are denied on this
       # `company,lab,linux` dind runner, whose daemon ignores our login token and
       # falls back to a pull-only CI_JOB_TOKEN (the same limitation the dev-image
-      # jobs work around with skopeo --dest-creds; see the 2026-07-09 skopeo
+      # jobs work around with explicit skopeo credentials; see the 2026-07-09 skopeo
       # migration). We therefore mirror the just-pushed multi-arch tags from
       # Docker Hub into the GitLab Registry with `skopeo copy --all`, which talks
-      # to the registries directly with EXPLICIT --dest-creds and honours the
+      # to the registries directly with an EXPLICIT auth file and honours the
       # write token. Best-effort: this NEVER fails the release — the apt/deb/rpm
       # publish path does not depend on container images.
       # -----------------------------------------------------------------------
@@ -3010,15 +3045,16 @@ build-release:
         apk add --no-cache skopeo >/dev/null 2>&1 || \
           apk add --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community skopeo >/dev/null 2>&1 || \
           echo "WARN: skopeo install failed; skipping GitLab Registry mirror"
-        if command -v skopeo >/dev/null 2>&1; then
+        if command -v skopeo >/dev/null 2>&1 && \
+           printf '%s' "$DOCKERHUB_TOKEN" | skopeo login --authfile /tmp/skopeo-auth.json --username "$DOCKERHUB_USERNAME" --password-stdin docker.io && \
+           printf '%s' "$CI_REGISTRY_PASSWORD" | skopeo login --authfile /tmp/skopeo-auth.json --username "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"; then
           MVERSION="${CI_COMMIT_TAG#v}"
           MMAJOR="${MVERSION%%.*}"
           MMINOR_REST="${MVERSION#*.}"; MMINOR="${MMINOR_REST%%.*}"
           MIRROR_TAGS="${MVERSION} latest v${MMAJOR}.${MMINOR} v${MMAJOR} ${MVERSION}-alpine alpine ${MVERSION}-gpu gpu ${MVERSION}-fips latest-fips"
           for t in ${MIRROR_TAGS}; do
             if skopeo copy --all \
-                 --src-creds "${DOCKERHUB_USERNAME}:${DOCKERHUB_TOKEN}" \
-                 --dest-creds "${CI_REGISTRY_USER}:${CI_REGISTRY_PASSWORD}" \
+                 --authfile /tmp/skopeo-auth.json \
                  "docker://docker.io/geodedb/geode:${t}" \
                  "docker://${CI_REGISTRY_IMAGE}:${t}"; then
               echo "  ✓ mirrored ${CI_REGISTRY_IMAGE}:${t}"
@@ -3026,6 +3062,8 @@ build-release:
               echo "  ⚠ skipped ${t} (tag may not exist for this release)"
             fi
           done
+        else
+          echo "WARN: skopeo unavailable or registry login failed; skipping GitLab Registry mirror"
         fi
       else
         echo "SKIP_DOCKERHUB=true — no Docker Hub source; skipping GitLab Registry mirror"
@@ -3182,7 +3220,7 @@ publish-packages:
   # (1h server_timeout_running). The `k8s` tag pins to "Company
   # Cluster Runner(s)" — curl has no docker:dind requirement.
   tags: [company, linux, amd64]
-  image: curlimages/curl:latest
+  image: curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
   needs:
     - build-release
   script:

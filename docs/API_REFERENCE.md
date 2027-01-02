@@ -398,8 +398,8 @@ DROP CONSTRAINT IF EXISTS person_email;  -- no error
 > it set one), never `--hmac-key-file`. If the key is lost,
 > `--unverified-auth` restores the records unverified: no server starts on
 > them (`AuthChainTampered`) until an operator who has checked them accepts
-> them with `geode auth reseal --data-dir <dir>`, which re-seals them under a
-> new key. Keep the HMAC key with your other key material (as for
+> them with `geode auth reseal --data-dir <dir> --accept-unverified --new-key`,
+> which re-seals them under a new key. Keep the HMAC key with your other key material (as for
 > `GEODE_TDE_KEY`), separate from the backups. A server restore copies the
 > server's own `.geode_hmac_key` into the restored directory, so its own
 > backups verify when a server starts there; a backup sealed under another

@@ -1270,6 +1270,82 @@ Corrected 2026-11-12 (SONNY-6435): the server reads none of `CDC_ENABLED`,
 `GEODE_LISTEN_PORT`, `GEODE_TLS_CERT`, `GEODE_TLS_KEY`, `GEODE_MFA_ENABLED`
 or `GEODE_KMS_PROVIDER`; it has no KMS provider setting (section 7.2).
 
+### Number Variables
+
+These settings are environment variables only. Each takes a whole number without
+a unit; a name ending in `_MS` is in milliseconds. `geode serve` refuses to start
+(exit 2) on any other value, such as `10s` or `10`, and on one outside the
+range, and names the variable. Out of a range marked "adjusted" it takes the
+nearest value in it and prints a warning that says which. An empty variable
+counts as unset. The defaults are those of a release build.
+
+| Variable | Default | Range | Meaning |
+|----------|---------|-------|---------|
+| `GEODE_METRICS_PORT` | unset | 1 to 65535 | port of the Prometheus `/metrics` and `/health` listener (`GEODE_METRICS_BIND` is its address); unset, there is none |
+| `GEODE_QUIC_POLL_WORKERS` | 16 | 1 to 64 | threads that poll the QUIC endpoint |
+| `GEODE_QUIC_STREAM_WORKERS` | 64 | 2 to 64 | stream worker threads |
+| `GEODE_QUIC_STREAM_QUEUE_CAPACITY` | 8192 | 64 to 65536 | streams that wait for a worker |
+| `GEODE_QUIC_STREAM_IDLE_REAP_MS` | 0 | 0 to 3600000 | an idle stream is closed after this time; 0 = with its connection (`--idle-timeout`) |
+| `GEODE_QUIC_ACCEPTOR_WORKERS` | 64 | 2 to 64 | threads that accept connections |
+| `GEODE_QUIC_CONNECTION_WORKERS` | 64 | 2 to 64 | connection worker threads |
+| `GEODE_QUIC_CONNECTION_ADMISSION_THREADS` | 4096 | 2 to 4096 | threads that admit connections (HELLO) |
+| `GEODE_QUIC_ADMISSION_STACK_MB` | 8 | 8 to 536870912, adjusted | stack of an admission thread, MiB |
+| `GEODE_QUIC_MAX_GLOBAL_STREAM_THREADS` | 1024 | 1 to 65536 | stream threads in all |
+| `GEODE_QUIC_DETACHED_FIRST_STREAM_THREADS` | 256 | 1 to 65536 | threads for the first streams of connections |
+| `GEODE_QUIC_COOPERATIVE_FIRST_STREAM_WORKERS` | 512 | 1 to 512, adjusted | workers of the cooperative first-stream scheduler |
+| `GEODE_QUIC_MUTATION_ADMISSION_CAP` | 80 | 1 to 512 | shard-parallel `MERGE` statements admitted at once |
+| `GEODE_QUIC_STALL_CANCEL_MS` | 60000 | 1000 to 3600000, adjusted | the reads of a connection that has read no message for this long are cancelled (57014) |
+| `GEODE_QUIC_HELLO_READ_TIMEOUT_MS` | 1000 | 1 to 9223372036854 | wait for the HELLO of a new connection |
+| `GEODE_QUIC_DESTROY_BATCH` | 64 | 0 to 1000000 | closed connections freed per poll cycle; 0 = the QUIC library's own rule |
+| `GEODE_QUIC_DRAIN_PACKETS` | 0 | 0 to 1000000 | packets read from the socket per poll cycle; 0 = the QUIC library's own rule |
+| `GEODE_QUIC_INITIAL_BUDGET` | 0 | 0 to 1000000 | new connections handled per poll cycle; 0 = the QUIC library's own rule |
+| `GEODE_QUIC_PARALLEL_WORKERS` | 0 | 0 to 64 | threads that serialize results; 0 = none |
+| `GEODE_QUIC_PARALLEL_QUEUE_CAPACITY` | 4096 | 64 to 4294967295 | queue of those threads |
+| `GEODE_ACCEPTOR_WATCHDOG_RX_BYTES` | 1 | 1 to 18446744073709551615 | bytes waiting in the UDP socket at which the watchdog suspects a stuck acceptor |
+| `GEODE_ACCEPTOR_WATCHDOG_DEADLINE_MS` | 30000 | 1000 to 600000, adjusted | time without progress after which it ends the process |
+| `GEODE_DATA_DIR_LOCK_TIMEOUT_MS` | 15000 | 0 to 600000 | wait for another process to release the data directory; 0 = do not wait |
+| `GEODE_SHUTDOWN_DRAIN_TIMEOUT_MS` | 30000 | 0 to 86400000 | a stopping server waits this long for running requests |
+| `GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS` | 1800000 | 5000 to 86400000 | a stopping server that has not written its data by then exits |
+| `GEODE_SCAN_QUERY_TIMEOUT_MS` | 300000 | 0 to 9223372036854 | deadline of a streamed node scan; 0 = none |
+| `GEODE_GRAPH_WRITE_LOCK_TIMEOUT_MS` | 120000 | 0 to 9223372036854 | wait of a QUIC write for its graph's lock |
+| `GEODE_INLINE_RESULTS_MAX_ROWS` | 1000 | 0 to 4294967295 | rows per page sent with the answer to a query; 0 = 1000 |
+| `GEODE_MATCH_MAX_RESULTS` | unset | 1 to 18446744073709551615 | most rows of one MATCH; unset = no limit |
+| `GEODE_MATCH_MAX_FRONTIER` | unset | 1 to 18446744073709551615 | most paths a MATCH keeps while it expands; unset = no limit |
+| `GEODE_READ_EXECUTOR_BUDGET_MB` | 8192 | 0 to 17592186044415 | memory of one read, MiB; 0 = no limit |
+| `GEODE_WRITE_EXECUTOR_BUDGET_MB` | 8192 | 0 to 17592186044415 | memory of one write, MiB; 0 = no limit |
+| `GEODE_AST_CACHE_SIZE` | 2048 | 0 to 4294967295 | parsed statements kept; 0 = none |
+| `GEODE_AST_CACHE_BYTES` | 268435456 | 0 to 18446744073709551615 | memory of those statements, bytes; 0 = no limit |
+| `GEODE_PLAN_CACHE_SIZE` | 512 | 0 to 4294967295 | plans kept; 0 = none |
+| `GEODE_BUFFER_POOL_PAGES` | 1024 | 1 to 4294967295 | buffer pool pages per shard |
+| `GEODE_NODE_CACHE_ENTRIES` | 1000000 | 0 to 18446744073709551615 | nodes cached |
+| `GEODE_ADJ_CACHE_ENTRIES` | 1000000 | 0 to 18446744073709551615 | adjacency lists cached |
+| `GEODE_EDGE_CACHE_ENTRIES` | 1000000 | 0 to 18446744073709551615 | edges cached |
+| `GEODE_CHECKPOINT_OPS` | 50000 | 0 to 18446744073709551615 | bulk operations that start a checkpoint (see Checkpoints) |
+| `GEODE_CHECKPOINT_INTERVAL_MS` | 60000 | 0 to 9223372036854 | time that starts one (see Checkpoints) |
+| `GEODE_CHECKPOINT_MAX_PENDING` | 4 x `GEODE_CHECKPOINT_OPS` | 0 to 18446744073709551615 | bulk operations pending at which writers wait for a checkpoint |
+| `GEODE_GROUP_COMMIT_COALESCE_US` | 500 | 0 to 5000, adjusted | a group commit waits this long for more writes, microseconds |
+| `GEODE_GROUP_COMMIT_ACTIVE_SHARDS` | 16 | 1 to 16 | shards that group commit writes to at once |
+| `GEODE_HYDRATION_SCAN_WORKERS` | CPUs, at most 16 | 1 to 16 | threads that read a graph when it is opened |
+| `GEODE_HYDRATION_MERGE_WORKERS` | CPUs, at most 4 | 1 to 4294967295 | threads that build its indexes; 1 = one after another |
+| `GEODE_HYDRATION_INFLIGHT_SHARDS` | 3 | 1 to 4294967295 | shards in work at once while a graph is opened |
+| `GEODE_TS_RETENTION_DAYS` | 0 | 0 to 106751991167 | time-series points older than this are dropped; 0 = none are |
+| `GEODE_CDC_STREAM_RETAIN` | 100000 | 1 to 4294967295 | events kept per change stream |
+| `GEODE_CDC_MALFORMED_SNAPSHOT_INTERVAL` | 100 | 1 to 10000 | one in this many malformed records is kept for diagnosis |
+| `GEODE_AUTH_CACHE_SIZE` | 256 | 0 to 4294967295 | verified logins cached; 0 = none |
+| `GEODE_PASSWORD_MIN_LENGTH` | 20 | 20 to 256, adjusted | shortest password ([USER_AUTH.md](USER_AUTH.md)) |
+| `GEODE_PASSWORD_MIN_WORDS` | 3 | 2 to 128, adjusted | fewest words of a passphrase |
+| `GEODE_RAFT_SNAPSHOT_ENTRIES` | 10000 | 0 to 18446744073709551615 | Raft log entries that start a snapshot |
+| `GEODE_RAFT_SNAPSHOT_BYTES` | 67108864 | 0 to 18446744073709551615 | Raft log bytes that start a snapshot |
+| `GEODE_RAFT_DEAD_CONN_REAP_MS` | 30000 | 0 to 9223372036854 | a silent peer connection is dropped after this time |
+| `GEODE_CLUSTER_INBOUND_IDLE_MS` | 30000 | 1 to 9223372036854 | an idle incoming peer connection is closed after this time |
+| `GEODE_CDC_MALFORMED_WARN_PCT` | 0.05 | above 0, below 1 | share of malformed change records at which a warning is logged |
+| `GEODE_CDC_MALFORMED_ABORT_PCT` | 0.5 | above the one before, below 1 | share at which capture stops |
+
+The variables behind an option (`GEODE_PORT`, `GEODE_LSP_PORT`,
+`GEODE_CLUSTER_PORT`, `GEODE_QUIC_MAX_CONNECTIONS`, `GEODE_AUTH_RATE_*`) are
+refused in the same way; `geode serve --help` lists the options. A
+`--persist-interval` under 100 ms is 100 ms, with a warning.
+
 ### Configuration File
 
 `geode serve` reads the file `--config <path>` names, else the first of
@@ -1289,8 +1365,12 @@ idle_timeout = "300000"  # milliseconds
 ```
 
 Also read: `listen_grpc`, `persist_interval`, `idle_in_transaction_timeout`,
+`transaction_timeout` (milliseconds a transaction may be open in all, QUIC and
+gRPC; `"0"`, the default, is no limit),
 `grpc_session_idle_timeout`, `grpc_max_sessions_per_principal` and
-`require_capability_profile`. There are no `[server]`, `[storage]`, `[wal]`,
+`require_capability_profile`. Numbers may be quoted or not. A timeout or limit
+that is not a whole number (`"10s"`) stops the start with exit 2, as it does on
+the command line. There are no `[server]`, `[storage]`, `[wal]`,
 `[cdc]` or `[security]` sections (corrected 2026-11-12, SONNY-6435).
 
 ---

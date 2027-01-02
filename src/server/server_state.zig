@@ -1,5 +1,6 @@
 const std = @import("std");
 const txn_undo_log = @import("../txn_undo_log.zig");
+const statement_undo = @import("../statement_undo.zig");
 const gsa = @import("../storage/graph_storage_adapter.zig");
 
 // CANARY: REQ=REQ-SERVER-REFACTOR-001; FEATURE="ServerRefactoring"; ASPECT=SERVER_STATE; STATUS=EXEMPT; OWNER=refactor; UPDATED=2026-01-09
@@ -280,6 +281,12 @@ pub const ServerState = struct {
     // Transaction session state: single active txn baseline
     in_txn: bool = false,
     txn_id: u64 = 0,
+    /// When transaction `txn_began_id` began, in monotonic milliseconds.
+    txn_began_ms: i64 = 0,
+    txn_began_id: u64 = 0,
+    /// The open transaction is read-only (BeginRequest.read_only, START
+    /// TRANSACTION READ ONLY): a change in it is refused.
+    txn_read_only: bool = false,
     // CANARY: REQ=REQ-SONNY-3348-ABORTED-TXN; FEATURE="TransactionManagement"; ASPECT=SessionState; STATUS=TESTED; TEST=tests/test_sonny3348_statement_undo.zig; OWNER=engine; UPDATED=2026-09-29
     // SONNY-3348 (round 18, I2): a statement failed inside the session's
     // explicit transaction, which was rolled back. Until the client ends it
@@ -376,6 +383,9 @@ pub const ServerState = struct {
     // Type is user_management.Role but we use u8 enum value to avoid circular dep
     authenticated_role: ?u8 = null,
     authenticated_auth_version: u64 = 0,
+    // AZ-01: the account logged in to (0: not known); a user dropped and
+    // created again under the same name is another.
+    authenticated_account_id: u64 = 0,
     authenticated_auth_validation_epoch: u64 = 0,
     // Whether the authenticated user must change their password before running queries
     password_reset_required: bool = false,
@@ -440,9 +450,37 @@ pub const ServerState = struct {
         return incomplete;
     }
 
+    // CANARY: REQ=REQ-AUDIT-2026-12-22-TXN-TIMEOUT; FEATURE="Transactions"; ASPECT=TransactionAge; STATUS=TESTED; TEST=tests/test_audit_txn_wire.zig; OWNER=transport; UPDATED=2026-12-22
+    /// Has the session's transaction been open for `timeout_ms` (0: no limit)?
+    pub fn txnPastLimit(self: *const ServerState, timeout_ms: u64) bool {
+        return timeout_ms > 0 and self.in_txn and self.txn_id != 0 and !self.txn_aborted and self.txnAgeMs() >= timeout_ms;
+    }
+
+    fn monoMillis() i64 {
+        return @intCast(@import("../graph_store.zig").monoNanosNowPub() / std.time.ns_per_ms);
+    }
+
+    pub fn txnAgeMs(self: *const ServerState) u64 {
+        return @intCast(@max(0, monoMillis() - self.txn_began_ms));
+    }
+
+    /// Round 3 (audit 2026-12-22): the transaction is past a timeout: its
+    /// client left it idle, or it is open too long. It is rolled back, as
+    /// after a failed statement: the session answers 25P02 until ROLLBACK, or
+    /// a COMMIT that fails. A result left to pull is dropped: its next page
+    /// would show what was undone.
+    pub fn abortExpiredTransaction(self: *ServerState) void {
+        if (!self.in_txn) return;
+        std.log.warn("transaction past its timeout rolled back (txn_id={d}, open for {d} ms)", .{ self.txn_id, self.txnAgeMs() });
+        self.resetResult();
+        self.rollBackTransaction(self.sessionGraph());
+        self.txn_aborted = true;
+    }
+
     pub fn endTransaction(self: *ServerState) void {
         self.in_txn = false;
         self.txn_id = 0;
+        self.txn_read_only = false;
         self.clearTxnGraph();
     }
 
@@ -453,6 +491,8 @@ pub const ServerState = struct {
         /// session's when this one's teardown runs inside that session's
         /// request). `leaveSessionTxn` puts it back.
         prev_undo_txn: u64 = 0,
+        /// The user the thread served before (`statement_undo.setThreadUser`).
+        prev_user: u64 = 0,
         /// SONNY-3191 (N-4): the hold release the thread had installed
         /// before (`graph_store.setThreadTxnHoldRelease`).
         prev_hold_release: ?@import("../graph_store.zig").TxnHoldRelease = null,
@@ -483,9 +523,10 @@ pub const ServerState = struct {
         if (engine.nested) return .{ .engine = engine };
         const prev_undo_txn = txn_undo_log.currentThreadTxnId();
         txn_undo_log.setThreadTxnId(self.txn_id);
+        const prev_user = statement_undo.setThreadUser(self.authenticated_user);
         // SONNY-3191 (N-4): a COMMIT or ROLLBACK statement lets the hold go.
         const prev_hold_release = @import("../graph_store.zig").setThreadTxnHoldRelease(.{ .ctx = self, .release = releaseTxnHoldThunk });
-        return .{ .engine = engine, .prev_undo_txn = prev_undo_txn, .prev_hold_release = prev_hold_release };
+        return .{ .engine = engine, .prev_undo_txn = prev_undo_txn, .prev_user = prev_user, .prev_hold_release = prev_hold_release };
     }
 
     /// After a request, the session's transaction is whatever the undo log's
@@ -494,8 +535,13 @@ pub const ServerState = struct {
     /// the session's transactions, for the next session it serves.
     pub fn leaveSessionTxn(self: *ServerState, scope: SessionTxnScope) void {
         self.txn_id = txn_undo_log.currentThreadTxnId();
+        if (self.txn_id != 0 and self.txn_id != self.txn_began_id) {
+            self.txn_began_id = self.txn_id;
+            self.txn_began_ms = monoMillis();
+        }
         if (!scope.engine.nested) {
             txn_undo_log.setThreadTxnId(scope.prev_undo_txn);
+            _ = statement_undo.swapThreadUser(scope.prev_user);
             _ = @import("../graph_store.zig").setThreadTxnHoldRelease(scope.prev_hold_release);
             // The handler's transaction and the undo log's agree after every
             // request. A transaction the undo log no longer has is over. One
@@ -664,6 +710,7 @@ pub const ServerState = struct {
             .tenant_id = if (self.session_config) |cfg| cfg.tenant_id else null,
             .active_graph = graph,
             .auth_version = self.authenticated_auth_version,
+            .account_id = self.authenticated_account_id,
             .auth_method = .password,
             .source = .internal_service,
         });

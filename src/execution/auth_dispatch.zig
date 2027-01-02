@@ -187,6 +187,7 @@ pub const GrantEntry = struct {
     graph_name: []const u8,
     /// 0=read, 1=write, 2=schema
     action: u8,
+    in_force: bool = true,
 };
 
 /// `GrantEntry`s for stored grant records (anything with `getGraphName()`
@@ -199,7 +200,7 @@ pub fn grantEntriesFrom(allocator: std.mem.Allocator, records: anytype) ![]Grant
         allocator.free(out);
     }
     for (records, 0..) |*r, i| {
-        out[i] = .{ .graph_name = try allocator.dupe(u8, r.getGraphName()), .action = r.action };
+        out[i] = .{ .graph_name = try allocator.dupe(u8, r.getGraphName()), .action = r.action, .in_force = r.in_force };
         made = i + 1;
     }
     return out;
@@ -734,6 +735,7 @@ pub fn execute(
         // undo included (auth_ddl_lock.zig has the lock order).
         const ddl_guard: ?auth_ddl_lock.Guard = if (read_only_set.has(proc_name)) null else auth_ddl_lock.acquire();
         defer if (ddl_guard) |g| g.release();
+        if (ddl_guard != null) try @import("../storage/graph_storage_adapter.zig").StorageAdapter.refuseBusySecurityGraph();
 
         if (dispatch_table.get(proc_name)) |handler| {
             return try handler(allocator, proc_name, call_stmt, context);
@@ -933,6 +935,7 @@ fn handleUserDelete(allocator: std.mem.Allocator, proc_name: []const u8, call_st
     // with the user record); a user made again under the name is not
     // enrolled.
     forgetMfaEnrollment(username);
+    user_attr_store.forgetUser(username);
     // SONNY-6614 / SONNY-6619: and SecurityManager's copy of the user,
     // removed entirely (it kept the dropped user, its secret and codes).
     if (g_sm_hooks.remove_user_fn) |f| f(g_sm_hooks.ctx, username);
@@ -2008,12 +2011,15 @@ fn handleGrantList(allocator: std.mem.Allocator, proc_name: []const u8, call_stm
             const row = try allocator.alloc(Value, 3);
             row[0] = Value{ .Str = try allocator.dupe(u8, username) };
             row[1] = Value{ .Str = try allocator.dupe(u8, e.graph_name) };
-            row[2] = Value{ .Str = try allocator.dupe(u8, grantActionName(e.action)) };
+            row[2] = Value{ .Str = try std.mem.concat(allocator, u8, &.{ grantActionName(e.action), if (e.in_force) "" else not_in_force }) };
             try rows_list.append(allocator, row);
         }
     }
     return .{ .columns = columns, .rows = try rows_list.toOwnedSlice(allocator), .flags = std.ArrayList([]const u8).empty, .owns_value_memory = true };
 }
+
+/// After the privilege of a grant that gives nothing (`grantInForce`).
+pub const not_in_force = " (not in force: older than the user; GRANT it again or REVOKE it)";
 
 /// The privilege name of a stored grant action code.
 pub fn grantActionName(action: u8) []const u8 {

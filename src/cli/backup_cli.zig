@@ -1079,7 +1079,7 @@ pub fn cmdRestore(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize
                 "                         key on the command line)\n" ++
                 "  --unverified-auth      Key lost: restore the auth records unverified; no\n" ++
                 "                         server starts on them until an operator accepts them\n" ++
-                "                         with 'geode auth reseal --data-dir <dir>'\n" ++
+                "                         ('geode auth reseal --help': --accept-unverified)\n" ++
                 "  --yes                  Skip confirmation prompts\n" ++
                 "  --confirm              Skip confirmation prompts (alias for --yes)\n" ++
                 "  --insecure-tls-skip-verify  Skip TLS certificate verification\n" ++
@@ -2659,7 +2659,7 @@ fn printHmacKeyRequired() void {
             "that key (.geode_hmac_key). Supply the source server's key: --hmac-key-file <source data dir>/.geode_hmac_key,\n" ++
             "or set GEODE_AUTH_HMAC_KEY or GEODE_TDE_KEY as the source server had it; the restore verifies the chain with it.\n" ++
             "If the key is lost, --unverified-auth restores the records unverified, and no server starts on them until an\n" ++
-            "operator accepts them with 'geode auth reseal --data-dir <dir>'.\n",
+            "operator accepts them with 'geode auth reseal --data-dir <dir> --accept-unverified --new-key'.\n",
         .{},
     );
 }
@@ -2687,7 +2687,7 @@ fn settleRestoredAuth(allocator: std.mem.Allocator, probe: []const u8, staging: 
         std.debug.print(
             "RESTORE: WARNING: --unverified-auth: the __geode_security auth records are restored WITHOUT verification.\n" ++
                 "A server will refuse to start on this directory (AuthChainTampered) until an operator who has checked them\n" ++
-                "accepts them, re-sealing them under a new key: geode auth reseal --data-dir <dir>\n",
+                "accepts them, re-sealing them under a new key: geode auth reseal --data-dir <dir> --accept-unverified --new-key\n",
             .{},
         );
         return;

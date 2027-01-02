@@ -120,6 +120,10 @@ The log level is the `--log-level` option (or the config file's
 `log_level`); geode reads no `LOG_LEVEL` variable (only the vendored QUIC
 library's own logger does). Corrected 2026-11-12, SONNY-6435.
 
+A number variable that is malformed or out of its range
+([SERVER_FEATURES.md](SERVER_FEATURES.md#number-variables)) stops the container
+at startup (exit 2); the log names it.
+
 ### Query Engine
 
 | Variable | Default | Description |

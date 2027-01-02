@@ -523,8 +523,10 @@ shard joins it like any other write, so the undo never conflicts with the
 transaction it undoes, and the writes and their undo commit as one unit.
 Two sessions updating one node never meet in the engine: the graph's write
 lock admits one request at a time and each request ends its engine
-transaction before it lets go, so neither answers 40001 and no update is
-lost.
+transaction before it lets go, so neither answers this 40001 and no update is
+lost. A write that overlaps what another session's OPEN transaction changed
+answers 40001 for that reason (`TransactionConflict`): see
+[ENHANCED_TRANSACTION_ISOLATION.md](ENHANCED_TRANSACTION_ISOLATION.md).
 
 `zig build test-sonny6659-open-writers` checks that four statement
 transactions open on one shard (as the group-commit workers open theirs),

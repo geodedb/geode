@@ -198,6 +198,8 @@ SET user.new_hash = Argon2idHash($password, $new_salt, 4, 65536, 1)
 
 Run these examples against a Geode instance to verify functionality:
 
+These files create, change and delete data (`DELETE`, `DETACH DELETE`, `REMOVE`). Run them against a scratch server, never one that holds data you want.
+
 ```bash
 # Basic hash operations
 geode query < gql_hash_examples.gql

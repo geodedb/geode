@@ -61,6 +61,17 @@ pub const Guard = struct {
     }
 };
 
+// CANARY: REQ=REQ-AUDIT-SECWC-CONFLICT-CLEAN; FEATURE="GQL Auth DDL Persistence"; ASPECT=MissingCheckRefused; STATUS=TESTED; TEST=tests/test_audit_security_check_installed.zig; OWNER=security; UPDATED=2026-12-24
+/// Refuse a security change, before it changes anything, with `check`: the
+/// one the server installs together with the persistence of the change
+/// (`StorageAdapter.refuseBusySecurityGraph`). Without one the change is
+/// refused. Only a test build goes on without it.
+pub fn refuseBusy(check: ?*const fn () anyerror!void) !void {
+    if (check) |f| return f();
+    if (@import("builtin").is_test) return;
+    return error.SecurityCheckNotInstalled;
+}
+
 /// Whether the calling thread holds the lock (tests, assertions).
 pub fn heldByThisThread() bool {
     return depth > 0;

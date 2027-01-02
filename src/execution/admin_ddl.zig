@@ -163,7 +163,8 @@ pub fn executeShowPermissions(allocator: std.mem.Allocator, target: ?[]const u8,
 /// effect, enabled. First the GPS policies that apply to the user, then
 /// (SONNY-1333) one row per graph the user holds per-graph grants on (GRANT
 /// ... ON GRAPH), as stored in __geode_security, with a null policy_name and
-/// the granted privileges in `actions`. Without FOR, the current user. The
+/// the granted privileges in `actions`; one not in force (older than its user)
+/// has a row of its own, not enabled. Without FOR, the current user. The
 /// grants come from `geode.auth.grant_list`, which carries the authorization:
 /// a user may list its own; another user's need the Admin role.
 pub fn executeShowGrants(allocator: std.mem.Allocator, target: ?[]const u8, ctx: ExecutionContext) !ExecutionResult {
@@ -212,8 +213,9 @@ pub fn executeShowGrants(allocator: std.mem.Allocator, target: ?[]const u8, ctx:
     var i: usize = 0;
     while (i < grants.rows.len) {
         const graph = grants.rows[i][1].Str;
+        const in_force = !std.mem.endsWith(u8, grants.rows[i][2].Str, auth_dispatch.not_in_force);
         var actions_buf = std.ArrayList(u8).empty;
-        while (i < grants.rows.len and std.mem.eql(u8, grants.rows[i][1].Str, graph)) : (i += 1) {
+        while (i < grants.rows.len and std.mem.eql(u8, grants.rows[i][1].Str, graph) and in_force != std.mem.endsWith(u8, grants.rows[i][2].Str, auth_dispatch.not_in_force)) : (i += 1) {
             if (actions_buf.items.len > 0) try actions_buf.appendSlice(allocator, ", ");
             try actions_buf.appendSlice(allocator, grants.rows[i][2].Str);
         }
@@ -222,7 +224,7 @@ pub fn executeShowGrants(allocator: std.mem.Allocator, target: ?[]const u8, ctx:
         row[1] = Value{ .Str = try allocator.dupe(u8, graph) };
         row[2] = Value{ .Str = try actions_buf.toOwnedSlice(allocator) };
         row[3] = Value{ .Str = try allocator.dupe(u8, "allow") };
-        row[4] = Value{ .Bool = true };
+        row[4] = Value{ .Bool = in_force };
         try rows_list.append(allocator, row);
     }
 
