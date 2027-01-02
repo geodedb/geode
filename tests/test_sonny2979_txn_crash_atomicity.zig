@@ -1,26 +1,11 @@
-// SONNY-2979 reproduction (intentionally red until the design fix lands):
-// a Geode transaction is not crash-atomic.
-//
-// What holds today (SONNY-2823, SONNY-2978, SONNY-3135, SONNY-6425): a
-// transaction's changes are written through to the storage engine as they
-// run. The changes of one request on the session engine transaction's shard
-// (new nodes are put there, SONNY-6425) commit together when the request's
-// program ends; changes on the other 15 shards commit one engine transaction
-// per change; a failed request's engine transaction is aborted. ROLLBACK,
-// a failed statement and a session's teardown undo the transaction in
-// memory and in the engine through the in-memory undo log. A crash skips
-// all of that: nothing on disk says a transaction was still open, so
-// recovery keeps every change a request already committed.
-//
+// SONNY-2979 regression: an uncommitted multi-request transaction must not
+// survive a server crash. This originally reproduced missing durable undo.
 // Each case leaves a transaction open with changes made, kills a real
-// `geode serve` (SIGKILL), restarts it on the same data directory and counts
-// what survived. Nothing of a transaction that never committed may.
+// `geode serve` (SIGKILL), restarts on the same data directory and checks
+// that none of the uncommitted changes survived.
 //
-// Registered as `zig build test-sonny2979-txn-crash-atomicity`, compiled by
-// `test-compile`, NOT in `shardDep` (docs/KNOWN_TEST_ISSUES.md): it fails
-// until the transaction is made durable as a unit (design note in the
-// SONNY-2979 report and docs/TRANSACTION_MANAGEMENT.md, "Crash Durability
-// and Atomicity").
+// Registered as `zig build test-sonny2979-txn-crash-atomicity`; its run step
+// participates in the sharded aggregate and its artifact in test-compile.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -100,7 +85,8 @@ test "SONNY-2979: nothing of a transaction open at a kill survives the restart" 
 
     {
         var server = try QuicServer.start(allocator, data_dir);
-        defer server.kill(allocator);
+        var killed = false;
+        defer if (!killed) server.kill(allocator);
         var setup = try server.connect(allocator);
         defer setup.deinit();
         try quicOk(&setup, allocator, "CREATE GRAPH s2979");
@@ -112,8 +98,11 @@ test "SONNY-2979: nothing of a transaction open at a kill survives the restart" 
         var multi = try server.connect(allocator);
         defer multi.deinit();
         try quicOk(&multi, allocator, "USE GRAPH s2979");
-        var bg = try multi.begin(allocator);
-        bg.deinit(allocator);
+        {
+            var bg = try multi.begin(allocator);
+            defer bg.deinit(allocator);
+            try testing.expect(bg.tx_id.len != 0);
+        }
         var buf: [96]u8 = undefined;
         for (0..n_nodes) |i| try quicOk(&multi, allocator, try std.fmt.bufPrint(&buf, "CREATE (:Multi {{i: {d}}})", .{i}));
         try quicOk(&multi, allocator, "MATCH (n:Pre) SET n.p = 2");
@@ -134,6 +123,9 @@ test "SONNY-2979: nothing of a transaction open at a kill survives the restart" 
         try testing.expectEqual(@as(i64, n_nodes), try quicCount(&multi, allocator, "MATCH (n:Multi) RETURN count(n) AS c"));
         try testing.expectEqual(@as(i64, n_nodes), try quicCount(&single, allocator, "MATCH (n:Single) RETURN count(n) AS c"));
         try testing.expectEqual(@as(i64, 1), try quicCount(&multi, allocator, "MATCH (n:Pre) WHERE n.p = 2 RETURN count(n) AS c"));
+        // Kill before client teardown can roll either transaction back.
+        server.kill(allocator);
+        killed = true;
     }
 
     // Killed (SIGKILL) with both transactions open; restarted.
@@ -144,6 +136,8 @@ test "SONNY-2979: nothing of a transaction open at a kill survives the restart" 
     try quicOk(&r, allocator, "USE GRAPH s2979");
     const multi_n = try quicCount(&r, allocator, "MATCH (n:Multi) RETURN count(n) AS c");
     const single_n = try quicCount(&r, allocator, "MATCH (n:Single) RETURN count(n) AS c");
+    try testing.expectEqual(@as(i64, 1), try quicCount(&r, allocator, "MATCH (n:Pre) RETURN count(n) AS c"));
+    try testing.expectEqual(@as(i64, 1), try quicCount(&r, allocator, "MATCH (n:Pre) WHERE n.i = 0 AND n.p = 1 RETURN count(n) AS c"));
     const pre_changed = try quicCount(&r, allocator, "MATCH (n:Pre) WHERE n.p = 2 RETURN count(n) AS c");
     if (multi_n != 0 or single_n != 0 or pre_changed != 0) {
         std.debug.print("after the kill: Multi={d} Single={d} (want 0 each), Pre with p=2: {d} (want 0)\n", .{ multi_n, single_n, pre_changed });

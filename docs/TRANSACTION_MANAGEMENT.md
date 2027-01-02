@@ -357,15 +357,17 @@ How:
   reads or writes them (`server_init.openTxnUndoLog`), every transaction in
   the log with entries and neither record is undone, newest entry first
   across all of them, through the store's logged write methods (the ROLLBACK
-  path). Each entry checks what is there (a node never created is not
-  deleted, a property is set back to its old value), so a change whose entry
-  was written but which was never made, or never committed, costs nothing,
-  and a crash during recovery repeats it. Then the file is emptied. A torn
-  last record (its write never finished, so its change was never made) is
-  dropped. A log that cannot be opened, or a record that frames but does not
-  decode or authenticate, refuses startup. An entry that cannot be undone is
-  logged and counted (`txn_undo_wal_recovery_failures_total`) and the rest
-  are undone, as ROLLBACK does (where it answers 40003).
+  path). Recovery trims a torn suffix before appending progress. After each
+  successful undo it checkpoints the engine and syncs an `entry_done` record
+  naming the original boot, transaction and record position. A restart skips
+  only a validated contiguous prefix of the newest-first undo order. An
+  interrupted entry may be retried. Older builds do not read these progress
+  records; finish recovery before changing versions.
+  A malformed or unauthenticated record, failed undo, failed checkpoint or
+  index repair error refuses startup. A failed undo increments
+  `txn_undo_wal_recovery_failures_total` and stops replay before older entries.
+  Full-text and advanced indexes are rebuilt from the catalog and the store
+  is checkpointed before the recovery log is cleared (SONNY-6474).
 - **At-rest encryption.** With `GEODE_TDE_KEY` each record is sealed with
   graph-storage's side-file envelope (AES-256-GCM, kind consumer 3): an entry
   holds property values. A sealed log without the key, a plaintext log with

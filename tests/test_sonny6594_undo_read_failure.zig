@@ -142,3 +142,100 @@ test "SONNY-6594 (1): a write whose before-image cannot be read fails or is undo
     }
     try testing.expectEqual(@as(usize, 0), wrong);
 }
+
+test "SONNY-6474: startup undo stops before older entries after a failure" {
+    var f: fx.Fixture = undefined;
+    try f.initWith(.{ .bounded_caches = true });
+    defer f.deinit();
+    const a = f.ga();
+    const s = try f.session("recovery6474_order");
+    try fx.expectRuns(a, s, "CREATE (:Recovery6474Order {v: 1})");
+    try fx.expectRuns(a, s, "CREATE (:Recovery6474Order {v: 2})");
+    const ids = try f.st.getAllNodesForTenant(a, null);
+    defer a.free(ids);
+    try testing.expectEqual(@as(usize, 2), ids.len);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(dir);
+    const du = geode.txn_durable_undo;
+    const log = try du.Log.open(a, dir, null);
+    defer log.close();
+    try log.logEntries(1, &.{
+        .{ .CreateNode = .{ .node_id = ids[0], .graph_name = "default" } },
+        .{ .CreateNode = .{ .node_id = ids[1], .graph_name = "default" } },
+    });
+    const before = try log.readAll();
+    defer a.free(before);
+    // Only the newest undo needs hydration. The older node remains readable,
+    // so continuing after the failure would delete it, destroying retry state.
+    _ = try f.st.nodeExistsForUndo(ids[0]);
+    f.st.nodes.remove(ids[1]);
+    var fault: BodyFault = undefined;
+    fault.init(f.st);
+    defer _ = fault.off();
+    fault.on();
+    try testing.expectError(error.RecoveryIncomplete, du.recoverAtStartup(log, f.st));
+    try testing.expect(fault.off());
+    try testing.expect(try f.st.nodeExistsForUndo(ids[0]));
+    const retained = try log.readAll();
+    defer a.free(retained);
+    try testing.expectEqualSlices(u8, before, retained);
+    _ = try du.recoverAtStartup(log, f.st);
+    try testing.expect(!(try f.st.nodeExistsForUndo(ids[0])));
+    try testing.expect(!(try f.st.nodeExistsForUndo(ids[1])));
+}
+
+// SONNY-6474: an unsuccessful startup replay must retain its durable input.
+test "SONNY-6474: failed startup undo retains the log for a successful retry" {
+    var f: fx.Fixture = undefined;
+    try f.initWith(.{ .bounded_caches = true });
+    defer f.deinit();
+    const a = f.ga();
+    const s = try f.session("recovery6474");
+    try fx.expectRuns(a, s, "CREATE (:Recovery6474 {v: 1})");
+    try fx.expectRuns(a, s, "CREATE (:Recovery6474 {v: 2})");
+    const ids = try f.st.getAllNodesForTenant(a, null);
+    defer a.free(ids);
+    try testing.expectEqual(@as(usize, 2), ids.len);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(dir);
+    const du = geode.txn_durable_undo;
+    const log = try du.Log.open(a, dir, null);
+    defer log.close();
+    try log.logEntries(1, &.{
+        .{ .CreateNode = .{ .node_id = ids[0], .graph_name = "default" } },
+        .{ .CreateNode = .{ .node_id = ids[1], .graph_name = "default" } },
+    });
+    // Model a crash after the newest undo reached durable storage but
+    // before the remaining entry was undone or the log was cleared.
+    try f.st.deleteNodeChecked(ids[1]);
+    const before = try log.readAll();
+    defer a.free(before);
+    var fault: BodyFault = undefined;
+    fault.init(f.st);
+    defer _ = fault.off();
+    try fault.evictAll();
+    fault.on();
+    try testing.expectError(error.RecoveryIncomplete, du.recoverAtStartup(log, f.st));
+    try testing.expect(fault.off());
+    const retained = try log.readAll();
+    defer a.free(retained);
+    // The successfully undone newest entry must be durably acknowledged,
+    // so a later startup cannot replay it over an older undo's result.
+    try testing.expect(retained.len > before.len);
+    try testing.expectEqualSlices(u8, before, retained[0..before.len]);
+    var parsed = try du.parse(a, null, retained);
+    defer parsed.deinit(a);
+    const pending = try du.losersNewestFirst(a, &parsed);
+    defer a.free(pending);
+    try testing.expectEqual(@as(usize, 1), pending.len);
+    const report = try du.recoverAtStartup(log, f.st);
+    try testing.expectEqual(@as(usize, 0), report.failed_entries);
+    try testing.expect(!(try f.st.nodeExistsForUndo(ids[0])));
+    const after = try log.readAll();
+    defer a.free(after);
+    try testing.expectEqual(@as(usize, 0), after.len);
+}

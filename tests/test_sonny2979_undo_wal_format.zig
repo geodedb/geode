@@ -21,6 +21,90 @@ const parse = du.parse;
 const losersNewestFirst = du.losersNewestFirst;
 const Log = du.Log;
 
+test "SONNY-6474: recovery progress accepts only a contiguous newest-first prefix" {
+    const a = std.testing.allocator;
+    var key: [32]u8 = @splat(0x47);
+    defer std.crypto.secureZero(u8, &key);
+    var cipher = du.cipherForKey(key).?;
+    defer cipher.deinit();
+    for ([_]?*const du.Cipher{ null, &cipher }) |c| {
+        // Valid prefix, skipped entry, forward reference, wrong transaction,
+        // wrong boot, duplicate acknowledgement, and a write after progress.
+        for (0..7) |scenario| {
+            const target: u64 = switch (scenario) {
+                1 => 0,
+                2 => 2,
+                else => 1,
+            };
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            defer out.deinit(a);
+            var payload: std.ArrayListUnmanaged(u8) = .empty;
+            defer payload.deinit(a);
+            for (0..2) |id| {
+                payload.clearRetainingCapacity();
+                try encodeEntry(a, &payload, .{ .CreateNode = .{ .node_id = id, .graph_name = "" } });
+                try appendRecord(a, &out, c, .entry, 1, 7, payload.items);
+            }
+            var done: [8]u8 = undefined;
+            std.mem.writeInt(u64, &done, target, .little);
+            try appendRecord(a, &out, c, .entry_done, if (scenario == 4) 2 else 1, if (scenario == 3) 8 else 7, &done);
+            if (scenario == 5) try appendRecord(a, &out, c, .entry_done, 1, 7, &done);
+            if (scenario == 6) try appendRecord(a, &out, c, .entry, 1, 7, payload.items);
+            var p = try parse(a, c, out.items);
+            defer p.deinit(a);
+            if (scenario == 0) {
+                const order = try losersNewestFirst(a, &p);
+                defer a.free(order);
+                try std.testing.expectEqualSlices(usize, &.{0}, order);
+            } else {
+                try std.testing.expectError(error.InvalidTxnUndoRecord, losersNewestFirst(a, &p));
+            }
+        }
+    }
+}
+
+test "SONNY-6474: progress append replaces a torn tail and survives reopen" {
+    const a = std.testing.allocator;
+    var key: [32]u8 = @splat(0x74);
+    defer std.crypto.secureZero(u8, &key);
+    for ([_]?[32]u8{ null, key }) |encryption_key| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        defer a.free(dir);
+        const adapter = try geode.graph_storage_adapter.StorageAdapter.init(a, dir, .{
+            .page_size = 4096,
+            .buffer_pool_pages = 64,
+            .encryption_key = encryption_key,
+        });
+        defer adapter.deinit();
+        var original_boot: u64 = undefined;
+        {
+            const l = try Log.open(a, dir, encryption_key);
+            defer l.close();
+            original_boot = l.boot;
+            try l.logEntries(7, &.{.{ .CreateNode = .{ .node_id = 1, .graph_name = "" } }});
+            const valid_len = try l.file.length(io);
+            try l.file.writePositionalAll(io, &.{ 255, 255, 255 }, valid_len);
+            try l.prepareRecoveryProgress(valid_len);
+            try l.markRecoveryEntryDone(original_boot, 7, 0);
+        }
+        const reopened = try Log.open(a, dir, encryption_key);
+        defer reopened.close();
+        const raw = try reopened.readAll();
+        defer a.free(raw);
+        var p = try parse(a, if (reopened.cipher) |*c| c else null, raw);
+        defer p.deinit(a);
+        try std.testing.expectEqual(raw.len, p.valid_len);
+        try std.testing.expectEqual(@as(usize, 2), p.records.items.len);
+        try std.testing.expectEqual(original_boot, p.records.items[1].boot);
+        const remaining = try losersNewestFirst(a, &p);
+        defer a.free(remaining);
+        try std.testing.expectEqual(@as(usize, 0), remaining.len);
+    }
+}
+
 fn sampleEntries(allocator: std.mem.Allocator) ![3]UndoEntry {
     const labels = try allocator.alloc([]const u8, 2);
     labels[0] = try allocator.dupe(u8, "A");

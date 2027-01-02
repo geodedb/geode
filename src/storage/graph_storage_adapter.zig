@@ -12767,6 +12767,26 @@ pub const StorageAdapter = struct {
         return self.checkpointGraphEx(graph_name, null);
     }
 
+    /// Startup undo progress needs durable engine pages, not a serialization
+    /// of every derived index after each entry. Unlike checkpointAllLight,
+    /// this barrier reports both busy and failed checkpoints to its caller.
+    // CANARY: REQ=REQ-SONNY-6474-RECOVERY-BARRIER; FEATURE="CrashRecovery"; ASPECT=LightCheckpointBeforeUndoProgress; STATUS=TESTED; TEST=tests/test_sonny2978_overlapping_engine_txn_crash.zig; OWNER=storage; UPDATED=2026-12-19
+    pub fn checkpointGraphRecovery(self: *StorageAdapter, graph_name: []const u8) !void {
+        const mg = blk: {
+            self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+            defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+            const found = try self.requireExistingGraphLocked(graph_name);
+            _ = found.pins.fetchAdd(1, .acq_rel);
+            break :blk found;
+        };
+        defer self.unpinGraph(mg);
+        switch (self.checkpointOneGraph(mg, true, true, 5 * std.time.ns_per_s, null, .{})) {
+            .ok => {},
+            .skipped_busy => return error.CheckpointLockBusy,
+            .engine_failed => return error.CheckpointFailed,
+        }
+    }
+
     /// SONNY-1574: `checkpointGraph` + the exact-index persist outcome. A caller
     /// that runs this checkpoint FOR the index snapshot (the persist-on-build
     /// worker) must know whether the snapshot actually reached disk — a

@@ -9691,6 +9691,17 @@ pub const GraphStore = struct {
         return error.NodeNotFound;
     }
 
+    threadlocal var checked_write_error: ?anyerror = null;
+
+    pub fn removeNodePropertyChecked(self: *GraphStore, node_id: u64, key: []const u8) !void {
+        try statementWriteFence();
+        const previous = checked_write_error;
+        checked_write_error = null;
+        defer checked_write_error = previous;
+        self.removeNodeProperty(node_id, key);
+        if (checked_write_error) |err| return err;
+    }
+
     pub fn removeNodeProperty(self: *GraphStore, node_id: u64, key: []const u8) void {
         if (statementWritesFenced()) return; // SONNY-3348
         self.ensureNodeGraphHydrated(node_id); // PHASE 1b chokepoint (hydrate before write)
@@ -11990,6 +12001,15 @@ pub const GraphStore = struct {
             },
             else => return .{ .value = value },
         }
+    }
+
+    pub fn removeEdgePropertyChecked(self: *GraphStore, edge_id: u64, key: []const u8) !void {
+        try statementWriteFence();
+        const previous = checked_write_error;
+        checked_write_error = null;
+        defer checked_write_error = previous;
+        self.removeEdgeProperty(edge_id, key);
+        if (checked_write_error) |err| return err;
     }
 
     pub fn removeEdgeProperty(self: *GraphStore, edge_id: u64, key: []const u8) void {
@@ -16844,6 +16864,7 @@ pub const GraphStore = struct {
     /// (out of memory, or `StorageReadFailed` for a read error, its name
     /// logged); it recorded out of memory whatever had happened.
     fn undoRecordFailed(err: anyerror) void {
+        checked_write_error = err;
         @import("eval.zig").recordLimitError(value_types.storageReadFailed(err));
     }
 
@@ -16855,6 +16876,7 @@ pub const GraphStore = struct {
     /// apply) it is only logged, as before. Either way the write did not
     /// happen, and nothing is left half done.
     fn voidWriteFailed(err: anyerror) void {
+        checked_write_error = err;
         if (err == error.OutOfMemory or statement_undo.capturing())
             @import("eval.zig").recordLimitError(value_types.storageWriteFailed(err));
     }

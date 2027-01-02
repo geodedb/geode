@@ -333,6 +333,59 @@ fn toRuntimeVectorMetric(metric: ?[]const u8) advanced_types.VectorIndexWrapper.
     return .l2;
 }
 
+/// SONNY-6474: an acknowledged recovery prefix may leave no runtime
+/// registrations. Snapshot the catalog before hydrating or locking graphs.
+pub fn repairIndexesAfterDurableUndo(allocator: std.mem.Allocator, store: *graph_store.GraphStore) !void {
+    const catalog = try @import("../execution.zig").ensureCatalogInstance(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Target = struct {
+        graph: []const u8,
+        name: []const u8,
+        label: []const u8,
+        property: []const u8,
+        metric: ?[]const u8,
+        dimension: u16,
+        kind: ?index_manager.IndexManager.IndexType,
+    };
+    var targets: std.ArrayList(Target) = .empty;
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        catalog.rwlock.lockSharedUncancelable(io);
+        defer catalog.rwlock.unlockShared(io);
+        var it = catalog.indexes.valueIterator();
+        while (it.next()) |info| {
+            const kind = runtimeAdvancedIndexTypeFromCatalog(info.index_type);
+            if (kind == null and !std.mem.startsWith(u8, info.index_type, "fulltext")) continue;
+            if (kind != null and info.columns.len != 1) return error.Unsupported;
+            try targets.append(a, .{
+                .graph = try a.dupe(u8, info.graph),
+                .name = try a.dupe(u8, info.name),
+                .label = try a.dupe(u8, info.table_name),
+                .property = if (kind != null) try a.dupe(u8, info.columns[0]) else "",
+                .metric = if (info.metric) |m| try a.dupe(u8, m) else null,
+                .dimension = info.dimension,
+                .kind = kind,
+            });
+        }
+    }
+    for (targets.items) |target| {
+        try store.requireGraphHydrated(target.graph);
+        const kind = target.kind orelse {
+            _ = try @import("fts_index_ops.zig").rebuildFulltextIndex(a, catalog, target.graph, target.name);
+            continue;
+        };
+        const manager = try index_manager.ensureGlobalIndexManager(std.heap.smp_allocator);
+        const key = if (kind == .vector_f32) try index_manager.runtimeKey(a, target.graph, target.name) else target.name;
+        _ = try manager.dropAdvancedIndex(key, kind);
+        const index_type = std.meta.stringToEnum(ast.IndexType, @tagName(kind)) orelse return error.Unsupported;
+        var properties = [_][]const u8{target.property};
+        try ensureAdvancedRuntimeIndex(allocator, target.graph, target.name, target.label, &properties, index_type, target.metric, target.dimension);
+        if (kind == .vector_f32) try manager.seedVectorDimPin(key);
+    }
+}
+
 pub fn ensureAdvancedRuntimeIndex(
     allocator: std.mem.Allocator,
     index_graph: []const u8,

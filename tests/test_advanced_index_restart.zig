@@ -519,6 +519,21 @@ test "ADVANCED-INDEX-RESTART: an index with no explicit metric keeps the documen
     try h.restart();
     _ = try h.exec("USE GRAPH air_def_g");
 
+    // SONNY-6474: even an acknowledged undo leaves a recovery obligation
+    // to rebuild catalog indexes before clearing its durable log.
+    {
+        const pending = try geode.txn_durable_undo.Log.open(h.allocator, h.data_dir, null);
+        defer pending.close();
+        try pending.logEntries(901, &.{.{ .CreateNode = .{ .node_id = 999999999, .graph_name = "air_def_g" } }});
+        try pending.markRecoveryEntryDone(pending.boot, 901, 0);
+    }
+    const undo = try geode.txn_durable_undo.Log.open(h.allocator, h.data_dir, null);
+    defer undo.close();
+    const recovered = try geode.txn_durable_undo.recoverAtStartup(undo, graph_store.getGlobalStore(h.allocator));
+    try testing.expectEqual(@as(usize, 0), recovered.entries);
+    try testing.expectEqual(@as(u64, 0), undo.end);
+    try testing.expect(indexNameForProperty("emb_x") != null);
+
     _ = try h.exec("MATCH (n:AirDef) RETURN knn('emb_x', vectorf32([1.0,2.0,3.0]), 2, 'l2')");
 
     const name = indexNameForProperty("emb_x") orelse return error.AdvancedIndexNotRebuilt;

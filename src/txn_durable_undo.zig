@@ -153,6 +153,7 @@ pub const RecordKind = enum(u8) {
     entry = 1,
     committed = 2,
     rolled_back = 3,
+    entry_done = 4,
 };
 
 pub const Error = error{
@@ -496,6 +497,8 @@ pub const Record = struct {
     txn: u64,
     /// Set for `.entry`; owned (free with `txn_undo_log.freeEntryWith`).
     entry: ?UndoEntry = null,
+    /// Original record index acknowledged by a recovery completion frame.
+    entry_seq: ?u64 = null,
 };
 
 pub const Parsed = struct {
@@ -542,6 +545,10 @@ pub fn parse(allocator: std.mem.Allocator, cipher: ?*const gs.side_file_crypto.C
         };
         switch (kind) {
             .entry => rec.entry = try decodeEntry(allocator, body[17..]),
+            .entry_done => {
+                if (body.len != 25) return error.InvalidTxnUndoRecord;
+                rec.entry_seq = std.mem.readInt(u64, body[17..25], .little);
+            },
             .committed, .rolled_back => if (body.len != 17) return error.InvalidTxnUndoRecord,
         }
         errdefer if (rec.entry) |e| txn_undo_log.freeEntryWith(allocator, e);
@@ -562,7 +569,7 @@ pub fn losersNewestFirst(allocator: std.mem.Allocator, parsed: *const Parsed) ![
     defer ended.deinit(allocator);
     for (parsed.records.items) |r| switch (r.kind) {
         .committed, .rolled_back => try ended.put(allocator, .{ .boot = r.boot, .txn = r.txn }, {}),
-        .entry => {},
+        .entry, .entry_done => {},
     };
     var out: std.ArrayListUnmanaged(usize) = .empty;
     errdefer out.deinit(allocator);
@@ -574,7 +581,27 @@ pub fn losersNewestFirst(allocator: std.mem.Allocator, parsed: *const Parsed) ![
         if (ended.contains(.{ .boot = r.boot, .txn = r.txn })) continue;
         try out.append(allocator, i);
     }
-    return out.toOwnedSlice(allocator);
+    // A completion may acknowledge only the next loser. Accepting an
+    // arbitrary subset could skip a prerequisite or a forged forward reference.
+    var completed: usize = 0;
+    var progress_started = false;
+    for (parsed.records.items, 0..) |r, record_index| {
+        if (r.kind != .entry_done) {
+            if (progress_started) return error.InvalidTxnUndoRecord;
+            continue;
+        }
+        progress_started = true;
+        const seq = r.entry_seq orelse return error.InvalidTxnUndoRecord;
+        if (completed >= out.items.len or seq != out.items[completed] or seq >= record_index)
+            return error.InvalidTxnUndoRecord;
+        const original = parsed.records.items[@intCast(seq)];
+        if (original.boot != r.boot or original.txn != r.txn)
+            return error.InvalidTxnUndoRecord;
+        completed += 1;
+    }
+    const remaining = try allocator.dupe(usize, out.items[completed..]);
+    out.deinit(allocator);
+    return remaining;
 }
 
 // ---------------------------------------------------------------------------
@@ -649,6 +676,31 @@ pub const Log = struct {
         self.end += bytes.len;
     }
 
+    /// Before appending recovery acknowledgements, remove a torn suffix and
+    /// sync that boundary. Startup is the sole caller; no transactions run.
+    pub fn prepareRecoveryProgress(self: *Log, valid_len: u64) !void {
+        self.lock();
+        defer self.unlock();
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (valid_len > try self.file.length(io)) return error.InvalidTxnUndoRecord;
+        try self.file.setLength(io, valid_len);
+        try self.file.sync(io);
+        self.end = valid_len;
+    }
+
+    /// Caller must make the undo's store mutation durable BEFORE this call.
+    /// Use the original boot/transaction, never this recovery process's boot.
+    pub fn markRecoveryEntryDone(self: *Log, boot: u64, txn: u64, entry_seq: u64) !void {
+        var payload: [8]u8 = undefined;
+        std.mem.writeInt(u64, &payload, entry_seq, .little);
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        defer out.deinit(self.allocator);
+        try appendRecord(self.allocator, &out, if (self.cipher) |*c| c else null, .entry_done, boot, txn, &payload);
+        self.lock();
+        defer self.unlock();
+        try self.writeSyncedLocked(out.items);
+    }
+
     /// Write `entries` of transaction `txn` and fsync once.
     pub fn logEntries(self: *Log, txn: u64, entries: []const UndoEntry) !void {
         var payload: std.ArrayListUnmanaged(u8) = .empty;
@@ -676,7 +728,7 @@ pub const Log = struct {
     /// transaction that wrote no entry needs no record. When none of this
     /// process's transactions is open any more, the log is emptied.
     pub fn markEnded(self: *Log, txn: u64, kind: RecordKind) !void {
-        std.debug.assert(kind != .entry);
+        std.debug.assert(kind == .committed or kind == .rolled_back);
         self.lock();
         defer self.unlock();
         if (!self.open_txns.contains(txn)) return;
@@ -740,8 +792,9 @@ pub const RecoveryReport = struct {
 /// Undo every transaction the log holds that neither committed nor rolled
 /// back (see the module doc), then empty the log. Runs at startup, after
 /// the store opened and before any request is served; nothing else writes.
-/// An entry that cannot be undone is logged and counted, and the rest are
-/// still undone (as at ROLLBACK, where it answers 40003).
+/// An entry that cannot be undone stops replay: older entries may remove
+/// prerequisites needed to retry it. Any failure retains the log and returns
+/// RecoveryIncomplete so startup refuses service and a later start can retry.
 pub fn recoverAtStartup(l: *Log, store: *graph_store.GraphStore) !RecoveryReport {
     const allocator = l.allocator;
     var report: RecoveryReport = .{};
@@ -773,11 +826,27 @@ pub fn recoverAtStartup(l: *Log, store: *graph_store.GraphStore) !RecoveryReport
         defer statement_undo.resumeCapture();
         var repair = txn_undo_log.IndexRepair.init(allocator);
         defer repair.finish(store);
+        try l.prepareRecoveryProgress(parsed.valid_len);
         for (order) |i| {
             txn_undo_log.undoEntryLogged(store, parsed.records.items[i].entry.?, &repair) catch |err| {
                 report.failed_entries += 1;
                 log.err("transaction undo log: an entry of a transaction open at the crash could not be undone; it is partly applied", &.{Attr.string("error", @errorName(err))});
+                // Older undo entries may remove prerequisites of this entry.
+                // Preserve them, as well as the WAL, for the startup retry.
+                break;
             };
+            // Persist this undo before acknowledging it. A crash between these
+            // two writes repeats only this idempotent entry, never its prefix.
+            if (graph_store.getGlobalAdapter()) |adapter| {
+                const names = try adapter.listOpenGraphNames(allocator);
+                defer {
+                    for (names) |name| allocator.free(name);
+                    allocator.free(names);
+                }
+                for (names) |name| try adapter.checkpointGraphRecovery(name);
+            }
+            const record = parsed.records.items[i];
+            try l.markRecoveryEntryDone(record.boot, record.txn, i);
         }
         log.info("transaction undo log: undid the transactions open at the last stop", &.{
             Attr.uint("transactions", report.txns),
@@ -789,11 +858,27 @@ pub fn recoverAtStartup(l: *Log, store: *graph_store.GraphStore) !RecoveryReport
     _ = recovered_entries_total.fetchAdd(report.entries, .monotonic);
     _ = recovery_failures_total.fetchAdd(report.failed_entries, .monotonic);
 
-    // The undo's changes were committed by the engine as they ran (no
-    // transaction is open here), so the log can go.
-    l.lock();
-    defer l.unlock();
-    if (l.end != 0 or raw.len != 0) l.truncateLocked();
+    // Keep the recovery intents on disk and refuse startup when any undo
+    // failed. Truncating here would discard the only evidence needed to retry.
+    if (report.failed_entries != 0) return error.RecoveryIncomplete;
+
+    // Engine commits may have deferred WAL sync. Do not discard recovery
+    // intents until every open graph's undo is durable. The graph-scoped
+    // API also reports a busy checkpoint instead of silently skipping it.
+    if (raw.len != 0) {
+        try @import("execution/statement_dispatcher.zig").repairIndexesAfterDurableUndo(allocator, store);
+        if (graph_store.getGlobalAdapter()) |adapter| {
+            const names = try adapter.listOpenGraphNames(allocator);
+            defer {
+                for (names) |name| allocator.free(name);
+                allocator.free(names);
+            }
+            for (names) |name| try adapter.checkpointGraph(name);
+        }
+    }
+    // Unlike ordinary end-of-transaction cleanup, startup must not admit
+    // new records after a recovery acknowledgement or a torn suffix.
+    if (l.end != 0 or raw.len != 0) try l.prepareRecoveryProgress(0);
     return report;
 }
 

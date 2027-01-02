@@ -1059,7 +1059,7 @@ pub fn undoEntryLogged(store: *graph_store.GraphStore, entry: UndoEntry, repair:
                 defer if (e.old_value.value_type == 5) property_codec.freePropertyValue(store.allocator, pv);
                 try store.setNodeProperty(e.node_id, e.key, pv);
             } else {
-                store.removeNodeProperty(e.node_id, e.key);
+                try store.removeNodePropertyChecked(e.node_id, e.key);
             }
         },
         .RemoveNodeProperty => |e| {
@@ -1075,7 +1075,7 @@ pub fn undoEntryLogged(store: *graph_store.GraphStore, entry: UndoEntry, repair:
                 defer if (e.old_value.value_type == 5) property_codec.freePropertyValue(store.allocator, pv);
                 try store.setEdgeProperty(e.edge_id, e.key, pv);
             } else {
-                store.removeEdgeProperty(e.edge_id, e.key);
+                try store.removeEdgePropertyChecked(e.edge_id, e.key);
             }
         },
         .RemoveEdgeProperty => |e| {
@@ -1085,9 +1085,11 @@ pub fn undoEntryLogged(store: *graph_store.GraphStore, entry: UndoEntry, repair:
             try store.setEdgeProperty(e.edge_id, e.old_value.key, pv);
         },
         .DeleteNode => |e| {
-            if (try store.nodeExistsForUndo(e.node_id)) return;
-            const tenant = if (e.tenant_id.len > 0) e.tenant_id else graph_store.DEFAULT_TENANT_ID;
-            try store.createNodeWithReservedIdGraphAndTenant(e.node_id, e.labels, e.graph_name, tenant);
+            if (!(try store.nodeExistsForUndo(e.node_id))) {
+                const tenant = if (e.tenant_id.len > 0) e.tenant_id else graph_store.DEFAULT_TENANT_ID;
+                try store.createNodeWithReservedIdGraphAndTenant(e.node_id, e.labels, e.graph_name, tenant);
+            }
+            // A prior replay may have created the node before a property write failed.
             for (e.properties) |prop| {
                 const pv = try prop.toPropertyValue(store.allocator);
                 defer if (prop.value_type == 5) property_codec.freePropertyValue(store.allocator, pv);
@@ -1095,9 +1097,11 @@ pub fn undoEntryLogged(store: *graph_store.GraphStore, entry: UndoEntry, repair:
             }
         },
         .DeleteEdge => |e| {
-            if (try store.edgeExistsForUndo(e.edge_id)) return;
-            const tenant = if (e.tenant_id.len > 0) e.tenant_id else graph_store.DEFAULT_TENANT_ID;
-            try store.restoreDeletedEdge(e.edge_id, e.from_id, e.to_id, e.label, e.graph_name, tenant);
+            if (!(try store.edgeExistsForUndo(e.edge_id))) {
+                const tenant = if (e.tenant_id.len > 0) e.tenant_id else graph_store.DEFAULT_TENANT_ID;
+                try store.restoreDeletedEdge(e.edge_id, e.from_id, e.to_id, e.label, e.graph_name, tenant);
+            }
+            // Finish property restoration even if a prior replay already restored the edge.
             for (e.properties) |prop| {
                 const pv = try prop.toPropertyValue(store.allocator);
                 defer if (prop.value_type == 5) property_codec.freePropertyValue(store.allocator, pv);
