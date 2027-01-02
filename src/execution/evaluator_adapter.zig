@@ -122,13 +122,7 @@ pub const ExecutionCallbacks = struct {
             } else false;
             if (seen) continue;
             if (names.binds(name)) {
-                if (names.definitions.contains(name)) {
-                    const projection = q.initial_with orelse if (q.is_initial_with) q.with_clause else null;
-                    const supported = if (q.unwind_clause) |u| std.mem.eql(u8, u.variable, name) else if (q.for_statement) |f| std.mem.eql(u8, f.variable, name) else if (projection) |p| q.match.chains.len == 0 and q.with_clause != null and for (p.items) |item| {
-                        if (item.alias != null and std.mem.eql(u8, item.alias.?, name)) break true;
-                    } else false else false;
-                    if (!supported) return error.UnsupportedQueryShape;
-                }
+                if (names.definitions.contains(name) and !joinsDefinition(q, name)) return error.UnsupportedQueryShape;
                 needs_binding_join = true;
             }
             try param_names.append(allocator, name);
@@ -183,13 +177,34 @@ pub const ExecutionCallbacks = struct {
         return .{ .result = try self.executeNestedRead(allocator, q.*, sub_ctx, needs_binding_join), .cached = false };
     }
 
+    // Only admit definitions for which the executor checks the incoming
+    // value before projection. expandForTable checks each nested header.
+    fn joinsDefinition(q: *const ast.Query, name: []const u8) bool {
+        if (q.unwind_clause) |u| return std.mem.eql(u8, u.variable, name);
+        if (q.for_statement) |f| {
+            if (std.mem.eql(u8, f.variable, name)) return true;
+            for (f.nested) |loop| {
+                if (std.mem.eql(u8, loop.variable, name)) return true;
+            }
+            return false;
+        }
+        if (!q.is_initial_with or q.match.chains.len != 0) return false;
+        const projection = q.with_clause orelse return false;
+        for (projection.items) |item| {
+            if (item.alias) |alias| if (std.mem.eql(u8, alias, name)) return true;
+        }
+        return false;
+    }
+
     // Nested expressions bypass statement dispatch. Let the chain or
     // whole-table stage own its window. For a single plain part, and for
     // an incoming row joined here, apply the window once after projection.
     fn executeNestedRead(self: ExecutionCallbacks, allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext, join: bool) !ExecutionResult {
         var part = q;
         const plain = q.for_statement == null and q.with_clause == null and q.call_clause == null and q.unwind_clause == null;
-        const owns_window = q.next_query == null and (join or plain);
+        // executeForReturn already windows the complete expanded table.
+        const for_window = if (q.for_statement) |f| f.body == null and (f.limit != null or f.offset != null or f.limit_param != null or f.offset_param != null) else false;
+        const owns_window = q.next_query == null and !for_window and (join or plain);
         const window = try parent_execution.queryWindow(q, context);
         if (owns_window) {
             part.limit = null;
