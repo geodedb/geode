@@ -265,14 +265,19 @@ pub fn readOptionalRows(
 
     // A FILTER after the clauses drops records.
     if (q.filter_clause) |filter| {
-        var kept: usize = 0;
-        for (rows.items) |row| {
+        // Every record is tested before any is freed: an error leaves `rows`
+        // whole for the `defer` above.
+        const keep = try aa.alloc(bool, rows.items.len);
+        for (rows.items, keep) |row, *k| {
             const env = Env{ .names = columns.items, .values = row, .param_names = param_names, .param_values = param_values, .allocator = aa };
-            const keep = switch (try eval.evalExpr(aa, filter, env)) {
+            k.* = switch (try eval.evalExpr(aa, filter, env)) {
                 .Bool => |b| b,
                 else => false,
             };
-            if (keep) {
+        }
+        var kept: usize = 0;
+        for (rows.items, keep) |row, k| {
+            if (k) {
                 rows.items[kept] = row;
                 kept += 1;
             } else allocator.free(row);

@@ -311,7 +311,7 @@ pub fn fieldRole(comptime field: []const u8) FieldRole {
     const nested = [_][]const u8{ "next_query", "for_statement", "initial_call_subquery", "cte_list" };
     // SONNY-3242: `set_clause_ends`, where each SET clause ends, orders the
     // SET's evaluation only.
-    const read = [_][]const u8{ "let_bindings", "ret", "order_by", "limit", "offset", "limit_param", "offset_param", "has_recursive_cte", "set_clause_ends" };
+    const read = [_][]const u8{ "let_bindings", "ret", "order_by", "limit", "offset", "limit_param", "offset_param", "has_recursive_cte", "set_clause_ends", "let_definitions" };
     inline for (writes) |name| {
         if (comptime std.mem.eql(u8, name, field)) return .write;
     }
@@ -1424,6 +1424,9 @@ fn partFacts(facts: *Facts, q: ast.Query, ex: Executor) void {
         } else if (comptime is(name, "set_clause_ends")) {
             // Where each SET clause ends: the order the SET's values are
             // evaluated in (every executor applies it), not a shape.
+        } else if (comptime is(name, "let_definitions")) {
+            // Audit 2026-12-22: the order the part's RETURN items are
+            // evaluated in, not a shape.
         } else if (comptime is(name, "detach_delete")) {
             // SONNY-3384: DETACH on the part's DELETE (`.delete` above);
             // every executor that applies a DELETE honours it.

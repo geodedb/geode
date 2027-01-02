@@ -1672,7 +1672,7 @@ pub const UserStorageBackend = struct {
         // signal (root deleted/corrupted on disk) stays loud. SONNY-6594 (5):
         // a root that cannot be READ is the read's error, not "no root" (which
         // `verifyChain` reports as MissingChainRoot, "POSSIBLE TAMPERING").
-        const node = (try self.store.getNodePtrHydratedChecked(node_id)) orelse return null;
+        const node = (try self.store.nodes.getOrHydrate(node_id)) orelse return null;
         if (!std.mem.eql(u8, node.graph_name, SECURITY_GRAPH_NAME)) return null;
 
         self.chain_root_node = node_id;

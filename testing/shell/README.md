@@ -44,6 +44,13 @@ A comprehensive GQL test file with 33 sections covering:
 
 ## Usage
 
+**Warning:** these files create graphs and data, and section 33 deletes all
+data. The commands below connect to the default local server unless you name
+another, so run them only against a server of your own: add
+`--dsn "$GEODE_DSN"`, or prefix the command with
+`scripts/lib/with_throwaway_server.sh` and use `gq` in place of
+`./zig-out/bin/geode query`.
+
 ### Run Entire File
 
 ```bash

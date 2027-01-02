@@ -1,6 +1,8 @@
 const std = @import("std");
 const txn_undo_log = @import("../txn_undo_log.zig");
+const statement_undo = @import("../statement_undo.zig");
 const gsa = @import("../storage/graph_storage_adapter.zig");
+const query_audit = @import("query_audit.zig");
 
 // CANARY: REQ=REQ-SERVER-REFACTOR-001; FEATURE="ServerRefactoring"; ASPECT=SERVER_STATE; STATUS=EXEMPT; OWNER=refactor; UPDATED=2026-01-09
 // Phase 3 M3.1 - Server State Management Module (Complete)
@@ -238,6 +240,7 @@ pub const UnionMetrics = struct {
 // Additional imports needed for ServerState (use relative imports since this file is part of geode module)
 const execution = @import("../execution.zig");
 const node_scan_stream = @import("node_scan_stream.zig");
+const authorization_epoch = @import("../security/authorization_epoch.zig");
 const query_plan_cache = @import("query_plan_cache.zig");
 // Note: query_ast_cache type reference is opaque to avoid circular dependency with lib.zig
 // The actual type is query_ast_cache.SharedAstCache but we use *anyopaque here
@@ -262,6 +265,12 @@ pub const ServerState = struct {
     active_result: bool = false,
     // Optional value-backed result set for protobuf paging.
     active_result_values: ?execution.ExecutionResult = null,
+    /// SEC-011: the policies and grants `active_result_values` was authorized
+    /// under (`security/authorization_epoch.zig`).
+    active_result_epoch: u64 = 0,
+    /// The request that opened the active result has stored a change: an
+    /// error on a later page must not advise to run it again.
+    result_change_stored: bool = false,
     active_node_scan_stream: ?node_scan_stream.NodeScanStream = null,
     // Pointer to the shared connection state for cross-stream PULL fallback.
     // Set during stream handler init; null for standalone (non-multiplexed) usage.
@@ -280,6 +289,12 @@ pub const ServerState = struct {
     // Transaction session state: single active txn baseline
     in_txn: bool = false,
     txn_id: u64 = 0,
+    /// When transaction `txn_began_id` began, in monotonic milliseconds.
+    txn_began_ms: i64 = 0,
+    txn_began_id: u64 = 0,
+    /// The open transaction is read-only (BeginRequest.read_only, START
+    /// TRANSACTION READ ONLY): a change in it is refused.
+    txn_read_only: bool = false,
     // CANARY: REQ=REQ-SONNY-3348-ABORTED-TXN; FEATURE="TransactionManagement"; ASPECT=SessionState; STATUS=TESTED; TEST=tests/test_sonny3348_statement_undo.zig; OWNER=engine; UPDATED=2026-09-29
     // SONNY-3348 (round 18, I2): a statement failed inside the session's
     // explicit transaction, which was rolled back. Until the client ends it
@@ -383,6 +398,11 @@ pub const ServerState = struct {
     // worker-thread handoff can re-install the role without borrowing from
     // the decoded protobuf packet.
     fle_user_role: ?[]const u8 = null,
+    /// What the audit records of this session call it
+    /// (`query_audit.sessionTag`); zeros before a HELLO.
+    audit_session: [16]u8 = @splat(0),
+    /// The open transaction in the audit logs of the graphs it touched.
+    audit_txn: ?*query_audit.Transaction = null,
 
     // CANARY: REQ=REQ-MULTI-GRAPH-004; FEATURE="MultiGraphSupport"; ASPECT=SessionGraph; STATUS=TESTED; TEST=geodetestlab/specs/multi_graph.yml; OWNER=engine; UPDATED=2025-12-20
     // Current graph for this session (set by USE GRAPH command)
@@ -440,9 +460,68 @@ pub const ServerState = struct {
         return incomplete;
     }
 
+    // CANARY: REQ=REQ-AUDIT-2026-12-22-TXN-TIMEOUT; FEATURE="Transactions"; ASPECT=TransactionAge; STATUS=TESTED; TEST=tests/test_audit_txn_wire.zig; OWNER=transport; UPDATED=2026-12-22
+    /// Has the session's transaction been open for `timeout_ms` (0: no limit)?
+    pub fn txnPastLimit(self: *const ServerState, timeout_ms: u64) bool {
+        return timeout_ms > 0 and self.in_txn and self.txn_id != 0 and !self.txn_aborted and self.txnAgeMs() >= timeout_ms;
+    }
+
+    fn monoMillis() i64 {
+        return @intCast(@import("../graph_store.zig").monoNanosNowPub() / std.time.ns_per_ms);
+    }
+
+    pub fn txnAgeMs(self: *const ServerState) u64 {
+        return @intCast(@max(0, monoMillis() - self.txn_began_ms));
+    }
+
+    /// Round 3 (audit 2026-12-22): the transaction is past a timeout: its
+    /// client left it idle, or it is open too long. It is rolled back, as
+    /// after a failed statement: the session answers 25P02 until ROLLBACK, or
+    /// a COMMIT that fails. A result left to pull is dropped: its next page
+    /// would show what was undone.
+    pub fn abortExpiredTransaction(self: *ServerState) void {
+        if (!self.in_txn) return;
+        std.log.warn("transaction past its timeout rolled back (txn_id={d}, open for {d} ms)", .{ self.txn_id, self.txnAgeMs() });
+        self.resetResult();
+        self.noteAbortReason("transaction_timeout");
+        self.rollBackTransaction(self.sessionGraph());
+        self.txn_aborted = true;
+    }
+
+    /// The session's transaction committed: its audit records say so.
+    pub fn endAuditTxnAs(self: *ServerState, how: query_audit.Transaction.Ended) void {
+        const txn = self.audit_txn orelse return;
+        self.audit_txn = null;
+        txn.end(how);
+    }
+
+    /// Before a COMMIT message commits: true when an audited graph changed
+    /// and its log cannot take the record; the transaction is rolled back.
+    /// The caller holds no graph lock.
+    pub fn refuseUnrecordedCommit(self: *ServerState) bool {
+        const txn = self.audit_txn orelse return false;
+        txn.prepareCommit() catch {
+            txn.reason = "commit_not_recorded";
+            self.rollBackTransaction(self.sessionGraph());
+            return true;
+        };
+        return false;
+    }
+
+    pub fn endAuditTxn(self: *ServerState) void {
+        self.endAuditTxnAs(.aborted);
+    }
+
+    /// Why the transaction is about to be rolled back, for its audit record.
+    pub fn noteAbortReason(self: *ServerState, reason: []const u8) void {
+        if (self.audit_txn) |txn| txn.reason = reason;
+    }
+
     pub fn endTransaction(self: *ServerState) void {
+        self.endAuditTxn();
         self.in_txn = false;
         self.txn_id = 0;
+        self.txn_read_only = false;
         self.clearTxnGraph();
     }
 
@@ -453,6 +532,8 @@ pub const ServerState = struct {
         /// session's when this one's teardown runs inside that session's
         /// request). `leaveSessionTxn` puts it back.
         prev_undo_txn: u64 = 0,
+        /// The user the thread served before (`statement_undo.setThreadUser`).
+        prev_user: u64 = 0,
         /// SONNY-3191 (N-4): the hold release the thread had installed
         /// before (`graph_store.setThreadTxnHoldRelease`).
         prev_hold_release: ?@import("../graph_store.zig").TxnHoldRelease = null,
@@ -461,8 +542,13 @@ pub const ServerState = struct {
     /// SONNY-3191 (N-4): the executor ended the transaction with a COMMIT or
     /// ROLLBACK statement (`graph_store.releaseThreadTxnHold`): its graph
     /// hold goes now, so the rest of the program can drop the graph.
-    fn releaseTxnHoldThunk(ctx: *anyopaque) void {
+    fn releaseTxnHoldThunk(ctx: *anyopaque, how: @import("../graph_store.zig").TxnStatementEnd) void {
         const self: *ServerState = @ptrCast(@alignCast(ctx));
+        // Here, not after the program: a later statement of it can fail.
+        self.endAuditTxnAs(switch (how) {
+            .committed => .committed,
+            .rolled_back => .rolled_back,
+        });
         self.clearTxnGraph();
     }
 
@@ -483,9 +569,10 @@ pub const ServerState = struct {
         if (engine.nested) return .{ .engine = engine };
         const prev_undo_txn = txn_undo_log.currentThreadTxnId();
         txn_undo_log.setThreadTxnId(self.txn_id);
+        const prev_user = statement_undo.setThreadUser(self.authenticated_user);
         // SONNY-3191 (N-4): a COMMIT or ROLLBACK statement lets the hold go.
         const prev_hold_release = @import("../graph_store.zig").setThreadTxnHoldRelease(.{ .ctx = self, .release = releaseTxnHoldThunk });
-        return .{ .engine = engine, .prev_undo_txn = prev_undo_txn, .prev_hold_release = prev_hold_release };
+        return .{ .engine = engine, .prev_undo_txn = prev_undo_txn, .prev_user = prev_user, .prev_hold_release = prev_hold_release };
     }
 
     /// After a request, the session's transaction is whatever the undo log's
@@ -494,8 +581,13 @@ pub const ServerState = struct {
     /// the session's transactions, for the next session it serves.
     pub fn leaveSessionTxn(self: *ServerState, scope: SessionTxnScope) void {
         self.txn_id = txn_undo_log.currentThreadTxnId();
+        if (self.txn_id != 0 and self.txn_id != self.txn_began_id) {
+            self.txn_began_id = self.txn_id;
+            self.txn_began_ms = monoMillis();
+        }
         if (!scope.engine.nested) {
             txn_undo_log.setThreadTxnId(scope.prev_undo_txn);
+            _ = statement_undo.swapThreadUser(scope.prev_user);
             _ = @import("../graph_store.zig").setThreadTxnHoldRelease(scope.prev_hold_release);
             // The handler's transaction and the undo log's agree after every
             // request. A transaction the undo log no longer has is over. One
@@ -573,6 +665,24 @@ pub const ServerState = struct {
         self.endTransaction();
     }
 
+    /// The write lock to end the session's transaction under, by the deadline.
+    /// Of a graph that is not there (nothing was changed): the store's, as
+    /// `acquireGraphWriteLock`.
+    pub fn lockForTxnEnd(self: *const ServerState, fallback_graph: []const u8, deadline_mono_ns: u64) error{Deadline}!@import("../graph_store.zig").GraphLockHandle {
+        const graph_store_mod = @import("../graph_store.zig");
+        // The graph's lock is taken under the store's, which has no deadline.
+        while (!graph_store_mod.tryAcquireStoreLock()) {
+            if (graph_store_mod.monoNanosNowPub() >= deadline_mono_ns) return error.Deadline;
+            std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        graph_store_mod.releaseStoreLock();
+        return graph_store_mod.acquireGraphWriteLockCancelable(self.txnLockGraph(fallback_graph), deadline_mono_ns) catch |err| {
+            if (err != error.GraphNotFound) return error.Deadline;
+            graph_store_mod.acquireStoreWriteLockCancelable(deadline_mono_ns) catch return error.Deadline;
+            return .{ .managed_graph = null, .is_write = true, .holds_global_store_lock = true, .global_lock_is_exclusive = true };
+        };
+    }
+
     /// SONNY-2776: the session's graph: the executor session's, or
     /// `current_graph` (the copy QUIC syncs; gRPC never sets it).
     // CANARY: REQ=REQ-SONNY-6334-FLE-REQUEST-CONTEXT; FEATURE="FieldLevelEncryption"; ASPECT=OneRequestContextForQuicAndGrpc; STATUS=TESTED; TEST=tests/test_sonny6334_fle_authorization.zig; OWNER=security; UPDATED=2026-11-11
@@ -587,6 +697,7 @@ pub const ServerState = struct {
     /// the next. `self` must outlive the request (both keep the session's
     /// state for its lifetime).
     pub fn installRequestThreadState(self: *const ServerState) void {
+        authorization_epoch.beginRequest();
         const fle_integration = @import("../fle_integration.zig");
         const audit_mod = @import("../security/audit.zig");
         const tenant = if (self.session_config) |cfg| cfg.tenant_id else null;
@@ -639,6 +750,7 @@ pub const ServerState = struct {
 
     /// SONNY-6334: undoes `installRequestThreadState`.
     pub fn clearRequestThreadState() void {
+        authorization_epoch.endRequest();
         const fle_integration = @import("../fle_integration.zig");
         const audit_mod = @import("../security/audit.zig");
         fle_integration.clearCurrentThreadState();
@@ -692,6 +804,7 @@ pub const ServerState = struct {
         self.result_ordered = false;
         self.result_page_index = 0;
         self.active_result = false;
+        self.result_change_stored = false;
         if (self.query_text) |qt| self.allocator.free(qt);
         self.query_text = null;
     }

@@ -92,6 +92,17 @@ pub fn validateClusterToken(password: []const u8) bool {
     return validateTokenWithRotation(password, primary, previous);
 }
 
+/// Whether string field `number` of an encoded message holds the cluster
+/// token. A peer has shown nothing before that, so this comes before the rest
+/// of the message is read, and before it is decoded.
+pub fn carriesToken(encoded: []const u8, number: u64) bool {
+    var strings = schema.TopLevelStrings{ .encoded = encoded };
+    while (strings.next()) |field| {
+        if (field.number == number and validateClusterToken(field.value)) return true;
+    }
+    return false;
+}
+
 /// Build a HELLO request for inter-node cluster authentication.
 /// Reads GEODE_CLUSTER_TOKEN from environment and sends as the "geode-cluster" user.
 /// Falls back to empty credentials if the token is not set (with warning).

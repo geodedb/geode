@@ -10,7 +10,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
-COMPOSE="docker compose -f docker-compose.otel.yml"
+COMPOSE="docker compose -p geode-otel-verify-$$ -f docker-compose.otel.yml"
 REQUIRE_SPANS="${REQUIRE_SPANS:-0}"
 
 # No secret is committed: generate a random per-run password (od reads exactly 16
@@ -47,7 +47,7 @@ done
 echo "    geode healthy"
 
 echo "==> Generating telemetry (queries inside the geode container)"
-gq() { docker compose -f docker-compose.otel.yml exec -T geode \
+gq() { $COMPOSE exec -T geode \
         /usr/local/bin/geode query "$1" --server 127.0.0.1:3141 --insecure -U geode -P "$PW" 2>&1 | tail -2 || true; }
 gq "RETURN 1 AS x"
 gq "CREATE GRAPH otel_demo"

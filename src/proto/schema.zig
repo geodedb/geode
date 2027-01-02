@@ -3,6 +3,83 @@ const protobuf = @import("protobuf");
 
 const fd = protobuf.fd;
 
+// CANARY: REQ=REQ-AUDIT-PROTO-LEAK; FEATURE="WireProtocol"; ASPECT=DecodeLeavesNothing; STATUS=TESTED; TEST=tests/test_audit_message_leak.zig; OWNER=transport; UPDATED=2026-12-24
+/// Decode a message a client sent; `deinit(allocator)` frees all of it.
+/// `protobuf.decode` with the server's allocator does not do for these: the
+/// earlier copies of a `?[]const u8 = null` field that comes more than once
+/// are lost, and so is what was decoded before an error.
+pub fn decodeReceived(comptime T: type, bytes: []const u8, allocator: std.mem.Allocator) !T {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var reader: std.Io.Reader = .fixed(bytes);
+    return protobuf.dupe(T, try protobuf.decode(T, &reader, arena.allocator()), allocator);
+}
+
+// CANARY: REQ=REQ-AUDIT-LOGIN-CEILING; FEATURE="WireProtocol"; ASPECT=MessageSizeBeforeLogin; STATUS=TESTED; TEST=tests/test_audit_login_ceiling.zig; OWNER=transport; UPDATED=2026-12-24
+/// The largest message taken from a peer that has shown no login, on QUIC,
+/// gRPC and the cluster port. A HELLO with every name at its longest is under
+/// 3 KiB; what a peer sends is held, and decoded to several times its size.
+pub const max_message_bytes_before_login: u32 = 64 * 1024;
+
+/// What the streams of a QUIC connection may make the server hold before its
+/// login: a few HELLOs of the largest size. Checked every 50 ms or sooner
+/// (`QuicTransport.closeFloodsBeforeLogin`).
+pub const max_bytes_before_login: u64 = 256 * 1024;
+
+/// The string and bytes fields at the top of an encoded message, found
+/// without decoding it: what shows a login is looked for before the rest of a
+/// large message is taken. Ends at the first field that is cut off.
+pub const TopLevelStrings = struct {
+    encoded: []const u8,
+    at: usize = 0,
+    fields: usize = 0,
+
+    /// Enough for any message here, and an end to one of tiny fields.
+    const max_fields = 64;
+
+    pub const Field = struct {
+        number: u64,
+        value: []const u8,
+        /// Tag, length and value.
+        whole: []const u8,
+    };
+
+    pub fn next(self: *TopLevelStrings) ?Field {
+        while (self.fields < max_fields) {
+            self.fields += 1;
+            const start = self.at;
+            const tag = self.varint() orelse return null;
+            const len: u64 = switch (tag & 7) {
+                0 => {
+                    _ = self.varint() orelse return null;
+                    continue;
+                },
+                1 => 8,
+                2 => self.varint() orelse return null,
+                5 => 4,
+                else => return null,
+            };
+            if (len > self.encoded.len - self.at) return null;
+            const from = self.at;
+            self.at += @intCast(len);
+            if (tag & 7 == 2) return .{ .number = tag >> 3, .value = self.encoded[from..self.at], .whole = self.encoded[start..self.at] };
+        }
+        return null;
+    }
+
+    fn varint(self: *TopLevelStrings) ?u64 {
+        var value: u64 = 0;
+        for (0..10) |i| {
+            if (self.at >= self.encoded.len) return null;
+            const byte = self.encoded[self.at];
+            self.at += 1;
+            value |= @as(u64, byte & 0x7f) << @intCast(@min(7 * i, 63));
+            if (byte & 0x80 == 0) return value;
+        }
+        return null;
+    }
+};
+
 // ============================================================================
 // Enums
 // ============================================================================

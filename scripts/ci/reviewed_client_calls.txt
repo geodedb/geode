@@ -1,0 +1,154 @@
+# Files that reach a geode server or kill by name, as last recorded.
+# `hash path  # why it is acceptable`. Read the file before changing a hash.
+
+# Read; the reason is given.
+17b86b21344b745a .envrc.old  # stops nix-daemon, not geode; candidate for removal
+25971df75ab0ddfb docker-compose.example.yml  # loads into the example stack's own service; deletes nothing
+94578e86cc9732f2 docker-integration/docker-compose.integration.yml  # loads into the stack's own service
+4db33df227360153 docker-integration/scripts/run_migrations.sh  # loader for the stack's service; deletes nothing
+b86b5e22896d1ebd loadtest/benchmarks/query_suite.py  # --port is required; writes need --allow-writes
+e9fc36f3ae4529c0 migrations/vdb/Makefile  # GEODE_DSN is required; clean needs CONFIRM_CLEAN=1
+f4d5b4ac60031651 scripts/docker/test.sh  # refuses to run unless the caller declares the containers disposable
+132f4cbf4095c232 scripts/lib/throwaway_server.sh  # the library itself
+a6f6561c20a4f3d2 scripts/load_example_dataset.sh  # loader the user points at their server; says so, deletes nothing
+72c3cf6b4f47ee5e scripts/otel-compose-verify.sh  # queries inside a compose project of its own, under a unique name
+fd279a2f10650a60 scripts/repro/gap0894_merge_throughput.sh  # own server, random port and password
+ef513475f7bf7973 scripts/test/extended_test_runner.py  # starts a server per spec and gives up if it exits
+56783f3a7e072b53 scripts/test/parallel_test_runner.py  # starts its servers on ports it probed as free
+15e7a711831479c7 scripts/test/test_specific_features.py  # unauthenticated RETURN 1 against its own throwaway server
+faf28e1d052cc065 tests/backup_restore_regression_test.sh  # own server, random port and password
+668d74bed6ca5ba5 tests/backup_restore_test.sh  # own server, random port and password
+8c3bfa08dbe3ded3 tests/cluster/netns_cluster_membership_churn_test.sh  # private network namespaces; pkill pattern names this run's data directory
+3240fe0289230f70 tests/cluster/netns_cluster_replication_test.sh  # servers in private network namespaces
+ba130320c9c9bf9c tests/ha/docker-compose.clients.yml  # loads into the stack's own nodes
+acdebd687c92d8e3 tests/integration/test_mermaid_external.sh  # own server on a random port, checked alive
+
+# Recorded when the scan was widened and NOT read line by line: no writing
+# statement matched in these scripts.
+e3ddfeaa1ef26091 .goreleaser.yaml
+0d0cb607a387983e Makefile
+e47c8cd4b351f1b4 docker-integration/scripts/health_check.sh
+8f11569211f0b39a loadtest/regression/runner.py
+4e5f0922663bcc06 loadtest/tests/test_regression.py
+8bb16f5deb2c7b26 run_encryption_tests.py
+37652ebafcc03c14 scripts/cluster_spawn.sh
+8f4692b0ec599385 scripts/docker/test-ci.sh
+354ada763a2e3b7e scripts/integration_test.sh
+7d3598aa01158cc7 scripts/packaging/preinstall.sh
+1a63162043067a48 scripts/simple_db_test.sh
+556e3df20502117f scripts/telemetry-smoke.sh
+bfe45093f6b79497 scripts/test-otel-tracing.sh
+61058513bd1716fa scripts/test/debug_subprocess.py
+4bd79a572ba154ff scripts/test/demo_repl.sh
+e314eb081b37a0e1 scripts/test/quick_failure_analysis.py
+0bdcb63d163d0913 scripts/test/quick_validation_test.sh
+52f358da08e7e7e0 scripts/test/test_auth.py
+9fa37af965b1bdcd scripts/test/test_cli_fixes.py
+bfb172e710cfa6eb scripts/test/test_quic_debug.sh
+10b3ceafdbd8f631 scripts/test/test_quic_query.sh
+1a078e6d69c0a5e8 scripts/test/test_update.sh
+3635bdcd606b3e1b tests/cli_working_directory_regression_test.sh
+aec12818c2eb1f02 tests/ha/runner.py
+3c2e9255b4ab5181 tests/ha/suite.yaml
+2cb229be8c29caaf tests/lib/rows.sh
+4f57d3638bf8e495 tests/quic/quic_sustained_load_repro.sh
+39b723b15729dd17 tests/quic_tests/comprehensive_quic.go
+ae58929bb3ea1b26 tests/quic_tests/test_handshake_debug.go
+26e22a08e5319992 tests/quic_tests/test_handshake_trace.go
+ce57c2a3971945a8 tests/quic_tests/test_quic.go
+27539f05ef73dc54 tests/quic_tests/test_quic_3142.go
+419664c7b0f0f2e6 tests/quic_tests/test_quic_3143.go
+991625f75dfc451e tests/quic_tests/test_quic_connection.go
+59fa47343a5ed403 tests/quic_tests/test_quic_detailed.go
+74ef02900624c6b4 tests/quic_tests/test_quic_simple.go
+024265d0b9b26e5b tests/quic_tests/test_quicgo_interop_regression.go
+473efbcb0774aa21 tests/quic_tests/test_v011_handshake.go
+1df02ae0779f6ddc tests/simple_stdio_test.sh
+922923cded72f52f tests/test_dockerfile_health_check.py
+4e0d4b6ae25af8c2 tests/type_conversion_functions_regression_test.sh
+7a570c6a911361ef tools/release_dockerfile_manifest.py
+661cd323cafc5a09 tools/update_e2e_tests_unified_cli.sh
+16936a54c450f0df tools/update_tests_unified_cli.sh
+
+# Documentation examples, hashed over their flagged lines; NOT read line by line.
+fc73fb11f4026d7e .migration/HANG-triage.md
+07fd6a473ee3fd8e AGENTS.md
+8dc61dca59016aad CLAUDE.md
+204189c5fb56b5c2 QUIC_TLS_POLLCRYPTO_CRASH.md
+8afd2c80e00a17cd README.md
+80ea82e97776a6a3 clients/README.md
+4504ce6889c63b11 docs/@BUGS_731.md
+764ad8448a8092a2 docs/ARGON2ID_IMPLEMENTATION.md
+85241615b494bfda docs/CAAST_TENANCY_EDGE_READ_FINDING_2026-06-11.md
+e936eaaf6c59c217 docs/CAAST_TENANCY_FLE_FINDINGS_2026-06-08.md
+2ea6a0b1ffd22823 docs/CLI_SUBPROCESS_ELIMINATION.md
+7dec1985ccacc29e docs/DOCKER_OVERVIEW.md
+1872d3de799c895e docs/DSN.md
+f3fde1e58c5592f5 docs/FEATURES_OVERVIEW.md
+780b14884e3c7769 docs/FIELD_LEVEL_ENCRYPTION.md
+6e5e6642e7f9a439 docs/GAP_ANALYSIS_RESOLVED.md
+b33460ea43d59f9e docs/HOMEBREW.md
+119accc210a3b95c docs/Investigation.md
+705b3c5dcb1e0f29 docs/NIX_DEPLOYMENT.md
+f3b215718d3efaba docs/QUICK_REFERENCE.md
+e502868d8e0f833e docs/REPL_USAGE.md
+87ecb4e88bbbb541 docs/TELEMETRY.md
+b7109286f283a8c8 docs/TESTING.md
+0fb7d1b03ab276e4 docs/TODO.md
+c056ee57f81f6a77 docs/TYPE_CONVERSION_FUNCTIONS.md
+6cfca973fd0f402e docs/USAGE.md
+3bc5fc1da2311bc6 docs/VALUES_MATCH_CHAINING_SPEC.md
+593519d24ed5455e docs/architecture/ADR_execution_eval_refactor.md
+d6035cf12b405eef docs/architecture/TAR_query_planner_execution_system_2026-04-01.md
+75e8ac37979cbbc9 docs/audit/bugfix-quic-deadlock-triage.md
+531b020f47f90a95 docs/bugs/2026-06-03-acceptor-wedge-connection-burst-new-conns-refused.md
+2c959f7cf8472fa3 docs/bugs/2026-06-04-cluster-raft-no-stable-quorum-writes-time-out.md
+d785717b504df7a9 docs/bugs/2026-06-07-unresponsive-under-sustained-query-load-liveness-kill-503.md
+0cdd093c0cb6994e docs/bugs/2026-06-13-verified-tls-backup-and-cluster-handshake.md
+01f280e5600cd21e docs/bugs/2026-08-31-for-in-parameter-bound-list-collapses-to-one-null-iteration.md
+53161062bdffadc0 docs/clients/CLIENT_ENHANCEMENTS_OCT_2025.md
+9c39b4df30d0fe3d docs/clients/QUICHE_COMPLETION.md
+6f1e529a7c581b93 docs/clients/TEST_HARNESS_CLIENT_FIXES.md
+f664c24035dcbf75 docs/clients/ZIG_CLIENT_V2_COMPLETION_REPORT.md
+5d6959febfd91bdd docs/deployment/DEPLOYMENT.md
+e502868d8e0f833e docs/development/REPL_FORMATTING_FIXES.md
+9c4cc7bd9723dd73 docs/development/WORK_TRACKER.md
+f37e139049bd43b0 docs/docker/DOCKER.md
+0a41f9f2fd814eb1 docs/docker/DOCKER_BUILD_FIXES.md
+22a097eb5598e5ee docs/docker/DOCKER_INTEGRATION_TESTS.md
+0a41f9f2fd814eb1 docs/docker/DOCKER_ZIG_0.15.1_FIX.md
+e6ba3384e68ad0ac docs/examples/match_tutorial.md
+5e6606d7dadb4b04 docs/internal/K8S_RAFT_CLUSTER_DEPLOYMENT.md
+b2ab9aa29cae40ca docs/kb/quic/QUIC.md
+9b71785d943779f4 docs/kb/quic/QUIC_INTEGRATION_SUMMARY.md
+31901efb8dc3995f docs/performance/2026-04-24-sharding/AUDIT-PERF-TRIAGE.md
+d1f6f5f228e92a0d docs/performance/2026-04-24-sharding/TASK-31-TRIAGE.md
+01371b37683cd772 docs/plans/2026-02-18-security-gap-closure.md
+6f5ada654bdbaf2f docs/plans/2026-02-24-internal-auth-storage-design.md
+64ac25a28a6a46c2 docs/superpowers/plans/2026-03-25-dsn-graph-binding.md
+ad0bd6a4abf7afef docs/superpowers/plans/2026-03-28-storage-engine-complete-migration.md
+f2230c366087ebd8 docs/superpowers/plans/2026-04-02-load-test-scenarios.md
+07064e405488845d docs/superpowers/plans/2026-04-11-fix-gpa-page-retention-oom.md
+f674f5ad2fe1bbf3 docs/superpowers/plans/2026-04-23-enterprise-ingest-throughput.md
+1531e275209fda90 docs/superpowers/plans/2026-04-24-graph-sharding-and-wal-group-commit.md
+de9aeeb16af90dfc docs/superpowers/plans/2026-04-24-per-shard-coordinator-wiring.md
+6c4eb8fd9dc80192 docs/superpowers/plans/2026-04-25-edges-contains-cascade-resolution.md
+58080e15e7579ece docs/superpowers/plans/2026-04-25-enterprise-rwlock-fairness.md
+1330e2911de105c6 docs/superpowers/plans/2026-04-25-quic-cascade-investigation.md
+2c26500178a5c762 docs/superpowers/plans/2026-04-25-sharded-coordinator-restoration.md
+5cefb0b17c8648d4 docs/superpowers/plans/2026-04-25-shared-stream-pool.md
+fa54592c60b89a08 docs/superpowers/plans/2026-04-26-rls-snapshot-scan-and-row-build.md
+8912e5b5ab589132 docs/superpowers/plans/2026-04-26-rwlock-hold-time-instrumentation.md
+1383ba6d5e26a5d6 docs/superpowers/plans/2026-05-06-mermaid-query-format.md
+13b5aa13360508e6 docs/superpowers/plans/2026-05-20-gps-phase-0-and-1-foundation.md
+eb39f237aa23940d docs/superpowers/plans/2026-05-25-geode-distributed-cluster-testing.md
+b3f33db19d3d392e docs/superpowers/plans/2026-05-29-otel-phase-a-compose-collector.md
+23f1c4b60844e7c4 docs/superpowers/plans/2026-06-16-gap-0894-0895-0896-bulk-seed-fixes.md
+e8c7d7d521d12754 docs/superpowers/specs/2026-04-25-sharded-coordinator-restoration-design.md
+f71cccf683c54362 docs/testing/FINAL_VERIFICATION_CHECKLIST.md
+8f472ef5c0217259 docs/testing/SHELL_TEST_ISSUES.md
+465ee3cf9ec13bb4 examples/README_HASH_EXAMPLES.md
+8a15fd6e47a42a28 migrations/mg0/README.md
+8854261290357966 specs/repl/repl-code-pr.md
+e567f11a23b5c795 specs/security/enc-verification-testing.md
+b503f658d6bd26fa testing/shell/README.md

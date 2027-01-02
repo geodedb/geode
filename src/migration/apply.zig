@@ -134,10 +134,7 @@ pub fn statusReport(alloc: std.mem.Allocator, cfg: MigrationConfig) MigrationErr
                     break;
                 }
             }
-            result.append(alloc, .{ .version = ver, .name = name_copy, .applied = applied, .checksum_prefix = checksum_prefix, .content_sha256 = content_sha256 }) catch {
-                alloc.free(name_copy);
-                return error.OutOfMemory;
-            };
+            result.append(alloc, .{ .version = ver, .name = name_copy, .applied = applied, .checksum_prefix = checksum_prefix, .content_sha256 = content_sha256 }) catch return error.OutOfMemory;
         }
     }
     if (result.items.len > 1) {

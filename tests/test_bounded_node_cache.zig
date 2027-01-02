@@ -331,3 +331,24 @@ test "BoundedNodeCache: a hydrate-insert never evicts the key it inserts (stale 
     try testing.expectEqualStrings("x", got.name);
     cache.reclaimRetired();
 }
+
+// CANARY: REQ=REQ-RD-5-STABLE-CACHE-POINTERS; FEATURE="BoundedNodeCache"; ASPECT=Regression; STATUS=TESTED; TEST=tests/test_bounded_node_cache.zig; OWNER=storage; UPDATED=2026-12-22
+test "RD-5: a pointer handed out stays what it was while its shard grows and evicts" {
+    const a = testing.allocator;
+    var eng = FakeEngine.init(a);
+    defer eng.deinit();
+    for (0..4000) |i| {
+        var buf: [16]u8 = undefined;
+        try eng.put(i, try std.fmt.bufPrint(&buf, "n{d}", .{i}));
+    }
+    // 0: the shards only grow. 64: they evict as well.
+    for ([_]usize{ 0, 64 }) |cap| {
+        var cache = try Cache.init(a, .{ .cap = cap, .free_fn = freeFakeVal, .hydrate_fn = FakeEngine.hydrate, .hydrate_ctx = &eng });
+        defer cache.deinit();
+        const held = (try cache.getOrHydratePtr(7)).?;
+        for (0..4000) |i| _ = try cache.getOrHydratePtr(i);
+        if (cap == 0) try testing.expectEqual(held, cache.getPtr(7).?);
+        try testing.expectEqual(@as(u64, 7), held.id);
+        try testing.expectEqualStrings("n7", held.name);
+    }
+}

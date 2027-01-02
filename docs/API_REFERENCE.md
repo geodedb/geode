@@ -818,6 +818,14 @@ Commits the current transaction.
 COMMIT;
 ```
 
+The protocol's own Commit, Rollback and RollbackTo messages (QUIC and gRPC) are
+answered with a message of the same kind whether they succeeded or not. A client
+must read its `success` field: `false` for Commit means that the transaction was
+not committed as asked, and `error`, when it is there, has the code and the
+reason. Older versions of client libraries may not read `success` and may
+report such a COMMIT as done. A program should therefore read important data
+back after a COMMIT.
+
 ### ROLLBACK
 
 Rolls back the current transaction.
@@ -842,6 +850,18 @@ Not supported as a GQL statement (see SAVEPOINT).
 ```text
 ROLLBACK TO my_savepoint;
 ```
+
+The RollbackTo message (QUIC and gRPC) answers only `success`, without a
+reason, and a client must read it (see COMMIT). After `success=false`, roll back
+the whole transaction and start it again; do not go on in it.
+
+`false` can mean that nothing was undone: there is no transaction or no such
+savepoint, or another statement or a checkpoint held the graph for longer than
+`GEODE_GRAPH_WRITE_LOCK_TIMEOUT_MS`. A COMMIT then stores the changes that were
+to be rolled back. It can also mean that the undo failed and not every change
+was undone. A COMMIT is refused then, but a second RollbackTo can answer `true`.
+The client cannot tell the two apart; the server log says "RollbackTo gave up
+waiting for its graph" when the graph was busy.
 
 ## System Functions
 

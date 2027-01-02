@@ -110,7 +110,7 @@ The first baseline attempt this session failed (client timed out at 5 s; root ca
 After all implementation tasks land and `zig build test` is green:
 
 ```bash
-pkill -9 -f "geode serve --data-dir /tmp/geode-" 2>/dev/null || true
+kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
 rm -rf /tmp/geode-phase2-final && mkdir -p /tmp/geode-phase2-final
 zig build -Doptimize=ReleaseFast install
 

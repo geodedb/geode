@@ -68,6 +68,7 @@ fn posixGetenv(name: [*:0]const u8) ?[:0]const u8 {
 const Allocator = std.mem.Allocator;
 const txn_coordinator = @import("txn_coordinator.zig");
 const graph_storage_adapter = @import("../storage/graph_storage_adapter.zig");
+const fle_log_fence = @import("fle_log_fence.zig");
 const protobuf = @import("protobuf");
 const raft_schema = @import("raft_schema");
 const raft_lib = @import("raft");
@@ -76,6 +77,7 @@ pub const raft_tde_storage = @import("raft_tde_storage.zig");
 const tde_file_encryption = @import("../storage/tde_file_encryption.zig");
 
 const cluster_auth = @import("cluster_auth.zig");
+const schema = @import("schema");
 
 const logging = @import("logging");
 const log = logging.scoped("raft");
@@ -2417,12 +2419,15 @@ pub const DecodedRaftFrame = struct {
 };
 
 pub fn decodeRaftFrame(allocator: Allocator, payload: []const u8) !DecodedRaftFrame {
+    // PROTO-LEAK (audit 2026-12-22): as in `schema.decodeReceived`.
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
     var reader: std.Io.Reader = .fixed(payload);
-    var decoded = try protobuf.decode(raft_schema.RaftEnvelope, &reader, allocator);
-    defer decoded.deinit(allocator);
+    const decoded = try protobuf.decode(raft_schema.RaftEnvelope, &reader, arena.allocator());
 
     const msg = decoded.message orelse return error.InvalidFrame;
-    const body = try protoToMessage(allocator, msg);
+    var body = try protoToMessage(allocator, msg);
+    errdefer freeMessage(allocator, &body);
     // SEC-D001: Carry auth_token through to caller for validation.
     const token_copy = if (decoded.auth_token.len > 0)
         try allocator.dupe(u8, decoded.auth_token)
@@ -2453,7 +2458,14 @@ pub fn writeRaftFrame(allocator: Allocator, stream: anytype, from: u64, term: u6
     try stream.writeAll(framed);
 }
 
-pub fn readRaftFrame(allocator: Allocator, stream: anytype) !DecodedRaftFrame {
+// CANARY: REQ=REQ-AUDIT-LOGIN-CEILING; FEATURE="DistributedCluster"; ASPECT=RaftFrameNeedsToken; STATUS=TESTED; TEST=tests/test_audit_login_ceiling.zig; OWNER=distributed; UPDATED=2026-12-24
+/// `trusted` is the stream's: false until a frame with the cluster token has
+/// come. Until then a frame is not decoded before its token is found, and no
+/// more than `max_message_bytes_before_login` of it is held. One without the
+/// token there is read past (`error.FrameWithoutToken`), not a reason to
+/// close. v0.8.27 sends the token after the envelope's numbers and before the
+/// message, so its large frames are taken.
+pub fn readRaftFrame(allocator: Allocator, stream: anytype, trusted: *bool) !DecodedRaftFrame {
     var len_buf: [4]u8 = undefined;
     var read_len: usize = 0;
     var retry_count: usize = 0;
@@ -2481,13 +2493,35 @@ pub fn readRaftFrame(allocator: Allocator, stream: anytype) !DecodedRaftFrame {
     if (msg_len == 0) return error.InvalidFrame;
     if (msg_len > MAX_FRAME_SIZE) return error.FrameTooLarge;
 
-    const payload = try allocator.alloc(u8, msg_len);
+    const head_len = if (trusted.*) msg_len else @min(msg_len, schema.max_message_bytes_before_login);
+    var payload = try allocator.alloc(u8, head_len);
     defer allocator.free(payload);
+    try readRaftBytes(stream, payload);
+    if (!trusted.*) {
+        if (!cluster_auth.carriesToken(payload, raft_schema.RaftEnvelope.auth_token_field)) {
+            var left = msg_len - head_len;
+            while (left > 0) {
+                const n = @min(left, payload.len);
+                try readRaftBytes(stream, payload[0..n]);
+                left -= n;
+            }
+            return error.FrameWithoutToken;
+        }
+        trusted.* = true;
+        if (msg_len > head_len) {
+            payload = try allocator.realloc(payload, msg_len);
+            try readRaftBytes(stream, payload[head_len..]);
+        }
+    }
+    return decodeRaftFrame(allocator, payload);
+}
 
+fn readRaftBytes(stream: anytype, buf: []u8) !void {
+    const max_retries: usize = 200;
     var got: usize = 0;
-    retry_count = 0;
-    while (got < msg_len) {
-        const n = stream.read(payload[got..]) catch |err| {
+    var retry_count: usize = 0;
+    while (got < buf.len) {
+        const n = stream.read(buf[got..]) catch |err| {
             if (err == error.WouldBlock) {
                 retry_count += 1;
                 if (retry_count >= max_retries) return error.WouldBlock;
@@ -2500,8 +2534,6 @@ pub fn readRaftFrame(allocator: Allocator, stream: anytype) !DecodedRaftFrame {
         got += n;
         retry_count = 0;
     }
-
-    return decodeRaftFrame(allocator, payload);
 }
 
 // ---- Protobuf conversion helpers ----
@@ -3228,6 +3260,9 @@ pub const RaftNode = struct {
     /// without `inner_mutex` (`appliedIndex`).
     applied_index: u64 = 0,
 
+    /// Audit GD-2: the log's entries that touch protected fields.
+    fle_fence: fle_log_fence.Fence = .{},
+
     // CANARY: REQ=REQ-SONNY-6617-RAFT-PERSIST-RETRY; FEATURE="Raft Consensus Persistence"; ASPECT=PersistFailureRetried; STATUS=TESTED; TEST=tests/test_sonny6617_raft_persist_failure.zig; OWNER=distributed; UPDATED=2026-11-15
     /// SONNY-6617: the Ready whose `advancePersist()` failed, kept (with
     /// the inner node untouched) until a retry writes it; null otherwise.
@@ -3549,6 +3584,7 @@ pub const RaftNode = struct {
         if (self.snapshot_job_point) |*p| p.deinit();
         self.snapshot_job_point = null;
         self.snapshot_sends.deinit(self.allocator);
+        self.fle_fence.deinit(self.allocator);
         for (self.held_entries.items[self.held_start..]) |h| self.allocator.free(h.data);
         self.held_entries.deinit(self.allocator);
         self.inner.deinit();
@@ -3765,6 +3801,20 @@ pub const RaftNode = struct {
     /// entry, which commits. The entry is this one only while the log holds
     /// `term` at `index` (`entryTerm`).
     pub fn proposeCommandTracked(self: *RaftNode, cmd: Command) !Proposal {
+        return self.proposeCommandFenced(cmd, null);
+    }
+
+    /// Audit GD-2: the point a write to a protected field or label waits for
+    /// before it reads (`fle_log_fence`), or null when this request must not
+    /// wait for `inner_mutex`.
+    pub fn fleBasis(self: *RaftNode) ?fle_log_fence.Basis {
+        if (!self.lockInnerForRequest()) return null;
+        defer self.inner_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        return self.fle_fence.begin(self.inner.current_term, self.inner.log.lastIndex());
+    }
+
+    /// `proposeCommandTracked`, refused when `claim` no longer holds.
+    pub fn proposeCommandFenced(self: *RaftNode, cmd: Command, claim: ?fle_log_fence.Claim) !Proposal {
         // Serialize Command to bytes for the external raft library's propose().
         // Format: 1-byte tag | payload
         // Tags: 0=noop, 1=write, 2=graph_mutation, 3=schema_change,
@@ -3797,7 +3847,9 @@ pub const RaftNode = struct {
         // SONNY-6617: a node whose Raft storage write failed takes no write.
         if (self.stalled_ready != null) return error.RaftStoragePersistFailed;
         if (self.inner.role != .leader) return error.NotLeader;
+        if (claim) |c| try self.fle_fence.check(self.inner.current_term, self.inner.log.lastIndex(), c);
         try self.inner.propose(cmd_bytes);
+        if (claim) |c| self.fle_fence.note(self.allocator, c, self.inner.log.lastIndex());
         const proposal = Proposal{ .index = self.inner.log.lastIndex(), .term = self.inner.log.lastTerm() };
         self.drainReady();
         return proposal;

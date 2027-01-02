@@ -31,6 +31,7 @@ fn monoNsRaw() u64 {
 // CANARY: REQ=REQ-GQL-074; FEATURE="Network Transport"; ASPECT=QUICCore; STATUS=IMPL; TEST=TestCANARY_REQ_GQL_074_QUICCore; OWNER=wire; UPDATED=2026-11-14
 
 const logging = @import("logging");
+const key_update_limit = @import("key_update_limit.zig");
 const tlog = logging.scoped("transport");
 const Attr = logging.Attr;
 const quic_response_metrics = @import("quic_response_metrics");
@@ -116,7 +117,8 @@ pub const app_error = struct {
     /// connection is the correct response (it is not a graceful close).
     pub const server_teardown: u64 = 0x4745_0001;
 
-    /// SONNY-3232: the client sent a message over the 16 MiB maximum. The
+    /// SONNY-3232: the client sent a message over the 16 MiB maximum, or too
+    /// much before its login (`closeFloodsBeforeLogin`). For a message the
     /// server answered SQLSTATE 54000 on the stream and closed the
     /// connection, since it cannot stop the client sending the rest.
     pub const message_too_large: u64 = 0x4745_0002;
@@ -359,6 +361,80 @@ fn drainBatchSplit(total: usize, batch: usize) DrainSplit {
     return .{ .n = n, .keep = total - n };
 }
 
+/// What one receive stream holds: its entry, the bytes ready to be read, and
+/// each piece that waits for the ones before it, with its place in the list and
+/// at least 16 bytes for its allocation. The buffer of the ready bytes may have
+/// half as much again to spare. That is not counted: a peer cannot know it, and
+/// must be able to stay below the limit.
+fn streamHeldBytes(stream: anytype) u64 {
+    const Segment = @typeInfo(@TypeOf(stream.bufs.items)).pointer.child;
+    return @sizeOf(@TypeOf(stream.*)) + stream.inbox.items.len + stream.buffered_bytes +
+        stream.bufs.capacity * @sizeOf(Segment) + stream.bufs.items.len * 16;
+}
+
+/// Close the `over` oldest of the open connections without a login: all in one
+/// look, or a peer that connects faster than the looks come gets past the limit.
+fn closeOldest(connections: anytype, over: usize) void {
+    for (0..over) |_| {
+        var oldest: ?@TypeOf(connections[0]) = null;
+        for (connections) |conn| {
+            if (conn.logged_in.load(.acquire) or conn.shutdown_requested.load(.acquire) or conn.quic_connection == null) continue;
+            if (oldest == null or conn.accepted_ms < oldest.?.accepted_ms) oldest = conn;
+        }
+        (oldest orelse return).requestShutdown(app_error.server_teardown);
+    }
+}
+
+test "QUIC-WINDOW: one look closes as many of the oldest as are too many" {
+    const Conn = struct {
+        accepted_ms: i64,
+        logged_in: std.atomic.Value(bool) = .init(false),
+        shutdown_requested: std.atomic.Value(bool) = .init(false),
+        quic_connection: ?u8 = 0,
+
+        fn requestShutdown(self: *@This(), _: u64) void {
+            self.shutdown_requested.store(true, .release);
+        }
+    };
+    var conns = [_]Conn{ .{ .accepted_ms = 5 }, .{ .accepted_ms = 1, .logged_in = .init(true) }, .{ .accepted_ms = 3 }, .{ .accepted_ms = 2, .quic_connection = null }, .{ .accepted_ms = 4 }, .{ .accepted_ms = 6 } };
+    var list: [conns.len]*Conn = undefined;
+    for (&list, &conns) |*l, *c| l.* = c;
+    closeOldest(@as([]const *Conn, &list), 3);
+    for (conns, [_]bool{ true, false, true, false, true, false }) |c, closed| try std.testing.expectEqual(closed, c.shutdown_requested.load(.acquire));
+}
+
+test "QUIC-WINDOW: bytes that come in turn count as what they are" {
+    const Rx = @FieldType(@FieldType(Connection, "streams_rx").KV, "value");
+    var alloc = std.testing.allocator;
+    const piece: [1400]u8 = @splat('x');
+    for ([_]usize{ 700, 1000, 1200, 1400 }) |len| {
+        var rx = Rx.init();
+        defer rx.deinit(&alloc);
+        var off: u64 = 0;
+        while (off < 300 * 1024) : (off += len) {
+            rx.insert(&alloc, off, piece[0..len]);
+            rx.tryDrain(&alloc);
+            try std.testing.expect(streamHeldBytes(&rx) < off + len + 4096);
+        }
+    }
+}
+
+test "QUIC-WINDOW: one-byte pieces ahead of their turn count for what they cost" {
+    const Rx = @FieldType(@FieldType(Connection, "streams_rx").KV, "value");
+    var alloc = std.testing.allocator;
+    var rx = Rx.init();
+    defer rx.deinit(&alloc);
+    try std.testing.expect(streamHeldBytes(&rx) >= @sizeOf(Rx));
+    // Every second byte: 4096 pieces, none of which can be read yet.
+    for (0..4096) |i| rx.insert(&alloc, 2 * i + 1, "x");
+    try std.testing.expectEqual(@as(usize, 4096), rx.bufs.items.len);
+    try std.testing.expect(streamHeldBytes(&rx) >= 4096 * 40);
+    // The first byte joins the first piece; the rest still waits.
+    rx.insert(&alloc, 0, "x");
+    rx.tryDrain(&alloc);
+    try std.testing.expectEqual(@as(usize, 2), rx.available());
+}
+
 test "drainBatchSplit bounds the per-call destroy count and preserves the remainder" {
     const t = std.testing;
     // empty
@@ -490,6 +566,10 @@ pub const QuicTransport = struct {
     /// Heap-allocated endpoint (via api.endpointInit / api.endpointDeinit).
     endpoint: ?*Endpoint = null,
     connections: std.ArrayList(*QuicConnection),
+    /// When `closeKeyUpdateFloods` last looked.
+    key_updates_seen_ms: i64 = 0,
+    /// When `closeFloodsBeforeLogin` last looked.
+    login_floods_seen_ms: i64 = 0,
     // GAP-0202: Mutex for thread-safe connection list access in async mode
     connections_mutex: std.Io.Mutex = std.Io.Mutex.init,
     /// 2026-06-08 idle-CPU fix: lock-free mirror of `connections.items.len`,
@@ -1117,6 +1197,7 @@ pub const QuicTransport = struct {
                 .inner = conn,
                 .streams = try std.ArrayList(*QuicStream).initCapacity(self.allocator, 0),
                 .poll_sync = &self.poll_sync,
+                .accepted_ms = @intCast(monoNsRaw() / std.time.ns_per_ms),
             };
             // GAP-0202: Thread-safe connection list append
             self.connections_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -1177,6 +1258,88 @@ pub const QuicTransport = struct {
         self.connections_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         self.poll_sync.notifyPoll();
         return stalled;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-R4-M5-KEY-UPDATE-FLOOD; FEATURE="QUICTransport"; ASPECT=KeyUpdateLimit; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=transport; UPDATED=2026-12-23
+    /// Close the connections whose peer floods key updates
+    /// (`key_update_limit.zig`). Looks once a second; the accept loop calls it,
+    /// the thread that frees the inner connections (`drainPendingDestroy`).
+    pub fn closeKeyUpdateFloods(self: *QuicTransport) void {
+        const now: i64 = @intCast(monoNsRaw() / std.time.ns_per_ms);
+        if (now - self.key_updates_seen_ms < 1000) return;
+        self.key_updates_seen_ms = now;
+        self.connections_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.connections_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        for (self.connections.items) |conn| {
+            const qc = conn.quic_connection orelse continue;
+            if (conn.shutdown_requested.load(.acquire)) continue;
+            const updates = @atomicLoad(u64, &qc.rx_key_gen, .monotonic);
+            const packet = @atomicLoad(u64, &qc.rx_key_gen_start_pn, .monotonic);
+            if (!conn.key_updates.floods(now, updates, packet)) continue;
+            logging.scoped("quic").warn("closing a QUIC connection whose peer floods key updates", &.{logging.Attr.int("updates", @intCast(@min(updates, std.math.maxInt(i64))))});
+            conn.requestShutdown(app_error.server_teardown);
+        }
+    }
+
+    // CANARY: REQ=REQ-AUDIT-QUIC-WINDOW; FEATURE="QuicTransport"; ASPECT=BytesBeforeLogin; STATUS=TESTED; TEST=tests/test_audit_login_window.zig; OWNER=transport; UPDATED=2026-12-24
+    /// Close every connection that has shown no login (`QuicConnection.loggedIn`)
+    /// and makes the server hold more than `max_bytes`. The accept loop calls
+    /// it, whether or not anything is read, every 50 ms or sooner. It is the
+    /// thread that frees the inner connections. Before a login only the
+    /// first stream is read, while the QUIC library holds what comes on the
+    /// others: 16 MiB on each of 1000. Its windows are no limit here. They are
+    /// told to the peer in the handshake, before this side has the connection,
+    /// and the connection's own grows whenever the peer says it is blocked.
+    pub fn closeFloodsBeforeLogin(self: *QuicTransport, limits: BeforeLogin) void {
+        const now: i64 = @intCast(monoNsRaw() / std.time.ns_per_ms);
+        if (now - self.login_floods_seen_ms < 20) return;
+        self.login_floods_seen_ms = now;
+        self.connections_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.connections_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        var open: usize = 0;
+        for (self.connections.items) |conn| {
+            if (conn.logged_in.load(.acquire) or conn.shutdown_requested.load(.acquire)) continue;
+            const qc = conn.quic_connection orelse continue;
+            const held = heldForPeer(qc);
+            const age = now - conn.accepted_ms;
+            if (held > limits.max_bytes or age > limits.max_age_ms) {
+                logging.scoped("quic").warn("closing a QUIC connection that holds too much, or stays too long, without a login", &.{
+                    logging.Attr.uint("held", held),
+                    logging.Attr.uint("max", limits.max_bytes),
+                    logging.Attr.int("age_ms", age),
+                });
+                conn.requestShutdown(if (held > limits.max_bytes) app_error.message_too_large else app_error.server_teardown);
+                continue;
+            }
+            open += 1;
+        }
+        // The oldest goes, not the newest: a peer that has a login shows it at
+        // once, so strangers that wait cannot keep it out.
+        const over = open -| limits.max_connections;
+        if (over == 0) return;
+        logging.scoped("quic").warn("too many QUIC connections without a login; closing the oldest", &.{ logging.Attr.uint("max", limits.max_connections), logging.Attr.uint("closing", over) });
+        closeOldest(self.connections.items, over);
+    }
+
+    /// What connections without a login may take. The client listener counts
+    /// and times them itself (`GEODE_QUIC_MAX_LOGINS_PER_IP`).
+    pub const BeforeLogin = struct {
+        max_bytes: u64,
+        max_connections: usize = std.math.maxInt(usize),
+        max_age_ms: i64 = std.math.maxInt(i64),
+    };
+
+    /// What the streams of a connection hold here: what has not been read, and
+    /// the record of each stream and of each piece that came ahead of its turn
+    /// (a one-byte piece costs far more than its byte).
+    fn heldForPeer(qc: *Connection) u64 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        qc.mu.lockUncancelable(io);
+        defer qc.mu.unlock(io);
+        var held: u64 = 0;
+        var streams = qc.streams_rx.valueIterator();
+        while (streams.next()) |s| held += streamHeldBytes(s);
+        return held;
     }
 
     /// #864 §6.6: snapshot the max-observed `poll(0)` cycle latency
@@ -1277,6 +1440,7 @@ pub const QuicTransport = struct {
                 .inner = conn,
                 .streams = std.ArrayList(*QuicStream).initCapacity(self.allocator, 0) catch return null,
                 .poll_sync = &self.poll_sync,
+                .accepted_ms = @intCast(monoNsRaw() / std.time.ns_per_ms),
             };
             // GAP-0202: Thread-safe connection list append
             self.connections_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -1445,6 +1609,17 @@ pub const QuicConnection = struct {
     /// to 10 000 `streams_mu` locks inside that hold and stalling the accept loop
     /// on every `/metrics` scrape.
     tracked_stream_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// `closeKeyUpdateFloods`'s, under `connections_mutex`.
+    key_updates: key_update_limit.Window = .{},
+    logged_in: std.atomic.Value(bool) = .init(false),
+    /// When `accept` returned it (monotonic).
+    accepted_ms: i64 = 0,
+
+    /// The peer has shown a login (or the cluster token): what it sends has
+    /// the QUIC windows as its limit from now on.
+    pub fn loggedIn(self: *QuicConnection) void {
+        self.logged_in.store(true, .release);
+    }
 
     pub fn openStream(self: *QuicConnection, bidirectional: bool) !*QuicStream {
         const qc = self.quic_connection orelse return QuicError.Closed;
@@ -1578,6 +1753,18 @@ pub const QuicConnection = struct {
     pub fn exportKeyingMaterial(self: *QuicConnection, label: []const u8, out: []u8) !void {
         const qc = self.quic_connection orelse return error.NoTlsContext;
         return exportTlsKeyingMaterial(qc, label, out);
+    }
+
+    /// The peer's address without its port, as in `peer_conn_limit.PeerKey`;
+    /// null when it is not an IP one.
+    pub fn peerKey(self: *QuicConnection) ?[16]u8 {
+        const qc = self.quic_connection orelse return null;
+        const ip = qc.peer.getIpBytes();
+        return switch (ip.len) {
+            4 => [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff } ++ ip[0..4].*,
+            16 => ip[0..16].*,
+            else => null,
+        };
     }
 
     /// Return a human-readable IP string for the peer (e.g. "192.168.1.1").

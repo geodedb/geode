@@ -343,25 +343,43 @@ test "SONNY-6294 (2): DROP INDEX counts as a statement on the session's graph" {
     try testing.expectEqual(@as(usize, 0), failures);
 }
 
-/// Holds `graph`'s read lock for `hold_ms`, then lets go.
+/// Holds `graph`'s read lock while a query runs, and says whether the query
+/// needed the graph's write lock. No time decides it: a writer that waits shows
+/// in the graph's `write_lock_claims`.
 const Holder = struct {
+    const Seen = enum { finished_beside_the_lock, waited, stuck };
+
     graph: []const u8,
-    hold_ms: u64 = 400,
+    /// Let a waiting writer have the lock; otherwise hold on until the query is
+    /// done, whoever waits.
+    yields: bool,
     held: std.atomic.Value(bool) = .init(false),
-    letting_go: std.atomic.Value(bool) = .init(false),
+    query_done: std.atomic.Value(bool) = .init(false),
+    seen: Seen = .stuck,
+
+    /// Another thread's claim (a checkpoint's) must not end the hold before the
+    /// query comes to the lock.
+    const least_ms = 400;
+    /// Only a query that hangs takes this long.
+    const most_ms = 120_000;
 
     fn go(self: *Holder) void {
         const lock = graph_store.acquireGraphReadLock(self.graph);
+        defer graph_store.releaseGraphLock(lock);
+        const claims = &lock.managed_graph.?.write_lock_claims;
         self.held.store(true, .release);
-        sleepMs(self.hold_ms);
-        self.letting_go.store(true, .release);
-        graph_store.releaseGraphLock(lock);
-    }
-
-    fn start(self: *Holder) !std.Thread {
-        const t = try std.Thread.spawn(.{}, go, .{self});
-        while (!self.held.load(.acquire)) sleepMs(1);
-        return t;
+        const begin = graph_store.monoNanosNowPub();
+        while (true) : (sleepMs(1)) {
+            const ms = (graph_store.monoNanosNowPub() - begin) / std.time.ns_per_ms;
+            const claimed = claims.load(.seq_cst) > 0;
+            if (self.query_done.load(.acquire)) {
+                self.seen = .finished_beside_the_lock;
+            } else if (self.yields and claimed and ms >= least_ms) {
+                self.seen = .waited;
+            } else if (ms < most_ms) continue;
+            std.debug.print("{s}'s read lock held {d} ms, writers at it: {}, query: {t}\n", .{ self.graph, ms, claimed, self.seen });
+            return;
+        }
     }
 };
 
@@ -409,15 +427,18 @@ fn expectWireCode(ga: std.mem.Allocator, session_id: []const u8, query: []const 
     }
 }
 
-/// `query` while another thread holds `graph`'s read lock for 400 ms: true
-/// when it returned only after the lock was let go (it needed `graph`'s
-/// write lock).
-fn waitsFor(ga: std.mem.Allocator, session_id: []const u8, graph: []const u8, query: []const u8) !bool {
-    var holder: Holder = .{ .graph = graph };
-    const t = try holder.start();
-    defer t.join();
-    try expectRuns(ga, session_id, query);
-    return holder.letting_go.load(.acquire);
+/// Run `query` while another thread holds `graph`'s read lock, and expect it to
+/// wait for `graph`'s write lock, or (`waits` false) to finish without it.
+fn expectWaits(ga: std.mem.Allocator, session_id: []const u8, graph: []const u8, waits: bool, query: []const u8) !void {
+    var holder: Holder = .{ .graph = graph, .yields = waits };
+    {
+        const t = try std.Thread.spawn(.{}, Holder.go, .{&holder});
+        defer t.join();
+        defer holder.query_done.store(true, .release);
+        while (!holder.held.load(.acquire)) sleepMs(1);
+        try expectRuns(ga, session_id, query);
+    }
+    try testing.expectEqual(if (waits) Holder.Seen.waited else .finished_beside_the_lock, holder.seen);
 }
 
 test "SONNY-6294 (2)+(3): over gRPC, DROP INDEX in a named graph holds that graph's write lock, not default's; a fulltext index is the graph's (SONNY-7103); not-found is 42002" {
@@ -447,16 +468,10 @@ test "SONNY-6294 (2)+(3): over gRPC, DROP INDEX in a named graph holds that grap
 
     // g2's own index: DROP INDEX waits for g2's readers ...
     try expectRuns(ga, s, "CREATE INDEX g2_idx FOR (n:Item) ON (n.k)");
-    if (!try waitsFor(ga, s, "g2", "DROP INDEX g2_idx")) {
-        std.debug.print("DROP INDEX in g2 did not wait for g2's lock\n", .{});
-        return error.DropIndexDidNotLockSessionGraph;
-    }
+    try expectWaits(ga, s, "g2", true, "DROP INDEX g2_idx");
     // ... and not for default's.
     try expectRuns(ga, s, "CREATE INDEX g2_idx FOR (n:Item) ON (n.k)");
-    if (try waitsFor(ga, s, default_graph, "DROP INDEX g2_idx")) {
-        std.debug.print("DROP INDEX in g2 waited for the default graph's lock\n", .{});
-        return error.DropIndexLockedDefaultGraph;
-    }
+    try expectWaits(ga, s, default_graph, false, "DROP INDEX g2_idx");
 
     // SONNY-7103: the default graph's fulltext index is not g2's: from g2
     // DROP INDEX does not find it (42002), and it stays.
@@ -470,17 +485,11 @@ test "SONNY-6294 (2)+(3): over gRPC, DROP INDEX in a named graph holds that grap
     // lock, and default's stays.
     try expectRuns(ga, s, "CREATE INDEX doc_idx FOR (d:Doc) ON (d.body) USING fulltext");
     try testing.expect(adapter.getFulltextIndexNamed("g2", "doc_idx") != null);
-    if (!try waitsFor(ga, s, "g2", "DROP INDEX doc_idx")) {
-        std.debug.print("DROP INDEX of g2's fulltext index did not wait for g2's lock\n", .{});
-        return error.FulltextDropDidNotLockSessionGraph;
-    }
+    try expectWaits(ga, s, "g2", true, "DROP INDEX doc_idx");
     try testing.expect(adapter.getFulltextIndexNamed("g2", "doc_idx") == null);
     try testing.expect(adapter.getFulltextIndexNamed(default_graph, "doc_idx") != null);
     // From the default graph its own drops, under default's lock.
-    if (!try waitsFor(ga, s, default_graph, "USE GRAPH default; DROP INDEX doc_idx")) {
-        std.debug.print("DROP INDEX of a fulltext index did not wait for default's lock\n", .{});
-        return error.FulltextDropDidNotLockDefault;
-    }
+    try expectWaits(ga, s, default_graph, true, "USE GRAPH default; DROP INDEX doc_idx");
     try testing.expect(adapter.getFulltextIndexNamed(default_graph, "doc_idx") == null);
 
     // (3) On the wire: 42002 for a missing index or constraint, 42P07 /

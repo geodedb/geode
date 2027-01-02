@@ -78,7 +78,9 @@ const nonce_tracker_mod = @import("nonce_tracker.zig");
 const NonceTracker = nonce_tracker_mod.NonceTracker;
 
 const cluster_auth = @import("cluster_auth.zig");
+const schema = @import("schema");
 const raft_apply = @import("raft_apply.zig");
+const fle_log_fence = @import("fle_log_fence.zig");
 const cluster_replication = @import("cluster_replication.zig");
 
 const logging = @import("logging");
@@ -408,19 +410,22 @@ const MessageType = enum(i32) {
 
 // Protobuf-encodable message for distributed operations
 const Message = struct {
+    /// SEC-D002: Cluster authentication token for JOIN_CLUSTER and other
+    /// operations. First, and so encoded first, as in `RaftEnvelope`.
+    auth_token: []const u8 = "",
     msg_type: MessageType = .READ,
     key: ?[]const u8 = null,
     client_id: ?[]const u8 = null,
     data: ?[]const u8 = null,
-    /// SEC-D002: Cluster authentication token for JOIN_CLUSTER and other operations.
-    auth_token: []const u8 = "",
+
+    const auth_token_field = 5;
 
     pub const _desc_table = .{
         .msg_type = fd(1, .{ .@"enum" = {} }),
         .key = fd(2, .{ .scalar = .string }),
         .client_id = fd(3, .{ .scalar = .string }),
         .data = fd(4, .{ .scalar = .bytes }),
-        .auth_token = fd(5, .{ .scalar = .string }),
+        .auth_token = fd(auth_token_field, .{ .scalar = .string }),
     };
 
     pub fn deinit(self: *Message, allocator: std.mem.Allocator) void {
@@ -540,6 +545,27 @@ fn readClusterRpcBodyAfterMagic(allocator: Allocator, stream: anytype) ![]u8 {
     return payload;
 }
 
+/// As `readClusterRpcBodyAfterMagic`, for a request. With `need_token`, no
+/// more than `max_message_bytes_before_login` of it is held before the token
+/// is found, and nothing of it decoded.
+fn readClusterRpcRequest(allocator: Allocator, stream: anytype, need_token: bool) ![]u8 {
+    var len_buf: [4]u8 = undefined;
+    try readExactCluster(stream, len_buf[0..]);
+    const msg_len = std.mem.readInt(u32, &len_buf, .big);
+    if (msg_len == 0) return error.InvalidFrame;
+    if (msg_len > CLUSTER_RPC_MAX_FRAME) return error.FrameTooLarge;
+    const head_len = if (need_token) @min(msg_len, schema.max_message_bytes_before_login) else msg_len;
+    var payload = try allocator.alloc(u8, head_len);
+    errdefer allocator.free(payload);
+    try readExactCluster(stream, payload);
+    if (need_token and !cluster_auth.carriesToken(payload, Message.auth_token_field)) return error.FrameWithoutToken;
+    if (msg_len > head_len) {
+        payload = try allocator.realloc(payload, msg_len);
+        try readExactCluster(stream, payload[head_len..]);
+    }
+    return payload;
+}
+
 /// Read a full cluster RPC frame (magic + length + body).  Used by
 /// the request originator (`forwardToShard`) to consume the
 /// response.  Returns an allocator-owned payload buffer; the caller
@@ -550,6 +576,16 @@ fn readClusterRpcFrame(allocator: Allocator, stream: anytype) ![]u8 {
     if (magic_buf[0] != CLUSTER_RPC_MAGIC) return error.InvalidFrame;
     return readClusterRpcBodyAfterMagic(allocator, stream);
 }
+
+/// What an inbound connection may make this node hold before a frame with the
+/// cluster token has come. It is this much because a node may open with a frame
+/// of the largest size, and the QUIC library lets the peer be 16 MiB ahead of
+/// the reader.
+const max_inbound_bytes_before_token: u64 = 2 * CLUSTER_RPC_MAX_FRAME;
+/// Connections without the token beyond one for each configured peer.
+const spare_inbound_before_token: usize = 4;
+/// A peer sends the token with its first frame.
+const max_inbound_age_before_token_ms: i64 = 10_000;
 
 /// Adapter that prepends a single already-consumed byte to an
 /// underlying stream.  Used by the inbound dispatcher to feed the
@@ -1428,6 +1464,11 @@ pub const ClusterCoordinator = struct {
         std.debug.assert(self.network_transport.quic_server != null);
 
         while (!self.shutdown.load(.acquire)) {
+            self.network_transport.quic_server.?.closeFloodsBeforeLogin(.{
+                .max_bytes = max_inbound_bytes_before_token,
+                .max_connections = self.raft.peers.len + spare_inbound_before_token,
+                .max_age_ms = max_inbound_age_before_token_ms,
+            });
             const conn = self.network_transport.quic_server.?.accept() catch |err| switch (err) {
                 error.WouldBlock => continue,
                 else => {
@@ -1918,7 +1959,7 @@ pub const ClusterCoordinator = struct {
         };
 
         if (first[0] == CLUSTER_RPC_MAGIC) {
-            try self.handleClusterRpcOnStream(stream);
+            try self.handleClusterRpcOnStream(stream, watch.conn);
             return;
         }
 
@@ -1934,17 +1975,25 @@ pub const ClusterCoordinator = struct {
     /// magic byte has already been consumed by the caller.  Reads the
     /// request payload, dispatches via `handleClusterRpcLocal`, then
     /// writes a length-prefixed Response back on the same stream.
-    fn handleClusterRpcOnStream(self: *ClusterCoordinator, stream: *quic.QuicStream) !void {
-        const payload = try readClusterRpcBodyAfterMagic(self.allocator, stream);
+    fn handleClusterRpcOnStream(self: *ClusterCoordinator, stream: *quic.QuicStream, conn: *quic.QuicConnection) !void {
+        const payload = readClusterRpcRequest(self.allocator, stream, self.cluster_token.len > 0) catch |err| {
+            if (err != error.FrameWithoutToken) return err;
+            log.warn("Cluster RPC rejected: invalid or missing cluster token", &.{});
+            try self.writeClusterRpcResponse(stream, Response{ .status = .ERR });
+            return;
+        };
         defer self.allocator.free(payload);
 
+        // PROTO-LEAK (audit 2026-12-22): as in `schema.decodeReceived`. The
+        // handlers copy what they keep.
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
         var reader: std.Io.Reader = .fixed(payload);
-        var msg = protobuf.decode(Message, &reader, self.allocator) catch |err| {
+        const msg = protobuf.decode(Message, &reader, arena.allocator()) catch |err| {
             log.warn("Cluster RPC decode failed", &.{Attr.string("error", @errorName(err))});
             try self.writeClusterRpcResponse(stream, Response{ .status = .ERR });
             return;
         };
-        defer msg.deinit(self.allocator);
 
         // SEC-D001: validate auth token on inbound cluster RPC
         // frames.  Matches the raft frame check above.  When the
@@ -1956,6 +2005,8 @@ pub const ClusterCoordinator = struct {
             try self.writeClusterRpcResponse(stream, Response{ .status = .ERR });
             return;
         }
+
+        conn.loggedIn();
 
         // Dispatch.  Inbound cluster RPCs always execute LOCALLY on
         // this node — the originator already routed the message to
@@ -2048,8 +2099,15 @@ pub const ClusterCoordinator = struct {
         // sweeper request, or no frame for the RC1 idle deadline. Each frame
         // restamps the RC-A record so the sweeper never flags a live stream.
         var last_frame_ms = compat_milliTimestamp();
+        var trusted = false;
         while (true) {
-            const frame_res = raft_consensus.readRaftFrame(self.allocator, prefix) catch |err| switch (err) {
+            const frame_res = raft_consensus.readRaftFrame(self.allocator, prefix, &trusted) catch |err| switch (err) {
+                error.FrameWithoutToken => {
+                    log.warn("Raft frame rejected: invalid or missing cluster token, or a large first frame of an older version", &.{});
+                    // Such frames do not keep the stream's worker.
+                    if (self.inboundStreamAbandoned(watch, last_frame_ms)) return error.InboundStreamAbandoned;
+                    continue;
+                },
                 error.EndOfStream => return, // peer closed/reopened the stream — normal
                 error.WouldBlock => {
                     // Stream still open, just momentarily idle. Re-park.
@@ -2060,6 +2118,7 @@ pub const ClusterCoordinator = struct {
                 else => return err,
             };
             defer frame_res.deinit(self.allocator);
+            watch.conn.loggedIn();
             last_frame_ms = compat_milliTimestamp();
             if (watch.rec) |r| r.last_activity_ms.store(last_frame_ms, .release);
             self.applyDecodedRaftFrame(frame_res) catch |err| {
@@ -2528,11 +2587,17 @@ pub const ClusterCoordinator = struct {
     /// SONNY-6844: `proposeWrite`, returning the entry's term with its
     /// index, for `waitForProposalCommitted`.
     pub fn proposeWriteTracked(self: *ClusterCoordinator, command: raft_consensus.Command) !raft_consensus.Proposal {
+        return self.proposeWriteFenced(command, null);
+    }
+
+    /// Audit GD-2: `proposeWriteTracked` with what the write does to
+    /// protected fields (`fle_log_fence`).
+    pub fn proposeWriteFenced(self: *ClusterCoordinator, command: raft_consensus.Command, claim: ?fle_log_fence.Claim) !raft_consensus.Proposal {
         // SONNY-6547 (4): the graph the entry's apply writes is hydrated
         // here, on the proposing thread, before `inner_mutex` is taken: the
         // apply would otherwise hydrate it under `inner_mutex`.
         raft_apply.prehydrateForApply(command);
-        return self.raft.proposeCommandTracked(command);
+        return self.raft.proposeCommandFenced(command, claim);
     }
 
     // CANARY: REQ=REQ-DIST-CLUSTER-WAIT-APPLIED; FEATURE="ClusterCoordinator Public Propose"; ASPECT=WaitForApplied; STATUS=TESTED; TEST=tests/test_cluster_propose_write.zig; OWNER=distributed; UPDATED=2026-05-26

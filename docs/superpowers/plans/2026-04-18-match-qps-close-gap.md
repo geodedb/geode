@@ -750,7 +750,7 @@ for s in ping point_read one_hop two_hop fan_out; do
     -levels "1,2,4,8,16,32" -duration 5s -scenario $s \
     -output /tmp/final_$s.json
 done
-kill $(pgrep -f "zig-out/bin/geode serve")
+kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
 ```
 
 - [ ] **Step 2: Update the report**

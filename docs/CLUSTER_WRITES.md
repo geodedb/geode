@@ -32,6 +32,19 @@ entry (or none).
   re-resolve the match. Create the node first, then `MATCH ... CREATE` the
   relationship.
 * A property value the property store cannot hold (a map, a node, a path).
+* A `CREATE`, or a `MERGE` that creates, setting a field-level encrypted
+  property (0A000 `EncryptedFieldNotReplicable`, audit GD-2): the Raft log
+  would hold its plaintext, and the envelope is bound to an id the record only
+  gets when the entry commits. Create the node without the property and set it
+  with `MATCH ... SET`, which replicates the envelope. A relationship property
+  has no such form: set it before enabling cluster mode.
+* With a field-level encrypted field configured: a `SET` or `MERGE` on a node
+  whose labels or protected values another entry changed after the leader read
+  them, or while the leader's store is more than 5 s behind its log
+  (`ClusterFleStateNotCurrent`). Retry it. The leader waits for its store
+  before the statement reads, with the graph's lock released, so the wait
+  delays neither other writers nor a Raft snapshot; a statement that writes no
+  protected property and no label that has one does not wait.
 * More than 32 nodes or 32 relationships in one entry, or an entry over the
   batch byte cap.
 * `MERGE` / `SET` / `DELETE` whose match a statement's own held earlier write
@@ -46,3 +59,10 @@ A DECIMAL or extended property travels as property tag 5 / 6 of the existing
 payload magics (`GNC1`, `GNC2`, `GMRG`, `GUPD`, `GBAT`). A node running a binary
 older than SONNY-6718 cannot apply such an entry (`CorruptPayload`): upgrade
 every node before the first write that carries a decimal, or list, date, ...
+
+A node decodes a Raft frame over 64 KiB only when the cluster token is in its
+first 64 KiB or the stream has already carried a frame with it. v0.8.27 sends the
+token before the entries, so its large frames are taken too. Clusters of v0.8.27
+and newer nodes were run in both directions (large entries, a snapshot, a restart
+of each node, the upgrade), but no node opened with a large frame there: that is
+covered by a unit test only (`zig build test-audit-login-ceiling`).

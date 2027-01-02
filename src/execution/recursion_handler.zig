@@ -9,6 +9,7 @@ const std = @import("std");
 const ast = @import("../gql/ast.zig");
 const eval = @import("../eval.zig");
 const graph_store = @import("../graph_store.zig");
+const fle_values = @import("../fle_values.zig");
 const value_types = @import("../value_types.zig");
 const decimal128 = @import("../types/decimal128.zig");
 
@@ -575,9 +576,12 @@ pub fn getEdgeWeight(store: *graph_store.GraphStore, from_id: u64, to_id: u64, w
     // traverse. It took the first edge of any kind, so a hidden parallel
     // edge set the cost of a visible hop.
     const matchWeight = struct {
-        fn f(edge: *const graph_store.Edge, weight_prop_: []const u8) f64 {
-            if (edge.properties.get(weight_prop_)) |prop_value| {
-                return switch (prop_value) {
+        fn f(edge: *const graph_store.Edge, weight_prop_: []const u8) fle_values.ReadError!f64 {
+            if (edge.properties.get(weight_prop_)) |stored| {
+                // A protected weight costs a hop what the role reads.
+                const shown = try fle_values.read(std.heap.smp_allocator, fle_values.edgeOwner(edge), weight_prop_, stored);
+                defer shown.deinit(std.heap.smp_allocator);
+                return switch (shown.value) {
                     .Int => |i| @floatFromInt(i),
                     .Float => |fl| fl,
                     else => 1.0,

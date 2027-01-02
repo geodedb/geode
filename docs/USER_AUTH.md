@@ -881,9 +881,8 @@ principal from the same IP — including the operator.
 | Coarse per-IP ceiling (all usernames) | `--auth-lockout-ip-attempts <n>` | `GEODE_AUTH_RATE_IP_MAX_ATTEMPTS` | `50` | must exceed the per-principal threshold |
 | Lockout window (seconds) | `--auth-lockout-secs <n>` | `GEODE_AUTH_RATE_LOCKOUT_SECS` | `60` | 1 - 86400 (1 day) |
 
-The per-IP ceiling MUST be strictly above the per-principal threshold; a value
-at or under it (or non-numeric) is REJECTED and falls through to the next source
-— otherwise per-principal keying would buy nothing because the ceiling would
+The per-IP ceiling MUST be strictly above the per-principal threshold; `geode
+serve` refuses to start (exit 2) with a value at or under it — otherwise per-principal keying would buy nothing because the ceiling would
 fire at the same count.
 
 ```bash
@@ -894,9 +893,10 @@ geode serve --listen 0.0.0.0:3141 \
 
 **Precedence** is the geode-wide `flags > environment > defaults`, resolved
 **per knob**: supplying only `--auth-lockout-attempts` leaves the window on its
-environment value (or the default). A value outside the accepted range — `0`, a
-window over one day, or anything non-numeric — is REJECTED and falls through to
-the next source, so an operator typo can never disable brute-force protection.
+environment value (or the default). With a value outside the accepted range —
+`0`, a window over one day, or anything that is not a whole number, such as `1h`
+— the server refuses to start (exit 2), whether it comes from the option or from
+the variable in use. An empty variable counts as unset.
 
 ### Behaviour notes
 

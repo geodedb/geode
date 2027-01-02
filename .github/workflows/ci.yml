@@ -178,7 +178,7 @@ jobs:
       run: |
         python3 scripts/lint_ci_yaml_runner_tags.py
         python3 scripts/lint_ci_yaml_docker_names.py
-        for t in test_prune_zig_cache test_zig_fail_fast test_unit_capacity test_workflow_rules test_runner_tags; do
+        for t in test_prune_zig_cache test_zig_fail_fast test_unit_capacity test_workflow_rules test_runner_tags test_docker_refs test_throwaway_server test_dataset_loader test_throwaway_library; do
           python3 -m unittest discover -s scripts/ci -p "$t.py"
         done
     - name: governance-cross-gate-status
@@ -1024,10 +1024,19 @@ jobs:
     steps:
     - *checkout
     - name: build.zig.zon version matches the tag
+      env:
+        UV_VERSION: 0.14.0
+        UV_SHA256: 5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
+        ZIG_TOOL_COMMIT: c0eefc3a1a8ea524926c96d0ca24145b1d136bee
       run: |
-        curl -LsSf https://astral.sh/uv/install.sh | sh
-        export PATH="$HOME/.local/bin:$PATH"
-        uvx --from git+https://gitlab.com/devnw/zig/zig-tool zig-tool check-version-tag --tag "$GITHUB_REF_NAME"
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/uv.tar.gz" \
+          "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
+        echo "${UV_SHA256}  $RUNNER_TEMP/uv.tar.gz" | sha256sum -c -
+        tar -xzf "$RUNNER_TEMP/uv.tar.gz" -C "$RUNNER_TEMP"
+        # --exclude-newer keeps the tool's dependencies from moving under the pinned commit.
+        "$RUNNER_TEMP/uv-x86_64-unknown-linux-gnu/uvx" --exclude-newer 2026-12-22T00:00:00Z \
+          --from "git+https://gitlab.com/devnw/zig/zig-tool@${ZIG_TOOL_COMMIT}" \
+          zig-tool check-version-tag --tag "$GITHUB_REF_NAME"
 
   # ---------------------------------------------------------------------------
   # Result -> gitlab.com commit status `github-actions/geode`

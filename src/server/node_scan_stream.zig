@@ -8,6 +8,10 @@ const execution = @import("../execution.zig");
 const write_shape = @import("../execution/write_shape.zig");
 const graph_store = @import("../graph_store.zig");
 const graph_storage_adapter = @import("../storage/graph_storage_adapter.zig");
+const read_budget = @import("../read_budget.zig");
+const read_regime = @import("read_regime.zig");
+const scan_snapshot = graph_storage_adapter.scan_snapshot;
+const authorization_epoch = @import("../security/authorization_epoch.zig");
 const stored_property_equality = @import("../execution/stored_property_equality.zig");
 const pattern_helpers = @import("../execution/pattern_helpers.zig");
 const property_value_codec = @import("../property_value_codec.zig");
@@ -62,7 +66,15 @@ pub const default_page_rows: usize = 128;
 /// early-termination is unchanged (the loop condition is unchanged). 512 bounds
 /// the hold to a few hundred microseconds of page reads while amortising the
 /// lock acquire/release across the batch.
+///
+/// GAP-0959: the gaps, and those between pages, do not let a write into the
+/// result either. `prepare` registers a snapshot (`storage/scan_snapshot.zig`);
+/// a node written in a gap is read as it was when the scan began.
 const materialize_batch_nodes: usize = 512;
+
+/// Test seam (GAP-0959): called on the scanning thread at each batch boundary,
+/// with no lock held. Never set outside tests.
+pub threadlocal var test_between_batches: ?*const fn () void = null;
 
 // CANARY: REQ=REQ-SONNY-6924-SCAN-NODE-READ-SHARD-EXCLUSION; FEATURE="NodeScanStream"; ASPECT=ScanReadsUnderShardLock; STATUS=TESTED; TEST=tests/test_sonny6924_scan_node_read_shard_exclusion.zig; OWNER=storage; UPDATED=2026-11-22
 /// SONNY-6924: the shard lock (SHARED) under which this file reads a node's
@@ -83,6 +95,9 @@ const materialize_batch_nodes: usize = 512;
 /// it nests in.
 const ShardReadHold = struct {
     graph_name: []const u8,
+    /// GAP-0959: the version of the graph the reads are of; null reads the
+    /// node as it is now.
+    snapshot: ?*scan_snapshot.Snapshot = null,
     held: ?graph_storage_adapter.StorageAdapter.NodeShardReadLock = null,
     nodes: usize = 0,
 
@@ -109,6 +124,9 @@ const ShardReadHold = struct {
 };
 
 const shard_read_batch_nodes: usize = 256;
+
+/// In `slot_ids`: a node the WHERE rejected, which is not read again.
+const rejected_slot: u64 = std.math.maxInt(u64);
 
 /// Test-observability counter: total nodes materialized by the streaming
 /// path (lazy per-page `materializeNode`). Bounded scans materialize
@@ -210,19 +228,19 @@ pub const NodeScanStream = struct {
     env_names: [1][]const u8 = .{""},
     env_value: [1]Value = .{.{ .Null = {} }},
 
-    /// FIX #1 (scan cancellation): optional pointer to a per-connection cancel
-    /// flag, set by the transport layer when the driving client's stream /
-    /// connection closes. The scan loop checks it at every batch boundary and
-    /// short-circuits (releases the per-graph SHARED read lock, returns a FINAL
-    /// page) so a scan whose client has gone away stops burning CPU + lock churn
-    /// instead of running the whole O(N) scan to completion. `null` means "not
-    /// bound to a stream" (standalone / legacy callers) and disables the check.
+    /// FIX #1 (scan cancellation): the cancel flag of the client's stream, set
+    /// by the transport when the stream or its connection closes. A scan checks
+    /// it at every batch boundary and ends with an error, so it does not run on
+    /// for a client that has gone. With `null` (gRPC, callers without a stream)
+    /// the flag of the running request is used instead (`cancelFlags`).
     cancel_token: ?*std.atomic.Value(bool) = null,
 
     /// FIX #1 (scan cancellation): optional absolute CLOCK_MONOTONIC deadline in
-    /// ns. When non-zero and exceeded, the scan short-circuits at the next batch
-    /// boundary exactly like a set `cancel_token`. `0` means "no deadline".
+    /// ns. When non-zero and exceeded, the scan fails at the next batch
+    /// boundary (`ReadQueryTimeout`) as for a set `cancel_token`. `0` means "no deadline".
     deadline_mono_ns: u64 = 0,
+    /// What a page failed with. No later page is served.
+    failed: ?anyerror = null,
 
     /// SONNY-1221: rows built BEFORE the schema frame (`prefetchSchemaSample`),
     /// so the frame can type each projection column from real values.
@@ -233,6 +251,21 @@ pub const NodeScanStream = struct {
     /// a projection, so a call site that skips the prefetch fails loudly in a
     /// safe build instead of silently typing every column NULL.
     prefetch_attempted: bool = false,
+
+    /// GAP-0959: the version of the graph every page of this result reads.
+    /// null when no node is read (or the graph does not exist).
+    snapshot: ?*scan_snapshot.Snapshot = null,
+    /// `slot_ids[released_index..served_index]` are in pages the caller has
+    /// been handed. Their images go when it asks for the next page, not
+    /// before: until then it may `rewind`.
+    served_index: usize = 0,
+    released_index: usize = 0,
+    /// The filtered count so far, kept across a failed page (`rewind`): the
+    /// nodes counted are not kept.
+    count_next: usize = 0,
+    count_matched: usize = 0,
+    /// SEC-011: the policies and grants the result was authorized under.
+    auth_epoch: u64 = 0,
 
     const Prefetched = struct {
         result: ExecutionResult,
@@ -245,6 +278,7 @@ pub const NodeScanStream = struct {
 
     pub fn deinit(self: *NodeScanStream) void {
         self.dropPrefetched();
+        if (self.snapshot) |snapshot| snapshot.end();
         self.allocator.free(self.slot_ids);
         for (self.flags) |flag| {
             self.allocator.free(flag);
@@ -266,19 +300,40 @@ pub const NodeScanStream = struct {
         return self.next_index < self.slot_ids.len and self.rows_emitted < self.row_limit;
     }
 
-    /// FIX #1 (scan cancellation): true when the driving client's stream has
-    /// closed (`cancel_token` set) OR the query deadline has passed. The scan
-    /// loops consult this at batch boundaries and short-circuit when it returns
-    /// true, releasing the per-graph SHARED read lock and ending the stream so a
-    /// lingering scan stops consuming CPU + lock churn after its client is gone.
-    pub fn isCanceled(self: *const NodeScanStream) bool {
-        if (self.cancel_token) |tok| {
-            if (tok.load(.acquire)) return true;
-        }
+    // CANARY: REQ=REQ-GAP-0959-SCAN-COMPLETE; FEATURE="NodeScanStream"; ASPECT=StoppedScanFails; STATUS=TESTED; TEST=tests/test_audit_read_snapshot.zig; OWNER=engine; UPDATED=2026-12-22
+    /// Fails once the client is gone, the server stops, a CANCEL named this
+    /// statement, or the query deadline has passed. The scan loops ask at
+    /// batch boundaries, with no lock held. The rows left are the result's, so
+    /// the stop is the read's error, never a final page (GAP-0959).
+    ///
+    /// Not the stall watchdog: it takes a connection that sends no message for
+    /// a stalled one, and a client that reads a long result sends none.
+    // CANARY: REQ=REQ-AUDIT-M5-SCAN-CANCEL; FEATURE="NodeScanStream"; ASPECT=RequestCancelSources; STATUS=TESTED; TEST=tests/test_audit_merge_reads.zig; OWNER=transport; UPDATED=2026-12-23
+    fn checkStopped(self: *const NodeScanStream) error{ ReadQueryCancelled, ReadQueryTimeout }!void {
+        var asked = self.cancelFlags();
+        asked.watchdog = null;
+        if (asked.requestTripped()) return error.ReadQueryCancelled;
         if (self.deadline_mono_ns != 0) {
-            if (graph_store.monoNanosNowPub() >= self.deadline_mono_ns) return true;
+            if (graph_store.monoNanosNowPub() >= self.deadline_mono_ns) return error.ReadQueryTimeout;
         }
-        return false;
+    }
+
+    /// GAP-0959: what ends a wait for the graph's lock.
+    fn cancelFlags(self: *const NodeScanStream) read_budget.CancelFlags {
+        const request = read_budget.requestCancelFlags();
+        return .{ .cancel = self.cancel_token orelse request.cancel, .watchdog = request.watchdog, .statement = request.statement, .until_ns = self.deadline_mono_ns };
+    }
+
+    // CANARY: REQ=REQ-AUDIT-M1-SCAN-LOCK-WAIT-LIMIT; FEATURE="NodeScanStream"; ASPECT=Deadline; STATUS=TESTED; TEST=tests/test_audit_merge_reads.zig; OWNER=transport; UPDATED=2026-12-23
+    /// The graph's SHARED lock for one batch, unless the scan is over before
+    /// it is granted.
+    fn lockGraph(self: *const NodeScanStream) error{ ReadQueryCancelled, ReadQueryTimeout }!graph_store.GraphLockHandle {
+        try self.checkStopped();
+        return graph_store.acquireGraphReadLockCancelable(self.graph_name, .misc, self.cancelFlags()) catch |err| {
+            // The wait does not say whether the time or the client ended it.
+            try self.checkStopped();
+            return err;
+        };
     }
 
     // CANARY: REQ=REQ-SONNY-1221-FAST-PATH-SCHEMA; FEATURE="EngineDirectProjectionSchema"; ASPECT=SchemaFrameTyping; STATUS=TESTED; TEST=tests/test_sonny1221_fast_path_schema.zig; OWNER=engine; UPDATED=2026-09-24
@@ -294,7 +349,7 @@ pub const NodeScanStream = struct {
     pub fn prefetchSchemaSample(self: *NodeScanStream, allocator: std.mem.Allocator) !void {
         self.prefetch_attempted = true;
         if (self.mode != .projection or self.prefetched != null) return;
-        const page = try self.buildNextPage(allocator, proto_util.column_type_sample_rows);
+        const page = try self.buildPage(allocator, proto_util.column_type_sample_rows);
         var result = page.result;
         if (result.rows.len == 0) {
             result.deinit(allocator);
@@ -306,14 +361,14 @@ pub const NodeScanStream = struct {
     /// Restart from the first row: drop any prefetched rows and reset the scan
     /// cursor (to where `prepare` put it, which honours a no-WHERE OFFSET), the
     /// LIMIT/OFFSET counters and the count flag. Only for a stream that has not
-    /// sent a single row yet (the QUIC inline path re-serves the whole result
-    /// over PULL when its FIRST inline page fails to build).
+    /// sent a single row yet.
     pub fn rewind(self: *NodeScanStream) void {
         self.dropPrefetched();
         self.next_index = self.first_index;
         self.rows_emitted = 0;
         self.rows_skipped = 0;
         self.count_emitted = false;
+        self.failed = null;
     }
 
     pub fn buildSchema(self: *const NodeScanStream, allocator: std.mem.Allocator) !schema.SchemaDefinition {
@@ -381,7 +436,30 @@ pub const NodeScanStream = struct {
         final: bool,
     };
 
+    // CANARY: REQ=REQ-SEC-011-CURSOR-AUTHORIZATION; FEATURE="CursorAuthorization"; ASPECT=NodeScanPages; STATUS=TESTED; TEST=tests/test_audit_read_snapshot.zig; OWNER=security; UPDATED=2026-12-22
+    /// The next page. `error.CursorAuthorizationChanged` once a policy or
+    /// grant changed since the statement was authorized (SEC-011).
     pub fn buildNextPage(self: *NodeScanStream, allocator: std.mem.Allocator, page_size: usize) !Page {
+        // Its cursor is past rows no page has returned.
+        if (self.failed) |err| return err;
+        try authorization_epoch.check(self.auth_epoch);
+        if (self.snapshot) |snapshot| try snapshot.unpause();
+        defer if (self.snapshot) |snapshot| snapshot.pause();
+        if (self.snapshot) |snapshot| {
+            if (self.served_index > self.released_index) {
+                snapshot.release(self.slot_ids[self.released_index..self.served_index]);
+                self.released_index = self.served_index;
+            }
+        }
+        const page = self.buildPage(allocator, page_size) catch |err| {
+            self.failed = err;
+            return err;
+        };
+        if (self.mode != .count) self.served_index = self.next_index;
+        return page;
+    }
+
+    fn buildPage(self: *NodeScanStream, allocator: std.mem.Allocator, page_size: usize) !Page {
         if (self.mode == .count) return self.buildCountPage(allocator);
 
         const page_len = if (page_size == 0) default_page_rows else page_size;
@@ -428,12 +506,13 @@ pub const NodeScanStream = struct {
         // is the streaming counterpart of the per-shard SHARED hold the
         // slot-collection scan already chunks; the transport handlers no longer
         // wrap `buildNextPage` in an outer read lock.
-        var lock = graph_store.acquireGraphReadLockTagged(self.graph_name, .misc);
+        // FIX #1: a client that has already gone away before the first batch.
+        var lock = try self.lockGraph();
         var lock_held = true;
         errdefer if (lock_held) graph_store.releaseGraphLock(lock);
         // SONNY-6924: the node reads run under their shard's lock too, nested
         // in the graph lock and released before it.
-        var hold = ShardReadHold{ .graph_name = self.graph_name };
+        var hold = ShardReadHold{ .graph_name = self.graph_name, .snapshot = self.snapshot };
         defer hold.release();
         var batch_count: usize = 0;
         // SONNY-2656: each node's WHERE runs on this arena, reset after it.
@@ -444,13 +523,6 @@ pub const NodeScanStream = struct {
         // may scan more slots than rows produced (O(scanned)); LIMIT still
         // bounds the matched rows via `slot_ids` when no predicate is present,
         // and via early-termination here when a predicate is.
-        // FIX #1: a client that has already gone away before the first batch —
-        // short-circuit before touching any node.
-        if (self.isCanceled()) {
-            graph_store.releaseGraphLock(lock);
-            lock_held = false;
-            return self.cancelledPage(allocator, rows, owned_entities);
-        }
         while (rows.items.len < page_len and self.next_index < self.slot_ids.len and self.rows_emitted < self.row_limit) {
             // Batch boundary: drop and reacquire the SHARED lock so a pending
             // EXCLUSIVE apply/checkpoint interleaves. Done BETWEEN nodes (never
@@ -461,25 +533,21 @@ pub const NodeScanStream = struct {
             if (batch_count == materialize_batch_nodes) {
                 hold.release();
                 graph_store.releaseGraphLock(lock);
+                if (test_between_batches) |hook| hook();
                 // FIX #1 (scan cancellation): the batch boundary is the natural
                 // cancellation point — the lock is already dropped and the
-                // cursor is at a node boundary. If the client's stream has
-                // closed (or the deadline passed), STOP here instead of
-                // reacquiring and scanning the rest of the O(N) slot list. We
-                // return whatever rows we already built with final=true so the
-                // handler tears the stream down; the client is gone, so a short
-                // page is harmless and a lingering scan is avoided.
-                if (self.isCanceled()) {
-                    lock_held = false;
-                    return self.cancelledPage(allocator, rows, owned_entities);
-                }
-                lock = graph_store.acquireGraphReadLockTagged(self.graph_name, .misc);
+                // cursor is at a node boundary.
+                lock_held = false;
+                lock = try self.lockGraph();
+                lock_held = true;
                 batch_count = 0;
             }
             batch_count += 1;
 
-            const slot_id = self.slot_ids[self.next_index];
+            const slot_index = self.next_index;
+            const slot_id = self.slot_ids[slot_index];
             self.next_index += 1;
+            if (slot_id == rejected_slot) continue;
 
             // Skip nodes that vanished due to concurrent modification (e.g.
             // active ingest adding/removing nodes). This avoids failing the
@@ -489,12 +557,12 @@ pub const NodeScanStream = struct {
             // decoding+duping every persisted property.
             const node = if (self.needed_keys) |keys|
                 materializeNodeProjected(allocator, &hold, self.graph_name, slot_id, keys) catch |err| {
-                    if (eval.isResourceLimitError(err)) return err; // SONNY-3349
+                    if (!nodeGone(err)) return err;
                     continue;
                 }
             else
                 materializeNode(allocator, &hold, self.graph_name, slot_id) catch |err| {
-                    if (eval.isResourceLimitError(err)) return err; // SONNY-3349
+                    if (!nodeGone(err)) return err;
                     continue;
                 };
             var node_tracked = false;
@@ -504,6 +572,8 @@ pub const NodeScanStream = struct {
                 const passes = try self.evalPredicate(&scratch, where_expr, node);
                 if (!passes) {
                     destroyNode(allocator, node);
+                    self.slot_ids[slot_index] = rejected_slot;
+                    if (self.snapshot) |snapshot| snapshot.release(&.{slot_id});
                     continue;
                 }
                 // OFFSET over matched rows (predicate path only).
@@ -686,24 +756,6 @@ pub const NodeScanStream = struct {
         };
     }
 
-    /// FIX #1 (scan cancellation): build a FINAL page from whatever rows were
-    /// collected before cancellation, and advance the cursor to the end so
-    /// `hasRemaining()` is false (any further PULL gets a clean empty final
-    /// page). The caller MUST have already released the per-graph SHARED read
-    /// lock. The client's stream has closed (or the deadline passed), so a
-    /// short/partial page is harmless — what matters is that we STOP scanning.
-    fn cancelledPage(
-        self: *NodeScanStream,
-        allocator: std.mem.Allocator,
-        rows: std.ArrayList([]Value),
-        owned_entities: *OwnedGraphEntities,
-    ) !Page {
-        self.next_index = self.slot_ids.len;
-        self.rows_emitted = self.row_limit;
-        const result = try self.finishResult(allocator, rows, owned_entities);
-        return .{ .result = result, .final = true };
-    }
-
     fn buildColumns(self: *NodeScanStream, allocator: std.mem.Allocator) ![][]const u8 {
         switch (self.mode) {
             .node, .count => {
@@ -760,54 +812,53 @@ pub const NodeScanStream = struct {
                 // checkpoint/apply interleaves instead of starving for the whole
                 // O(scanned) tally. Released between nodes only (no torn read);
                 // the immutable slot_ids snapshot makes the gap safe.
-                var matched: usize = 0;
-                var lock = graph_store.acquireGraphReadLockTagged(self.graph_name, .misc);
+                var lock = try self.lockGraph();
                 var count_lock_held = true;
                 errdefer if (count_lock_held) graph_store.releaseGraphLock(lock);
                 // SONNY-6924: as in `buildNextPage`.
-                var hold = ShardReadHold{ .graph_name = self.graph_name };
+                var hold = ShardReadHold{ .graph_name = self.graph_name, .snapshot = self.snapshot };
                 defer hold.release();
                 var batch_count: usize = 0;
                 // SONNY-2656: each node's WHERE runs on this arena, reset
                 // after it.
                 var scratch = std.heap.ArenaAllocator.init(allocator);
                 defer scratch.deinit();
-                for (self.slot_ids) |slot_id| {
+                while (self.count_next < self.slot_ids.len) {
                     if (batch_count == materialize_batch_nodes) {
                         hold.release();
                         graph_store.releaseGraphLock(lock);
-                        // FIX #1 (scan cancellation): same batch-boundary bail as
-                        // buildNextPage. If the client's stream has closed (or
-                        // the deadline passed), STOP tallying and return the
-                        // partial count — the client is gone, so completeness is
-                        // moot; what matters is not lingering on the O(N) tally.
-                        if (self.isCanceled()) {
-                            count_lock_held = false;
-                            break;
-                        }
-                        lock = graph_store.acquireGraphReadLockTagged(self.graph_name, .misc);
+                        if (test_between_batches) |hook| hook();
+                        // FIX #1 (scan cancellation): as in `buildPage`.
+                        count_lock_held = false;
+                        lock = try self.lockGraph();
+                        count_lock_held = true;
                         batch_count = 0;
                     }
                     batch_count += 1;
+                    const slot_id = self.slot_ids[self.count_next];
                     // GAP-0902: a filtered count needs ONLY the predicate's keys
                     // (no projection, no node escape), so read just those keys.
                     const node = if (self.needed_keys) |keys|
                         materializeNodeProjected(allocator, &hold, self.graph_name, slot_id, keys) catch |err| {
-                            if (eval.isResourceLimitError(err)) return err; // SONNY-3349
+                            if (!nodeGone(err)) return err;
+                            self.count_next += 1;
                             continue;
                         }
                     else
                         materializeNode(allocator, &hold, self.graph_name, slot_id) catch |err| {
-                            if (eval.isResourceLimitError(err)) return err; // SONNY-3349
+                            if (!nodeGone(err)) return err;
+                            self.count_next += 1;
                             continue;
                         };
                     defer destroyNode(allocator, node);
-                    if (try self.evalPredicate(&scratch, where_expr, node)) matched += 1;
+                    if (try self.evalPredicate(&scratch, where_expr, node)) self.count_matched += 1;
+                    self.count_next += 1;
+                    if (self.snapshot) |snapshot| snapshot.release(&.{slot_id});
                 }
-                // Released already if we bailed at a batch boundary on cancel.
                 hold.release();
-                if (count_lock_held) graph_store.releaseGraphLock(lock);
-                break :blk matched;
+                graph_store.releaseGraphLock(lock);
+                count_lock_held = false;
+                break :blk self.count_matched;
             }
             // No WHERE predicate but no O(1) precompute either → inline
             // `{prop: val}`-filtered count. Every collected slot already passed
@@ -1127,21 +1178,37 @@ pub fn prepare(
     // Regression: tests/test_startup_lazy_hydrate.zig "engine-direct
     // single-label count serves the in-memory refcount".
     const has_inline_props = eligibility.pattern.props != null;
+    const label_count = eligibility.mode == .count and where_expr == null and !has_inline_props and eligibility.pattern.labels.len == 1;
+
+    // CANARY: REQ=REQ-GAP-0959-SCAN-SNAPSHOT; FEATURE="NodeScanStream"; ASPECT=OneVersionPerResult; STATUS=TESTED; TEST=tests/test_audit_read_snapshot.zig; OWNER=engine; UPDATED=2026-12-22
+    // GAP-0959: every node this result reads, here and in its pages, is read
+    // as it is at this point.
+    var snapshot: ?*scan_snapshot.Snapshot = null;
+    var snapshot_kept = false;
+    // Not an errdefer: some exits below return null.
+    defer if (!snapshot_kept) {
+        if (snapshot) |snap| snap.end();
+    };
+    if (!label_count) {
+        const user: ?[]const u8 = if (context.principal) |p| p.username else context.user;
+        snapshot = try graph_store.getGlobalAdapter().?.beginScanSnapshot(graph_name, if (user) |u| std.hash.Wyhash.hash(0, u) else 0);
+    }
+
     var count_precomputed: ?usize = null;
     if (eligibility.mode == .count and where_expr == null and !has_inline_props) {
-        if (graph_store.getGlobalAdapter()) |adapter| {
+        if (graph_store.getGlobalAdapter() != null) {
             if (eligibility.pattern.labels.len == 1) {
                 // SONNY-6523: only this count's own hydration may note a
                 // quarantined graph (checked below), not an earlier request's.
                 graph_store.clearQuarantinedReadError();
-                count_precomputed = graph_store.getGlobalStore(allocator).countNodesByLabel(graph_name, eligibility.pattern.labels[0], null);
-            } else if (eligibility.pattern.labels.len == 0) {
-                // Unlabeled count: scan the engine node store (no clone). The
-                // node store is a PRIMARY structure — complete irrespective of
-                // the deferred derived-index state — so it is safe to source.
-                const entries = adapter.scanAllNodes(graph_name, aa) catch return null;
-                count_precomputed = entries.len;
+                // GAP-0959: of one version, as the snapshot's rows are.
+                var hold: read_regime.ReadHold = undefined;
+                try hold.begin(allocator, graph_name, .live, .misc);
+                defer hold.deinit();
+                count_precomputed = try hold.run(read_regime.LabelCountJob{ .allocator = allocator, .graph = graph_name, .label = eligibility.pattern.labels[0] }, true);
             }
+            // No label: NO precompute; the slot tally reads the engine node
+            // store at the result's snapshot (GAP-0959).
             // labels.len > 1: NO precompute — a multi-label conjunction must
             // fall through to the slot-tally path, whose per-slot
             // `nodeMatchesPattern` verifies the FULL label set. (The previous
@@ -1183,7 +1250,11 @@ pub fn prepare(
                         seek.key,
                         graph_store.PropertyValue{ .String = seek.value },
                     )) |posting_len| {
-                        count_precomputed = posting_len;
+                        // GAP-0959: exact unless a write came between; then
+                        // the nodes are read at the snapshot.
+                        if (snapshot) |snap| try snap.check();
+                        const snap_touched = if (snapshot) |snap| snap.isTouched() else false;
+                        if (!snap_touched) count_precomputed = posting_len;
                     } else |_| {}
                 }
             }
@@ -1223,7 +1294,7 @@ pub fn prepare(
         // must not pass `required` here. Inline-prop filters are applied during
         // collection; a WHERE predicate (if any) is re-evaluated per node in
         // `buildCountPage`'s tally. The tally counts matched slots (no clone).
-        slot_ids = try collectMatchingSlotIds(allocator, graph_name, eligibility.pattern, null, null, owned_param_names, owned_param_values, context, where_expr);
+        slot_ids = try collectMatchingSlotIds(allocator, snapshot, graph_name, eligibility.pattern, null, null, owned_param_names, owned_param_values, context, where_expr);
     } else if (where_expr != null) {
         // Predicate-filtered rows/projection: LIMIT/OFFSET apply to MATCHED rows.
         row_offset = offset;
@@ -1240,20 +1311,29 @@ pub fn prepare(
                 .var_name = var_name,
                 .match_cap = offset +| l,
             };
-            slot_ids = try collectMatchingSlotIds(allocator, graph_name, eligibility.pattern, null, pushdown, owned_param_names, owned_param_values, context, where_expr);
+            slot_ids = try collectMatchingSlotIds(allocator, snapshot, graph_name, eligibility.pattern, null, pushdown, owned_param_names, owned_param_values, context, where_expr);
         } else {
             // No LIMIT: the window is unbounded, so collect every pattern-matching
             // slot (today's behavior); paging evaluates the predicate per row.
-            slot_ids = try collectMatchingSlotIds(allocator, graph_name, eligibility.pattern, null, null, owned_param_names, owned_param_values, context, where_expr);
+            slot_ids = try collectMatchingSlotIds(allocator, snapshot, graph_name, eligibility.pattern, null, null, owned_param_names, owned_param_values, context, where_expr);
         }
     } else {
         // No predicate: matched == scanned, so bound slot collection by
         // OFFSET+LIMIT and start paging at OFFSET.
         const required = resolveRequiredRows(q, param_names, param_values);
-        slot_ids = try collectMatchingSlotIds(allocator, graph_name, eligibility.pattern, required, null, owned_param_names, owned_param_values, context, where_expr);
+        slot_ids = try collectMatchingSlotIds(allocator, snapshot, graph_name, eligibility.pattern, required, null, owned_param_names, owned_param_values, context, where_expr);
         start_index = @min(offset, slot_ids.len);
     }
     errdefer if (slot_ids.len > 0) allocator.free(slot_ids);
+    if (snapshot) |snap| {
+        const reads_nodes = if (eligibility.mode == .count) count_precomputed == null and where_expr != null else true;
+        if (reads_nodes and start_index < slot_ids.len) {
+            try snap.finishCollecting(slot_ids[start_index..]);
+        } else {
+            snap.end();
+            snapshot = null;
+        }
+    }
 
     var owned_flags = try allocator.alloc([]const u8, flags.len);
     errdefer {
@@ -1303,8 +1383,14 @@ pub fn prepare(
         }
     };
 
+    snapshot_kept = true;
+    if (snapshot) |snap| snap.pause();
     return NodeScanStream{
         .allocator = allocator,
+        .snapshot = snapshot,
+        .served_index = start_index,
+        .released_index = start_index,
+        .auth_epoch = authorization_epoch.ofRequest(),
         .arena = arena,
         .graph_name = graph_name,
         .column_name = eligibility.column_name,
@@ -1449,6 +1535,23 @@ const stream_fields = [_][]const u8{
     "ret",          "limit",         "offset",       "limit_param",
     "offset_param",
 };
+
+// CANARY: REQ=REQ-AUDIT-QR9-EMPTY-NODE-TYPE; FEATURE="ResultMetadata"; ASPECT=EmptyNodeColumn; STATUS=TESTED; TEST=tests/test_audit_txn_functions.zig; OWNER=engine; UPDATED=2026-12-22
+/// The executor answered a query this stream could have served in `.node`
+/// mode (row-level security, a tenant scope or gRPC's authenticated sessions
+/// decline the stream) and no row matched: with no value to infer from, its
+/// column was declared NULL. The stream declares it NODE, and so does this.
+pub fn declareEmptyNodeColumn(allocator: std.mem.Allocator, def: *schema.SchemaDefinition, result: *const ExecutionResult, target: ?*const ast.Statement) !void {
+    if (result.rows.len != 0 or def.columns.items.len != 1) return;
+    const stmt = target orelse return;
+    if (stmt.* != .Query) return;
+    const eligibility = eligibleQuery(&stmt.Query) orelse return;
+    if (eligibility.mode != .node) return;
+    const col = &def.columns.items[0];
+    const declared = try allocator.dupe(u8, "NODE");
+    allocator.free(col.type);
+    col.type = declared;
+}
 
 fn eligibleQuery(q: *const ast.Query) ?Eligibility {
     if (!write_shape.onlyFields(q.*, &stream_fields)) return null;
@@ -1862,8 +1965,71 @@ fn appendSeekableWhereProps(
     try out.append(arena, ast.Property{ .key = try arena.dupe(u8, seek_key), .value = val_expr });
 }
 
+/// The slots of the nodes that match, as of `snapshot`. Without a cap: every
+/// one; with one: at most that many.
 fn collectMatchingSlotIds(
     allocator: std.mem.Allocator,
+    snapshot: ?*scan_snapshot.Snapshot,
+    graph_name: []const u8,
+    pattern: ast.NodePattern,
+    required_rows: ?usize,
+    where_pushdown: ?WherePushdown,
+    param_names: []const []const u8,
+    param_values: []const Value,
+    context: ExecutionContext,
+    where_expr: ?ast.Expr,
+) ![]u64 {
+    // No snapshot: there is no such graph.
+    const snap = snapshot orelse return allocator.alloc(u64, 0);
+    const first = enumerateMatchingSlotIds(allocator, snapshot, graph_name, pattern, required_rows, where_pushdown, param_names, param_values, context, where_expr, false) catch |err| {
+        try snap.check();
+        return if (err == error.GraphNotFound) error.ReadSnapshotLost else err;
+    };
+    snap.check() catch |err| {
+        allocator.free(first);
+        return err;
+    };
+    const cap = required_rows orelse if (where_pushdown) |wp| wp.match_cap else std.math.maxInt(usize);
+    if (!snap.isTouched() or first.len >= cap) return first;
+
+    // GAP-0959: the enumeration read the label or property index while nodes
+    // changed. Each slot in it was verified against the snapshot; what it can
+    // lack is a node deleted, relabelled or changed before its index was
+    // read, and the snapshot keeps every one of those.
+    var slots = std.ArrayList(u64).fromOwnedSlice(first);
+    errdefer slots.deinit(allocator);
+    if (required_rows != null and pattern.props == null) {
+        // The label scan was capped before nodes the snapshot lacks were
+        // dropped: read the whole label.
+        const all = try enumerateMatchingSlotIds(allocator, snapshot, graph_name, pattern, required_rows, null, param_names, param_values, context, where_expr, true);
+        slots.deinit(allocator);
+        slots = .fromOwnedSlice(all);
+    }
+    const adapter = graph_store.getGlobalAdapter() orelse return error.Unsupported;
+    const changed = try snap.changedSlots(allocator);
+    defer allocator.free(changed);
+    var known: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer known.deinit(allocator);
+    for (slots.items) |slot| try known.put(allocator, slot, {});
+    var hold = ShardReadHold{ .graph_name = graph_name, .snapshot = snapshot };
+    defer hold.release();
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    for (changed) |slot| {
+        if (slots.items.len >= cap) break;
+        if (known.contains(slot)) continue;
+        if (!try nodeMatchesPattern(allocator, adapter, &hold, graph_name, slot, pattern, param_names, param_values, context)) continue;
+        if (where_pushdown) |wp| {
+            if (!try slotMatchesPredicate(allocator, &scratch, &hold, graph_name, slot, wp.where_expr, wp.var_name, param_names, param_values, context)) continue;
+        }
+        try slots.append(allocator, slot);
+    }
+    return slots.toOwnedSlice(allocator);
+}
+
+fn enumerateMatchingSlotIds(
+    allocator: std.mem.Allocator,
+    snapshot: ?*scan_snapshot.Snapshot,
     graph_name: []const u8,
     pattern: ast.NodePattern,
     required_rows: ?usize,
@@ -1876,6 +2042,8 @@ fn collectMatchingSlotIds(
     // the exact-index seek below (narrowing, never a substitute for the full
     // WHERE re-eval done by the caller's tally/paging). null when absent.
     where_expr: ?ast.Expr,
+    /// Read the whole label even when `required_rows` bounds the answer.
+    whole_label: bool,
 ) ![]u64 {
     // SONNY-1218: UNREACHABLE with a null adapter — `prepare` declines the
     // whole path before it gets here (`adapterCanServeEngineDirect`), which is
@@ -1893,7 +2061,7 @@ fn collectMatchingSlotIds(
     const row_cap = required_rows orelse std.math.maxInt(usize);
     // SONNY-6924: the node reads below run under their shard's lock. Released
     // before every adapter call that takes a shard lock itself.
-    var hold = ShardReadHold{ .graph_name = graph_name };
+    var hold = ShardReadHold{ .graph_name = graph_name, .snapshot = snapshot };
     defer hold.release();
     var result = try std.ArrayList(u64).initCapacity(allocator, if (required_rows) |cap| @min(cap, 1024) else 256);
     errdefer result.deinit(allocator);
@@ -2034,7 +2202,7 @@ fn collectMatchingSlotIds(
         // inline props the per-slot `nodeMatchesPattern` filter decides matches,
         // so we collect ALL slots (cap = null) and let the `row_cap` break below
         // bound the matched rows — capping slot collection would under-return.
-        const collect_cap: ?usize = if (pattern.props == null and required_rows != null) row_cap else null;
+        const collect_cap: ?usize = if (pattern.props == null and required_rows != null and !whole_label) row_cap else null;
         hold.release(); // the scan takes the shard locks
         const slots = try adapter.getNodesByLabelCapped(graph_name, pattern.labels[0], collect_cap, allocator);
         defer allocator.free(slots);
@@ -2176,7 +2344,41 @@ fn seekIndexedCandidates(
     };
 }
 
+/// Whether the node matches, as of `hold.snapshot`.
 fn nodeMatchesPattern(
+    allocator: std.mem.Allocator,
+    adapter: *graph_storage_adapter.StorageAdapter,
+    hold: *ShardReadHold,
+    graph_name: []const u8,
+    slot_id: u64,
+    pattern: ast.NodePattern,
+    param_names: []const []const u8,
+    param_values: []const Value,
+    context: ExecutionContext,
+) !bool {
+    // GAP-0959: the engine first, then the image that replaces its answer
+    // (`Snapshot.lockImage`).
+    const now = nodeMatchesPatternNow(allocator, adapter, hold, graph_name, slot_id, pattern, param_names, param_values, context);
+    const snapshot = hold.snapshot orelse return now;
+    var props = std.StringHashMap(gs.PropertyValue).init(allocator);
+    defer freeStoragePropertyMap(allocator, &props);
+    {
+        const image = (try snapshot.lockImage(slot_id)) orelse return now;
+        defer snapshot.unlockImage();
+        if (!image.present or !labelsContainAll(image.labels(), pattern.labels)) return false;
+        for (pattern.props orelse return true) |prop| {
+            if (props.contains(prop.key)) continue;
+            const key = try allocator.dupe(u8, prop.key);
+            errdefer allocator.free(key);
+            const value = try dupeStoragePropertyValue(allocator, image.get(prop.key) orelse return false);
+            errdefer freeStoragePropertyValue(allocator, value);
+            try props.put(key, value);
+        }
+    }
+    return inlinePropsMatch(allocator, pattern.props.?, &props, param_names, param_values, context);
+}
+
+fn nodeMatchesPatternNow(
     allocator: std.mem.Allocator,
     adapter: *graph_storage_adapter.StorageAdapter,
     hold: *ShardReadHold,
@@ -2204,6 +2406,17 @@ fn nodeMatchesPattern(
     var props = try adapter.getAllNodeProperties(graph_name, slot_id, allocator);
     defer freeStoragePropertyMap(allocator, &props);
 
+    return inlinePropsMatch(allocator, pattern.props.?, &props, param_names, param_values, context);
+}
+
+fn inlinePropsMatch(
+    allocator: std.mem.Allocator,
+    wanted: []const ast.Property,
+    props: *const std.StringHashMap(gs.PropertyValue),
+    param_names: []const []const u8,
+    param_values: []const Value,
+    context: ExecutionContext,
+) !bool {
     const env = Env{
         .names = &.{},
         .values = &.{},
@@ -2213,7 +2426,7 @@ fn nodeMatchesPattern(
         .exec_context = @constCast(&context),
     };
 
-    for (pattern.props.?) |prop| {
+    for (wanted) |prop| {
         // SONNY-3316 (round 16, I4): a limit fails the read, not the row.
         const expected = eval.evalExpr(allocator, prop.value.*, env) catch |err| {
             if (eval.isResourceLimitError(err)) return err;
@@ -2251,7 +2464,7 @@ fn slotMatchesPredicate(
     context: ExecutionContext,
 ) !bool {
     const node = materializeNode(allocator, hold, graph_name, slot_id) catch |err| {
-        if (eval.isResourceLimitError(err)) return err; // SONNY-3349
+        if (!nodeGone(err)) return err;
         return false;
     };
     defer destroyNode(allocator, node);
@@ -2314,10 +2527,95 @@ fn predicateAllocator(scratch: *std.heap.ArenaAllocator) std.mem.Allocator {
 /// explains; a resource limit (out of memory) is not a missing node, and
 /// fails the query (the paging scan, the filtered count, and the WHERE +
 /// LIMIT enumeration). It became a row the query did not return.
-pub threadlocal var test_materialize_error: ?error{ OutOfMemory, NodeNotFound } = null;
+pub threadlocal var test_materialize_error: ?error{ OutOfMemory, NodeNotFound, DataCorruption } = null;
+
+/// Debug builds only: from the (n+1)th node materialized in the process on,
+/// `materializeNode` and `materializeNodeProjected` fail as an unreadable
+/// record does (GEODE_TEST_SCAN_FAULT_AFTER; server/main.zig).
+pub const scan_fault_hook_available = @import("builtin").mode == .Debug;
+var scan_fault_after: std.atomic.Value(u64) = .init(std.math.maxInt(u64));
+
+pub fn armScanFault(after: u64) void {
+    if (comptime scan_fault_hook_available) scan_fault_after.store(after, .release);
+}
+
+// CANARY: REQ=REQ-AUDIT-T6-SCAN-PAGE-ERROR; FEATURE="NodeScanStream"; ASPECT=UnreadableNodeFails; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=server; UPDATED=2026-12-22
+/// Whether materializing a node failed because the node, or its graph, was
+/// deleted under the scan. The scan skips such a node; any other error (an
+/// unreadable page, a refused graph, a limit) fails the read. A node the
+/// result has is never gone: its snapshot keeps it (`atSnapshot`).
+fn nodeGone(err: anyerror) bool {
+    return err == error.NodeNotFound or err == error.GraphNotFound;
+}
+
+fn injectedMaterializeFault() !void {
+    if (test_materialize_error) |err| return err;
+    if (comptime scan_fault_hook_available) {
+        if (g_nodes_materialized_total.load(.monotonic) >= scan_fault_after.load(.acquire)) return error.DataCorruption;
+    }
+}
 
 fn materializeNode(allocator: std.mem.Allocator, hold: *ShardReadHold, graph_name: []const u8, slot_id: u64) !*graph_store.Node {
-    if (test_materialize_error) |err| return err;
+    try injectedMaterializeFault();
+    return atSnapshot(allocator, hold, graph_name, slot_id, null, materializeNodeNow(allocator, hold, graph_name, slot_id));
+}
+
+/// GAP-0959: `now`, the node as the engine just gave it, or in its place the
+/// node as `hold.snapshot` keeps it: with `needed_keys` only, when given.
+fn atSnapshot(
+    allocator: std.mem.Allocator,
+    hold: *const ShardReadHold,
+    graph_name: []const u8,
+    slot_id: u64,
+    needed_keys: ?[]const []const u8,
+    now: anyerror!*graph_store.Node,
+) !*graph_store.Node {
+    const snapshot = hold.snapshot orelse return now;
+    const locked = snapshot.lockImage(slot_id) catch |err| {
+        if (now) |node| destroyNode(allocator, node) else |_| {}
+        return err;
+    };
+    const image = locked orelse return now catch |err| {
+        // The node was there at the snapshot, and nothing kept it: its graph
+        // is being dropped, or the store lost it.
+        return if (nodeGone(err)) error.ReadSnapshotLost else err;
+    };
+    defer snapshot.unlockImage();
+    if (now) |node| destroyNode(allocator, node) else |_| {}
+
+    if (!image.present) return error.NodeNotFound;
+    const created = try nodeOfImage(allocator, image, graph_name);
+    errdefer destroyNode(allocator, created);
+    if (needed_keys) |keys| {
+        for (keys) |key| try putProperty(allocator, created, key, image.get(key) orelse continue);
+    } else {
+        for (image.props()) |prop| try putProperty(allocator, created, prop.key, prop.value);
+    }
+    return created;
+}
+
+/// The node of `image` with no properties yet (`newNode`).
+fn nodeOfImage(allocator: std.mem.Allocator, image: *const scan_snapshot.Image, graph_name: []const u8) !*graph_store.Node {
+    // The id map is not asked: it may have another node in this slot by now.
+    const id = image.publicId() orelse return error.ReadSnapshotLost;
+    const labels = try dupeStrings(allocator, image.labels());
+    errdefer {
+        for (labels) |label| allocator.free(label);
+        allocator.free(labels);
+    }
+    const owned_graph_name = try allocator.dupe(u8, graph_name);
+    errdefer allocator.free(owned_graph_name);
+    const node = try allocator.create(graph_store.Node);
+    node.* = .{
+        .id = id,
+        .labels = labels,
+        .properties = graph_store.CompactPropertyMap.init(allocator),
+        .graph_name = owned_graph_name,
+    };
+    return node;
+}
+
+fn materializeNodeNow(allocator: std.mem.Allocator, hold: *ShardReadHold, graph_name: []const u8, slot_id: u64) !*graph_store.Node {
     _ = g_nodes_materialized_total.fetchAdd(1, .monotonic);
     hold.cover(slot_id); // SONNY-6924
     const adapter = graph_store.getGlobalAdapter() orelse return error.Unsupported;
@@ -2420,7 +2718,17 @@ fn materializeNodeProjected(
     slot_id: u64,
     needed_keys: []const []const u8,
 ) !*graph_store.Node {
-    if (test_materialize_error) |err| return err; // SONNY-3349
+    try injectedMaterializeFault(); // SONNY-3349
+    return atSnapshot(allocator, hold, graph_name, slot_id, needed_keys, materializeNodeProjectedNow(allocator, hold, graph_name, slot_id, needed_keys));
+}
+
+fn materializeNodeProjectedNow(
+    allocator: std.mem.Allocator,
+    hold: *ShardReadHold,
+    graph_name: []const u8,
+    slot_id: u64,
+    needed_keys: []const []const u8,
+) !*graph_store.Node {
     _ = g_nodes_materialized_total.fetchAdd(1, .monotonic);
     hold.cover(slot_id); // SONNY-6924
     const adapter = graph_store.getGlobalAdapter() orelse return error.Unsupported;
@@ -2514,6 +2822,28 @@ fn freeStoragePropertyValue(allocator: std.mem.Allocator, value: gs.PropertyValu
         .ext => |ext| allocator.free(ext.data),
         else => {},
     }
+}
+
+fn dupeStoragePropertyValue(allocator: std.mem.Allocator, value: gs.PropertyValue) !gs.PropertyValue {
+    return switch (value) {
+        .string => |text| .{ .string = try allocator.dupe(u8, text) },
+        .ext => |ext| .{ .ext = .{ .type_tag = ext.type_tag, .data = try allocator.dupe(u8, ext.data) } },
+        else => value,
+    };
+}
+
+fn dupeStrings(allocator: std.mem.Allocator, strings: []const []const u8) ![][]const u8 {
+    const out = try allocator.alloc([]const u8, strings.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |text| allocator.free(text);
+        allocator.free(out);
+    }
+    for (strings) |text| {
+        out[filled] = try allocator.dupe(u8, text);
+        filled += 1;
+    }
+    return out;
 }
 
 fn freeStoragePropertyMap(allocator: std.mem.Allocator, map: *std.StringHashMap(gs.PropertyValue)) void {

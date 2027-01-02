@@ -359,7 +359,7 @@ fn seed(s: *Session) !Fixture {
     const c1 = try s.idOf("c1");
     // Every write carried its tenant, or the assertions below prove nothing.
     for ([_]u64{ a1, a2, c1 }) |id| {
-        const tag = st.dupeNodeTenantForRead(testing.allocator, id) orelse return error.NodeNotFound;
+        const tag = (try st.dupeNodeTenantForRead(testing.allocator, id)) orelse return error.NodeNotFound;
         defer testing.allocator.free(tag);
         try testing.expectEqualStrings(tenant_a, tag);
     }

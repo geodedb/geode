@@ -36,6 +36,7 @@
 //! `setBudgetBytesForTest`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const env_var_name = "GEODE_READ_EXECUTOR_BUDGET_MB";
 pub const default_budget_mb: u64 = 8192;
@@ -64,6 +65,12 @@ threadlocal var t_stream_cancel: ?*const std.atomic.Value(bool) = null;
 /// logging. Separate from the connection flag so a targeted watchdog abort
 /// never tears down healthy sibling streams.
 threadlocal var t_watchdog_cancel: ?*const std.atomic.Value(bool) = null;
+
+/// The statement a QUIC stream is serving. A client CANCEL moves `running` to
+/// `cancelled` and nothing else, so it cannot reach a later statement.
+pub const StatementState = enum(u8) { idle, running, cancelled };
+pub const StatementCancel = std.atomic.Value(StatementState);
+threadlocal var t_statement_cancel: ?*const StatementCancel = null;
 
 /// Resolve the configured budget in BYTES. Env parsed once and cached.
 pub fn budgetBytes() u64 {
@@ -100,8 +107,17 @@ pub fn streamCancelSource() ?*const std.atomic.Value(bool) {
     return t_stream_cancel;
 }
 
+/// Install the CURRENT thread's client CANCEL source (null to clear).
+pub fn setStatementCancelSource(state: ?*const StatementCancel) void {
+    t_statement_cancel = state;
+}
+
+pub fn statementCancelSource() ?*const StatementCancel {
+    return t_statement_cancel;
+}
+
 /// SONNY-1841: expose the CURRENT thread's watchdog cancel flag (the per-reader
-/// `cancel_requested` the QUIC CANCEL / stall watchdog sets) so the WRITE-path
+/// `cancel_requested` the stall watchdog sets) so the WRITE-path
 /// budget scope can capture the SAME cancel sources the read scope does — a
 /// write-carrying mutation must observe cancellation and release the per-graph
 /// write lock, not run to its deadline. Null on threads with no transport.
@@ -127,6 +143,8 @@ pub const Scope = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     /// Per-reader (watchdog abort) cancel flag captured at install time.
     watchdog_cancel: ?*const std.atomic.Value(bool) = null,
+    /// Client CANCEL of this statement, captured at install time.
+    statement_cancel: ?*const StatementCancel = null,
     prev: ?*Scope = null,
 
     pub fn init() Scope {
@@ -134,6 +152,7 @@ pub const Scope = struct {
             .budget_bytes = budgetBytes(),
             .cancel = t_stream_cancel,
             .watchdog_cancel = t_watchdog_cancel,
+            .statement_cancel = t_statement_cancel,
         };
     }
 };
@@ -147,6 +166,19 @@ pub fn beginScope(s: *Scope) void {
 
 pub fn endScope(s: *Scope) void {
     t_active = s.prev;
+    if (s.prev == null) t_ended_bytes = @max(t_ended_bytes, s.live_bytes);
+}
+
+/// GAP-0959: what the largest query this thread ran since `resetEnded` still
+/// held when it ended: its result, which the copy of it is charged on top of.
+threadlocal var t_ended_bytes: u64 = 0;
+
+pub fn resetEnded() void {
+    t_ended_bytes = 0;
+}
+
+pub fn endedBytes() u64 {
+    return t_ended_bytes;
 }
 
 pub fn activeScope() ?*Scope {
@@ -211,14 +243,72 @@ pub fn cancelled() bool {
     if (s.watchdog_cancel) |flag| {
         if (flag.load(.acquire)) return true;
     }
+    if (s.statement_cancel) |state| {
+        if (state.load(.acquire) == .cancelled) return true;
+    }
     return false;
 }
+
+pub fn monoNs() u64 {
+    return @import("graph_store.zig").monoNanosNowPub();
+}
+
+/// GAP-0959: how long a read may take, its waits included
+/// (GEODE_SCAN_QUERY_TIMEOUT_MS, which node scans go by too). 0: no limit.
+pub var read_timeout_ns: std.atomic.Value(u64) = .init(300 * std.time.ns_per_s);
+
+/// GAP-0959: what else ends the read this thread runs, at the next `check` or
+/// in a wait: a time (CLOCK_MONOTONIC, 0: none) and a flag others set.
+/// `server/read_regime.zig` sets them and names the reason.
+threadlocal var t_until_ns: u64 = 0;
+threadlocal var t_interrupt: ?*const std.atomic.Value(bool) = null;
+
+pub fn setReadUntil(mono_ns: u64) void {
+    t_until_ns = mono_ns;
+}
+
+pub fn setReadInterrupt(flag: ?*const std.atomic.Value(bool)) void {
+    t_interrupt = flag;
+}
+
+fn readEnds() bool {
+    return requestReadLimits().tripped();
+}
+
+fn requestReadLimits() CancelFlags {
+    return .{ .interrupt = t_interrupt, .until_ns = t_until_ns };
+}
+
+/// GAP-0959: what a thread that a read starts and joins goes by, as the
+/// read's own thread does.
+pub const ThreadState = struct {
+    cancel: CancelFlags,
+
+    pub fn ofThread() ThreadState {
+        return .{ .cancel = requestCancelFlags() };
+    }
+
+    pub fn adopt(self: ThreadState) void {
+        t_stream_cancel = self.cancel.cancel;
+        t_watchdog_cancel = self.cancel.watchdog;
+        t_statement_cancel = self.cancel.statement;
+        t_interrupt = self.cancel.interrupt;
+        t_until_ns = self.cancel.until_ns;
+    }
+};
+
+/// Test builds only: called at every poll of `check`, on the reading thread.
+pub var test_on_check: ?*const fn () void = null;
 
 /// Poll site for the executor's scan/aggregate loops: aborts the read query
 /// with a clean, client-mappable error once the working set crossed the
 /// budget (SQLSTATE 53200) or the client is gone / the watchdog aborted the
 /// wedged executor (SQLSTATE 57014). No-op without an installed scope.
 pub fn check() CheckError!void {
+    if (comptime builtin.is_test) {
+        if (test_on_check) |hook| hook();
+    }
+    if (readEnds()) return error.ReadQueryCancelled;
     const s = t_active orelse return;
     if (s.exceeded) return error.ReadQueryBudgetExceeded;
     if (s.cancel) |flag| {
@@ -226,6 +316,9 @@ pub fn check() CheckError!void {
     }
     if (s.watchdog_cancel) |flag| {
         if (flag.load(.acquire)) return error.ReadQueryCancelled;
+    }
+    if (s.statement_cancel) |state| {
+        if (state.load(.acquire) == .cancelled) return error.ReadQueryCancelled;
     }
 }
 
@@ -244,14 +337,31 @@ pub fn check() CheckError!void {
 pub const CancelFlags = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     watchdog: ?*const std.atomic.Value(bool) = null,
+    statement: ?*const StatementCancel = null,
+    /// GAP-0959: see `setReadUntil` and `setReadInterrupt`.
+    interrupt: ?*const std.atomic.Value(bool) = null,
+    until_ns: u64 = 0,
 
-    /// True once either captured cancel source has been set (cross-thread safe).
+    /// True once a captured cancel source has been set, or the time is over
+    /// (cross-thread safe).
     pub fn tripped(self: CancelFlags) bool {
+        if (self.interrupt) |flag| {
+            if (flag.load(.acquire)) return true;
+        }
+        if (self.until_ns != 0 and monoNs() >= self.until_ns) return true;
+        return self.requestTripped();
+    }
+
+    /// The client is gone or its statement was cancelled.
+    pub fn requestTripped(self: CancelFlags) bool {
         if (self.cancel) |flag| {
             if (flag.load(.acquire)) return true;
         }
         if (self.watchdog) |flag| {
             if (flag.load(.acquire)) return true;
+        }
+        if (self.statement) |state| {
+            if (state.load(.acquire) == .cancelled) return true;
         }
         return false;
     }
@@ -274,11 +384,17 @@ pub const CancelFlags = struct {
     }
 };
 
+/// GAP-0959: the request's cancel sources, read scope or not: for a wait
+/// before the statement runs.
+pub fn requestCancelFlags() CancelFlags {
+    return .{ .cancel = t_stream_cancel, .watchdog = t_watchdog_cancel, .statement = t_statement_cancel, .interrupt = t_interrupt, .until_ns = t_until_ns };
+}
+
 /// Snapshot the active read scope's cancel flag pointers (see `CancelFlags`).
 /// Both null when no read scope is installed on the calling thread.
 pub fn activeCancelFlags() CancelFlags {
     const s = t_active orelse return .{};
-    return .{ .cancel = s.cancel, .watchdog = s.watchdog_cancel };
+    return .{ .cancel = s.cancel, .watchdog = s.watchdog_cancel, .statement = s.statement_cancel, .interrupt = t_interrupt, .until_ns = t_until_ns };
 }
 
 /// Pass-through observer allocator. Forwards every call to `inner` unchanged

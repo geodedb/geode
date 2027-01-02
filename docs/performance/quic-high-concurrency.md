@@ -406,6 +406,11 @@ smoke proving the restart/recovery and graph-isolation gates work.
 
 ## Core Knobs
 
+The range of each number is in
+[SERVER_FEATURES.md](../SERVER_FEATURES.md#number-variables); `geode serve`
+refuses to start on any other value. "Clamped" below means that it starts with
+the nearest value and prints a warning.
+
 - `GEODE_QUIC_POLL_WORKERS`: server endpoint poll workers. Keep the harness
   and server default at `16`. The server accepts explicit sweeps up to `64` on the
   v0.1.21+ QUIC dependency line, but the measured 1024x8 mixed A/B did not
@@ -428,6 +433,9 @@ smoke proving the restart/recovery and graph-isolation gates work.
   vendored quic sends no PINGs and does not enforce its advertised idle
   timeout), and it equally caps a single read running that long on a
   connection with no other stream reading, so keep it above your longest read.
+  A second watchdog, over all connections, cancels every read when no
+  connection has read a message for this long, or for 60 s if that is longer; it
+  acts only while a stream other than a connection's first has a handler.
   Connections are told apart by identity, not by peer address. A client that
   does send CONNECTION_CLOSE has its reads cancelled at once, on every stream.
 - `GEODE_QUIC_MUTATION_ADMISSION_CAP`: cooperative first-stream mutation window.

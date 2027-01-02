@@ -109,9 +109,14 @@ The cache (`src/storage/node_cache.zig`) is partitioned by the SAME
    whose `graph_name` matches the checkpointed graph are freed (other graphs
    wait for their own checkpoint). `deinit` frees all.
 
-Hydrate-on-miss INSERTS are additionally serialised by a per-shard
-`hydrate_mutex` (a leaf `Io.Mutex`) so two readers hydrating the same shard
-cannot race on the backing `AutoHashMap`; resident hits stay lock-free.
+A rebuild from the engine runs outside every lock and is inserted under the
+shard's `map_lock`. If the key was written in between, the reader gets the
+value it built and the cache does not keep it.
+
+A writer **pins** the entry it changes (`BoundedNodeCache.pin`) from before its
+first engine write to after its last in-memory one. The graph lock does not
+keep another graph's insert from evicting an entry of the same shard; the pin
+does. A shard can be over its cap while entries are pinned.
 
 **INVARIANT (pointer safety):**
 > A `Node`'s heap (labels, property keys/values, graph_name, tenant_id) is freed

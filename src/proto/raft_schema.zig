@@ -522,19 +522,23 @@ pub const RaftEnvelope = struct {
     // been spoken between geode peers built from the same source tree,
     // and the 3-node subprocess test in tests/test_cluster_3node_subprocess.zig
     // exercises both encode and decode of every envelope shape end-to-end.
+    /// First, and so encoded first: a receiver takes a large frame from a
+    /// connection only once it has seen the token.
+    auth_token: []const u8 = "",
     term: u64 = 0,
     from: u64 = 0,
     /// SEC-D009: Cryptographic nonce for replay protection.
     /// Each frame carries a random nonce; receivers reject frames with previously-seen nonces.
     nonce: u64 = 0,
-    auth_token: []const u8 = "",
     message: ?RaftMessage = null,
+
+    pub const auth_token_field = 11;
 
     pub const _desc_table = .{
         .term = fd(12, .{ .scalar = .uint64 }),
         .from = fd(13, .{ .scalar = .uint64 }),
         .nonce = fd(10, .{ .scalar = .uint64 }),
-        .auth_token = fd(11, .{ .scalar = .string }),
+        .auth_token = fd(auth_token_field, .{ .scalar = .string }),
         .message = fd(null, .{ .oneof = RaftMessage }),
     };
 

@@ -4,7 +4,14 @@
 import json
 import os
 import subprocess
+import sys
 import time
+
+# Queries go to a server of this script's own, through `gq`.
+if "TS_PORT" not in os.environ:
+    _wrapper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib", "with_throwaway_server.sh")
+    os.chdir(os.path.join(os.path.dirname(_wrapper), "..", ".."))
+    os.execvp("bash", ["bash", _wrapper, sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
 
 
 class UnionPropertyAccessTester:
@@ -19,16 +26,7 @@ class UnionPropertyAccessTester:
         """Execute a query and return the result."""
         try:
             result = subprocess.run(
-                [
-                    self.binary,
-                    "query",
-                    query,
-                    "--server",
-                    "127.0.0.1:3141",
-                    "--insecure",
-                    "--format",
-                    "json",
-                ],
+                ["gq", query, "--format", "json"],
                 capture_output=True,
                 text=True,
                 timeout=timeout,
