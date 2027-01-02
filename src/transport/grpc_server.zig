@@ -1375,7 +1375,7 @@ pub const GeodeGrpcServer = struct {
     /// stop, not a failure.
     accept_stopped: std.atomic.Value(bool) = .init(false),
 
-    /// SONNY-1336: `bind_address` is the IPv4 address to listen on
+    /// SONNY-1336: `bind_address` is the IPv4 or IPv6 address to listen on
     /// (`cli_args.resolveGrpcBind`); it is passed to grpc-zig's
     /// `initWithBind`, so GRPC_ZIG_BIND_ADDR no longer decides the bind.
     pub fn init(

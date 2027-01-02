@@ -10,21 +10,26 @@ Geode serves two transports:
 
 ## Listen address
 
-`--listen-grpc` takes `<ipv4>:<port>`, `localhost:<port>` or a port alone, and
-the listener binds exactly that address (SONNY-1336; before it the address
-reached only a log line and the vendored grpc-zig bound `127.0.0.1`, so a
-published container port reached nothing):
+Use `geode serve --listen-grpc` with a host and port. For example,
+`--listen-grpc '[::1]:50051'` listens on the IPv6 loopback address.
+Include the brackets for IPv6 and use a port from 0 to 65535. A port of
+0 lets the operating system choose a free port.
 
-| `--listen-grpc` | Binds |
+| `--listen-grpc` | Where the server listens |
 |---|---|
-| `0.0.0.0:50051` | every IPv4 interface |
-| `127.0.0.1:50051` / `localhost:50051` | loopback only |
-| `50051` | the `--listen` (QUIC) address when it is IPv4 (`localhost` is `127.0.0.1`), or `0.0.0.0` when there is no `--listen` or it is a port alone (QUIC's own port-only default). When `--listen` is IPv6 or a host name it is refused (SONNY-6494): gRPC cannot bind that address, and `0.0.0.0` would listen more widely than QUIC |
+| `127.0.0.1:50051` or `localhost:50051` | IPv4 loopback only |
+| `[::1]:50051` | IPv6 loopback only |
+| `0.0.0.0:50051` | All IPv4 interfaces |
+| `[::]:50051` | All IPv6 interfaces. IPv4 support depends on the operating system. |
+| `db.example.org:50051` | The first address found at startup. It must belong to this computer. |
+| `50051` or `:50051` | The QUIC `--listen` address, or all IPv4 interfaces when QUIC has no host configured |
 
-The gRPC listener binds **IPv4 only**: grpc-zig's `GrpcServer.initWithBind`
-parses an IPv4 literal. An IPv6 address (`[::]:50051`), a host name, or a
-missing or out-of-range port is refused at startup with exit status 2 and a
-message naming `--listen-grpc`; it is never replaced by another address.
+The server resolves names once at startup using the QUIC DNS search order.
+It tries IPv4 (A) and then IPv6 (AAAA) for each candidate. If gRPC inherits
+a host name, both listeners use the same address. `localhost` and
+`localhost.` always use `127.0.0.1`. An invalid or unresolved address stops
+startup with exit code 2. The server never falls back to a wildcard address.
+
 `GRPC_ZIG_BIND_ADDR` no longer decides the bind (setting it, as older driver
 harnesses did, is harmless). On startup the server prints a JSON banner on
 stderr with the address and port bound, for example

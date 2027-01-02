@@ -323,7 +323,7 @@ pub fn printHelp() void {
     std.debug.print("Options:\n", .{});
     std.debug.print("  -c, --config <path>          Path to config file (YAML, TOML, or JSON)\n", .{});
     std.debug.print("  --listen <addr:port>         Listen on QUIC/TLS (e.g., 0.0.0.0:3141). Also GEODE_PORT=<port> (binds 0.0.0.0:<port>)\n", .{});
-    std.debug.print("  --listen-grpc <addr:port>    Listen on gRPC (e.g., 0.0.0.0:50051); IPv4 only; a port alone binds the --listen address (0.0.0.0 without --listen; refused when --listen is not IPv4)\n", .{});
+    std.debug.print("  --listen-grpc <addr:port>    Listen on gRPC (e.g., 127.0.0.1:50051 or [::1]:50051); numeric IPv4/IPv6 or DNS host name; a port alone inherits the --listen address\n", .{});
     std.debug.print("  --lsp-port=<port>            Embedded LSP TCP listener port (default 3142; 0 disables it; also GEODE_LSP_PORT)\n", .{});
     std.debug.print("  --lsp-bind-all               Bind the embedded LSP listener on 0.0.0.0 instead of 127.0.0.1\n", .{});
     std.debug.print("  --cert <path>                Path to TLS certificate (default: auto-generate)\n", .{});
@@ -418,29 +418,38 @@ fn refuseServeArgument(arg: []const u8) error{ MissingArgument, UnknownServeOpti
 }
 
 // CANARY: REQ=REQ-SONNY-1336-GRPC-BIND; FEATURE="GrpcListenAddress"; ASPECT=ResolveBind; STATUS=TESTED; TEST=tests/test_sonny1336_grpc_bind_address.zig; OWNER=transport; UPDATED=2026-11-13
+// CANARY: REQ=REQ-SONNY-6477; FEATURE="GrpcListenAddress"; ASPECT=IPv6AndDns; STATUS=TESTED; TEST=tests/test_sonny1336_grpc_bind_address.zig; OWNER=transport; UPDATED=2027-01-01
 /// SONNY-1336: the address and port the gRPC listener binds.
 pub const GrpcBind = struct {
-    /// An IPv4 literal (grpc-zig's `GrpcServer.initWithBind` parses IPv4 only).
+    /// A validated IP literal (without brackets) or DNS host name.
     address: []const u8,
     port: u16,
+    /// Both listeners must use the same selected address for a port-only argument.
+    inherited: bool = false,
 };
 
 pub const GrpcListenError = error{
     /// The port is missing, not a number, or out of range.
     InvalidGrpcListenPort,
-    /// Not an IPv4 address (IPv6 or a host name): grpc-zig cannot bind it.
+    /// Not a numeric IP address or valid host name (legacy error name retained).
     GrpcListenAddressNotIpv4,
-    /// A port alone binds the --listen address, and that is not IPv4 (an
-    /// IPv6 address or a host name) (SONNY-6494).
+    /// A port alone inherits a QUIC address that is not a valid IP address or host name.
+    /// Legacy error name retained for callers.
     GrpcPortOnlyListenNotIpv4,
 };
 
-/// The IPv4 address a listen host names, or null when it names none.
+/// A validated numeric IP or DNS host name, or null for malformed input.
 /// "localhost" is 127.0.0.1, as for the QUIC listener.
-fn ipv4ListenHost(host: []const u8) ?[]const u8 {
-    if (std.ascii.eqlIgnoreCase(host, "localhost")) return "127.0.0.1";
-    _ = std.Io.net.Ip4Address.parse(host, 0) catch return null;
-    return host;
+fn listenHost(host: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(host, "localhost") or std.ascii.eqlIgnoreCase(host, "localhost.")) return "127.0.0.1";
+    const numeric = if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host[1 .. host.len - 1] else host;
+    _ = std.Io.net.IpAddress.parse(numeric, 0) catch {
+        // DNS is resolved once at listener startup, never during CLI parsing.
+        std.Io.net.HostName.validate(numeric) catch return null;
+        // A malformed numeric literal must not become a DNS lookup.
+        if (std.mem.indexOfNone(u8, numeric, "0123456789.") == null) return null;
+    };
+    return numeric;
 }
 
 /// The QUIC listener's default port (src/transport/quic.zig DEFAULT_PORT).
@@ -485,33 +494,30 @@ pub fn resolveQuicListen(listen: []const u8) QuicListenError!QuicListen {
 
 /// The address a port-only --listen-grpc binds: the QUIC listener's, or
 /// 0.0.0.0 -- QUIC's own port-only default -- with no --listen. SONNY-6494:
-/// a --listen that is IPv6 or a host name is refused, not widened to
+/// a malformed --listen host is refused, not widened to
 /// 0.0.0.0 (every IPv4 interface while QUIC listens on one address).
 fn grpcPortOnlyHost(listen_quic: ?[]const u8) GrpcListenError![]const u8 {
     const quic = resolveQuicListen(listen_quic orelse return "0.0.0.0") catch return error.GrpcPortOnlyListenNotIpv4;
-    return ipv4ListenHost(quic.address) orelse error.GrpcPortOnlyListenNotIpv4;
+    return listenHost(quic.address) orelse error.GrpcPortOnlyListenNotIpv4;
 }
 
-/// SONNY-1336: resolve `--listen-grpc` (`<ipv4>:<port>`, `localhost:<port>`
-/// or `<port>`) to the address the gRPC listener binds. A port alone binds
-/// the QUIC listener's address (`listen_quic`), or 0.0.0.0 -- the QUIC
-/// port-only default -- when there is no `listen_quic`; it is refused when
-/// that address is not IPv4 (SONNY-6494). An IPv6 address or a host name is
-/// refused rather than replaced: grpc-zig binds IPv4 only.
-/// SONNY-6487: parsed with the shared grammar, so `[::1]:50051` and
-/// `::1:50051` are refused as IPv6 (not as a host named `[::1]`), and a port
-/// is 1-5 digits (`+80` and `1_000` are refused).
+/// Validate the host and port for `--listen-grpc` (SONNY-6477).
+/// IPv6 requires brackets, e.g. `[::1]:50051`; localhost means 127.0.0.1.
+/// A port alone inherits the QUIC host, or 0.0.0.0 without a QUIC listener.
+/// DNS resolution happens once at startup before storage initialization and
+/// failures never fall back to a wildcard. The shared grammar requires a port of
+/// 1-5 digits (`+80` and `1_000` are refused).
 pub fn resolveGrpcBind(listen_grpc: []const u8, listen_quic: ?[]const u8) GrpcListenError!GrpcBind {
     if (isPortOnly(listen_grpc)) {
         const port = host_port.parsePort(listen_grpc) catch return error.InvalidGrpcListenPort;
-        return .{ .address = try grpcPortOnlyHost(listen_quic), .port = port };
+        return .{ .address = try grpcPortOnlyHost(listen_quic), .port = port, .inherited = true };
     }
     const hp = host_port.split(listen_grpc, null) catch |err| return switch (err) {
         error.InvalidPort => error.InvalidGrpcListenPort,
         error.InvalidAddress => error.GrpcListenAddressNotIpv4,
     };
-    if (hp.host.len == 0) return .{ .address = try grpcPortOnlyHost(listen_quic), .port = hp.port };
-    const address = ipv4ListenHost(hp.host) orelse return error.GrpcListenAddressNotIpv4;
+    if (hp.host.len == 0) return .{ .address = try grpcPortOnlyHost(listen_quic), .port = hp.port, .inherited = true };
+    const address = listenHost(hp.host) orelse return error.GrpcListenAddressNotIpv4;
     return .{ .address = address, .port = hp.port };
 }
 
@@ -796,9 +802,9 @@ pub fn parseArgsFromSlice(allocator: std.mem.Allocator, args: []const []const u8
     if (config.listen_grpc) |grpc_addr| {
         _ = resolveGrpcBind(grpc_addr, config.listen_quic) catch |err| {
             switch (err) {
-                error.InvalidGrpcListenPort => std.debug.print("Error: geode serve: --listen-grpc '{s}' has no valid port (expected <ipv4>:<port> or <port>, port 0-65535)\n", .{grpc_addr}),
-                error.GrpcListenAddressNotIpv4 => std.debug.print("Error: geode serve: --listen-grpc '{s}' is not an IPv4 address; the gRPC listener binds IPv4 only (for example 0.0.0.0:50051 or 127.0.0.1:50051)\n", .{grpc_addr}),
-                error.GrpcPortOnlyListenNotIpv4 => std.debug.print("Error: geode serve: --listen-grpc '{s}' has no address, and a port alone binds the --listen address '{s}', which is not IPv4; the gRPC listener binds IPv4 only, so give --listen-grpc an IPv4 address (for example 127.0.0.1:50051)\n", .{ grpc_addr, config.listen_quic orelse "" }),
+                error.InvalidGrpcListenPort => std.debug.print("Error: geode serve: --listen-grpc '{s}' has no valid port (expected <ip>:<port>, [<ipv6>]:<port> or <port>, port 0-65535)\n", .{grpc_addr}),
+                error.GrpcListenAddressNotIpv4 => std.debug.print("Error: geode serve: --listen-grpc '{s}' is not a numeric IP address or valid host name (for example 127.0.0.1:50051 or [::1]:50051)\n", .{grpc_addr}),
+                error.GrpcPortOnlyListenNotIpv4 => std.debug.print("Error: geode serve: --listen-grpc '{s}' has no address, and a port alone binds the --listen address '{s}', which is not a valid IP address or host name; give --listen-grpc a numeric IP address (for example 127.0.0.1:50051 or [::1]:50051)\n", .{ grpc_addr, config.listen_quic orelse "" }),
             }
             return err;
         };

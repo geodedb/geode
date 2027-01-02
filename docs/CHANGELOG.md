@@ -657,6 +657,10 @@
   no size limit set too, also when logrotate put an empty file in its place; any
   other file found there is left alone. Link-local and NAT64 clients count by address.
   Regressions: `zig build test-audit-transport`, `test-audit-shutdown`.
+- **gRPC listener addresses (SONNY-6477).** Use a bracketed IPv6 address
+  or a DNS name with `--listen-grpc`. A port alone shares the QUIC host.
+  Both listeners use the same resolved address when the host is inherited.
+  Invalid addresses stop startup before the database opens.
 - **Document imports with combining marks (SONNY-3055).** Hash canonical
   strings directly after normalization. Repeating normalization on an
   already normalized combining sequence could exhaust the stack.

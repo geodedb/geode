@@ -8,7 +8,7 @@
 // 2. A port-only --listen-grpc bound 0.0.0.0 when the QUIC listener (the
 //    --listen address a port alone binds, SONNY-1336) was IPv6 or a host
 //    name, so gRPC listened on every IPv4 interface while QUIC listened on
-//    loopback. It is now refused (exit 2) like an IPv6 --listen-grpc.
+//    loopback. Valid addresses are inherited, malformed hosts refused.
 // 3. The acceptor watchdog watches the bound listener for `--listen <port>`
 //    and `--listen <host>` (SONNY-6480 rewired it to boundAddress()).
 //    127.0.0.103 is an address no other test step uses (SONNY-6460), so the
@@ -149,10 +149,10 @@ test "SONNY-6494: a QUIC listen that cannot bind returns its error and leaves th
     try testing.expect(t.boundAddress() == null);
 }
 
-test "SONNY-6494: a port-only --listen-grpc is refused when the --listen address is not IPv4, never widened to 0.0.0.0" {
+test "SONNY-6494: a port-only --listen-grpc refuses malformed hosts without widening to 0.0.0.0" {
     // SONNY-6770: raw Linux syscalls (SIGSYS on macOS).
     if (builtin.os.tag != .linux) return error.SkipZigTest;
-    for ([_][]const u8{ "[::1]:3141", "[::]:3141", "geode.example:3141", "geode.example" }) |quic_listen| {
+    for ([_][]const u8{ "geode_example:3141", "geode_example" }) |quic_listen| {
         try testing.expectError(error.GrpcPortOnlyListenNotIpv4, cli_args.resolveGrpcBind("50051", quic_listen));
         try testing.expectError(error.GrpcPortOnlyListenNotIpv4, cli_args.resolveGrpcBind(":50051", quic_listen));
     }
@@ -277,13 +277,13 @@ test "SONNY-6494: geode serve --listen <host> watches that host at the default p
     try expectWatchdogWatches(&.{ "--listen", "127.0.0.103" }, "host", "udp", "127.0.0.103", 3141);
 }
 
-test "SONNY-6494: geode serve refuses a port-only --listen-grpc when --listen is IPv6" {
+test "SONNY-6494: geode serve refuses a port-only --listen-grpc when --listen is a malformed host name" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     const grpc_port = try test_ports.freeTcpPort();
     var port_buf: [8]u8 = undefined;
     const grpc_text = try std.fmt.bufPrint(&port_buf, "{d}", .{grpc_port});
     var dir_buf: [96]u8 = undefined;
-    var server = try Server.start(testing.allocator, &.{ "--listen", "[::1]:0", "--listen-grpc", grpc_text }, try dataDir(&dir_buf, "grpc"));
+    var server = try Server.start(testing.allocator, &.{ "--listen", "geode_invalid:0", "--listen-grpc", grpc_text }, try dataDir(&dir_buf, "grpc"));
     var buf: [64 * 1024]u8 = undefined;
     var out: []const u8 = "";
     const seen = server.waitForLine(&buf, "--listen-grpc", 60_000, &out);
