@@ -477,6 +477,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // GAP-0921: CAST semantic validation.
         error.InvalidCast => .{ .code = "22018", .message = "Invalid character value for cast" },
         // SONNY-6499: ISO/IEC 39075 20.8 GR i i 2 (numeric value out of range).
+        error.TimeseriesTimestampOutOfRange => .{ .code = "22003", .message = "Numeric value out of range: a time-series timestamp must be between -2305843009213693951 and 2305843009213693951" },
         error.NumericOutOfRange => .{ .code = "22003", .message = "Numeric value out of range: no value of the target type represents it" },
         // SONNY-6518: ISO/IEC 39075:2024 20.22 GR 9 b), 11 b) e) (Table 8).
         error.InvalidLogArgument => .{ .code = "2201E", .message = "Invalid argument for natural logarithm: the argument of LN (log) is 0 or negative" },

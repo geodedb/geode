@@ -130,6 +130,8 @@ pub fn executeCallProcedure(allocator: std.mem.Allocator, call_stmt: ast.CallPro
     if (storage_dispatch.isCdcProcedure(proc_name)) try fle_admin.requireAdminFor(allocator, proc_name, context, "CDC administration");
     // SONNY-6700: storage administration (geode.storage.scrub) likewise.
     if (storage_dispatch.isStorageAdministrationProcedure(proc_name)) try fle_admin.requireAdminFor(allocator, proc_name, context, "storage administration");
+    // Before the principal gate below, so that its refusals are recorded with their target.
+    if (std.mem.eql(u8, proc_name, "geode.ts.assign")) try ts_dispatch.authorizeAssign(allocator, call_stmt, context);
 
     if (context.principal) |princ| {
         const access_class = procedure_access.classifyProcedureName(proc_name);

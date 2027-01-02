@@ -75,14 +75,14 @@ test "e2e_timeseries: basic store operations" {
     try store.insertMany(humidity_key, humidity_points.items);
 
     // Test last_value
-    const last_temp = store.last(temp_key).?;
+    const last_temp = (try store.last(temp_key)).?;
     try std.testing.expect(last_temp.ts == 1099000);
 
-    const last_humidity = store.last(humidity_key).?;
+    const last_humidity = (try store.last(humidity_key)).?;
     try std.testing.expect(last_humidity.ts == 1099000);
 
     // Test value_at (with interpolation)
-    const temp_at_50s = store.valueBefore(temp_key, 1050500).?; // Between 50th and 51st second
+    const temp_at_50s = (try store.valueBefore(temp_key, 1050500)).?; // Between 50th and 51st second
     try std.testing.expect(temp_at_50s.ts == 1050000);
 
     // Test sample_by with different aggregations
@@ -429,8 +429,8 @@ test "e2e_timeseries: performance benchmark" {
     const query_start = compat_milliTimestamp();
 
     // Run various queries
-    _ = store.last(key);
-    _ = store.valueBefore(key, 1000500000);
+    _ = try store.last(key);
+    _ = try store.valueBefore(key, 1000500000);
     const samples = try store.sampleBy(key, 10000, 1000000000, 1001000000, .avg, allocator);
     allocator.free(samples);
 
@@ -439,7 +439,7 @@ test "e2e_timeseries: performance benchmark" {
     std.debug.print("  Query time: {} ms\n", .{query_time});
 
     // Memory usage approximation
-    const series = store.getSeries(key).?;
+    const series = store.series_cache.get(store.hashKey(key)).?;
     const memory_used = series.points.capacity * @sizeOf(timeseries.Point);
     const bytes_per_point = @as(f64, @floatFromInt(memory_used)) / @as(f64, @floatFromInt(num_points));
 

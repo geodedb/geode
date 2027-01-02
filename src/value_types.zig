@@ -146,6 +146,8 @@ pub const EvalError = error{
     // brute-force knn scan resolves the session tenant scope the same way the
     // MATCH loop does). Already mapped to GQLSTATE 42501 in proto_util.
     TenantScopeRequired,
+    // A function that reads data the session may not (42501).
+    Unauthorized,
     // GAP-ENT-0044/0045 (geode#875 (i)): the read-executor budget / cancel poll
     // (`read_budget.check()`) now has sites inside the brute-force knn scan, so
     // its two abort identities must be expressible by the evaluator. Already

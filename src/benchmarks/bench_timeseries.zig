@@ -80,7 +80,7 @@ fn runOneIteration(config: TestConfig, allocator: std.mem.Allocator) !IterResult
     var hits: usize = 0;
     while (q < config.num_queries) : (q += 1) {
         const query_ts = start_ts + @as(i64, @intCast(q % config.num_points));
-        if (store.valueBefore(key, query_ts)) |_| hits += 1;
+        if (try store.valueBefore(key, query_ts)) |_| hits += 1;
     }
     const query_end = nowNs();
     const query_ns: u64 = @intCast(query_end - query_start);

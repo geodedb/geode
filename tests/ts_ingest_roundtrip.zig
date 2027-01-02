@@ -524,3 +524,57 @@ test "ts gql: sample_by avg + bucket_avg" {
         try std.testing.expectEqual(@as(i64, 30), r.rows[1][ai].Int);
     }
 }
+
+test "ts store: the newest write of a timestamp wins, and an assignment keeps the target's" {
+    const allocator = std.testing.allocator;
+    var store = Store.init(allocator);
+    defer store.deinit();
+    const from = SeriesKey{ .device_id = 1, .metric = "old" };
+    const to = SeriesKey{ .device_id = 1, .metric = "new" };
+
+    try store.insertMany(from, &.{ .{ .ts = 10, .value = 9 }, .{ .ts = 10, .value = 5 }, .{ .ts = 20, .value = 7 } });
+    try store.insertMany(to, &.{.{ .ts = 10, .value = 8 }});
+    try store.insertMany(to, &.{.{ .ts = 10, .value = 3 }});
+    for ([_]struct { key: SeriesKey, values: []const i64 }{
+        .{ .key = from, .values = &.{ 5, 7 } },
+        .{ .key = to, .values = &.{3} },
+    }) |case| {
+        const points = try store.queryRange(case.key, 0, 100, allocator);
+        defer allocator.free(points);
+        try std.testing.expectEqual(case.values.len, points.len);
+        for (case.values, points) |value, point| try std.testing.expectEqual(value, point.value);
+    }
+
+    try std.testing.expectEqual(@as(u64, 1), try store.copySeries(from, to));
+    const points = try store.queryRange(to, 0, 100, allocator);
+    defer allocator.free(points);
+    try std.testing.expectEqual(@as(usize, 2), points.len);
+    try std.testing.expectEqual(@as(i64, 3), points[0].value);
+    try std.testing.expectEqual(@as(i64, 7), points[1].value);
+}
+
+test "ts store: an assignment of a series with rewritten timestamps accounts for every point" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir);
+    try tmp.dir.createDirPath(std.testing.io, "timeseries");
+    var store = try Store.initWithConfig(allocator, .{ .data_dir = dir, .chunk_config = .{ .max_points_per_chunk = 1000 } });
+    defer store.deinit();
+    const from = SeriesKey{ .device_id = 1, .metric = "old" };
+    const to = SeriesKey{ .device_id = 1, .metric = "new" };
+
+    // One timestamp written into two segments and the memtable.
+    for ([_]i64{ 5, 4, 3 }, 0..) |value, i| {
+        try store.insertMany(from, &.{ .{ .ts = 10, .value = value }, .{ .ts = @intCast(20 + i), .value = value } });
+        if (i < 2) try store.flush();
+    }
+    _ = try store.copySeries(from, to);
+    const source = try store.queryRange(from, 0, 100, allocator);
+    defer allocator.free(source);
+    const points = try store.queryRange(to, 0, 100, allocator);
+    defer allocator.free(points);
+    try std.testing.expectEqualSlices(Point, source, points);
+}

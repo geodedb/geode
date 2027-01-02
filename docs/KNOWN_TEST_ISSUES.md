@@ -11,6 +11,13 @@ below — under GAP-0860.
 > harness run (`make test` / `make test-everything-otel`); record those numbers
 > as a dated historical snapshot until a fresh harness run is captured.
 
+## test-audit-ts-call-budget (red until fix/2026-12-22-query is merged)
+
+A bare `CALL geode.ts.*` has no read budget, cancel or watchdog scope until
+`procedure_registry` installs one for read-only procedures (commit 37ad1571f of
+`fix/2026-12-22-query`). The step is outside `zig build test`; register it with
+`shardDep` and drop its `not_in_aggregate_steps` entry in the merge.
+
 ## Canonical Local Baseline (2026-06-10)
 
 > **Status 2026-11-15:** the counts in this section are historical. The last

@@ -735,6 +735,7 @@ const NotInAggregate = struct { name: []const u8, reason: []const u8 };
 const not_in_aggregate_steps = [_]NotInAggregate{
     // Aggregators of other named steps.
     .{ .name = "test-all", .reason = "aggregator: the aggregate test step plus test-e2e (Makefile test-all)" },
+    .{ .name = "test-audit-ts-call-budget", .reason = "red until fix/2026-12-22-query (37ad1571f, the read scope around read-only procedures) is merged; register it then (KNOWN_TEST_ISSUES)" },
     .{ .name = "test-e2e", .reason = "aggregator: the end-to-end lane (spawned QUIC servers, fuzz targets, benchmarks; Makefile test-e2e)" },
     .{ .name = "test-perf", .reason = "aggregator: perf harness and timing tests; host-load sensitive" },
     // ThreadSanitizer companions: the same file runs uninstrumented in the aggregate.
@@ -3470,6 +3471,31 @@ pub fn build(b: *std.Build) void {
     const ts_ingest_step = b.step("test-ts-ingest", "Run only the native geode.ts.* round-trip tests");
     ts_ingest_step.dependOn(&run_ts_ingest_tests.step);
 
+    // ----- TS QUERY BOUNDS (audit PS-1, PS-4, PS-5, TSQ-1, TSQ-2) -----
+    const audit_ps1_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/test_audit_ps1_timeseries_bounds.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    audit_ps1_tests.root_module.addImport("geode", root_mod);
+    const run_audit_ps1_tests = b.addRunArtifact(audit_ps1_tests);
+    b.step("test-audit-ps1-timeseries-bounds", "Time-series work is bounded and points are copied under the lock").dependOn(&run_audit_ps1_tests.step);
+
+    // Audit round 1 review: time-series over the wire.
+    const audit_ts_wire_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_ts_wire.zig"), .target = target, .optimize = optimize });
+    audit_ts_wire_mod.link_libc = true;
+    audit_ts_wire_mod.addImport("geode", root_mod);
+    audit_ts_wire_mod.addImport("schema", schema_mod);
+    audit_ts_wire_mod.addImport("protobuf", protobuf_mod);
+    audit_ts_wire_mod.addImport("logging", logging_mod);
+    audit_ts_wire_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_ts_wire_tests = b.addTest(.{ .root_module = audit_ts_wire_mod });
+    spawnsBuiltGeode(audit_ts_wire_tests);
+    const run_audit_ts_wire_tests = b.addRunArtifact(audit_ts_wire_tests);
+    const audit_ts_wire_step = b.step("test-audit-ts-wire", "Run the audit time-series regressions over QUIC (spawns a server)");
+    audit_ts_wire_step.dependOn(&run_audit_ts_wire_tests.step);
+
     // ----- TS SCALAR FUNCTION EVAL (GAP-0866) -----
     // Drives the scalar `timeseries.*` GQL function family (value, last_value,
     // value_at, sample_by, time_bucket, interpolate, moving_avg, rate,
@@ -4200,6 +4226,15 @@ pub fn build(b: *std.Build) void {
     timeseries_wrapper_mod.addImport("fts_storage_lib", fts_storage_ext_mod);
     timeseries_wrapper_mod.addImport("thread_pool", thread_pool_ext_mod);
     ts_gql_mod.addImport("timeseries.zig", timeseries_wrapper_mod);
+    // These two modules are rooted at src/timeseries/, outside src/read_budget.zig.
+    const ts_read_budget_mod = b.createModule(.{ .root_source_file = b.path("src/read_budget.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    timeseries_wrapper_mod.addImport("../read_budget.zig", ts_read_budget_mod);
+    ts_gql_mod.addImport("../read_budget.zig", ts_read_budget_mod);
+    ts_gql_mod.link_libc = true;
+
+    // The tests inside src/timeseries/gql_functions.zig.
+    const run_ts_gql_inline_tests = b.addRunArtifact(b.addTest(.{ .root_module = ts_gql_mod }));
+    b.step("test-audit-ts-gql-inline", "Run the tests in src/timeseries/gql_functions.zig").dependOn(&run_ts_gql_inline_tests.step);
 
     // GAP-0279: e2e_timeseries test (Store, ChunkStorage, GQL functions).
     // link_libc: the CI-quarantine guard in the "performance benchmark"
@@ -4671,6 +4706,9 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_fts_apply_symmetry_tests.step, 1, test_shard_loads, test_shard_index);
     shardDep(test_step, &run_ts_latency_tests.step, 1, test_shard_loads, test_shard_index);
     shardDep(test_step, &run_ts_ingest_tests.step, 1, test_shard_loads, test_shard_index);
+    shardDep(test_step, &run_audit_ps1_tests.step, 1, test_shard_loads, test_shard_index);
+    shardDep(test_step, &run_ts_gql_inline_tests.step, 1, test_shard_loads, test_shard_index);
+    shardDep(test_step, &run_audit_ts_wire_tests.step, 1, test_shard_loads, test_shard_index);
     shardDep(test_step, &run_gap0811b_property_aggregate_tests.step, 1, test_shard_loads, test_shard_index);
     shardDep(test_step, &run_gap0812_topk_streaming_tests.step, 1, test_shard_loads, test_shard_index);
     shardDep(test_step, &run_gap0813_bulk_materialize_path_tests.step, 1, test_shard_loads, test_shard_index);
@@ -6630,6 +6668,14 @@ pub fn build(b: *std.Build) void {
     root_mod.addImport("rls", rls_mod);
     root_mod.addImport("rls_types", rls_types_mod);
     root_mod.addImport("user_attr_store", user_attr_store_mod); // GAP-0284: ABAC attribute store
+    // eval.zig reaches security/gps.zig through the time-series scope.
+    eval_handler_mod.addImport("auth_lib", auth_ext_mod);
+    eval_handler_mod.addImport("user_attr_store", user_attr_store_mod);
+    {
+        const m = graph_store_unit_tests.root_module;
+        m.addImport("auth_lib", auth_ext_mod);
+        m.addImport("user_attr_store", user_attr_store_mod);
+    }
     // GAP-0510: Make rls_types available to the server binary so quic_connection_handler
     // and main.zig can wire the RLS filter engine global at startup.
     geode_exe.root_module.addImport("rls_types", rls_types_mod);
@@ -20841,6 +20887,37 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_sonny2781_tests.step, 1, test_shard_loads, test_shard_index);
     const sonny2781_step = b.step("test-sonny2781-gps-action-enforcement", "Run the SONNY-2781 regression (a deny naming READ, MATCH, CREATE, UPDATE, DELETE, SCHEMA or WRITE stops exactly the statements that need it, PROFILE and EXPLAIN included, on its graph; an allow naming one action allows exactly that; cached verdicts are per action; a deny naming UNWRAP_KEY is refused)");
     sonny2781_step.dependOn(&run_sonny2781_tests.step);
+
+    const audit_ts_lookup_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_ts_lookup.zig"), .target = target, .optimize = optimize });
+    audit_ts_lookup_mod.link_libc = true;
+    audit_ts_lookup_mod.addImport("geode", root_mod);
+    const run_audit_ts_lookup_tests = b.addRunArtifact(b.addTest(.{ .root_module = audit_ts_lookup_mod }));
+    shardDep(test_step, &run_audit_ts_lookup_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-ts-lookup", "Time-series point lookups end at every timestamp").dependOn(&run_audit_ts_lookup_tests.step);
+
+    // Outside the aggregate until procedure_registry installs the read scope.
+    const audit_ts_call_budget_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_ts_call_budget.zig"), .target = target, .optimize = optimize });
+    audit_ts_call_budget_mod.link_libc = true;
+    audit_ts_call_budget_mod.addImport("geode", root_mod);
+    audit_ts_call_budget_mod.addImport("schema", schema_mod);
+    audit_ts_call_budget_mod.addImport("protobuf", protobuf_mod);
+    audit_ts_call_budget_mod.addImport("logging", logging_mod);
+    audit_ts_call_budget_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_ts_call_budget_tests = b.addTest(.{ .root_module = audit_ts_call_budget_mod });
+    spawnsBuiltGeode(audit_ts_call_budget_tests);
+    if (g_test_compile_step) |c| c.dependOn(&audit_ts_call_budget_tests.step);
+    b.step("test-audit-ts-call-budget", "A bare CALL geode.ts.* runs under the server's read budget").dependOn(&b.addRunArtifact(audit_ts_call_budget_tests).step);
+
+    const audit_ts_authz_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_ts_authz.zig"), .target = target, .optimize = optimize });
+    audit_ts_authz_mod.link_libc = true;
+    audit_ts_authz_mod.addImport("geode", root_mod);
+    audit_ts_authz_mod.addImport("schema", schema_mod);
+    audit_ts_authz_mod.addImport("protobuf", protobuf_mod);
+    audit_ts_authz_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    audit_ts_authz_mod.addImport("logging", logging_mod);
+    const run_audit_ts_authz_tests = b.addRunArtifact(b.addTest(.{ .root_module = audit_ts_authz_mod }));
+    shardDep(test_step, &run_audit_ts_authz_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-ts-authz", "Time-series reads and writes need access to the session graph").dependOn(&run_audit_ts_authz_tests.step);
 
     // GPS Phase 7 Task 7-1: bounded LRU decision cache tests.
     const gps_decision_cache_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_gps_decision_cache.zig"), .target = target, .optimize = optimize });

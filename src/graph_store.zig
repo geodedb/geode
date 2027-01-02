@@ -1,4 +1,5 @@
 const std = @import("std");
+const scope_lock = @import("security/scope_lock.zig");
 
 // Zig 0.16 compat: std.process.getEnvVarOwned was removed.
 fn getEnvVarOwned(allocator: std.mem.Allocator, name: []const u8) error{ EnvironmentVariableNotFound, OutOfMemory }![]u8 {
@@ -5857,6 +5858,8 @@ pub const GraphStore = struct {
         };
         t_dropping_graph = true;
         defer t_dropping_graph = false;
+        scope_lock.lock();
+        defer scope_lock.unlock();
         self.graphs_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.graphs_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
 

@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- **Empty time-series distances are refused.** `timeseries.dtw([], [], 0)`,
+  the other `dtw` forms, `sbd` and `cross_correlate` over an empty list answer
+  22023.
 - **Document imports with combining marks (SONNY-3055).** Hash canonical
   strings directly after normalization. Repeating normalization on an
   already normalized combining sequence could exhaust the stack.

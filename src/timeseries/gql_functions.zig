@@ -72,6 +72,26 @@ pub fn deinitValue(val: *Value, allocator: std.mem.Allocator) void {
     }
 }
 
+// CANARY: REQ=REQ-TS-ANALYTIC-WORK-001; FEATURE="TimeSeriesAnalyticWorkBound"; ASPECT=Core; STATUS=TESTED; TEST=tests/test_audit_ps1_timeseries_bounds.zig; OWNER=timeseries; UPDATED=2026-12-22
+/// Inner-loop steps one quadratic function may take. The loops are in the
+/// timeseries library, which cannot be cancelled, so the size is refused
+/// before the call.
+pub const max_analytic_work: u64 = 100_000_000;
+
+pub fn checkWork(a: usize, b: usize, per_cell: usize) error{TooMuchWork}!void {
+    const cells = std.math.mul(u64, a, b) catch return error.TooMuchWork;
+    const work = std.math.mul(u64, cells, per_cell) catch return error.TooMuchWork;
+    if (work > max_analytic_work) return error.TooMuchWork;
+}
+
+/// Rows a scalar (`timeseries.*`) form returns: one value holds them all, at
+/// about 1 KB or more each. The CALL forms take `timeseries.max_result_rows`.
+pub const max_scalar_rows: usize = 100_000;
+
+fn checkScalarRows(start_ts: i64, end_ts: i64, width: i64) timeseries.BoundsError!void {
+    if (try timeseries.stepCount(start_ts, end_ts, width) > max_scalar_rows) return error.TooManyRows;
+}
+
 /// Extract f64 values from a stored time series within a time range.
 /// Returns an owned slice; caller must free via allocator.free(result).
 pub fn extractF64FromSeries(
@@ -81,23 +101,14 @@ pub fn extractF64FromSeries(
     end_ts: i64,
     allocator: std.mem.Allocator,
 ) ![]f64 {
-    const series = store.getSeries(key) orelse return allocator.alloc(f64, 0);
-    const items = series.points.items;
+    const items = try store.queryRange(key, start_ts, end_ts, allocator);
+    defer allocator.free(items);
 
-    // Count points in range first to allocate exactly.
-    var count: usize = 0;
-    for (items) |pt| {
-        if (pt.ts >= start_ts and pt.ts <= end_ts) count += 1;
-    }
-    if (count == 0) return allocator.alloc(f64, 0);
-
-    const result = try allocator.alloc(f64, count);
-    var idx: usize = 0;
-    for (items) |pt| {
-        if (pt.ts >= start_ts and pt.ts <= end_ts) {
-            result[idx] = @floatFromInt(pt.value);
-            idx += 1;
-        }
+    const result = try allocator.alloc(f64, items.len);
+    errdefer allocator.free(result);
+    for (items, result, 0..) |pt, *v, i| {
+        try timeseries.poll(i);
+        v.* = @floatFromInt(pt.value);
     }
     return result;
 }
@@ -111,28 +122,18 @@ pub fn extractTimesAndValues(
     end_ts: i64,
     allocator: std.mem.Allocator,
 ) !struct { times: []f64, values: []f64 } {
-    const series = store.getSeries(key) orelse return .{
-        .times = try allocator.alloc(f64, 0),
-        .values = try allocator.alloc(f64, 0),
-    };
-    const items = series.points.items;
+    const items = try store.queryRange(key, start_ts, end_ts, allocator);
+    defer allocator.free(items);
 
-    var count: usize = 0;
-    for (items) |pt| {
-        if (pt.ts >= start_ts and pt.ts <= end_ts) count += 1;
-    }
-
-    const times = try allocator.alloc(f64, count);
+    const times = try allocator.alloc(f64, items.len);
     errdefer allocator.free(times);
-    const values = try allocator.alloc(f64, count);
+    const values = try allocator.alloc(f64, items.len);
+    errdefer allocator.free(values);
 
-    var idx: usize = 0;
-    for (items) |pt| {
-        if (pt.ts >= start_ts and pt.ts <= end_ts) {
-            times[idx] = @floatFromInt(pt.ts);
-            values[idx] = @floatFromInt(pt.value);
-            idx += 1;
-        }
+    for (items, times, values, 0..) |pt, *t, *v, i| {
+        try timeseries.poll(i);
+        t.* = @floatFromInt(pt.ts);
+        v.* = @floatFromInt(pt.value);
     }
     return .{ .times = times, .values = values };
 }
@@ -225,7 +226,7 @@ pub fn executeFunction(
 ) !Value {
     switch (call.params) {
         .last_value => {
-            if (store.last(call.series_key)) |point| {
+            if (try store.last(call.series_key)) |point| {
                 return Value{
                     .Map = try createPointObject(point, allocator),
                 };
@@ -234,18 +235,16 @@ pub fn executeFunction(
         },
 
         .value_at => |params| {
-            // GAP-0282: Use getSeries() for encapsulation instead of by_key.get(hashKey())
-            if (store.getSeries(call.series_key)) |series| {
-                if (series.valueAt(params.timestamp)) |point| {
-                    return Value{
-                        .Map = try createPointObject(point, allocator),
-                    };
-                }
+            if (try store.pointAt(call.series_key, params.timestamp)) |point| {
+                return Value{
+                    .Map = try createPointObject(point, allocator),
+                };
             }
             return .Null;
         },
 
         .sample_by => |params| {
+            try checkScalarRows(params.start_ts, params.end_ts, params.interval_ms);
             const samples = try store.sampleBy(
                 call.series_key,
                 params.interval_ms,
@@ -263,7 +262,8 @@ pub fn executeFunction(
                 }
                 array.deinit(allocator);
             }
-            for (samples) |sample| {
+            for (samples, 0..) |sample, n| {
+                try timeseries.poll(n);
                 var obj = std.StringHashMap(Value).init(allocator);
                 errdefer obj.deinit();
                 try obj.put("ts", Value{ .Int = sample.ts });
@@ -278,9 +278,13 @@ pub fn executeFunction(
         },
 
         .time_bucket => |params| {
+            // Timestamps are seconds: a width below one second is one second.
+            if (params.bucket_ms <= 0) return error.InvalidInterval;
+            const bucket_seconds = @max(1, @divTrunc(params.bucket_ms, 1000));
+            try checkScalarRows(params.start_ts, params.end_ts, bucket_seconds);
             const buckets = try store.timeBucketAvg(
                 call.series_key,
-                @divTrunc(params.bucket_ms, 1000), // Convert to seconds
+                bucket_seconds,
                 params.start_ts,
                 params.end_ts,
                 allocator,
@@ -294,7 +298,8 @@ pub fn executeFunction(
                 }
                 array.deinit(allocator);
             }
-            for (buckets) |bucket| {
+            for (buckets, 0..) |bucket, n| {
+                try timeseries.poll(n);
                 var obj = std.StringHashMap(Value).init(allocator);
                 errdefer obj.deinit();
                 try obj.put("ts", Value{ .Int = bucket.ts });
@@ -309,78 +314,67 @@ pub fn executeFunction(
         },
 
         .interpolate => |params| {
-            // GAP-0282: Use getSeries() for encapsulation
-            if (store.getSeries(call.series_key)) |series| {
-                const items = series.points.items;
-                if (items.len < 2) {
-                    if (items.len == 1) {
-                        return Value{
-                            .Map = try createPointObject(items[0], allocator),
-                        };
-                    }
-                    return .Null;
+            const left = try store.pointAt(call.series_key, params.timestamp);
+            if (left) |point| {
+                if (point.ts == params.timestamp) {
+                    return Value{ .Map = try createPointObject(point, allocator) };
                 }
+            }
+            const right = try store.pointFrom(call.series_key, params.timestamp);
 
-                // Find surrounding points
-                var left: ?timeseries.Point = null;
-                var right: ?timeseries.Point = null;
+            // A series of one point answers with it, whatever the method.
+            if (left != null and right == null) {
+                const l = left.?;
+                if (l.ts == std.math.minInt(i64) or try store.pointAt(call.series_key, l.ts - 1) == null)
+                    return Value{ .Map = try createPointObject(l, allocator) };
+            } else if (left == null) {
+                const r = right orelse return .Null;
+                if (r.ts == std.math.maxInt(i64) or try store.pointFrom(call.series_key, r.ts + 1) == null)
+                    return Value{ .Map = try createPointObject(r, allocator) };
+            }
 
-                for (items) |point| {
-                    if (point.ts == params.timestamp) {
-                        return Value{
-                            .Map = try createPointObject(point, allocator),
-                        };
-                    } else if (point.ts < params.timestamp) {
-                        left = point;
-                    } else if (point.ts > params.timestamp) {
-                        right = point;
-                        break;
-                    }
-                }
+            if (left != null and right != null and params.method == .linear) {
+                const l = left.?;
+                const r = right.?;
+                const ratio = @as(f64, @floatFromInt(@as(i128, params.timestamp) - l.ts)) /
+                    @as(f64, @floatFromInt(@as(i128, r.ts) - l.ts));
+                // SONNY-2739: `r.value - l.value` overflowed i64 for
+                // points far apart, and the f64 estimate could round to
+                // 2^63; either aborted the server. The span is an i128,
+                // and the estimate is clamped between the two points
+                // (where the exact value lies) before it is narrowed.
+                const span: f64 = @floatFromInt(@as(i128, r.value) - l.value);
+                const estimate = @as(f64, @floatFromInt(l.value)) + ratio * span;
+                const lo = @min(l.value, r.value);
+                const hi = @max(l.value, r.value);
+                const interpolated_value = std.math.clamp(std.math.lossyCast(i64, estimate), lo, hi);
 
-                if (left != null and right != null and params.method == .linear) {
-                    const l = left.?;
-                    const r = right.?;
-                    const ratio = @as(f64, @floatFromInt(params.timestamp - l.ts)) /
-                        @as(f64, @floatFromInt(r.ts - l.ts));
-                    // SONNY-2739: `r.value - l.value` overflowed i64 for
-                    // points far apart, and the f64 estimate could round to
-                    // 2^63; either aborted the server. The span is an i128,
-                    // and the estimate is clamped between the two points
-                    // (where the exact value lies) before it is narrowed.
-                    const span: f64 = @floatFromInt(@as(i128, r.value) - l.value);
-                    const estimate = @as(f64, @floatFromInt(l.value)) + ratio * span;
-                    const lo = @min(l.value, r.value);
-                    const hi = @max(l.value, r.value);
-                    const interpolated_value = std.math.clamp(std.math.lossyCast(i64, estimate), lo, hi);
-
+                return Value{
+                    .Map = try createPointObject(.{
+                        .ts = params.timestamp,
+                        .value = interpolated_value,
+                    }, allocator),
+                };
+            } else if (left != null and params.method == .step) {
+                return Value{
+                    .Map = try createPointObject(left.?, allocator),
+                };
+            } else if (params.method == .nearest) {
+                if (left != null and right != null) {
+                    const left_dist = @as(i128, params.timestamp) - left.?.ts;
+                    const right_dist = @as(i128, right.?.ts) - params.timestamp;
+                    const nearest = if (left_dist <= right_dist) left.? else right.?;
                     return Value{
-                        .Map = try createPointObject(.{
-                            .ts = params.timestamp,
-                            .value = interpolated_value,
-                        }, allocator),
+                        .Map = try createPointObject(nearest, allocator),
                     };
-                } else if (left != null and params.method == .step) {
+                } else if (left != null) {
                     return Value{
                         .Map = try createPointObject(left.?, allocator),
                     };
-                } else if (params.method == .nearest) {
-                    if (left != null and right != null) {
-                        const left_dist = params.timestamp - left.?.ts;
-                        const right_dist = right.?.ts - params.timestamp;
-                        const nearest = if (left_dist <= right_dist) left.? else right.?;
-                        return Value{
-                            .Map = try createPointObject(nearest, allocator),
-                        };
-                    } else if (left != null) {
-                        return Value{
-                            .Map = try createPointObject(left.?, allocator),
-                        };
-                    } else if (right != null) {
-                        return Value{
-                            .Map = try createPointObject(right.?, allocator),
-                        };
-                    }
+                } else if (right != null) {
+                    return Value{
+                        .Map = try createPointObject(right.?, allocator),
+                    };
                 }
             }
             return .Null;
@@ -391,99 +385,104 @@ pub fn executeFunction(
             if (params.step_ms <= 0) return .Null;
             if (params.window_ms <= 0) return .Null;
 
-            // GAP-0282: Use getSeries() for encapsulation
-            if (store.getSeries(call.series_key)) |series| {
-                const items = series.points.items;
-                if (items.len == 0) return .Null;
+            const items = try store.copyPoints(call.series_key, allocator);
+            defer allocator.free(items);
+            if (items.len == 0) return .Null;
 
-                var results: std.ArrayList(Value) = .empty;
-                errdefer {
-                    for (results.items) |*item| {
-                        deinitValue(item, allocator);
-                    }
-                    results.deinit(allocator);
+            var results: std.ArrayList(Value) = .empty;
+            errdefer {
+                for (results.items) |*item| {
+                    deinitValue(item, allocator);
                 }
-                const half_window = @divTrunc(params.window_ms, 2);
-
-                // GAP-0282: O(n+s) sliding-window algorithm replacing the O(n*m) nested loop.
-                // Two pointers (win_start, win_end) slide over the sorted points array.
-                var current_ts = items[0].ts;
-                const end_ts = items[items.len - 1].ts;
-                var win_start: usize = 0;
-                var win_end: usize = 0;
-                var sum: i128 = 0;
-                var count: i64 = 0;
-
-                while (current_ts <= end_ts) : (current_ts += params.step_ms) {
-                    const lo = current_ts - half_window;
-                    const hi = current_ts + half_window;
-
-                    // Expand window right
-                    while (win_end < items.len and items[win_end].ts <= hi) {
-                        sum += items[win_end].value;
-                        count += 1;
-                        win_end += 1;
-                    }
-
-                    // Shrink window left
-                    while (win_start < win_end and items[win_start].ts < lo) {
-                        sum -= items[win_start].value;
-                        count -= 1;
-                        win_start += 1;
-                    }
-
-                    if (count > 0) {
-                        const avg = @divTrunc(sum, count);
-                        var obj = std.StringHashMap(Value).init(allocator);
-                        errdefer obj.deinit();
-                        try obj.put("ts", Value{ .Int = current_ts });
-                        try obj.put("avg", Value{ .Int = @intCast(avg) });
-                        try results.append(allocator, Value{ .Map = obj });
-                    }
-                }
-
-                return Value{ .List = try results.toOwnedSlice(allocator) };
+                results.deinit(allocator);
             }
-            return .Null;
+            const half_window = @divTrunc(params.window_ms, 2);
+
+            // GAP-0282: O(n+s) sliding-window algorithm replacing the O(n*m) nested loop.
+            // Two pointers (win_start, win_end) slide over the sorted points array.
+            const first_ts = items[0].ts;
+            const end_ts = items[items.len - 1].ts;
+            // One row per step, the end included.
+            if (@divTrunc(@as(i128, end_ts) - first_ts, params.step_ms) >= max_scalar_rows) return error.TooManyRows;
+            var current_ts: i128 = first_ts;
+            var win_start: usize = 0;
+            var win_end: usize = 0;
+            var sum: i128 = 0;
+            var count: i64 = 0;
+
+            var step: usize = 0;
+            while (current_ts <= end_ts) : (current_ts += params.step_ms) {
+                try timeseries.poll(step);
+                step += 1;
+                const lo = current_ts - half_window;
+                const hi = current_ts + half_window;
+
+                // Expand window right
+                while (win_end < items.len and items[win_end].ts <= hi) {
+                    try timeseries.poll(win_end);
+                    sum += items[win_end].value;
+                    count += 1;
+                    win_end += 1;
+                }
+
+                // Shrink window left
+                while (win_start < win_end and items[win_start].ts < lo) {
+                    try timeseries.poll(win_start);
+                    sum -= items[win_start].value;
+                    count -= 1;
+                    win_start += 1;
+                }
+
+                if (count > 0) {
+                    const avg = @divTrunc(sum, count);
+                    var obj = std.StringHashMap(Value).init(allocator);
+                    errdefer obj.deinit();
+                    try obj.put("ts", Value{ .Int = @intCast(current_ts) });
+                    try obj.put("avg", Value{ .Int = @intCast(avg) });
+                    try results.append(allocator, Value{ .Map = obj });
+                }
+            }
+
+            return Value{ .List = try results.toOwnedSlice(allocator) };
         },
 
         .rate => |params| {
-            // GAP-0282: Use getSeries() for encapsulation
-            if (store.getSeries(call.series_key)) |series| {
-                const items = series.points.items;
-                if (items.len < 2) return .Null;
+            if (params.interval_ms <= 0) return error.InvalidInterval;
+            const items = try store.copyPoints(call.series_key, allocator);
+            defer allocator.free(items);
+            if (items.len < 2) return .Null;
+            if (items.len - 1 > max_scalar_rows) return error.TooManyRows;
 
-                var results: std.ArrayList(Value) = .empty;
-                errdefer {
-                    for (results.items) |*item| {
-                        deinitValue(item, allocator);
-                    }
-                    results.deinit(allocator);
+            var results: std.ArrayList(Value) = .empty;
+            errdefer {
+                for (results.items) |*item| {
+                    deinitValue(item, allocator);
                 }
-
-                var i: usize = 1;
-                while (i < items.len) : (i += 1) {
-                    const prev = items[i - 1];
-                    const curr = items[i];
-                    const time_diff = curr.ts - prev.ts;
-
-                    if (time_diff > 0) {
-                        const value_diff = curr.value - prev.value;
-                        const rate = (@as(f64, @floatFromInt(value_diff)) *
-                            @as(f64, @floatFromInt(params.interval_ms))) /
-                            @as(f64, @floatFromInt(time_diff));
-
-                        var obj = std.StringHashMap(Value).init(allocator);
-                        errdefer obj.deinit();
-                        try obj.put("ts", Value{ .Int = curr.ts });
-                        try obj.put("rate", Value{ .Double = rate });
-                        try results.append(allocator, Value{ .Map = obj });
-                    }
-                }
-
-                return Value{ .List = try results.toOwnedSlice(allocator) };
+                results.deinit(allocator);
             }
-            return .Null;
+
+            var i: usize = 1;
+            while (i < items.len) : (i += 1) {
+                try timeseries.poll(i - 1);
+                const prev = items[i - 1];
+                const curr = items[i];
+                const time_diff = @as(i128, curr.ts) - prev.ts;
+
+                if (time_diff > 0) {
+                    const value_diff = @as(i128, curr.value) - prev.value;
+                    const rate = (@as(f64, @floatFromInt(value_diff)) *
+                        @as(f64, @floatFromInt(params.interval_ms))) /
+                        @as(f64, @floatFromInt(time_diff));
+
+                    var obj = std.StringHashMap(Value).init(allocator);
+                    errdefer obj.deinit();
+                    try obj.put("ts", Value{ .Int = curr.ts });
+                    try obj.put("rate", Value{ .Double = rate });
+                    try results.append(allocator, Value{ .Map = obj });
+                }
+            }
+
+            return Value{ .List = try results.toOwnedSlice(allocator) };
         },
 
         .change_points => |params| {
@@ -492,7 +491,10 @@ pub fn executeFunction(
             defer allocator.free(values);
             if (values.len == 0) return .Null;
 
-            const cps = pelt_mod.pelt(allocator, values, params.penalty, params.min_size) catch return .Null;
+            // A large penalty disables PELT's pruning.
+            try checkWork(values.len, values.len, 1);
+
+            const cps = pelt_mod.pelt(allocator, values, params.penalty, params.min_size) catch |err| return libraryFailure(err);
             defer allocator.free(cps);
 
             var array: std.ArrayList(Value) = .empty;
@@ -500,7 +502,8 @@ pub fn executeFunction(
                 for (array.items) |*item| deinitValue(item, allocator);
                 array.deinit(allocator);
             }
-            for (cps) |cp| {
+            for (cps, 0..) |cp, n| {
+                try timeseries.poll(n);
                 try array.append(allocator, Value{ .Int = @intCast(cp) });
             }
             return Value{ .List = try array.toOwnedSlice(allocator) };
@@ -512,14 +515,15 @@ pub fn executeFunction(
             defer allocator.free(values);
             if (values.len == 0) return .Null;
 
-            const feats = features_mod.extractFeatures(allocator, values) catch return .Null;
+            const feats = features_mod.extractFeatures(allocator, values) catch |err| return libraryFailure(err);
 
             var array: std.ArrayList(Value) = .empty;
             errdefer {
                 for (array.items) |*item| deinitValue(item, allocator);
                 array.deinit(allocator);
             }
-            for (feats) |f| {
+            for (feats, 0..) |f, n| {
+                try timeseries.poll(n);
                 try array.append(allocator, Value{ .Double = f });
             }
             return Value{ .List = try array.toOwnedSlice(allocator) };
@@ -531,7 +535,9 @@ pub fn executeFunction(
             defer allocator.free(values);
             if (values.len == 0) return .Null;
 
-            const mp_result = mp_mod.matrixProfile(allocator, values, params.subseq_len) catch return .Null;
+            try checkWork(values.len, values.len, 1);
+
+            const mp_result = mp_mod.matrixProfile(allocator, values, params.subseq_len) catch |err| return libraryFailure(err);
             defer mp_result.deinit(allocator);
 
             var obj = std.StringHashMap(Value).init(allocator);
@@ -540,7 +546,8 @@ pub fn executeFunction(
             // Profile as list of doubles
             var prof_list: std.ArrayList(Value) = .empty;
             errdefer prof_list.deinit(allocator);
-            for (mp_result.profile) |v| {
+            for (mp_result.profile, 0..) |v, n| {
+                try timeseries.poll(n);
                 try prof_list.append(allocator, Value{ .Double = v });
             }
             try obj.put("profile", Value{ .List = try prof_list.toOwnedSlice(allocator) });
@@ -548,7 +555,8 @@ pub fn executeFunction(
             // Indices as list of ints
             var idx_list: std.ArrayList(Value) = .empty;
             errdefer idx_list.deinit(allocator);
-            for (mp_result.indices) |v| {
+            for (mp_result.indices, 0..) |v, n| {
+                try timeseries.poll(n);
                 try idx_list.append(allocator, Value{ .Int = @intCast(v) });
             }
             try obj.put("indices", Value{ .List = try idx_list.toOwnedSlice(allocator) });
@@ -561,8 +569,9 @@ pub fn executeFunction(
             const values = try extractF64FromSeries(store, call.series_key, params.start_ts, params.end_ts, allocator);
             defer allocator.free(values);
             if (values.len == 0) return .Null;
+            if (values.len > max_scalar_rows) return error.TooManyRows;
 
-            const normed = preprocess_mod.zNormalizeAlloc(allocator, values) catch return .Null;
+            const normed = preprocess_mod.zNormalizeAlloc(allocator, values) catch |err| return libraryFailure(err);
             defer allocator.free(normed);
 
             var array: std.ArrayList(Value) = .empty;
@@ -570,7 +579,8 @@ pub fn executeFunction(
                 for (array.items) |*item| deinitValue(item, allocator);
                 array.deinit(allocator);
             }
-            for (normed) |v| {
+            for (normed, 0..) |v, n| {
+                try timeseries.poll(n);
                 try array.append(allocator, Value{ .Double = v });
             }
             return Value{ .List = try array.toOwnedSlice(allocator) };
@@ -597,7 +607,8 @@ pub fn executeFunction(
             // histogram as list
             var hist_list: std.ArrayList(Value) = .empty;
             errdefer hist_list.deinit(allocator);
-            for (inv.histogram) |h| {
+            for (inv.histogram, 0..) |h, n| {
+                try timeseries.poll(n);
                 try hist_list.append(allocator, Value{ .Double = h });
             }
             try obj.put("histogram", Value{ .List = try hist_list.toOwnedSlice(allocator) });
@@ -610,64 +621,65 @@ pub fn executeFunction(
             // Order 0 returns the raw values; order N applies finite differences N times.
             if (params.order == 0) return .Null;
 
-            // GAP-0282: Use getSeries() for encapsulation
-            if (store.getSeries(call.series_key)) |series| {
-                const items = series.points.items;
-                if (items.len < @as(usize, params.order) + 1) return .Null;
+            const items = try store.copyPoints(call.series_key, allocator);
+            defer allocator.free(items);
+            if (items.len < @as(usize, params.order) + 1) return .Null;
+            if (items.len - params.order > max_scalar_rows) return error.TooManyRows;
 
-                // Build initial float-valued series from raw points
-                var ts_buf = try allocator.alloc(i64, items.len);
-                defer allocator.free(ts_buf);
-                var val_buf = try allocator.alloc(f64, items.len);
-                defer allocator.free(val_buf);
+            // Build initial float-valued series from raw points
+            var ts_buf = try allocator.alloc(i64, items.len);
+            defer allocator.free(ts_buf);
+            var val_buf = try allocator.alloc(f64, items.len);
+            defer allocator.free(val_buf);
 
-                for (items, 0..) |pt, idx| {
-                    ts_buf[idx] = pt.ts;
-                    val_buf[idx] = @floatFromInt(pt.value);
-                }
-
-                var current_len = items.len;
-
-                // Iteratively apply first-order differentiation `params.order` times.
-                var ord: u8 = 0;
-                while (ord < params.order) : (ord += 1) {
-                    if (current_len < 2) return .Null;
-
-                    var write: usize = 0;
-                    var j: usize = 1;
-                    while (j < current_len) : (j += 1) {
-                        const dt = @as(f64, @floatFromInt(ts_buf[j] - ts_buf[j - 1])) / 1000.0;
-                        if (dt > 0) {
-                            ts_buf[write] = ts_buf[j];
-                            val_buf[write] = (val_buf[j] - val_buf[j - 1]) / dt;
-                            write += 1;
-                        }
-                    }
-                    current_len = write;
-                }
-
-                if (current_len == 0) return .Null;
-
-                var results: std.ArrayList(Value) = .empty;
-                errdefer {
-                    for (results.items) |*item| {
-                        deinitValue(item, allocator);
-                    }
-                    results.deinit(allocator);
-                }
-
-                var k: usize = 0;
-                while (k < current_len) : (k += 1) {
-                    var obj = std.StringHashMap(Value).init(allocator);
-                    errdefer obj.deinit();
-                    try obj.put("ts", Value{ .Int = ts_buf[k] });
-                    try obj.put("derivative", Value{ .Double = val_buf[k] });
-                    try results.append(allocator, Value{ .Map = obj });
-                }
-
-                return Value{ .List = try results.toOwnedSlice(allocator) };
+            for (items, 0..) |pt, idx| {
+                try timeseries.poll(idx);
+                ts_buf[idx] = pt.ts;
+                val_buf[idx] = @floatFromInt(pt.value);
             }
-            return .Null;
+
+            var current_len = items.len;
+
+            // Iteratively apply first-order differentiation `params.order` times.
+            var ord: u8 = 0;
+            while (ord < params.order) : (ord += 1) {
+                if (current_len < 2) return .Null;
+
+                var write: usize = 0;
+                var j: usize = 1;
+                while (j < current_len) : (j += 1) {
+                    try timeseries.poll(j - 1);
+                    const dt = @as(f64, @floatFromInt(@as(i128, ts_buf[j]) - ts_buf[j - 1])) / 1000.0;
+                    if (dt > 0) {
+                        ts_buf[write] = ts_buf[j];
+                        val_buf[write] = (val_buf[j] - val_buf[j - 1]) / dt;
+                        write += 1;
+                    }
+                }
+                current_len = write;
+            }
+
+            if (current_len == 0) return .Null;
+
+            var results: std.ArrayList(Value) = .empty;
+            errdefer {
+                for (results.items) |*item| {
+                    deinitValue(item, allocator);
+                }
+                results.deinit(allocator);
+            }
+
+            var k: usize = 0;
+            while (k < current_len) : (k += 1) {
+                try timeseries.poll(k);
+                var obj = std.StringHashMap(Value).init(allocator);
+                errdefer obj.deinit();
+                try obj.put("ts", Value{ .Int = ts_buf[k] });
+                try obj.put("derivative", Value{ .Double = val_buf[k] });
+                try results.append(allocator, Value{ .Map = obj });
+            }
+
+            return Value{ .List = try results.toOwnedSlice(allocator) };
         },
     }
 }
@@ -676,6 +688,42 @@ pub fn executeFunction(
 // GAP-0290: Array-based analytic functions (take f64 slices directly)
 // ---------------------------------------------------------------------------
 
+/// An input the library cannot use is the caller's argument.
+fn libraryFailure(err: anyerror) error{ OutOfMemory, InvalidInput } {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidInput,
+    };
+}
+
+// CANARY: REQ=REQ-TS-DTW-INPUT-001; FEATURE="TimeSeriesAnalytics"; ASPECT=DtwInput; STATUS=TESTED; TEST=tests/test_audit_ts_wire.zig; OWNER=engine; UPDATED=2026-12-22
+/// The largest matrix the DTW library allocates.
+pub const max_dtw_cells: u64 = 33_554_432;
+
+/// The DTW library's backtrack writes past its buffer when no warping path has
+/// a finite cost: a band narrower than the length difference, a non-finite
+/// value, or accumulated squared differences that overflow. `reach` is the
+/// number of squared differences in one matrix cell. `differenced` checks the
+/// first differences, which is what derivative DTW aligns.
+fn checkDtwInput(a: []const f64, b: []const f64, window: usize, reach: usize, differenced: bool) !void {
+    const short: usize = @intFromBool(differenced);
+    const cells = std.math.mul(u64, a.len -| short, b.len -| short) catch return error.InvalidInput;
+    if (cells > max_dtw_cells) return error.InvalidInput;
+    if (window > 0 and window < @max(a.len, b.len) - @min(a.len, b.len)) return error.InvalidInput;
+    var largest: f64 = 0;
+    for ([_][]const f64{ a, b }) |series| {
+        for (series, 0..) |v, i| {
+            try timeseries.poll(i);
+            if (differenced and i == 0) continue;
+            const x = if (differenced) v - series[i - 1] else v;
+            if (!std.math.isFinite(x)) return error.InvalidInput;
+            largest = @max(largest, @abs(x));
+        }
+    }
+    const terms = @as(f64, @floatFromInt(a.len + b.len)) * @as(f64, @floatFromInt(@max(reach, 1)));
+    if (!std.math.isFinite(4 * largest * largest * terms)) return error.InvalidInput;
+}
+
 /// Constrained DTW distance between two f64 arrays.
 pub fn executeDTW(
     allocator: std.mem.Allocator,
@@ -683,7 +731,8 @@ pub fn executeDTW(
     b: []const f64,
     window: usize,
 ) !Value {
-    const result = dtw_mod.constrainedDTW(allocator, a, b, window) catch return .Null;
+    try checkDtwInput(a, b, window, 1, false);
+    const result = dtw_mod.constrainedDTW(allocator, a, b, window) catch |err| return libraryFailure(err);
     defer result.deinit(allocator);
     return Value{ .Double = result.distance };
 }
@@ -695,7 +744,8 @@ pub fn executeDTWDerivative(
     b: []const f64,
     window: usize,
 ) !Value {
-    const result = dtw_mod.derivativeDTW(allocator, a, b, window) catch return .Null;
+    try checkDtwInput(a, b, window, 1, true);
+    const result = dtw_mod.derivativeDTW(allocator, a, b, window) catch |err| return libraryFailure(err);
     defer result.deinit(allocator);
     return Value{ .Double = result.distance };
 }
@@ -706,7 +756,8 @@ pub fn executeDTWOpenEnd(
     a: []const f64,
     b: []const f64,
 ) !Value {
-    const result = dtw_mod.openEndDTW(allocator, a, b, 0) catch return .Null;
+    try checkDtwInput(a, b, 0, 1, false);
+    const result = dtw_mod.openEndDTW(allocator, a, b, 0) catch |err| return libraryFailure(err);
     defer result.deinit(allocator);
     return Value{ .Double = result.distance };
 }
@@ -718,7 +769,8 @@ pub fn executeDTWShape(
     b: []const f64,
     reach: usize,
 ) !Value {
-    const result = dtw_mod.shapeDTW(allocator, a, b, 0, reach) catch return .Null;
+    try checkDtwInput(a, b, 0, reach, false);
+    const result = dtw_mod.shapeDTW(allocator, a, b, 0, reach) catch |err| return libraryFailure(err);
     defer result.deinit(allocator);
     return Value{ .Double = result.distance };
 }
@@ -730,7 +782,8 @@ pub fn executeDTWSoft(
     b: []const f64,
     gamma: f64,
 ) !Value {
-    const result = dtw_mod.softDTW(allocator, a, b, gamma) catch return .Null;
+    if (!(gamma > 0)) return error.InvalidInput;
+    const result = dtw_mod.softDTW(allocator, a, b, gamma) catch |err| return libraryFailure(err);
     return Value{ .Double = result };
 }
 
@@ -747,11 +800,12 @@ pub fn executeCrossCorrelate(
     allocator: std.mem.Allocator,
     a: []const f64,
     b: []const f64,
-) Value {
-    const result = distances_mod.crossCorrelate(allocator, a, b) catch return .Null;
+) !Value {
+    const result = distances_mod.crossCorrelate(allocator, a, b) catch |err| return libraryFailure(err);
     var obj_map = std.StringHashMap(Value).init(allocator);
-    obj_map.put("lag", Value{ .Int = result.lag }) catch return .Null;
-    obj_map.put("correlation", Value{ .Double = result.correlation }) catch return .Null;
+    errdefer obj_map.deinit();
+    try obj_map.put("lag", Value{ .Int = result.lag });
+    try obj_map.put("correlation", Value{ .Double = result.correlation });
     return Value{ .Map = obj_map };
 }
 
@@ -760,8 +814,8 @@ pub fn executeSBD(
     allocator: std.mem.Allocator,
     a: []const f64,
     b: []const f64,
-) Value {
-    const result = distances_mod.sbd(allocator, a, b) catch return .Null;
+) !Value {
+    const result = distances_mod.sbd(allocator, a, b) catch |err| return libraryFailure(err);
     return Value{ .Double = result };
 }
 
@@ -1551,7 +1605,7 @@ test "ts_functions: cross_correlate" {
     const a = &[_]f64{ 1.0, 2.0, 3.0, 4.0, 5.0 };
     const b = &[_]f64{ 1.0, 2.0, 3.0, 4.0, 5.0 };
 
-    var result = executeCrossCorrelate(ally, a, b);
+    var result = try executeCrossCorrelate(ally, a, b);
     switch (result) {
         .Map => |*obj| {
             try std.testing.expect(obj.get("lag") != null);
@@ -1569,7 +1623,7 @@ test "ts_functions: sbd" {
     const a = &[_]f64{ 1.0, 2.0, 3.0, 4.0, 5.0 };
     const b = &[_]f64{ 1.0, 2.0, 3.0, 4.0, 5.0 };
 
-    const result = executeSBD(std.testing.allocator, a, b);
+    const result = try executeSBD(std.testing.allocator, a, b);
     try std.testing.expect(result == .Double);
     // SBD of identical series = 1 - max_correlation = 1 - 1 = 0
     try std.testing.expect(result.Double < 0.01);

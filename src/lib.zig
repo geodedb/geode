@@ -322,6 +322,9 @@ pub const benchmarks = struct {
 };
 // Time-series module
 pub const timeseries = @import("timeseries/timeseries.zig");
+pub const timeseries_gql = @import("timeseries/gql_functions.zig");
+pub const ts_scope = @import("execution/ts_scope.zig");
+pub const ts_dispatch = @import("execution/ts_dispatch.zig");
 
 // Re-export index modules for specialized data types
 pub const index = struct {

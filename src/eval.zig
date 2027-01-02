@@ -67,6 +67,8 @@ fn isPropagatableEvalError(err: EvalError) bool {
         EvalError.UnknownFunction,
         // GAP-0840: a strict-tenancy refusal must never degrade to NULL.
         EvalError.TenantScopeRequired,
+        // nor a refused permission.
+        EvalError.Unauthorized,
         // SONNY-3181: nor an argument nested past the evaluator's stack.
         EvalError.ExpressionTooDeep,
         // Item 5 of the SONNY-2686 review: neither may a refusal to answer

@@ -23,12 +23,44 @@ const ts_lib = @import("timeseries_lib");
 const ts_storage = @import("timeseries_storage_lib");
 const thread_pool = @import("thread_pool");
 const std = @import("std");
+const read_budget = @import("../read_budget.zig");
 
 // Re-export core store types at the same names the rest of Geode expects.
 pub const Point = ts_lib.Point;
 pub const PointF64 = ts_lib.PointF64;
-pub const SeriesKey = ts_lib.SeriesKey;
+pub const SeriesKey = struct {
+    device_id: i64,
+    metric: []const u8,
+    /// The engine id of a series outside the default tenant and graph (see
+    /// `execution/ts_scope.zig`). Null: the id of the two fields above, which
+    /// stored data has.
+    id: ?u128 = null,
+};
 pub const Series = ts_lib.Series;
+
+// CANARY: REQ=REQ-TS-QUERY-BOUNDS-001; FEATURE="TimeSeriesQueryBounds"; ASPECT=Core; STATUS=TESTED; TEST=tests/test_audit_ps1_timeseries_bounds.zig; OWNER=timeseries; UPDATED=2026-12-22
+/// Rows one query may produce. Width and range come from the client, so the
+/// row count is checked before the loop, not discovered by it.
+pub const max_result_rows: usize = 1_000_000;
+
+// CANARY: REQ=REQ-TS-READ-SCOPE-001; FEATURE="TimeSeriesReadScope"; ASPECT=CancelAndBudget; STATUS=TESTED; TEST=tests/test_audit_ps1_timeseries_bounds.zig; OWNER=timeseries; UPDATED=2026-12-22
+/// Loops over rows, buckets or points call this with their index, so a
+/// cancelled or over-budget read stops. Nothing happens without a read scope.
+pub fn poll(i: usize) read_budget.CheckError!void {
+    if (i % 1024 == 0) try read_budget.check();
+}
+
+pub const BoundsError = error{ InvalidInterval, TooManyRows, ValueOutOfRange };
+
+/// Steps of `width` needed to cover `[start_ts, end_ts)`.
+pub fn stepCount(start_ts: i64, end_ts: i64, width: i64) BoundsError!usize {
+    if (width <= 0) return error.InvalidInterval;
+    if (end_ts <= start_ts) return 0;
+    const span = @as(i128, end_ts) - start_ts;
+    const steps = @divTrunc(span + width - 1, width);
+    if (steps > max_result_rows) return error.TooManyRows;
+    return @intCast(steps);
+}
 
 /// GAP-0865 (a): durability posture for persistent stores.
 ///
@@ -161,7 +193,11 @@ fn replaceEmptyPlaintextStore(allocator: std.mem.Allocator, engine_config: ts_st
     const points: u64 = blk: {
         var eng = try ts_storage.engine.Engine.init(allocator, plain_config, pool);
         defer eng.deinit();
+        eng.mu.lockUncancelable(eng.io);
+        defer eng.mu.unlock(eng.io);
         var n: u64 = eng.active_mem.load(.acquire).point_count.load(.acquire);
+        // A replayed log can have started a flush.
+        if (eng.flushing_mem) |mem| n += mem.point_count.load(.acquire);
         for (eng.man.segments.items) |seg| n += @max(seg.point_count, 1);
         break :blk n;
     };
@@ -182,11 +218,65 @@ fn replaceEmptyPlaintextStore(allocator: std.mem.Allocator, engine_config: ts_st
 /// store without operator intervention.
 const auto_prune_interval_ms: i64 = 60_000;
 
+/// The top 32 bits of the id of a series outside the default tenant and graph
+/// (`ts_scope`).
+pub const scoped_id_tag: u128 = 0x7c6e_0de5 << 96;
+pub const scoped_id_tag_mask: u128 = 0xffff_ffff << 96;
+
+pub fn isScopedId(id: u128) bool {
+    return id & scoped_id_tag_mask == scoped_id_tag;
+}
+
+pub const AssignHook = struct { ctx: *anyopaque, run: *const fn (*anyopaque) anyerror!void };
+
+/// What a copy holds while it writes, so that its target cannot go away.
+pub const AssignGuard = struct {
+    ctx: *anyopaque,
+    /// Fails, holding nothing, once the target is gone.
+    enter: *const fn (*anyopaque) anyerror!void,
+    leave: *const fn (*anyopaque) void,
+};
+
+const AssignWatch = struct {
+    source: u128,
+    /// Everything before this has been read.
+    cursor: i64 = std.math.minInt(i64),
+    late: std.ArrayList(Point) = .empty,
+    failed: bool = false,
+    /// The windows have read all there was. Every later append is behind.
+    read_done: bool = false,
+    late_turn: bool = false,
+    /// Points the windows held, and points appended behind them.
+    read: u64 = 0,
+    noted: u64 = 0,
+    /// Segments whose blocks of the source have been decoded once.
+    verified: Verified = .empty,
+};
+
+/// Segment ids.
+const Verified = std.AutoHashMapUnmanaged(u64, void);
+
+/// The furthest from zero a timestamp of an engine-backed store may be. A flush
+/// subtracts timestamps, and then those differences, in i64: within this bound
+/// neither can overflow, in any order.
+pub const max_timestamp: i64 = (1 << 61) - 1;
+
 pub const Store = struct {
     allocator: std.mem.Allocator,
+    /// One `copySeries` at a time. Taken before `store_mutex`.
+    assign_mutex: std.Io.Mutex = std.Io.Mutex.init,
+    /// The running copy, under `store_mutex`.
+    assign_watch: ?*AssignWatch = null,
+    /// The most points one window of a copy holds, ties aside.
+    assign_window: usize = 65_536,
+    /// Test seam: run between two windows, with the store unlocked.
+    assign_hook: ?AssignHook = null,
+    verify_hook: ?AssignHook = null,
     engine: ?*ts_storage.engine.Engine,
     pool: ?*thread_pool.ThreadPool,
     config: StoreConfig,
+    /// The points of the in-memory store. Empty when an engine backs the
+    /// store: every read then comes from the engine.
     series_cache: std.AutoHashMap(u128, *Series),
     // B0 bug-1 fix: serialize all access to `series_cache` (and the per-series
     // point ArrayLists it owns). Before native `geode.ts.*` GQL ingest landed,
@@ -202,6 +292,10 @@ pub const Store = struct {
     // used everywhere else in geode (graph_store.zig, schema_provider.zig). The
     // `lockHere()`/`unlockHere()` helpers below keep the call sites readable.
     store_mutex: std.Io.Mutex = std.Io.Mutex.init,
+    /// Durable store only: no point of the series is later than this. Set by
+    /// the first backward lookup of a series, so that later ones start at its
+    /// end and not at the i64 maximum. Guarded by `store_mutex`.
+    newest: std.AutoHashMapUnmanaged(u128, i64) = .empty,
     // GAP-0865 (c): wall-clock ms of the last opportunistic retention pass
     // run from the ingest path. Guarded by `store_mutex`.
     last_auto_prune_ms: i64 = 0,
@@ -335,8 +429,9 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
-        self.invalidateSeriesCacheUnlocked();
+        self.freeSeriesCache();
         self.series_cache.deinit();
+        self.newest.deinit(self.allocator);
 
         if (self.engine) |eng| {
             // CANARY: REQ=REQ-SONNY-6619-TS-WAL-DIR-RELEASE; FEATURE="Timeseries"; ASPECT=WalDirHandleClosed; STATUS=TESTED; TEST=tests/test_sonny6619_offline.zig; OWNER=storage; UPDATED=2026-11-15
@@ -395,14 +490,10 @@ pub const Store = struct {
         const eng = self.engine orelse return 0;
         if (self.config.retention_max_age_ms == null) return 0;
         try eng.flush();
-        const removed = try eng.pruneExpired();
-        if (removed > 0) self.refreshSeriesCacheUnlocked(eng);
-        return removed;
+        return try eng.pruneExpired();
     }
 
-    /// Tear down every hydrated series (points + key memory). ONLY safe
-    /// from `deinit` — external `getSeries` holders would dangle otherwise.
-    fn invalidateSeriesCacheUnlocked(self: *Store) void {
+    fn freeSeriesCache(self: *Store) void {
         var it = self.series_cache.valueIterator();
         while (it.next()) |s_ptr| {
             const s = s_ptr.*;
@@ -413,30 +504,8 @@ pub const Store = struct {
         self.series_cache.clearRetainingCapacity();
     }
 
-    /// Re-hydrate every cached series from the engine after a retention
-    /// prune, IN PLACE: the `*Series` allocations handed out by `getSeries`
-    /// stay valid (only the points array is rebuilt — the same mutation
-    /// class `insertMany` already performs on cached series). On a refresh
-    /// error the series is left EMPTY (conservative: an empty cache entry
-    /// can never serve pruned points; the engine remains the source of
-    /// truth for `queryRange`/`last`). Caller must hold `store_mutex`.
-    fn refreshSeriesCacheUnlocked(self: *Store, eng: *ts_storage.engine.Engine) void {
-        var it = self.series_cache.iterator();
-        while (it.next()) |entry| {
-            const s = entry.value_ptr.*;
-            s.points.clearRetainingCapacity();
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena.deinit();
-            var iter = eng.queryPoints(arena.allocator(), entry.key_ptr.*, 0, std.math.maxInt(i64)) catch {
-                continue;
-            };
-            while (iter.next()) |pt| {
-                s.points.append(self.allocator, .{ .ts = pt.ts, .value = pt.value }) catch break;
-            }
-        }
-    }
-
     fn hashKeyStatic(k: SeriesKey) u128 {
+        if (k.id) |id| return id;
         var h1 = std.hash.Wyhash.init(0);
         h1.update(std.mem.asBytes(&k.device_id));
         h1.update(k.metric);
@@ -466,24 +535,39 @@ pub const Store = struct {
         if (pts.len == 0) return;
         self.lockHere();
         defer self.unlockHere();
+        return self.insertManyUnlocked(key, pts);
+    }
 
-        const sid = self.hashKey(key);
+    /// Keep for the running copy the points appended behind it. A failed
+    /// append may leave points unnoted; copying again finds them.
+    fn noteLateUnlocked(self: *Store, sid: u128, pts: []const Point) void {
+        const watch = self.assign_watch orelse return;
+        if (watch.source != sid) return;
+        for (pts) |p| {
+            if (p.ts >= watch.cursor) continue;
+            watch.late.append(self.allocator, p) catch {
+                watch.failed = true;
+                continue;
+            };
+            watch.noted += 1;
+        }
+    }
 
-        // Update cache if it exists, or create it
-        const series = try self.getOrCreateSeriesUnlocked(key);
-        try series.points.appendSlice(self.allocator, pts);
-
-        // Sort the cache array to maintain invariants
-        const cmpFn = struct {
-            fn less(_: void, a: Point, b: Point) bool {
-                return if (a.ts == b.ts) a.value < b.value else a.ts < b.ts;
-            }
-        }.less;
-        std.mem.sort(Point, series.points.items, {}, cmpFn);
-
+    fn insertManyUnlocked(self: *Store, key: SeriesKey, pts: []const Point) !void {
+        // A durable store caches nothing, so a write the engine refuses
+        // leaves no point behind.
         if (self.engine) |eng| {
+            for (pts) |point| {
+                if (point.ts < -max_timestamp or point.ts > max_timestamp) return error.TimestampOutOfRange;
+            }
             const engine_pts = @as([]const ts_storage.types.Point, @ptrCast(pts));
+            const sid = self.hashKey(key);
+            // Before the append: a failed one may still have kept points.
+            if (self.newest.getPtr(sid)) |hint| {
+                for (pts) |p| hint.* = @max(hint.*, p.ts);
+            }
             try eng.appendPoints(sid, engine_pts);
+            self.noteLateUnlocked(sid, pts);
 
             // GAP-0865 (c): opportunistic retention on the ingest path,
             // throttled to once per `auto_prune_interval_ms`, so a
@@ -502,80 +586,653 @@ pub const Store = struct {
                 const now_ms: i64 = @intCast(@divTrunc(now_ns, std.time.ns_per_ms));
                 if (now_ms - self.last_auto_prune_ms >= auto_prune_interval_ms) {
                     self.last_auto_prune_ms = now_ms;
-                    const removed = eng.pruneExpired() catch |err| blk: {
+                    _ = eng.pruneExpired() catch |err| {
                         std.log.scoped(.timeseries).warn(
                             "opportunistic retention prune failed: {s}",
                             .{@errorName(err)},
                         );
-                        break :blk 0;
                     };
-                    if (removed > 0) self.refreshSeriesCacheUnlocked(eng);
                 }
             }
+            return;
         }
+
+        const series = try self.getOrCreateSeriesUnlocked(key);
+        try series.points.appendSlice(self.allocator, pts);
+        self.noteLateUnlocked(self.hashKey(key), pts);
+
+        keepNewest(&series.points);
     }
 
-    pub fn last(self: *Store, key: SeriesKey) ?Point {
+    /// Sort by timestamp and keep the last write of each, as the engine does.
+    fn keepNewest(points: *std.ArrayList(Point)) void {
+        // Stable, so writes of one timestamp stay in the order they came.
+        std.mem.sort(Point, points.items, {}, timeLess);
+        var n: usize = 0;
+        for (points.items) |point| {
+            if (n > 0 and points.items[n - 1].ts == point.ts) n -= 1;
+            points.items[n] = point;
+            n += 1;
+        }
+        points.shrinkRetainingCapacity(n);
+    }
+
+    fn timeLess(_: void, a: Point, b: Point) bool {
+        return a.ts < b.ts;
+    }
+
+    pub fn last(self: *Store, key: SeriesKey) !?Point {
         self.lockHere();
         defer self.unlockHere();
         return self.lastUnlocked(key);
     }
 
-    fn lastUnlocked(self: *Store, key: SeriesKey) ?Point {
-        if (self.engine) |eng| {
-            const sid = self.hashKey(key);
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena.deinit();
-
-            var iter = eng.queryPoints(arena.allocator(), sid, 0, std.math.maxInt(i64)) catch return null;
-            var last_pt: ?ts_storage.types.Point = null;
-            while (iter.next()) |pt| {
-                last_pt = pt;
-            }
-            if (last_pt) |p| {
-                return Point{ .ts = p.ts, .value = p.value };
-            }
-            return null;
-        } else {
-            if (self.series_cache.get(self.hashKey(key))) |s| {
-                if (s.points.items.len > 0) return s.points.items[s.points.items.len - 1];
-            }
-            return null;
-        }
+    fn lastUnlocked(self: *Store, key: SeriesKey) !?Point {
+        return self.atOrBeforeUnlocked(key, std.math.maxInt(i64));
     }
 
-    pub fn valueBefore(self: *Store, key: SeriesKey, ts: i64) ?Point {
+    pub fn valueBefore(self: *Store, key: SeriesKey, ts: i64) !?Point {
         self.lockHere();
         defer self.unlockHere();
         return self.valueBeforeUnlocked(key, ts);
     }
 
-    fn valueBeforeUnlocked(self: *Store, key: SeriesKey, ts: i64) ?Point {
-        if (self.engine) |eng| {
-            const sid = self.hashKey(key);
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena.deinit();
+    fn valueBeforeUnlocked(self: *Store, key: SeriesKey, ts: i64) !?Point {
+        if (ts == std.math.minInt(i64)) return null;
+        return self.atOrBeforeUnlocked(key, ts - 1);
+    }
 
-            var iter = eng.queryPoints(arena.allocator(), sid, 0, ts - 1) catch return null;
-            var last_pt: ?ts_storage.types.Point = null;
-            while (iter.next()) |pt| {
-                last_pt = pt;
+    /// The window of a lookup's first pass is 2^10, and each pass widens it by
+    /// four up to 2^62. The pass after that asks for the whole remaining range,
+    /// so a lookup ends after at most this many.
+    const lookup_passes = 28;
+
+    fn lookupWidth(pass: usize) i64 {
+        return @as(i64, 1) << @intCast(10 + 2 * pass);
+    }
+
+    /// The last point in the narrowest window `[anchor - width, hi]` that has
+    /// one. The engine has no such query.
+    fn lastInWindowsUnlocked(self: *Store, eng: *ts_storage.engine.Engine, sid: u128, anchor: i64, hi: i64) !?Point {
+        const min_ts = std.math.minInt(i64);
+        var metered = read_budget.MeteredAllocator{ .inner = self.allocator };
+        var arena = std.heap.ArenaAllocator.init(metered.allocator());
+        defer arena.deinit();
+        for (0..lookup_passes) |pass| {
+            try read_budget.check();
+            const lo = if (pass + 1 == lookup_passes) min_ts else anchor -| lookupWidth(pass);
+            _ = arena.reset(.retain_capacity);
+            var iter = try eng.queryPoints(arena.allocator(), sid, lo, hi);
+            try read_budget.check();
+            var found: ?Point = null;
+            var n: usize = 0;
+            while (iter.next()) |pt| : (n += 1) {
+                try poll(n);
+                found = .{ .ts = pt.ts, .value = pt.value };
             }
-            if (last_pt) |p| {
-                return Point{ .ts = p.ts, .value = p.value };
-            }
-            return null;
-        } else {
-            if (self.series_cache.get(self.hashKey(key))) |s| {
-                var last_p: ?Point = null;
-                for (s.points.items) |p| {
-                    if (p.ts >= ts) break;
-                    last_p = p;
-                }
-                return last_p;
-            }
-            return null;
+            if (found != null or lo == min_ts) return found;
         }
+        unreachable;
+    }
+
+    /// The latest point at or before `ts`.
+    fn atOrBeforeUnlocked(self: *Store, key: SeriesKey, ts: i64) !?Point {
+        const sid = self.hashKey(key);
+        const eng = self.engine orelse {
+            const s = self.series_cache.get(sid) orelse return null;
+            const i = std.sort.upperBound(Point, s.points.items, ts, compareTs);
+            return if (i == 0) null else s.points.items[i - 1];
+        };
+        const newest = self.newest.get(sid) orelse newest: {
+            // Windows that end at the i64 maximum and start before now, so
+            // that only a recent part of the series is read.
+            const now_ns = std.Io.Clock.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real).raw.nanoseconds;
+            const now_ms: i64 = @intCast(@divTrunc(now_ns, std.time.ns_per_ms));
+            const latest = try self.lastInWindowsUnlocked(eng, sid, now_ms, std.math.maxInt(i64)) orelse return null;
+            try self.newest.put(self.allocator, sid, latest.ts);
+            break :newest latest.ts;
+        };
+        const hi = @min(ts, newest);
+        return self.lastInWindowsUnlocked(eng, sid, hi, hi);
+    }
+
+    /// The earliest point at or after `ts`.
+    fn atOrAfterUnlocked(self: *Store, key: SeriesKey, ts: i64) !?Point {
+        const sid = self.hashKey(key);
+        const eng = self.engine orelse {
+            const s = self.series_cache.get(sid) orelse return null;
+            const i = std.sort.lowerBound(Point, s.points.items, ts, compareTs);
+            return if (i == s.points.items.len) null else s.points.items[i];
+        };
+        const end = self.newest.get(sid) orelse std.math.maxInt(i64);
+        if (ts > end) return null;
+        var metered = read_budget.MeteredAllocator{ .inner = self.allocator };
+        var arena = std.heap.ArenaAllocator.init(metered.allocator());
+        defer arena.deinit();
+        for (0..lookup_passes) |pass| {
+            try read_budget.check();
+            const hi = if (pass + 1 == lookup_passes) end else @min(ts +| lookupWidth(pass), end);
+            _ = arena.reset(.retain_capacity);
+            var iter = try eng.queryPoints(arena.allocator(), sid, ts, hi);
+            try read_budget.check();
+            if (iter.next()) |pt| return .{ .ts = pt.ts, .value = pt.value };
+            if (hi == end) return null;
+        }
+        unreachable;
+    }
+
+    // CANARY: REQ=REQ-TS-SCOPE-002; FEATURE="TimeSeriesScope"; ASPECT=AssignOldSeries; STATUS=TESTED; TEST=tests/test_audit_ts_wire.zig; OWNER=timeseries; UPDATED=2026-12-22
+    /// Add to `to` the points of `from` that it does not already hold, and
+    /// return how many. Safe to run again after a failure or a crash.
+    pub fn copySeries(self: *Store, from: SeriesKey, to: SeriesKey) !u64 {
+        var copied: u64 = 0;
+        try self.copySeriesInto(from, to, &copied);
+        return copied;
+    }
+
+    // CANARY: REQ=REQ-TS-ASSIGN-WINDOWS-001; FEATURE="TimeSeriesAssign"; ASPECT=BoundedCopy; STATUS=TESTED; TEST=tests/test_audit_ps1_timeseries_bounds.zig; OWNER=timeseries; UPDATED=2026-12-22
+    /// `copySeries` that also counts into `copied` when it fails part way. It
+    /// copies one time window at a time, releases `store_mutex` in between, and
+    /// polls the read scope before each.
+    pub fn copySeriesInto(self: *Store, from: SeriesKey, to: SeriesKey, copied: *u64) !void {
+        return self.copySeriesGuarded(from, to, copied, null);
+    }
+
+    /// `copySeriesInto` that holds `guard` around each window.
+    pub fn copySeriesGuarded(self: *Store, from: SeriesKey, to: SeriesKey, copied: *u64, guard: ?AssignGuard) !void {
+        // Retention can remove a point appended behind the copy before it is
+        // copied. A second pass, which adds only what is missing, then succeeds.
+        self.copyPass(from, to, copied, guard) catch |err| switch (err) {
+            error.SeriesReadFailed => return self.copyPass(from, to, copied, guard),
+            else => return err,
+        };
+    }
+
+    fn copyPass(self: *Store, from: SeriesKey, to: SeriesKey, copied: *u64, guard: ?AssignGuard) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        while (!self.assign_mutex.tryLock()) {
+            try read_budget.check();
+            try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+        }
+        defer self.assign_mutex.unlock(io);
+
+        var watch = AssignWatch{ .source = self.hashKey(from) };
+        self.lockHere();
+        self.assign_watch = &watch;
+        self.unlockHere();
+        defer {
+            self.lockHere();
+            self.assign_watch = null;
+            watch.late.deinit(self.allocator);
+            watch.verified.deinit(self.allocator);
+            self.unlockHere();
+        }
+
+        // Decode every block of the source once, with the store unlocked.
+        if (self.engine) |eng| self.verifySegments(eng, watch.source, &watch.verified) catch |err| return readFailure(err);
+
+        // A series written before the bound can hold a point the target may not:
+        // then nothing of it is copied.
+        if (self.engine != null) {
+            for ([_][2]i64{ .{ std.math.minInt(i64), -max_timestamp - 1 }, .{ max_timestamp + 1, std.math.maxInt(i64) } }) |outside| {
+                const points = self.queryRange(from, outside[0], outside[1], self.allocator) catch |err| return readFailure(err);
+                defer self.allocator.free(points);
+                if (points.len > 0) return error.TimestampOutOfRange;
+            }
+        }
+
+        var metered = read_budget.MeteredAllocator{ .inner = self.allocator };
+        while (try self.copyWindow(from, to, &watch, metered.allocator(), copied, guard)) {
+            if (self.assign_hook) |hook| try hook.run(hook.ctx);
+        }
+    }
+
+    /// One hold of the store: the next window of the source, or of the points
+    /// appended behind it. False once there is neither.
+    fn copyWindow(self: *Store, from: SeriesKey, to: SeriesKey, watch: *AssignWatch, allocator: std.mem.Allocator, copied: *u64, guard: ?AssignGuard) !bool {
+        if (guard) |g| try g.enter(g.ctx);
+        defer if (guard) |g| g.leave(g.ctx);
+        self.lockHere();
+        defer self.unlockHere();
+        try read_budget.check();
+        if (watch.failed) return error.OutOfMemory;
+
+        const reading = self.assign_watch != null;
+        if (watch.late.items.len > 0 and (watch.late_turn or !reading)) {
+            watch.late_turn = false;
+            try self.copyLateUnlocked(from, to, watch, allocator, copied);
+            return reading or watch.late.items.len > 0;
+        }
+        if (!reading) return false;
+        watch.late_turn = true;
+
+        if (watch.read_done) {
+            try self.checkAllReadUnlocked(watch);
+            self.assign_watch = null;
+            return watch.late.items.len > 0;
+        }
+        const window = (self.readWindowUnlocked(from, watch.cursor, &watch.verified, allocator) catch |err| return readFailure(err)) orelse {
+            watch.cursor = std.math.maxInt(i64);
+            watch.read_done = true;
+            return true;
+        };
+        defer allocator.free(window.points);
+        // The cursor moves on, or the copy fails.
+        if (window.end < watch.cursor) return error.SeriesReadFailed;
+        try self.insertMissingUnlocked(to, window.points, .keep, allocator, copied);
+        watch.read += window.points.len + window.shadowed;
+
+        if (window.end == std.math.maxInt(i64)) {
+            watch.cursor = window.end;
+            watch.read_done = true;
+        } else watch.cursor = window.end + 1;
+        return true;
+    }
+
+    /// Fails unless the windows and the late points account for every point the
+    /// source holds, so that no fault in reading it passes for a full copy. The
+    /// count can be lax while a compaction or a prune runs during the copy: what
+    /// was read is then no longer all held, which leaves room for a lost point.
+    fn checkAllReadUnlocked(self: *Store, watch: *AssignWatch) !void {
+        var held = SeriesPoints{ .sid = watch.source };
+        if (self.engine) |eng| {
+            // A flush publishes its segment before it lets go of the memtable:
+            // counted between the two, its points are counted twice.
+            const io = std.Io.Threaded.global_single_threaded.io();
+            while (true) {
+                eng.mu.lockUncancelable(io);
+                const flushing = eng.flushing_mem != null;
+                eng.mu.unlock(io);
+                if (!flushing) break;
+                try read_budget.check();
+                try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+            }
+            walkEngine(eng, self.allocator, watch.source, std.math.minInt(i64), &watch.verified, &held) catch |err| return readFailure(err);
+        } else if (self.series_cache.get(watch.source)) |s| {
+            held.points = s.points.items.len;
+        }
+        if (watch.read + watch.noted < held.points) return error.SeriesReadFailed;
+    }
+
+    /// The points of one series, by the block headers and the memtables.
+    const SeriesPoints = struct {
+        sid: u128,
+        points: u64 = 0,
+
+        fn memory(self: *SeriesPoints, id: u128, points: []const ts_storage.types.Point) anyerror!void {
+            if (id == self.sid) self.points += points.len;
+        }
+
+        fn block(self: *SeriesPoints, header: ts_storage.segment.BlockHeader) anyerror!void {
+            if (header.series_id == self.sid) self.points += header.stats.count;
+        }
+    };
+
+    /// Copy what `to` lacks at the timestamps of the first window of late
+    /// points, and drop those. The source is read again, so that a point also
+    /// written to `to` is not doubled and one the source holds twice stays so.
+    fn copyLateUnlocked(self: *Store, from: SeriesKey, to: SeriesKey, watch: *AssignWatch, allocator: std.mem.Allocator, copied: *u64) !void {
+        const late = watch.late.items;
+        std.mem.sort(Point, late, {}, pointLess);
+        const window = (self.readWindowUnlocked(from, late[0].ts, &watch.verified, allocator) catch |err| return readFailure(err)) orelse return error.SeriesReadFailed;
+        defer allocator.free(window.points);
+
+        var done: usize = 0;
+        var i: usize = 0;
+        var kept: usize = 0;
+        for (window.points) |p| {
+            if (done < late.len and late[done].ts < p.ts) return error.SeriesReadFailed;
+            while (i < late.len and late[i].ts < p.ts) i += 1;
+            if (i < late.len and late[i].ts == p.ts) {
+                window.points[kept] = p;
+                kept += 1;
+                while (done < late.len and late[done].ts == p.ts) done += 1;
+            }
+        }
+        // Every late point up to the window's end has to have been there.
+        if (done == 0 or (done < late.len and late[done].ts <= window.end)) return error.SeriesReadFailed;
+        try self.insertMissingUnlocked(to, window.points[0..kept], .replace, allocator, copied);
+        watch.late.replaceRangeAssumeCapacity(0, done, &.{});
+    }
+
+    const Window = struct {
+        /// In `pointLess` order, owned by the caller.
+        points: []Point,
+        /// Every point from the cursor up to here is in `points`.
+        end: i64,
+        /// Stored points passed over for a newer write of their timestamp.
+        shadowed: u64,
+    };
+
+    /// About `assign_window` points of `key` from `cursor` on, or null when
+    /// there are none. The range can hold no point and still not be the last.
+    fn readWindowUnlocked(self: *Store, key: SeriesKey, cursor: i64, verified: *Verified, allocator: std.mem.Allocator) !?Window {
+        try read_budget.check();
+        const range = try self.planWindowUnlocked(key, cursor, verified, allocator) orelse return null;
+        var shadowed: u64 = 0;
+        const points = try self.collectUnlocked(key, range.first, range.end, self.assign_window, &shadowed, allocator);
+        std.mem.sort(Point, points, {}, pointLess);
+        const full = points.len >= self.assign_window;
+        return .{ .points = points, .end = if (full) points[points.len - 1].ts else range.end, .shadowed = shadowed };
+    }
+
+    /// Where a block or a memtable's part of a series starts, from the cursor
+    /// on, and how many points it has.
+    const Held = struct {
+        first: i64,
+        count: u64,
+
+        fn before(_: void, a: Held, b: Held) bool {
+            return a.first < b.first;
+        }
+    };
+
+    /// The range of the next window, from block headers and memtables alone.
+    /// The engine decodes every block a range touches, so the range ends where
+    /// the blocks it would touch hold more than a window. Blocks that start at
+    /// one timestamp, or overlap because points came out of time order, are
+    /// read together whatever they hold.
+    fn planWindowUnlocked(self: *Store, key: SeriesKey, cursor: i64, verified: *Verified, allocator: std.mem.Allocator) !?struct { first: i64, end: i64 } {
+        const sid = self.hashKey(key);
+        const eng = self.engine orelse {
+            const s = self.series_cache.get(sid) orelse return null;
+            const items = s.points.items;
+            const i = std.sort.lowerBound(Point, items, cursor, compareTs);
+            if (i == items.len) return null;
+            const last_in = i + @min(self.assign_window, items.len - i) - 1;
+            const rest = last_in + 1 == items.len;
+            return .{ .first = items[i].ts, .end = if (rest) std.math.maxInt(i64) else items[last_in].ts };
+        };
+
+        const Plan = struct {
+            sid: u128,
+            cursor: i64,
+            held: std.ArrayList(Held) = .empty,
+            allocator: std.mem.Allocator,
+
+            fn memory(plan: *@This(), id: u128, points: []const ts_storage.types.Point) anyerror!void {
+                if (id != plan.sid) return;
+                var held = Held{ .first = std.math.maxInt(i64), .count = 0 };
+                for (points) |p| {
+                    if (p.ts < plan.cursor) continue;
+                    held.first = @min(held.first, p.ts);
+                    held.count += 1;
+                }
+                if (held.count > 0) try plan.held.append(plan.allocator, held);
+            }
+
+            fn block(plan: *@This(), header: ts_storage.segment.BlockHeader) anyerror!void {
+                if (header.series_id != plan.sid or header.stats.max_ts < plan.cursor) return;
+                try plan.held.append(plan.allocator, .{ .first = @max(header.stats.min_ts, plan.cursor), .count = header.stats.count });
+            }
+        };
+        var plan = Plan{ .sid = sid, .cursor = cursor, .allocator = allocator };
+        defer plan.held.deinit(allocator);
+        try walkEngine(eng, allocator, sid, cursor, verified, &plan);
+
+        const held = plan.held.items;
+        if (held.len == 0) return null;
+        std.mem.sort(Held, held, {}, Held.before);
+        const first = held[0].first;
+        var count: u64 = 0;
+        for (held) |h| {
+            count += h.count;
+            if (count > self.assign_window and h.first > first) return .{ .first = first, .end = h.first - 1 };
+        }
+        return .{ .first = first, .end = std.math.maxInt(i64) };
+    }
+
+    /// Check the source's blocks before the copy takes the store. The file
+    /// lease is held for one segment at a time: one compacted away meanwhile is
+    /// passed over, and what replaced it is checked in the next round.
+    fn verifySegments(self: *Store, eng: *ts_storage.engine.Engine, sid: u128, verified: *Verified) !void {
+        const io = eng.io;
+        for (0..3) |_| {
+            var ids: std.ArrayList(u64) = .empty;
+            defer ids.deinit(self.allocator);
+            {
+                eng.mu.lockUncancelable(io);
+                defer eng.mu.unlock(io);
+                for (eng.man.segments.items) |seg| {
+                    if (!verified.contains(seg.id)) try ids.append(self.allocator, seg.id);
+                }
+            }
+            if (ids.items.len == 0) return;
+            for (ids.items) |id| {
+                try read_budget.check();
+                {
+                    eng.query_files.lockSharedUncancelable(io);
+                    defer eng.query_files.unlockShared(io);
+                    const listed = listed: {
+                        eng.mu.lockUncancelable(io);
+                        defer eng.mu.unlock(io);
+                        for (eng.man.segments.items) |seg| {
+                            if (seg.id == id) break :listed seg;
+                        }
+                        continue;
+                    };
+                    var reader = try openSegment(eng, self.allocator, id);
+                    defer reader.deinit();
+                    try verifySegment(self.allocator, &reader, sid, listed.point_count);
+                    try verified.put(eng.allocator, id, {});
+                }
+                if (self.verify_hook) |hook| try hook.run(hook.ctx);
+            }
+        }
+    }
+
+    fn openSegment(eng: *ts_storage.engine.Engine, allocator: std.mem.Allocator, id: u64) !ts_storage.segment.SegmentReader {
+        const path = try ts_storage.segment.segmentPath(allocator, eng.config.data_dir, id);
+        defer allocator.free(path);
+        return ts_storage.segment.SegmentReader.initWithEncryption(allocator, path, if (eng.config.encryption_key) |k| .{
+            .key = k,
+            .graph_uuid = eng.man.ts_uuid,
+            .segment_id = id,
+        } else null);
+    }
+
+    /// Count every block and decode those of `sid`. Read from the start, not
+    /// through the footer: neither the footer nor the headers are covered by
+    /// the tag of an encrypted block. The manifest says how many points the
+    /// segment has, unless it is from before it recorded that (0).
+    fn verifySegment(allocator: std.mem.Allocator, reader: *ts_storage.segment.SegmentReader, sid: u128, point_count: u64) !void {
+        var blocks = reader.iterator();
+        var points: u64 = 0;
+        var own: u32 = 0;
+        while (try blocks.next()) |block| {
+            try read_budget.check();
+            points += block.header.stats.count;
+            if (block.header.series_id != sid) continue;
+            own += 1;
+            try verifyBlock(allocator, block);
+        }
+        if (point_count != 0 and points != point_count) return error.BlockCorrupted;
+        if (reader.footer != null) {
+            const indexed = if (reader.findSeries(sid)) |hit| hit.count else 0;
+            if (own != indexed) return error.BlockCorrupted;
+        }
+    }
+
+    /// Give `visitor` every series of the memtables, then every block of every
+    /// segment that reaches `from_ts`: all of them, or those of `series`.
+    /// Appends, flushes and compactions go on meanwhile: the segment list and
+    /// both memtables are taken under one lock, and the file lease keeps the
+    /// listed files until they are read, as in `Engine.queryPoints`. With
+    /// `verified`, a segment's blocks are decoded before its headers are seen.
+    fn walkEngine(eng: *ts_storage.engine.Engine, allocator: std.mem.Allocator, series: ?u128, from_ts: i64, verified: ?*Verified, visitor: anytype) !void {
+        const Visitor = @TypeOf(visitor);
+        const io = eng.io;
+        eng.query_files.lockSharedUncancelable(io);
+        defer eng.query_files.unlockShared(io);
+
+        var segments: std.ArrayList(ts_storage.manifest.SegmentMeta) = .empty;
+        defer segments.deinit(allocator);
+        {
+            eng.mu.lockUncancelable(io);
+            defer eng.mu.unlock(io);
+            for (eng.man.segments.items) |seg| {
+                if (seg.max_ts >= from_ts) try segments.append(allocator, seg);
+            }
+            const memory = std.meta.Child(Visitor).memory;
+            try eng.active_mem.load(.acquire).forEachSeries(visitor, memory);
+            if (eng.flushing_mem) |mem| try mem.forEachSeries(visitor, memory);
+        }
+
+        for (segments.items) |seg| {
+            try read_budget.check();
+            var reader = try openSegment(eng, allocator, seg.id);
+            defer reader.deinit();
+            if (verified) |v| {
+                if (!v.contains(seg.id)) {
+                    try verifySegment(allocator, &reader, series.?, seg.point_count);
+                    try v.put(eng.allocator, seg.id, {});
+                }
+            }
+            var blocks = reader.iterator();
+            var remaining: u32 = std.math.maxInt(u32);
+            if (series) |sid| {
+                if (reader.findSeries(sid)) |hit| {
+                    blocks.offset = hit.offset;
+                    remaining = hit.count;
+                } else if (reader.footer != null) continue;
+            }
+            while (remaining > 0) : (remaining -= 1) {
+                const block = try blocks.next() orelse break;
+                if (series) |sid| {
+                    // The footer says these blocks are this series'.
+                    if (reader.footer != null and block.header.series_id != sid) return error.BlockCorrupted;
+                }
+                try visitor.block(block.header);
+            }
+        }
+    }
+
+    /// A header is trusted only once its block has been decoded, which checks
+    /// the CRC, or the tag, which does not cover the header.
+    fn verifyBlock(allocator: std.mem.Allocator, block: ts_storage.segment.Block) !void {
+        const stats = block.header.stats;
+        if (stats.count == 0 or stats.min_ts > stats.max_ts) return error.BlockCorrupted;
+        // An arena: the library frees its buffer twice when a decode fails.
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const points = try block.decodePoints(arena.allocator());
+        // The windows of a copy are planned from the header, so every point has
+        // to be where it says.
+        if (points.len != stats.count or points[0].ts != stats.min_ts or points[points.len - 1].ts != stats.max_ts) return error.BlockCorrupted;
+        for (points[1..], points[0 .. points.len - 1]) |p, prev| {
+            if (p.ts < prev.ts) return error.BlockCorrupted;
+        }
+        var sum: i128 = 0;
+        var lowest: i64 = std.math.maxInt(i64);
+        var highest: i64 = std.math.minInt(i64);
+        for (points) |p| {
+            sum += p.value;
+            lowest = @min(lowest, p.value);
+            highest = @max(highest, p.value);
+        }
+        if (sum != stats.sum or lowest != stats.min_value or highest != stats.max_value) return error.BlockCorrupted;
+        if (points[0].value != stats.first_value or points[points.len - 1].value != stats.last_value) return error.BlockCorrupted;
+    }
+
+    /// Insert the points of `source` (in `pointLess` order) that `to` lacks.
+    /// Where `to` has another value at a timestamp, `held_value` says whether
+    /// it stays.
+    fn insertMissingUnlocked(self: *Store, to: SeriesKey, source: []Point, held_value: enum { keep, replace }, allocator: std.mem.Allocator, copied: *u64) !void {
+        if (source.len == 0) return;
+        const held = self.queryRangeUnlocked(to, source[0].ts, source[source.len - 1].ts, allocator) catch |err| return readFailure(err);
+        defer allocator.free(held);
+        std.mem.sort(Point, held, {}, pointLess);
+
+        var missing: std.ArrayList(Point) = .empty;
+        defer missing.deinit(allocator);
+        var h: usize = 0;
+        var i: usize = 0;
+        while (i < source.len) {
+            const at = source[i].ts;
+            var end = i;
+            while (end < source.len and source[end].ts == at) end += 1;
+            const group = source[i..end];
+            i = end;
+            while (h < held.len and held[h].ts < at) h += 1;
+            // A value the source does not have there is the target's own write.
+            // Without one, what the target lacks is left from an earlier copy.
+            var own = false;
+            var k = h;
+            while (k < held.len and held[k].ts == at) : (k += 1) {
+                if (std.sort.binarySearch(Point, group, held[k], pointOrder) == null) own = true;
+            }
+            if (own and held_value == .keep) continue;
+            for (group) |p| {
+                while (h < held.len and pointLess({}, held[h], p)) h += 1;
+                if (h < held.len and held[h].ts == p.ts and held[h].value == p.value) {
+                    h += 1;
+                } else try missing.append(allocator, p);
+            }
+        }
+
+        var done: usize = 0;
+        while (done < missing.items.len) {
+            const batch = missing.items[done..@min(done + assign_batch, missing.items.len)];
+            try self.insertManyUnlocked(to, batch);
+            done += batch.len;
+            copied.* += batch.len;
+        }
+    }
+
+    /// A copy reads and writes; its caller must tell which failed.
+    fn readFailure(err: anyerror) error{ OutOfMemory, ReadQueryCancelled, ReadQueryBudgetExceeded, SeriesReadFailed } {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ReadQueryCancelled => error.ReadQueryCancelled,
+            error.ReadQueryBudgetExceeded => error.ReadQueryBudgetExceeded,
+            else => error.SeriesReadFailed,
+        };
+    }
+
+    /// Within the engine's batch limit.
+    const assign_batch = 16_384;
+
+    fn pointOrder(a: Point, b: Point) std.math.Order {
+        if (a.ts != b.ts) return std.math.order(a.ts, b.ts);
+        return std.math.order(a.value, b.value);
+    }
+
+    fn pointLess(_: void, a: Point, b: Point) bool {
+        return if (a.ts == b.ts) a.value < b.value else a.ts < b.ts;
+    }
+
+    /// How many stored series have an id derived from `(device_id, metric)`
+    /// alone, which is what the default tenant on the default graph has.
+    pub fn countUnscopedSeries(self: *Store, allocator: std.mem.Allocator) !u64 {
+        self.lockHere();
+        defer self.unlockHere();
+        var seen: std.AutoHashMapUnmanaged(u128, void) = .empty;
+        defer seen.deinit(allocator);
+
+        const eng = self.engine orelse {
+            var it = self.series_cache.keyIterator();
+            while (it.next()) |id| if (!isScopedId(id.*)) try seen.put(allocator, id.*, {});
+            return seen.count();
+        };
+        const Count = struct {
+            seen: *std.AutoHashMapUnmanaged(u128, void),
+            allocator: std.mem.Allocator,
+
+            fn memory(count: *@This(), id: u128, _: []const ts_storage.types.Point) anyerror!void {
+                if (!isScopedId(id)) try count.seen.put(count.allocator, id, {});
+            }
+
+            fn block(count: *@This(), header: ts_storage.segment.BlockHeader) anyerror!void {
+                if (!isScopedId(header.series_id)) try count.seen.put(count.allocator, header.series_id, {});
+            }
+        };
+        var count = Count{ .seen = &seen, .allocator = allocator };
+        try walkEngine(eng, allocator, null, std.math.minInt(i64), null, &count);
+        return seen.count();
+    }
+
+    fn compareTs(ts: i64, p: Point) std.math.Order {
+        return std.math.order(ts, p.ts);
     }
 
     /// Query the points in `[start_ts, end_ts]` — INCLUSIVE of both bounds in
@@ -592,6 +1249,13 @@ pub const Store = struct {
     }
 
     fn queryRangeUnlocked(self: *Store, key: SeriesKey, start_ts: i64, end_ts: i64, allocator: std.mem.Allocator) ![]Point {
+        var shadowed: u64 = 0;
+        return self.collectUnlocked(key, start_ts, end_ts, std.math.maxInt(usize), &shadowed, allocator);
+    }
+
+    /// The range, ended early once it holds `limit` points and the next one
+    /// has a later timestamp.
+    fn collectUnlocked(self: *Store, key: SeriesKey, start_ts: i64, end_ts: i64, limit: usize, shadowed: *u64, allocator: std.mem.Allocator) ![]Point {
         var points: std.ArrayList(Point) = .empty;
         errdefer points.deinit(allocator);
 
@@ -603,17 +1267,33 @@ pub const Store = struct {
             // caller's raw allocator here leaked the iterator's heap/slice
             // allocations on every durable-path queryRange (found by the
             // GAP-0865 durability suite under std.testing.allocator).
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            var metered = read_budget.MeteredAllocator{ .inner = self.allocator };
+            var arena = std.heap.ArenaAllocator.init(metered.allocator());
             defer arena.deinit();
+            try read_budget.check();
             var iter = try eng.queryPoints(arena.allocator(), sid, start_ts, end_ts);
 
-            while (iter.next()) |pt| {
+            // timeseries-storage 0.2.27 returns every copy and has no count.
+            const counts = @hasField(@TypeOf(iter.*), "superseded");
+            var n: usize = 0;
+            while (true) : (n += 1) {
+                // Before `next`, which also counts the copies of the point it
+                // returns, and the point that ends a window is read again.
+                if (counts) shadowed.* = iter.superseded;
+                const pt = iter.next() orelse {
+                    if (counts) shadowed.* = iter.superseded;
+                    break;
+                };
+                try poll(n);
+                if (points.items.len >= limit and pt.ts != points.items[points.items.len - 1].ts) break;
                 try points.append(allocator, .{ .ts = pt.ts, .value = pt.value });
             }
         } else {
             if (self.series_cache.get(self.hashKey(key))) |s| {
-                for (s.points.items) |p| {
+                for (s.points.items, 0..) |p, i| {
+                    try poll(i);
                     if (p.ts >= start_ts and p.ts <= end_ts) {
+                        if (points.items.len >= limit and p.ts != points.items[points.items.len - 1].ts) break;
                         try points.append(allocator, p);
                     }
                 }
@@ -622,23 +1302,27 @@ pub const Store = struct {
         return points.toOwnedSlice(allocator);
     }
 
-    pub fn getSeries(self: *Store, key: SeriesKey) ?*Series {
+    /// The points of `key`, oldest first, copied under `store_mutex`. A
+    /// `*Series` must not leave the lock: a concurrent insert reallocates its
+    /// points. A missing series is empty and is not added to the cache.
+    pub fn copyPoints(self: *Store, key: SeriesKey, allocator: std.mem.Allocator) ![]Point {
         self.lockHere();
         defer self.unlockHere();
-        if (self.series_cache.get(self.hashKey(key))) |s| return s;
-        if (self.engine != null) {
-            return self.getOrCreateSeriesUnlocked(key) catch null;
-        }
-        return null;
+        return self.queryRangeUnlocked(key, std.math.minInt(i64), std.math.maxInt(i64), allocator);
     }
 
-    /// Public, lock-acquiring wrapper. Internal callers that already hold
-    /// `store_mutex` MUST use `getOrCreateSeriesUnlocked` instead to avoid a
-    /// re-entrant deadlock on the non-recursive mutex.
-    pub fn getOrCreateSeries(self: *Store, key: SeriesKey) !*Series {
+    /// The point at `ts`, or the closest one before it.
+    pub fn pointAt(self: *Store, key: SeriesKey, ts: i64) !?Point {
         self.lockHere();
         defer self.unlockHere();
-        return self.getOrCreateSeriesUnlocked(key);
+        return self.atOrBeforeUnlocked(key, ts);
+    }
+
+    /// The point at `ts`, or the closest one after it.
+    pub fn pointFrom(self: *Store, key: SeriesKey, ts: i64) !?Point {
+        self.lockHere();
+        defer self.unlockHere();
+        return self.atOrAfterUnlocked(key, ts);
     }
 
     fn getOrCreateSeriesUnlocked(self: *Store, key: SeriesKey) !*Series {
@@ -646,6 +1330,7 @@ pub const Store = struct {
         if (self.series_cache.get(hk)) |s| return s;
 
         const s = try self.allocator.create(Series);
+        errdefer self.allocator.destroy(s);
         s.* = .{
             .key = .{
                 .device_id = key.device_id,
@@ -653,15 +1338,7 @@ pub const Store = struct {
             },
             .points = .empty,
         };
-
-        if (self.engine) |eng| {
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena.deinit();
-            var iter = try eng.queryPoints(arena.allocator(), hk, 0, std.math.maxInt(i64));
-            while (iter.next()) |pt| {
-                try s.points.append(self.allocator, .{ .ts = pt.ts, .value = pt.value });
-            }
-        }
+        errdefer self.allocator.free(s.key.metric);
 
         try self.series_cache.put(hk, s);
         return s;
@@ -678,24 +1355,24 @@ pub const Store = struct {
         self.lockHere();
         defer self.unlockHere();
 
+        const steps = try stepCount(start_ts, end_ts, bucket_seconds);
         const points = try self.queryRangeUnlocked(key, start_ts, end_ts, allocator);
         defer allocator.free(points);
 
         var results: std.ArrayList(ts_lib.store.BucketAvgRow) = .empty;
         errdefer results.deinit(allocator);
 
-        if (end_ts <= start_ts) return results.toOwnedSlice(allocator);
-
-        const bucket_ms = bucket_seconds;
-        var current_bucket_start = start_ts;
         var pt_idx: usize = 0;
 
-        while (current_bucket_start < end_ts) : (current_bucket_start += bucket_ms) {
-            const bucket_end = current_bucket_start + bucket_ms;
+        for (0..steps) |i| {
+            try poll(i);
+            const current_bucket_start: i64 = @intCast(@as(i128, start_ts) + @as(i128, @intCast(i)) * bucket_seconds);
+            const bucket_end = @as(i128, current_bucket_start) + bucket_seconds;
             var sum: i128 = 0;
             var count: i64 = 0;
 
             while (pt_idx < points.len and points[pt_idx].ts < bucket_end) {
+                try poll(pt_idx);
                 sum += points[pt_idx].value;
                 count += 1;
                 pt_idx += 1;
@@ -724,19 +1401,19 @@ pub const Store = struct {
         self.lockHere();
         defer self.unlockHere();
 
+        const steps = try stepCount(start_ts, end_ts, interval_ms);
         const points = try self.queryRangeUnlocked(key, start_ts, end_ts, allocator);
         defer allocator.free(points);
 
         var results: std.ArrayList(ts_lib.store.SampleRow) = .empty;
         errdefer results.deinit(allocator);
 
-        if (end_ts <= start_ts) return results.toOwnedSlice(allocator);
-
-        var current_bucket_start = start_ts;
         var pt_idx: usize = 0;
 
-        while (current_bucket_start < end_ts) : (current_bucket_start += interval_ms) {
-            const bucket_end = current_bucket_start + interval_ms;
+        for (0..steps) |i| {
+            try poll(i);
+            const current_bucket_start: i64 = @intCast(@as(i128, start_ts) + @as(i128, @intCast(i)) * interval_ms);
+            const bucket_end = @as(i128, current_bucket_start) + interval_ms;
 
             var sum: i128 = 0;
             var count: i64 = 0;
@@ -746,6 +1423,7 @@ pub const Store = struct {
             var last_val: ?i64 = null;
 
             while (pt_idx < points.len and points[pt_idx].ts < bucket_end) {
+                try poll(pt_idx);
                 const val = points[pt_idx].value;
                 if (first == null) first = val;
                 last_val = val;
@@ -760,7 +1438,7 @@ pub const Store = struct {
             if (count > 0) {
                 switch (agg) {
                     .avg => result_val = @intCast(@divTrunc(sum, count)),
-                    .sum => result_val = @intCast(sum),
+                    .sum => result_val = std.math.cast(i64, sum) orelse return error.ValueOutOfRange,
                     .min => result_val = min,
                     .max => result_val = max,
                     .count => result_val = count,
@@ -794,9 +1472,9 @@ test "ts: insert/order/last/asof" {
     defer st.deinit();
     const key = SeriesKey{ .device_id = 1, .metric = "temp" };
     try st.insertMany(key, &.{ .{ .ts = 100, .value = 10 }, .{ .ts = 90, .value = 9 }, .{ .ts = 110, .value = 11 } });
-    const l = st.last(key).?;
+    const l = (try st.last(key)).?;
     try std.testing.expect(l.ts == 110 and l.value == 11);
-    const p = st.valueBefore(key, 105).?;
+    const p = (try st.valueBefore(key, 105)).?;
     try std.testing.expect(p.ts == 100 and p.value == 10);
 }
 
@@ -866,7 +1544,7 @@ test "ts: valueAt and lastValue" {
     });
 
     // Test lastValue
-    const last = st.last(key).?;
+    const last = (try st.last(key)).?;
     try std.testing.expect(last.ts == 3000 and last.value == 300);
 
     // Test valueAt (exact match)
@@ -1065,9 +1743,9 @@ test "ts: valueAt — empty series returns null" {
 
     const key = SeriesKey{ .device_id = 5, .metric = "empty" };
     // Create the series with zero points. insertMany short-circuits on
-    // empty slices, so go straight through getOrCreateSeries to ensure
+    // empty slices, so go straight through getOrCreateSeriesUnlocked to ensure
     // an empty-points series object exists in the cache.
-    const series = try st.getOrCreateSeries(key);
+    const series = try st.getOrCreateSeriesUnlocked(key);
     const result = series.valueAt(1000);
     try std.testing.expect(result == null);
 }
@@ -1199,7 +1877,7 @@ test "ts: persist-restart-query via StoreConfig" {
 
         try st2.loadFromDisk();
 
-        const last = st2.last(key);
+        const last = try st2.last(key);
         try std.testing.expect(last != null);
         try std.testing.expectEqual(@as(i64, 300), last.?.ts);
         try std.testing.expectEqual(@as(i64, 219), last.?.value);

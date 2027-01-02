@@ -217,7 +217,7 @@ test "GAP-0865a best_effort durability degrades to in-memory instead of failing"
     defer st.deinit();
     try testing.expect(st.engine == null);
     try st.insertMany(key_a, &.{.{ .ts = 500, .value = 5 }});
-    const l = st.last(key_a) orelse return error.InMemoryWriteLost;
+    const l = (try st.last(key_a)) orelse return error.InMemoryWriteLost;
     try testing.expectEqual(@as(i64, 500), l.ts);
 }
 

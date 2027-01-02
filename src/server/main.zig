@@ -1251,16 +1251,6 @@ fn tuneServerMalloc() void {
     _ = c.mallopt(M_TRIM_THRESHOLD, 128 * 1024);
 }
 
-// GAP-0839: replay persisted tenants into the live HierarchyManager and the
-// per-tenant quota manager after the registry hydrates from disk. The registry
-// is the durable source of truth; the hierarchy and quota manager are derived
-// runtime structures that must be rebuilt on every start.
-//
-// addTenant requires a tenant's parent to already exist in the hierarchy, but
-// the registry snapshot is unordered, so we iterate to a fixed point: each pass
-// adds every tenant whose parent is already present (or has no parent), until a
-// pass makes no progress (any residue is an orphaned parent reference, which we
-// log and skip rather than fail server startup over).
 // CANARY: REQ=REQ-GAP-0848-TENANCY-DEFAULT-001; FEATURE="StrictTenancyAutoDefault"; ASPECT=ServerInit; STATUS=TESTED; TEST=tests/test_gap0848_tenancy_default.zig; OWNER=security; UPDATED=2026-06-09
 // GAP-0848: resolve and apply the effective strict-tenancy mode. Reads the
 // GEODE_PERMISSIVE_TENANCY break-glass opt-out, delegates the decision to the
@@ -1292,6 +1282,16 @@ fn applyEffectiveStrictTenancy(gpa: std.mem.Allocator, explicit_strict: bool, mu
     }
 }
 
+// GAP-0839: replay persisted tenants into the live HierarchyManager and the
+// per-tenant quota manager after the registry hydrates from disk. The registry
+// is the durable source of truth; the hierarchy and quota manager are derived
+// runtime structures that must be rebuilt on every start.
+//
+// addTenant requires a tenant's parent to already exist in the hierarchy, but
+// the registry snapshot is unordered, so we iterate to a fixed point: each pass
+// adds every tenant whose parent is already present (or has no parent), until a
+// pass makes no progress (any residue is an orphaned parent reference, which we
+// log and skip rather than fail server startup over).
 fn rehydrateTenantDerivedState(
     gpa: std.mem.Allocator,
     reg: *geode.tenant_registry.TenantRegistry,
@@ -2920,6 +2920,7 @@ pub fn main() !void {
         // loadFromDisk is a no-op kept for API symmetry.
         try ts_store.loadFromDisk();
         eval.setGlobalTimeseriesStore(&ts_store);
+        if (geode.tenancy.isStrictTenancy()) geode.ts_dispatch.warnSeriesWithoutTenant(gpa);
         defer eval.setGlobalTimeseriesStore(null);
 
         // GAP-0268: Wire the persistence-loop hooks: a light (O(dirty))

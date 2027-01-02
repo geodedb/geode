@@ -21,6 +21,10 @@
 const std = @import("std");
 const ast = @import("../gql/ast.zig");
 const value_types = @import("../value_types.zig");
+const read_budget = @import("../read_budget.zig");
+const graph_store = @import("../graph_store.zig");
+const execution = @import("../execution.zig");
+const ts_scope = @import("../execution/ts_scope.zig");
 const ts_module = @import("../timeseries/timeseries.zig");
 const ts_gql = @import("../timeseries/gql_functions.zig");
 
@@ -38,11 +42,33 @@ const evalExpr = eval.evalExpr;
 /// Priority: (1) per-Env pointer, (2) per-graph store via adapter, (3) global.
 fn resolveTimeseriesStore(env: Env, graph_name: ?[]const u8) ?*TimeseriesStore {
     // Safety: @constCast is required because the external timeseries
-    // library's getSeries/hashKey methods take *Store (mutable pointer)
+    // library's read methods take *Store (mutable pointer)
     // even though they only perform read operations.  The Store is
     // effectively read-only at query time.
     if (env.timeseries_store) |ptr| return @constCast(ptr);
     return eval.getTimeseriesStoreForGraph(graph_name);
+}
+
+/// The key of the series `(device_id, metric)` names for the session being
+/// evaluated (`ts_scope.seriesKey`).
+fn seriesKeyFor(allocator: std.mem.Allocator, env: Env, device_id: i64, metric: []const u8) EvalError!ts_module.SeriesKey {
+    const context: ?*const execution.ExecutionContext = if (env.exec_context) |ptr|
+        @ptrCast(@alignCast(ptr))
+    else
+        execution.getActiveContext();
+    if (context) |ctx| {
+        return ts_scope.seriesKey(allocator, ctx.*, .read, device_id, metric) catch |err| switch (err) {
+            error.Unauthorized => EvalError.Unauthorized,
+            error.TenantScopeRequired => EvalError.TenantScopeRequired,
+            error.InvalidArgs => EvalError.InvalidArgs,
+            error.OutOfMemory => EvalError.OutOfMemory,
+            error.Unsupported => EvalError.Unsupported,
+        };
+    }
+    // A server's sessions always have a context. An evaluation without one
+    // cannot say whose series it would read.
+    if (env.timeseries_store == null and graph_store.getGlobalAdapter() != null) return EvalError.Unauthorized;
+    return .{ .device_id = device_id, .metric = metric };
 }
 
 /// Convert a timeseries gql_functions.Value to the canonical value_types.Value.
@@ -57,6 +83,7 @@ fn tsValueToCanonical(tv: ts_gql.Value, allocator: std.mem.Allocator) EvalError!
         .List => |arr| blk: {
             const out = allocator.alloc(Value, arr.len) catch return EvalError.OutOfMemory;
             for (arr, 0..) |item, idx| {
+                try ts_module.poll(idx);
                 out[idx] = try tsValueToCanonical(item, allocator);
             }
             break :blk .{ .List = out };
@@ -99,17 +126,31 @@ pub fn evalTimeseriesValue(
         return EvalError.TypeMismatch;
     }
 
-    const key = ts_module.SeriesKey{
-        .device_id = device_id_val.Int,
-        .metric = metric_val.Str,
-    };
+    const key = try seriesKeyFor(allocator, env, device_id_val.Int, metric_val.Str);
 
-    if (store.getSeries(key)) |series| {
-        if (series.valueAt(ts_val.Int)) |pt| {
-            return @as(?Value, .{ .Int = pt.value });
-        }
-    }
+    const found = store.pointAt(key, ts_val.Int) catch |err| return switch (err) {
+        error.OutOfMemory => readError(EvalError.OutOfMemory),
+        error.ReadQueryCancelled => EvalError.ReadQueryCancelled,
+        error.ReadQueryBudgetExceeded => EvalError.ReadQueryBudgetExceeded,
+        else => EvalError.Unsupported,
+    };
+    if (found) |pt| return @as(?Value, .{ .Int = pt.value });
     return @as(?Value, .{ .Null = {} });
+}
+
+/// The metered allocator refuses memory once the read scope is over budget,
+/// which shows up as whatever the refused call made of it.
+fn readError(err: EvalError) EvalError {
+    return if (read_budget.exceeded()) EvalError.ReadQueryBudgetExceeded else err;
+}
+
+fn analyticsError(err: anyerror) EvalError {
+    return switch (err) {
+        error.InvalidInput => EvalError.InvalidArgs,
+        error.ReadQueryCancelled => EvalError.ReadQueryCancelled,
+        error.ReadQueryBudgetExceeded => EvalError.ReadQueryBudgetExceeded,
+        else => EvalError.OutOfMemory,
+    };
 }
 
 /// GAP-0282/0290: Dispatch timeseries.* GQL function calls.
@@ -119,6 +160,22 @@ pub fn evalTimeseriesValue(
 ///   dtw_shape, dtw_soft, cosine_similarity, cross_correlate, sbd.
 pub fn evalTimeseriesFunction(
     allocator: std.mem.Allocator,
+    function_name: []const u8,
+    args: []*ast.Expr,
+    env: Env,
+) EvalError!?Value {
+    // Intermediates are charged to the read scope. The values returned are made
+    // with `allocator`: a map keeps its allocator, and `metered` ends here.
+    var metered = read_budget.MeteredAllocator{ .inner = allocator };
+    const result = dispatchTimeseriesFunction(allocator, metered.allocator(), function_name, args, env) catch |err|
+        return readError(err);
+    if (read_budget.exceeded()) return EvalError.ReadQueryBudgetExceeded;
+    return result;
+}
+
+fn dispatchTimeseriesFunction(
+    allocator: std.mem.Allocator,
+    work: std.mem.Allocator,
     function_name: []const u8,
     args: []*ast.Expr,
     env: Env,
@@ -134,7 +191,7 @@ pub fn evalTimeseriesFunction(
     if (std.ascii.eqlIgnoreCase(suffix, "value")) return null;
 
     // GAP-0290: Array-based functions take f64 list args directly (no device_id/metric)
-    if (try evalArrayBasedTsFunction(allocator, suffix, args, env)) |result| {
+    if (try evalArrayBasedTsFunction(allocator, work, suffix, args, env)) |result| {
         return result;
     }
 
@@ -149,10 +206,7 @@ pub fn evalTimeseriesFunction(
 
     if (device_id_val != .Int or metric_val != .Str) return EvalError.TypeMismatch;
 
-    const key = ts_module.SeriesKey{
-        .device_id = device_id_val.Int,
-        .metric = metric_val.Str,
-    };
+    const key = try seriesKeyFor(allocator, env, device_id_val.Int, metric_val.Str);
 
     // Build the TSFunctionCall based on the suffix
     var call: ts_gql.TSFunctionCall = undefined;
@@ -315,7 +369,13 @@ pub fn evalTimeseriesFunction(
         return null; // Unknown timeseries function
     }
 
-    const ts_result = ts_gql.executeFunction(store, call, allocator) catch return EvalError.OutOfMemory;
+    const ts_result = ts_gql.executeFunction(store, call, work) catch |err| return switch (err) {
+        error.ReadQueryCancelled => EvalError.ReadQueryCancelled,
+        error.ReadQueryBudgetExceeded => EvalError.ReadQueryBudgetExceeded,
+        error.InvalidInterval, error.TooManyRows, error.ValueOutOfRange, error.TooMuchWork, error.InvalidInput => EvalError.InvalidArgs,
+        error.OutOfMemory => EvalError.OutOfMemory,
+        else => EvalError.Unsupported,
+    };
     return try tsValueToCanonical(ts_result, allocator);
 }
 
@@ -334,6 +394,7 @@ fn parseAggregation(s: []const u8) ?ts_module.lib.store.Aggregation {
 /// directly (no series key). Returns null if the suffix doesn't match any array-based function.
 fn evalArrayBasedTsFunction(
     allocator: std.mem.Allocator,
+    work: std.mem.Allocator,
     suffix: []const u8,
     args: []*ast.Expr,
     env: Env,
@@ -348,6 +409,10 @@ fn evalArrayBasedTsFunction(
             const list = val.List;
             const out = alloc.alloc(f64, list.len) catch return EvalError.OutOfMemory;
             for (list, 0..) |item, i| {
+                ts_module.poll(i) catch |err| {
+                    alloc.free(out);
+                    return err;
+                };
                 out[i] = value_types.toDouble(item) orelse switch (item) {
                     .Real => |r| @as(f64, r),
                     else => {
@@ -366,14 +431,15 @@ fn evalArrayBasedTsFunction(
         const a_val = try evalExpr(allocator, args[0].*, env);
         const b_val = try evalExpr(allocator, args[1].*, env);
         const w_val = try evalExpr(allocator, args[2].*, env);
-        const a_arr = try extractF64List(allocator, a_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(a_arr);
-        const b_arr = try extractF64List(allocator, b_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(b_arr);
+        const a_arr = try extractF64List(work, a_val) orelse return EvalError.TypeMismatch;
+        defer work.free(a_arr);
+        const b_arr = try extractF64List(work, b_val) orelse return EvalError.TypeMismatch;
+        defer work.free(b_arr);
         if (w_val != .Int) return EvalError.TypeMismatch;
         // SONNY-2769: a negative window aborted the server in the cast.
         if (w_val.Int < 0) return EvalError.InvalidArgs;
-        const ts_result = ts_gql.executeDTW(allocator, a_arr, b_arr, @intCast(w_val.Int)) catch return EvalError.OutOfMemory;
+        ts_gql.checkWork(a_arr.len, b_arr.len, 1) catch return EvalError.InvalidArgs;
+        const ts_result = ts_gql.executeDTW(work, a_arr, b_arr, @intCast(w_val.Int)) catch |err| return analyticsError(err);
         return try tsValueToCanonical(ts_result, allocator);
     } else if (std.ascii.eqlIgnoreCase(suffix, "dtw_derivative")) {
         // dtw_derivative(vals_a, vals_b, window)
@@ -381,24 +447,26 @@ fn evalArrayBasedTsFunction(
         const a_val = try evalExpr(allocator, args[0].*, env);
         const b_val = try evalExpr(allocator, args[1].*, env);
         const w_val = try evalExpr(allocator, args[2].*, env);
-        const a_arr = try extractF64List(allocator, a_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(a_arr);
-        const b_arr = try extractF64List(allocator, b_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(b_arr);
+        const a_arr = try extractF64List(work, a_val) orelse return EvalError.TypeMismatch;
+        defer work.free(a_arr);
+        const b_arr = try extractF64List(work, b_val) orelse return EvalError.TypeMismatch;
+        defer work.free(b_arr);
         if (w_val != .Int) return EvalError.TypeMismatch;
         if (w_val.Int < 0) return EvalError.InvalidArgs; // SONNY-2769: see dtw
-        const ts_result = ts_gql.executeDTWDerivative(allocator, a_arr, b_arr, @intCast(w_val.Int)) catch return EvalError.OutOfMemory;
+        ts_gql.checkWork(a_arr.len, b_arr.len, 1) catch return EvalError.InvalidArgs;
+        const ts_result = ts_gql.executeDTWDerivative(work, a_arr, b_arr, @intCast(w_val.Int)) catch |err| return analyticsError(err);
         return try tsValueToCanonical(ts_result, allocator);
     } else if (std.ascii.eqlIgnoreCase(suffix, "dtw_open_end")) {
         // dtw_open_end(vals_a, vals_b)
         if (args.len != 2) return null;
         const a_val = try evalExpr(allocator, args[0].*, env);
         const b_val = try evalExpr(allocator, args[1].*, env);
-        const a_arr = try extractF64List(allocator, a_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(a_arr);
-        const b_arr = try extractF64List(allocator, b_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(b_arr);
-        const ts_result = ts_gql.executeDTWOpenEnd(allocator, a_arr, b_arr) catch return EvalError.OutOfMemory;
+        const a_arr = try extractF64List(work, a_val) orelse return EvalError.TypeMismatch;
+        defer work.free(a_arr);
+        const b_arr = try extractF64List(work, b_val) orelse return EvalError.TypeMismatch;
+        defer work.free(b_arr);
+        ts_gql.checkWork(a_arr.len, b_arr.len, 1) catch return EvalError.InvalidArgs;
+        const ts_result = ts_gql.executeDTWOpenEnd(work, a_arr, b_arr) catch |err| return analyticsError(err);
         return try tsValueToCanonical(ts_result, allocator);
     } else if (std.ascii.eqlIgnoreCase(suffix, "dtw_shape")) {
         // dtw_shape(vals_a, vals_b, reach)
@@ -406,13 +474,16 @@ fn evalArrayBasedTsFunction(
         const a_val = try evalExpr(allocator, args[0].*, env);
         const b_val = try evalExpr(allocator, args[1].*, env);
         const r_val = try evalExpr(allocator, args[2].*, env);
-        const a_arr = try extractF64List(allocator, a_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(a_arr);
-        const b_arr = try extractF64List(allocator, b_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(b_arr);
+        const a_arr = try extractF64List(work, a_val) orelse return EvalError.TypeMismatch;
+        defer work.free(a_arr);
+        const b_arr = try extractF64List(work, b_val) orelse return EvalError.TypeMismatch;
+        defer work.free(b_arr);
         if (r_val != .Int) return EvalError.TypeMismatch;
         if (r_val.Int < 0) return EvalError.InvalidArgs; // SONNY-2769: see dtw
-        const ts_result = ts_gql.executeDTWShape(allocator, a_arr, b_arr, @intCast(r_val.Int)) catch return EvalError.OutOfMemory;
+        // A reach past both inputs only repeats their ends.
+        if (r_val.Int > @max(a_arr.len, b_arr.len)) return EvalError.InvalidArgs;
+        ts_gql.checkWork(a_arr.len, b_arr.len, @intCast(r_val.Int)) catch return EvalError.InvalidArgs;
+        const ts_result = ts_gql.executeDTWShape(work, a_arr, b_arr, @intCast(r_val.Int)) catch |err| return analyticsError(err);
         return try tsValueToCanonical(ts_result, allocator);
     } else if (std.ascii.eqlIgnoreCase(suffix, "dtw_soft")) {
         // dtw_soft(vals_a, vals_b, gamma)
@@ -420,23 +491,24 @@ fn evalArrayBasedTsFunction(
         const a_val = try evalExpr(allocator, args[0].*, env);
         const b_val = try evalExpr(allocator, args[1].*, env);
         const g_val = try evalExpr(allocator, args[2].*, env);
-        const a_arr = try extractF64List(allocator, a_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(a_arr);
-        const b_arr = try extractF64List(allocator, b_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(b_arr);
+        const a_arr = try extractF64List(work, a_val) orelse return EvalError.TypeMismatch;
+        defer work.free(a_arr);
+        const b_arr = try extractF64List(work, b_val) orelse return EvalError.TypeMismatch;
+        defer work.free(b_arr);
         // GAP-0866: parsed float literals evaluate to .Decimal — accept all numerics.
         const gamma = value_types.toDouble(g_val) orelse return EvalError.TypeMismatch;
-        const ts_result = ts_gql.executeDTWSoft(allocator, a_arr, b_arr, gamma) catch return EvalError.OutOfMemory;
+        ts_gql.checkWork(a_arr.len, b_arr.len, 1) catch return EvalError.InvalidArgs;
+        const ts_result = ts_gql.executeDTWSoft(work, a_arr, b_arr, gamma) catch |err| return analyticsError(err);
         return try tsValueToCanonical(ts_result, allocator);
     } else if (std.ascii.eqlIgnoreCase(suffix, "cosine_similarity")) {
         // cosine_similarity(vals_a, vals_b)
         if (args.len != 2) return null;
         const a_val = try evalExpr(allocator, args[0].*, env);
         const b_val = try evalExpr(allocator, args[1].*, env);
-        const a_arr = try extractF64List(allocator, a_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(a_arr);
-        const b_arr = try extractF64List(allocator, b_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(b_arr);
+        const a_arr = try extractF64List(work, a_val) orelse return EvalError.TypeMismatch;
+        defer work.free(a_arr);
+        const b_arr = try extractF64List(work, b_val) orelse return EvalError.TypeMismatch;
+        defer work.free(b_arr);
         const ts_result = ts_gql.executeCosineSimilarity(a_arr, b_arr);
         return try tsValueToCanonical(ts_result, allocator);
     } else if (std.ascii.eqlIgnoreCase(suffix, "cross_correlate")) {
@@ -444,22 +516,22 @@ fn evalArrayBasedTsFunction(
         if (args.len != 2) return null;
         const a_val = try evalExpr(allocator, args[0].*, env);
         const b_val = try evalExpr(allocator, args[1].*, env);
-        const a_arr = try extractF64List(allocator, a_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(a_arr);
-        const b_arr = try extractF64List(allocator, b_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(b_arr);
-        const ts_result = ts_gql.executeCrossCorrelate(allocator, a_arr, b_arr);
+        const a_arr = try extractF64List(work, a_val) orelse return EvalError.TypeMismatch;
+        defer work.free(a_arr);
+        const b_arr = try extractF64List(work, b_val) orelse return EvalError.TypeMismatch;
+        defer work.free(b_arr);
+        const ts_result = ts_gql.executeCrossCorrelate(work, a_arr, b_arr) catch |err| return analyticsError(err);
         return try tsValueToCanonical(ts_result, allocator);
     } else if (std.ascii.eqlIgnoreCase(suffix, "sbd")) {
         // sbd(vals_a, vals_b)
         if (args.len != 2) return null;
         const a_val = try evalExpr(allocator, args[0].*, env);
         const b_val = try evalExpr(allocator, args[1].*, env);
-        const a_arr = try extractF64List(allocator, a_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(a_arr);
-        const b_arr = try extractF64List(allocator, b_val) orelse return EvalError.TypeMismatch;
-        defer allocator.free(b_arr);
-        const ts_result = ts_gql.executeSBD(allocator, a_arr, b_arr);
+        const a_arr = try extractF64List(work, a_val) orelse return EvalError.TypeMismatch;
+        defer work.free(a_arr);
+        const b_arr = try extractF64List(work, b_val) orelse return EvalError.TypeMismatch;
+        defer work.free(b_arr);
+        const ts_result = ts_gql.executeSBD(work, a_arr, b_arr) catch |err| return analyticsError(err);
         return try tsValueToCanonical(ts_result, allocator);
     }
 

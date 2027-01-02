@@ -1088,6 +1088,7 @@ test "cluster: unreplicated write surfaces fail closed (no silent divergence)" {
         .{ .name = "fulltext-rebuild", .query = "CALL geode.fts.rebuild('fcidx')" },
         .{ .name = "tenant-create", .query = "CALL geode.tenant.create('fctenant')" },
         .{ .name = "policy-ddl-create-policy", .query = "CREATE POLICY fcpol ON GRAPH * FOR READ" },
+        .{ .name = "ts-assign", .query = "CALL geode.ts.assign(1, 'm', 'acme', 'default')" },
         // SONNY-3034: the geode.rls.* restrictions are stored in
         // __geode_security, which has no replication slice.
         .{ .name = "rls-add-deny-policy", .query = "CALL geode.rls.add_deny_policy('default', 'FcSecret', 'fcuser')" },

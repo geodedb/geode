@@ -72,6 +72,7 @@ const tenant_registry = @import("../security/tenant_registry.zig");
 const tenant_quota = @import("../security/tenant_quota.zig");
 const graph_store = @import("../graph_store.zig");
 const cluster_mod = @import("../distributed/cluster.zig");
+const ts_dispatch = @import("ts_dispatch.zig");
 const tenancy = @import("tenancy.zig");
 const rls_core = @import("rls");
 const rls_types = @import("rls_types");
@@ -359,7 +360,7 @@ fn handleCreate(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure) !Exe
     // SONNY-7102: the deployment is multi-tenant from now on; strict
     // tenancy turns on now (when the server armed it at startup), not at
     // the next restart.
-    _ = tenancy.noteTenantCreated(tenant_id);
+    if (tenancy.noteTenantCreated(tenant_id)) ts_dispatch.warnSeriesWithoutTenant(allocator);
 
     const columns = try allocator.alloc([]const u8, 3);
     columns[0] = try allocator.dupe(u8, "tenant_id");

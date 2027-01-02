@@ -27,6 +27,7 @@
 const std = @import("std");
 
 const logging = @import("logging");
+const scope_lock = @import("scope_lock.zig");
 const log = logging.scoped("tenant_registry");
 const Attr = logging.Attr;
 
@@ -251,6 +252,8 @@ pub const TenantRegistry = struct {
     /// (`geode.tenant.list` / `show`), across a restart, until a retry
     /// finishes; no child tenant can be created under it meanwhile.
     pub fn markDropping(self: *TenantRegistry, tenant_id: []const u8) !void {
+        scope_lock.lock();
+        defer scope_lock.unlock();
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         if (std.mem.eql(u8, tenant_id, DEFAULT_TENANT_ID)) return RegistryError.TenantReserved;
@@ -279,6 +282,8 @@ pub const TenantRegistry = struct {
     ///     wired: the durable registry's parent links are the source of truth
     ///     for the hierarchy, so we refuse to orphan descendants here too.
     pub fn drop(self: *TenantRegistry, tenant_id: []const u8) !void {
+        scope_lock.lock();
+        defer scope_lock.unlock();
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
 

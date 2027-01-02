@@ -46,7 +46,7 @@ All 7 development phases from the TODO list have been successfully implemented:
 
 Native Geode GQL extension (ISO GQL `CALL`-procedure form, the analog of
 `CALL geode.fts.search`) backed by the external `timeseries-storage` LSM
-library. A series is identified by a `(device_id, metric)` pair. `ts` and
+library. A series is identified by its tenant, graph, `device_id` and `metric`. `ts` and
 `value` are **integers (`i64`) only** this release — float/decimal values are
 rejected.
 
