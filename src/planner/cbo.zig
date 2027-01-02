@@ -28,9 +28,7 @@ const planner = @import("../planner.zig");
 // cost-based plan choice: `src/server/index_optimizer.zig`, named here before,
 // was never compiled and was removed (SONNY-6298). EXPLAIN reports the
 // per-operator seed model in `src/planner/cost_explain.zig`. What remains
-// here is the genuinely shared piece: `StatsRegistry` (used by
-// `src/planner/cost_model.zig`)
-// and a truthful `explainEstimateJSON` that derives per-scan-node row
+// here is `StatsRegistry` and a truthful `explainEstimateJSON` that derives per-scan-node row
 // estimates from collected statistics.
 
 /// Default row estimate for a label scan when no statistics have been

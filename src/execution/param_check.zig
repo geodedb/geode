@@ -40,6 +40,7 @@
 
 const std = @import("std");
 const ast = @import("../gql/ast.zig");
+const name_set = @import("../gql/name_set.zig");
 const Value = @import("../value_types.zig").Value;
 const scope_check = @import("scope_check.zig");
 
@@ -53,10 +54,36 @@ pub const Error = error{ MissingParameter, OutOfMemory, VariableKindConflict, Re
 /// it defines with LET). `values`: the supplied parameters' values (empty:
 /// not known, and a SKIP or LIMIT parameter's value is not checked).
 pub fn checkProgram(program: *const ast.Program, supplied: []const []const u8, values: []const Value) Error!void {
-    for (program.statements) |*stmt| try checkStatement(stmt, supplied, values);
+    var known = try Supplied.init(supplied, values);
+    defer known.deinit();
+    for (program.statements) |*stmt| try checkWith(stmt, &known);
 }
 
 pub fn checkStatement(stmt: *const ast.Statement, supplied: []const []const u8, values: []const Value) Error!void {
+    var known = try Supplied.init(supplied, values);
+    defer known.deinit();
+    try checkWith(stmt, &known);
+}
+
+/// The supplied parameters by name, the first of a name.
+const Supplied = struct {
+    index: std.StringHashMapUnmanaged(usize) = .empty,
+    /// Empty: not known.
+    values: []const Value,
+
+    fn init(names: []const []const u8, values: []const Value) Error!Supplied {
+        var out: Supplied = .{ .values = if (values.len == names.len) values else &.{} };
+        errdefer out.deinit();
+        for (names, 0..) |name, i| _ = try out.index.getOrPutValue(std.heap.smp_allocator, name, i);
+        return out;
+    }
+
+    fn deinit(s: *Supplied) void {
+        s.index.deinit(std.heap.smp_allocator);
+    }
+};
+
+fn checkWith(stmt: *const ast.Statement, supplied: *const Supplied) Error!void {
     var sfa = std.heap.stackFallback(4096, std.heap.smp_allocator);
     var c = Collector{ .alloc = sfa.get(), .vars = scope_check.Checker.init(std.heap.smp_allocator) };
     defer c.deinit();
@@ -113,7 +140,7 @@ pub fn checkStatement(stmt: *const ast.Statement, supplied: []const []const u8, 
     if (c.invalid_insert) return error.InvalidInsertPattern;
     if (c.wrong_arity) return error.WrongArgumentCount;
     for (c.used.items) |u| {
-        if (has(supplied, u.name) or c.defines(u.scope, u.name)) continue;
+        if (supplied.index.contains(u.name) or u.scope.has(u.name)) continue;
         return error.MissingParameter;
     }
     if (c.out_of_scope) return error.VariableNotInScope;
@@ -122,13 +149,10 @@ pub fn checkStatement(stmt: *const ast.Statement, supplied: []const []const u8, 
     // request supplies is a non-negative integer. Any other value (-1, 2.0,
     // '2', null) read as "no window", so every row came back. One a LET
     // defines is checked where the LET is evaluated (`execution.windowParam`).
-    if (values.len == supplied.len) for (c.windows.items) |u| {
-        if (c.defines(u.scope, u.name)) continue;
-        for (supplied, values) |name, value| {
-            if (!std.mem.eql(u8, name, u.name)) continue;
-            if (!validWindowValue(value)) return error.InvalidWindowParameter;
-            break;
-        }
+    if (supplied.values.len > 0) for (c.windows.items) |u| {
+        if (u.scope.has(u.name)) continue;
+        const i = supplied.index.get(u.name) orelse continue;
+        if (!validWindowValue(supplied.values[i])) return error.InvalidWindowParameter;
     };
 }
 
@@ -148,52 +172,37 @@ pub fn checkStatement(stmt: *const ast.Statement, supplied: []const []const u8, 
 ///   `-[:T]-` stored a directed edge and `[:T|U]` stored a T edge; a stored
 ///   edge has exactly one type, so neither several types nor a quantifier
 ///   is accepted.
-fn insertPatternInvalid(p: ast.GraphPattern, bound: ?ast.GraphPattern) bool {
-    var declared_buf: [64][]const u8 = undefined;
-    var declared: usize = 0;
+fn insertPatternInvalid(alloc: std.mem.Allocator, p: ast.GraphPattern, bound: ?ast.GraphPattern) !bool {
+    var named: Names = .empty;
+    defer named.deinit(alloc);
+    if (bound) |b| for (b.chains) |chain| {
+        if (chain.head) |h| if (h.name) |n| try named.put(alloc, n, {});
+        for (chain.hops) |hop| for ([_]?[]const u8{ hop.left.name, hop.right.name }) |name| {
+            if (name) |n| try named.put(alloc, n, {});
+        };
+    };
     for (p.chains) |chain| {
         // The node positions of the path: the head, or each hop's right
         // with the first hop's left (a hop's left is the hop before's right).
         const first: ?ast.NodePattern = if (chain.hops.len == 0) chain.head else chain.hops[0].left;
-        if (first) |n| {
-            if (nodeInvalid(n, bound, declared_buf[0..declared])) return true;
-            if (n.name) |name| if (declared < declared_buf.len) {
-                declared_buf[declared] = name;
-                declared += 1;
-            };
-        }
+        if (first) |n| if (try nodeInvalid(alloc, n, &named)) return true;
         for (chain.hops) |hop| {
             if (hop.rel.dir == .undirected) return true;
             if (hop.rel.types.len > 1) return true;
             if (hop.rel.min_len != null or hop.rel.max_len != null) return true;
-            if (nodeInvalid(hop.right, bound, declared_buf[0..declared])) return true;
-            if (hop.right.name) |name| if (declared < declared_buf.len) {
-                declared_buf[declared] = name;
-                declared += 1;
-            };
+            if (try nodeInvalid(alloc, hop.right, &named)) return true;
         }
     }
     return false;
 }
 
-fn nodeInvalid(n: ast.NodePattern, bound: ?ast.GraphPattern, declared: []const []const u8) bool {
+const Names = std.StringHashMapUnmanaged(void);
+
+/// Whether `n` specifies a node that is `named` already, which it then is.
+fn nodeInvalid(alloc: std.mem.Allocator, n: ast.NodePattern, named: *Names) !bool {
     const name = n.name orelse return false;
-    const specified = n.labels.len > 0 or n.props != null;
-    if (!specified) return false;
-    if (has(declared, name)) return true;
-    const b = bound orelse return false;
-    return patternNames(b, name);
-}
-
-fn patternNames(p: ast.GraphPattern, name: []const u8) bool {
-    for (p.chains) |chain| {
-        if (chain.head) |h| if (h.name) |n| if (std.mem.eql(u8, n, name)) return true;
-        for (chain.hops) |hop| {
-            if (hop.left.name) |n| if (std.mem.eql(u8, n, name)) return true;
-            if (hop.right.name) |n| if (std.mem.eql(u8, n, name)) return true;
-        }
-    }
-    return false;
+    const known = (try named.getOrPut(alloc, name)).found_existing;
+    return known and (n.labels.len > 0 or n.props != null);
 }
 
 /// A SKIP or LIMIT value: a non-negative integer.
@@ -204,18 +213,9 @@ pub fn validWindowValue(v: Value) bool {
     };
 }
 
-fn has(names: []const []const u8, name: []const u8) bool {
-    for (names) |n| {
-        if (std.mem.eql(u8, n, name)) return true;
-    }
-    return false;
-}
-
 const Kind = enum(u8) { stmt, query, expr };
-/// `scope`: the innermost `LET $x` in force where the item sits
-/// (`Collector.lets`), or `no_scope`.
-const Item = struct { ptr: *const anyopaque, kind: Kind, scope: u32 };
-const no_scope = std.math.maxInt(u32);
+/// `scope`: the `LET $x` in force where the item sits.
+const Item = struct { ptr: *const anyopaque, kind: Kind, scope: LetScope };
 
 // CANARY: REQ=REQ-SONNY-3248-LET-SCOPE; FEATURE="ParameterBinding"; ASPECT=LetScope; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist_r4b.zig; OWNER=engine; UPDATED=2026-09-28
 /// SONNY-3248 (round-4a review M-3): a `LET $x` defines $x for the query it
@@ -224,23 +224,19 @@ const no_scope = std.math.maxInt(u32);
 /// statement: `MATCH (q) WHERE q.i IN (LET $z = 1 MATCH (k) WHERE k.i = $z
 /// RETURN k.i) RETURN $z` names a $z the outer query does not define, and is
 /// refused with 42P02 (it read null).
-/// Each LET is a link in a chain to the LET around it (`lets`); a use is
-/// resolved up the chain it was found in.
-const Let = struct { parent: u32, name: []const u8 };
+const LetScope = name_set.Scope(std.array_hash_map.StringContext);
 
 const Collector = struct {
     alloc: std.mem.Allocator,
     stack: std.ArrayList(Item) = .empty,
     /// The parameters the statement names, each with the LET scope it is in.
-    used: std.ArrayList(struct { name: []const u8, scope: u32 }) = .empty,
+    used: std.ArrayList(struct { name: []const u8, scope: LetScope }) = .empty,
     /// The SKIP and LIMIT parameters among them.
-    windows: std.ArrayList(struct { name: []const u8, scope: u32 }) = .empty,
-    /// Every `LET $x = ...`, linked to the LET scope around it.
-    lets: std.ArrayList(Let) = .empty,
+    windows: std.ArrayList(struct { name: []const u8, scope: LetScope }) = .empty,
     /// The LET scope of what is being visited.
-    scope: u32 = no_scope,
+    scope: LetScope = .empty,
     /// The LET scope a query found while visiting it starts in.
-    query_scope: u32 = no_scope,
+    query_scope: LetScope = .empty,
     failed: bool = false,
     /// SONNY-3367: a pattern names one variable as two kinds of element.
     kind_conflict: bool = false,
@@ -264,7 +260,6 @@ const Collector = struct {
         c.stack.deinit(c.alloc);
         c.used.deinit(c.alloc);
         c.windows.deinit(c.alloc);
-        c.lets.deinit(c.alloc);
     }
 
     fn push(c: *Collector, kind: Kind, ptr: *const anyopaque) void {
@@ -280,14 +275,16 @@ const Collector = struct {
         };
     }
 
-    fn defines(c: *const Collector, scope: u32, name: []const u8) bool {
-        var at = scope;
-        while (at != no_scope) {
-            const let = c.lets.items[at];
-            if (std.mem.eql(u8, let.name, name)) return true;
-            at = let.parent;
-        }
-        return false;
+    fn checkInsert(c: *Collector, p: ast.GraphPattern, bound: ?ast.GraphPattern) void {
+        if (insertPatternInvalid(c.alloc, p, bound)) |invalid| {
+            if (invalid) c.invalid_insert = true;
+        } else |_| c.failed = true;
+    }
+
+    fn checkSetList(c: *Collector, clauses: []const ast.SetClause, ends: []const usize) void {
+        if (setListRepeatsTarget(c.alloc, clauses, ends)) |repeats| {
+            if (repeats) c.repeated_set_target = true;
+        } else |_| c.failed = true;
     }
 
     fn isProcedure(c: *const Collector, e: *const ast.Expr) bool {
@@ -306,24 +303,24 @@ const Collector = struct {
         if (T == ast.GraphPattern) {
             // A CREATE, INSERT or MERGE statement's own pattern (a query's
             // patterns are checked together in `visitFields`).
-            if (patternKindsConflict(c.alloc, &.{v.*}, null, &.{})) |conflict| {
+            if (patternKindsConflict(c.alloc, v.*)) |conflict| {
                 if (conflict) c.kind_conflict = true;
             } else |_| c.failed = true;
         }
         if (T == ast.CreateStatement or T == ast.InsertStatement) {
-            if (insertPatternInvalid(v.pattern, null)) c.invalid_insert = true;
+            c.checkInsert(v.pattern, null);
         }
         if (T == ast.ForStatement) {
             // SONNY-3367 (round 4b-1b review I-A): a FOR's variables are
             // values, not elements, in the query it runs.
             if (v.body) |body| {
-                if (forKindsConflict(c.alloc, v, body, &.{})) |conflict| {
+                if (forKindsConflict(c.alloc, v, body, &.empty)) |conflict| {
                     if (conflict) c.kind_conflict = true;
                 } else |_| c.failed = true;
             }
         }
         if (T == ast.MergeStatement) {
-            if (setListRepeatsTarget(v.on_create, v.on_create_ends) or setListRepeatsTarget(v.on_match, v.on_match_ends)) c.repeated_set_target = true;
+            for ([_][]const ast.SetClause{ v.on_create, v.on_match }, [_][]const usize{ v.on_create_ends, v.on_match_ends }) |clauses, ends| c.checkSetList(clauses, ends);
             if (mergeAliasRepeatsTarget(v)) c.repeated_set_target = true;
         }
         if (comptime !holds(T)) return;
@@ -359,19 +356,18 @@ const Collector = struct {
             // yet defined.
             for (v.let_bindings) |*binding| {
                 c.push(.expr, &binding.value);
-                c.lets.append(c.alloc, .{ .parent = c.scope, .name = binding.variable }) catch {
+                c.scope = c.scope.with(c.vars.arena.allocator(), binding.variable) catch {
                     c.failed = true;
                     return;
                 };
-                c.scope = @intCast(c.lets.items.len - 1);
             }
             c.query_scope = c.scope;
             if (queryKindsConflict(c.alloc, v)) |conflict| {
                 if (conflict) c.kind_conflict = true;
             } else |_| c.failed = true;
-            if (setListRepeatsTarget(v.set_clauses, v.set_clause_ends)) c.repeated_set_target = true;
+            c.checkSetList(v.set_clauses, v.set_clause_ends);
             if (v.create_pattern) |cp| {
-                if (insertPatternInvalid(cp, v.match)) c.invalid_insert = true;
+                c.checkInsert(cp, v.match);
             }
             if (v.match.chains.len > 1) for (v.match.chains[1..]) |chain| {
                 if (chain.is_optional and chain.name != null) c.optional_path = true;
@@ -439,20 +435,17 @@ fn holds(comptime T: type) bool {
 /// `WITH collect(g) AS l`, a FOR's variable), which no pattern may name.
 pub const VarKind = enum { node, relationship, relationship_list, path, value };
 
-const Named = struct { name: []const u8, kind: VarKind };
+/// Variables with their kinds.
+const Kinds = std.StringHashMapUnmanaged(VarKind);
 
-fn addNamed(alloc: std.mem.Allocator, seen: *std.ArrayList(Named), name: ?[]const u8, kind: VarKind) !bool {
+/// Whether `name` is in `seen` as another kind; added when it is not in it.
+fn addNamed(alloc: std.mem.Allocator, seen: *Kinds, name: ?[]const u8, kind: VarKind) !bool {
     const n = name orelse return false;
-    for (seen.items) |s| {
-        if (!std.mem.eql(u8, s.name, n)) continue;
-        return s.kind != kind;
-    }
-    try seen.append(alloc, .{ .name = n, .kind = kind });
-    return false;
+    const slot = try seen.getOrPutValue(alloc, n, kind);
+    return slot.value_ptr.* != kind;
 }
 
-/// Whether `patterns` (and `path_var`, and the variables `carried` from a
-/// part before) name one variable as two kinds of element: `MATCH (g)-[r:R]->
+/// Whether `p` names one variable as two kinds of element: `MATCH (g)-[r:R]->
 /// (x), (r) DETACH DELETE r` read `(r)` as a node pattern with an unbound
 /// variable, so r was every node of the graph beside the relationship r, and
 /// the DETACH DELETE deleted the graph (over gRPC, returning r read a node
@@ -460,14 +453,13 @@ fn addNamed(alloc: std.mem.Allocator, seen: *std.ArrayList(Named), name: ?[]cons
 /// relationship (`(a)-[a]->(b)`) was joined the same way. Geode refuses a
 /// variable declared as two kinds of element as a syntax error (42000),
 /// before anything runs.
-fn patternKindsConflict(alloc: std.mem.Allocator, patterns: []const ast.GraphPattern, path_var: ?[]const u8, carried: []const Named) !bool {
-    var seen: std.ArrayList(Named) = .empty;
+fn patternKindsConflict(alloc: std.mem.Allocator, p: ast.GraphPattern) !bool {
+    var seen: Kinds = .empty;
     defer seen.deinit(alloc);
-    try seen.appendSlice(alloc, carried);
-    return collectKinds(alloc, &seen, patterns, path_var);
+    return collectKinds(alloc, &seen, &.{p}, null);
 }
 
-fn collectKinds(alloc: std.mem.Allocator, seen: *std.ArrayList(Named), patterns: []const ast.GraphPattern, path_var: ?[]const u8) !bool {
+fn collectKinds(alloc: std.mem.Allocator, seen: *Kinds, patterns: []const ast.GraphPattern, path_var: ?[]const u8) !bool {
     if (try addNamed(alloc, seen, path_var, .path)) return true;
     for (patterns) |pattern| for (pattern.chains) |chain| {
         if (try addNamed(alloc, seen, chain.name, .path)) return true;
@@ -489,32 +481,24 @@ fn collectKinds(alloc: std.mem.Allocator, seen: *std.ArrayList(Named), patterns:
 /// `WITH <expression> AS v` binds a value, which no later pattern may name
 /// (`WITH r.w AS r MATCH (r)` bound every node). A name the part did not
 /// bind (a procedure's YIELD, an UNWIND) is not known here, and not carried.
-fn carryThrough(alloc: std.mem.Allocator, items: []const ast.ReturnItem, seen: []const Named, carried: *std.ArrayList(Named)) !void {
+/// An alias replaces a name carried already (`WITH *, x AS r`).
+fn carryThrough(alloc: std.mem.Allocator, items: []const ast.ReturnItem, seen: *const Kinds, carried: *Kinds) !void {
     carried.clearRetainingCapacity();
     for (items) |item| {
         switch (item.expr) {
             .Ident => |id| if (std.mem.eql(u8, id.orig, "*")) {
-                for (seen) |s| try putCarried(alloc, carried, s);
-            } else for (seen) |s| {
-                if (!std.mem.eql(u8, s.name, id.orig)) continue;
-                try putCarried(alloc, carried, .{ .name = item.alias orelse id.orig, .kind = s.kind });
-                break;
+                try putAll(alloc, carried, seen);
+            } else if (seen.get(id.orig)) |kind| {
+                try carried.put(alloc, item.alias orelse id.orig, kind);
             },
-            else => if (item.alias) |alias| try putCarried(alloc, carried, .{ .name = alias, .kind = .value }),
+            else => if (item.alias) |alias| try carried.put(alloc, alias, .value),
         }
     }
 }
 
-/// `n` in `carried`, replacing a name carried already (`WITH *, x AS r`: the
-/// alias wins).
-fn putCarried(alloc: std.mem.Allocator, carried: *std.ArrayList(Named), n: Named) !void {
-    for (carried.items) |*c| {
-        if (std.mem.eql(u8, c.name, n.name)) {
-            c.* = n;
-            return;
-        }
-    }
-    try carried.append(alloc, n);
+fn putAll(alloc: std.mem.Allocator, out: *Kinds, more: *const Kinds) !void {
+    var it = more.iterator();
+    while (it.next()) |e| try out.put(alloc, e.key_ptr.*, e.value_ptr.*);
 }
 
 /// A query part's patterns (its MATCH, its CREATE, its MERGE), and each part
@@ -522,26 +506,26 @@ fn putCarried(alloc: std.mem.Allocator, carried: *std.ArrayList(Named), n: Named
 /// the next part (`carryThrough`); a FOR after a WITH runs its body with the
 /// WITH's variables and its own (`forKindsConflict`).
 fn queryKindsConflict(alloc: std.mem.Allocator, head: *const ast.Query) !bool {
-    return partsKindsConflict(alloc, head, &.{});
+    return partsKindsConflict(alloc, head, &.empty);
 }
 
-fn partsKindsConflict(alloc: std.mem.Allocator, head: *const ast.Query, initial: []const Named) std.mem.Allocator.Error!bool {
-    var carried: std.ArrayList(Named) = .empty;
+fn partsKindsConflict(alloc: std.mem.Allocator, head: *const ast.Query, initial: *const Kinds) std.mem.Allocator.Error!bool {
+    var carried: Kinds = .empty;
     defer carried.deinit(alloc);
-    try carried.appendSlice(alloc, initial);
-    var seen: std.ArrayList(Named) = .empty;
+    try putAll(alloc, &carried, initial);
+    var seen: Kinds = .empty;
     defer seen.deinit(alloc);
     var part: ?*const ast.Query = head;
     while (part) |q| : (part = q.next_query) {
         seen.clearRetainingCapacity();
-        try seen.appendSlice(alloc, carried.items);
+        try putAll(alloc, &seen, &carried);
         // A WITH before the part's MATCH binds its values for it
         // (`WITH 1 AS r MATCH (r)`).
         if (q.initial_with) |iw| {
-            var initial_values: std.ArrayList(Named) = .empty;
+            var initial_values: Kinds = .empty;
             defer initial_values.deinit(alloc);
-            try carryThrough(alloc, iw.items, seen.items, &initial_values);
-            for (initial_values.items) |n| try putCarried(alloc, &seen, n);
+            try carryThrough(alloc, iw.items, &seen, &initial_values);
+            try putAll(alloc, &seen, &initial_values);
         }
         var patterns: [3]ast.GraphPattern = undefined;
         var n: usize = 0;
@@ -558,9 +542,9 @@ fn partsKindsConflict(alloc: std.mem.Allocator, head: *const ast.Query, initial:
         if (try collectKinds(alloc, &seen, patterns[0..n], q.path_variable)) return true;
         const wc = q.with_clause orelse break;
         if (q.is_initial_with) break;
-        try carryThrough(alloc, wc.items, seen.items, &carried);
+        try carryThrough(alloc, wc.items, &seen, &carried);
         if (q.for_statement) |f| if (f.body) |body| {
-            if (try forKindsConflict(alloc, f, body, carried.items)) return true;
+            if (try forKindsConflict(alloc, f, body, &carried)) return true;
         };
     }
     return false;
@@ -568,14 +552,14 @@ fn partsKindsConflict(alloc: std.mem.Allocator, head: *const ast.Query, initial:
 
 /// A FOR's body, with the variables `carried` into it and the FOR's own,
 /// which are values.
-fn forKindsConflict(alloc: std.mem.Allocator, f: *const ast.ForStatement, body: *const ast.Query, carried: []const Named) std.mem.Allocator.Error!bool {
-    var initial: std.ArrayList(Named) = .empty;
+fn forKindsConflict(alloc: std.mem.Allocator, f: *const ast.ForStatement, body: *const ast.Query, carried: *const Kinds) std.mem.Allocator.Error!bool {
+    var initial: Kinds = .empty;
     defer initial.deinit(alloc);
-    try initial.appendSlice(alloc, carried);
+    try putAll(alloc, &initial, carried);
     for ([_]?[]const u8{ f.variable, f.ordinality_var, f.offset_var }) |maybe| {
-        if (maybe) |name| try putCarried(alloc, &initial, .{ .name = name, .kind = .value });
+        if (maybe) |name| try initial.put(alloc, name, .value);
     }
-    return partsKindsConflict(alloc, body, initial.items);
+    return partsKindsConflict(alloc, body, &initial);
 }
 
 // CANARY: REQ=REQ-SONNY-3248-REPEATED-SET-TARGET; FEATURE="SetClauseSemantics"; ASPECT=StaticRefusal; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist_r4b.zig; OWNER=engine; UPDATED=2026-09-28
@@ -588,23 +572,28 @@ fn forKindsConflict(alloc: std.mem.Allocator, f: *const ast.ForStatement, body: 
 /// path (last one won). Checked on the statement now, before any path runs
 /// it. Two variables bound to one element are still refused where the
 /// executor binds them (`write_scope.refuseRepeatedTargets`).
-pub fn setListRepeatsTarget(clauses: []const ast.SetClause, ends: []const usize) bool {
+fn setListRepeatsTarget(alloc: std.mem.Allocator, clauses: []const ast.SetClause, ends: []const usize) !bool {
+    // The properties assigned of each variable; null: all of them at once.
+    var assigned: std.StringHashMapUnmanaged(?std.StringHashMapUnmanaged(void)) = .empty;
+    defer assigned.deinit(alloc);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
     var groups = ast.SetClauseGroups.init(clauses, ends);
     while (groups.next()) |group| {
-        for (group, 0..) |a, i| {
-            if (a == .Labels) continue;
-            for (group[i + 1 ..]) |b| {
-                if (b == .Labels) continue;
-                if (!std.mem.eql(u8, targetOf(a), targetOf(b))) continue;
-                const clash = switch (a) {
-                    .Property => |pa| switch (b) {
-                        .Property => |pb| std.mem.eql(u8, pa.target.property, pb.target.property),
-                        else => true,
-                    },
-                    else => true,
-                };
-                if (clash) return true;
+        // Most clauses assign one thing.
+        if (group.len < 2) continue;
+        assigned.clearRetainingCapacity();
+        for (group) |clause| {
+            if (clause == .Labels) continue;
+            const slot = try assigned.getOrPut(alloc, targetOf(clause));
+            if (clause != .Property) {
+                if (slot.found_existing) return true;
+                slot.value_ptr.* = null;
+                continue;
             }
+            if (!slot.found_existing) slot.value_ptr.* = .empty;
+            if (slot.value_ptr.* == null) return true;
+            if ((try slot.value_ptr.*.?.getOrPut(arena.allocator(), clause.Property.target.property)).found_existing) return true;
         }
     }
     return false;

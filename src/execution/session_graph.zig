@@ -57,9 +57,17 @@ pub fn refuseReserved(graph: []const u8) error{ReservedGraphName}!void {
 /// on it, whether or not anything has been stored in it yet.
 pub fn exists(catalog: *catalog_mod.Catalog, graph: []const u8) bool {
     if (std.mem.eql(u8, graph, graph_store.DEFAULT_GRAPH_NAME)) return true;
-    if (catalog.hasGraph(graph)) return true;
+    if (catalog.hasGraph(graph)) return !lost(catalog, graph);
     const store = graph_store.getCurrentGlobalStore() orelse return false;
     return store.graphExists(graph);
+}
+
+/// The catalog lists `graph` and the store on disk has no such graph (a
+/// damaged or badly restored data directory). It read as an empty graph.
+fn lost(catalog: *catalog_mod.Catalog, graph: []const u8) bool {
+    if (graph_store.getGlobalAdapter() == null or !catalog.hasGraph(graph)) return false;
+    const store = graph_store.getCurrentGlobalStore() orelse return false;
+    return !store.graphExists(graph);
 }
 
 // CANARY: REQ=REQ-SONNY-2775-SESSION-GRAPH-GATE; FEATURE="GraphRBACEnforcement"; ASPECT=MayBind; STATUS=TESTED; TEST=tests/test_sonny2775_session_graph_gate.zig; OWNER=security; UPDATED=2026-09-26
@@ -242,6 +250,8 @@ pub fn requireWritable(principal: ?*const principal_mod.Principal, catalog: *cat
     if (!exists(catalog, graph)) return error.GraphNotFound;
 }
 
+pub const lost_graph_message = "The schema catalog lists this graph and the store does not have it: restore it from a backup, or remove it with DROP GRAPH";
+
 /// SONNY-2824: what a HELLO does with the graph a connection names.
 pub const HelloGraph = enum {
     /// Refused: an internal graph, or one the principal may not bind. The
@@ -254,6 +264,9 @@ pub const HelloGraph = enum {
     create,
     /// It does not exist, and the principal may not create it.
     missing,
+    /// The catalog lists it and the store does not have it: refused, not
+    /// created again empty.
+    lost,
 };
 
 // CANARY: REQ=REQ-SONNY-2824-HELLO-GRAPH-GATE; FEATURE="GraphRBACEnforcement"; ASPECT=HelloGate; STATUS=TESTED; TEST=tests/test_sonny2824_hello_graph_gate.zig; OWNER=security; UPDATED=2026-09-27
@@ -269,6 +282,7 @@ pub fn helloGraph(principal: ?*const principal_mod.Principal, catalog: *catalog_
     refuseInternal(graph) catch return .refused;
     if (!mayBind(principal, graph)) return .refused;
     if (exists(catalog, graph)) return .bind;
+    if (lost(catalog, graph)) return .lost;
     if (!maySchema(principal, graph)) return .missing;
     return .create;
 }
@@ -288,6 +302,7 @@ pub fn set(session: *execution.SessionState, graph: ?[]const u8) std.mem.Allocat
     const copy: ?[]const u8 = if (graph) |g| try session.allocator.dupe(u8, g) else null;
     if (session.graph) |old| session.allocator.free(old);
     session.graph = copy;
+    session.graph_chosen = true;
 }
 
 // CANARY: REQ=REQ-SONNY-3350-ROUND16-MINORS; FEATURE="GraphRBACEnforcement"; ASPECT=AuthorizeSnapshotRead; STATUS=TESTED; TEST=tests/test_sonny3350_round16_minors.zig; OWNER=security; UPDATED=2026-09-28

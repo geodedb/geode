@@ -313,8 +313,8 @@ test "GAP-0891 / SONNY-2693: a legacy default-tagged edge between t_DEMO nodes i
     try testing.expectEqualStrings(graph_store.DEFAULT_TENANT_ID, legacy_edge.tenant_id);
 
     // Hidden from t_DEMO, visible to an unscoped (admin) read.
-    try testing.expect(!tenant_visibility.edgeTraversable(&store, legacy_edge, T_DEMO));
-    try testing.expect(tenant_visibility.edgeTraversable(&store, legacy_edge, null));
+    try testing.expect(!try tenant_visibility.edgeTraversable(&store, legacy_edge, T_DEMO));
+    try testing.expect(try tenant_visibility.edgeTraversable(&store, legacy_edge, null));
 
     const report = try store.backfillEdgeTenantTags(allocator, false);
     defer graph_store.GraphStore.freeEdgeTagBackfillEntries(allocator, report);
@@ -325,7 +325,7 @@ test "GAP-0891 / SONNY-2693: a legacy default-tagged edge between t_DEMO nodes i
 
     const retagged = (try store.getEdgeHydratedChecked(legacy_edge_id)) orelse return error.EdgeNotFound;
     try testing.expectEqualStrings(T_DEMO, retagged.tenant_id);
-    try testing.expect(tenant_visibility.edgeTraversable(&store, retagged, T_DEMO));
+    try testing.expect(try tenant_visibility.edgeTraversable(&store, retagged, T_DEMO));
 
     const again = try store.backfillEdgeTenantTags(allocator, false);
     defer graph_store.GraphStore.freeEdgeTagBackfillEntries(allocator, again);

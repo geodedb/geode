@@ -347,7 +347,7 @@ dangling. The corrected semantics:
 > tenant and reported success with rows left behind.) A drop that removes a
 > parent's children first and then fails on the parent leaves those children
 > dropped.
-
+>
 > **Order and retry (SONNY-6567).** A cascade drop first **marks the tenant
 > as being dropped** (`active = false` in `geode.tenant.list` / `show`,
 > written to the registry file before anything is removed; no child tenant
@@ -364,6 +364,13 @@ dangling. The corrected semantics:
 > transaction** (`error.TenantDropInTransaction`). A tenant left marked by a
 > failed drop is still registered; re-run the drop (also after a restart,
 > which rebuilds the hierarchy from the registry) to finish it.
+>
+> **Text left in full-text files.** A drop deletes the tenant's nodes and
+> edges, and no search finds them any more. The words of their text stay on
+> disk in the files of every full-text index that covered them. To remove them,
+> run `CALL geode.fts.rebuild('<index>')` for each full-text index of each graph
+> the tenant wrote to, then `CALL geode.storage.scrub()` for the old copies in
+> the store itself. Backups made before the drop keep everything.
 
 `drop` returns a row with `tenant_id`, `dropped`, `nodes_deleted`,
 `edges_deleted`. Examples:

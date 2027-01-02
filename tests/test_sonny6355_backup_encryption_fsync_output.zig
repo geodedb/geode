@@ -257,7 +257,10 @@ test "SONNY-6355 (2) createFullBackup and the metadata log are synced before the
     defer allocator.free(src);
     var bad: usize = 0;
     const create = fnBody(src, "pub fn createFullBackup(self: *BackupManager)") orelse return error.MissingFunction;
-    if (std.mem.indexOf(u8, create, ".sync = true") == null) {
+    const write = fnBody(src, "fn writeFullBackupInner(self: *BackupManager") orelse return error.MissingFunction;
+    const synced = std.mem.indexOf(u8, write, "file.sync(");
+    const renamed = std.mem.indexOf(u8, write, "cwd.rename(") orelse return error.MissingRename;
+    if (std.mem.indexOf(u8, create, "self.writeFullBackup(") == null or synced == null or synced.? > renamed) {
         bad += 1;
         std.debug.print("SONNY-6355 (2): createFullBackup writes the server's backup without syncing it\n", .{});
     }

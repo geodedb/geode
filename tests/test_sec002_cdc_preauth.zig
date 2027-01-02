@@ -23,10 +23,7 @@ test "unauthenticated connection cannot invoke cdc_ctrl (SEC-002)" {
     // SONNY-6770: Linux-only (raw syscalls or /proc); skipped on macOS.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var server = spawnCdcServer(allocator) catch {
-        util.testSkip();
-        return;
-    };
+    var server = try spawnCdcServer(allocator);
     defer server.deinit();
 
     var client = try util.QuicProtoClient.connect(allocator, server.getAddr());
@@ -51,10 +48,7 @@ test "unauthenticated connection cannot read cdc_diag (SEC-002)" {
     // SONNY-6770: Linux-only (raw syscalls or /proc); skipped on macOS.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var server = spawnCdcServer(allocator) catch {
-        util.testSkip();
-        return;
-    };
+    var server = try spawnCdcServer(allocator);
     defer server.deinit();
 
     var client = try util.QuicProtoClient.connect(allocator, server.getAddr());
@@ -83,10 +77,7 @@ test "unauthenticated ping is allowed (liveness allow-list)" {
     // SONNY-6770: Linux-only (raw syscalls or /proc); skipped on macOS.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var server = util.spawnServerRandom(allocator, util.TestEnv.standard()) catch {
-        util.testSkip();
-        return;
-    };
+    var server = try util.spawnServerRandom(allocator, util.TestEnv.standard());
     defer server.deinit();
     var client = try util.QuicProtoClient.connect(allocator, server.getAddr());
     defer client.deinit();
@@ -99,10 +90,7 @@ test "authenticated admin CDC path reaches handler (gate positive control)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const allocator = testing.allocator;
     const env = &[_][]const u8{"GEODE_CDC_ENABLE=1"};
-    var server = util.spawnServerRandom(allocator, env) catch {
-        util.testSkip();
-        return;
-    };
+    var server = try util.spawnServerRandom(allocator, env);
     defer server.deinit();
     var client = try util.QuicProtoClient.connect(allocator, server.getAddr());
     defer client.deinit();

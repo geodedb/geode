@@ -14,6 +14,7 @@ const executeReturnClauseWithNodes = execution.executeReturnClauseWithNodes;
 // GAP-0535: value ownership helpers for projection results
 const value_utilities = @import("value_utilities.zig");
 const value_order = @import("value_order.zig");
+const polled_sort = @import("polled_sort.zig");
 const canonical_string = @import("../unicode/canonical_string.zig");
 // SONNY-2696: aggregate detection walks every expression kind.
 const grouped_having = @import("grouped_having.zig");
@@ -338,6 +339,7 @@ pub fn sortRowsEx(allocator: std.mem.Allocator, result: *ExecutionResult, order:
     const key_values = try allocator.alloc(Value, result.rows.len * width);
     defer allocator.free(key_values);
     for (result.rows, 0..) |row, r| {
+        try execution.checkBudgets();
         for (order.keys, key_values[r * width ..][0..width]) |key, *value| value.* = ctx.getValueForKey(key, row);
     }
     if (key_error) |err| return err;
@@ -354,7 +356,7 @@ pub fn sortRowsEx(allocator: std.mem.Allocator, result: *ExecutionResult, order:
     const permutation = try allocator.alloc(usize, result.rows.len);
     defer allocator.free(permutation);
     for (permutation, 0..) |*p, i| p.* = i;
-    std.sort.heap(usize, permutation, IndexOrder{ .sort = ctx, .keys = key_values, .width = width }, IndexOrder.lessThan);
+    try polled_sort.heap(permutation, IndexOrder{ .sort = ctx, .keys = key_values, .width = width }, IndexOrder.lessThan, execution.checkBudgets);
     const sorted = try allocator.alloc([]Value, result.rows.len);
     defer allocator.free(sorted);
     for (permutation, sorted) |i, *row| row.* = result.rows[i];

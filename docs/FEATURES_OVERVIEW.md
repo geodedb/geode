@@ -76,7 +76,7 @@ See [TIMESERIES.md](TIMESERIES.md) for the full reference.
 
 - **TDE**: Transparent data encryption (AES-256-GCM pages and WAL); measured overhead +1.0% with the default per-commit fsync, about +29% on the commit path without fsync, +57% to +62% on reads that miss the buffer pool ([TDE_FILE_LEVEL_ENCRYPTION.md](TDE_FILE_LEVEL_ENCRYPTION.md#measured-overhead))
 - **KMS Integration**: KMS provider clients, including HashiCorp Vault; the TDE master key is not KMS-backed (see [KMS_PROVIDER_SYSTEM.md](KMS_PROVIDER_SYSTEM.md))
-- **Audit Logging**: Comprehensive compliance tracking
+- **Audit Logging**: hash-chained, signed local logs: security changes always, statements per graph with `GEODE_AUDIT_GRAPHS` (off by default; see [AUDIT_LOGGING.md](AUDIT_LOGGING.md))
 - **Data Classification**: 5-level security classification
 
 ### **Field-Level Encryption (FLE)** ✅ January 2026
@@ -226,11 +226,11 @@ See [TIMESERIES.md](TIMESERIES.md) for the full reference.
 ### **Standards Compliance**
 
 - **ISO/IEC 39075:2024**: Graph Query Language standard (106/106 named conformance-suite cases pass, parse-only scope; scoped to that suite — see [GQL_COMPLIANCE.md](GQL_COMPLIANCE.md))
-- **GDPR**: Audit logging and encryption at rest support GDPR compliance workflows (customer-side controls required for full compliance)
-- **SOX**: Tamper-protected audit trails and retention policies support SOX audit requirements (customer-side controls required for full compliance)
+- **GDPR**: Audit logging (statements only where `GEODE_AUDIT_GRAPHS` turns it on) and encryption at rest support GDPR compliance workflows (customer-side controls required for full compliance)
+- **SOX**: Tamper-evident audit logs support SOX audit requirements; the server neither rotates nor retires them (customer-side controls required for full compliance)
 - **HIPAA**: Encryption at rest (TDE) and audit logging support HIPAA technical safeguards (customer-side BAA and access controls required)
 - **PCI-DSS**: Encryption and access event logging support PCI-DSS requirements (customer-side network segmentation and additional controls required)
-- **Enterprise Governance**: Comprehensive audit trails with configurable retention and tamper protection
+- **Enterprise Governance**: Tamper-evident audit logs; shipping and retention are the operator's
 
 ## 🔧 Configuration & Management
 
@@ -244,7 +244,7 @@ See [TIMESERIES.md](TIMESERIES.md) for the full reference.
 ### **Monitoring & Observability**
 
 - **Metrics Collection**: Real-time performance data
-- **Audit Events**: Security and operational logging
+- **Audit Events**: Security events, and statements on the graphs in `GEODE_AUDIT_GRAPHS`
 - **Health Checks**: System status monitoring
 - **Alerting**: Configurable threshold alerts
 

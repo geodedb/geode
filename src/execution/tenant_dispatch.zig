@@ -67,6 +67,8 @@ const gps = @import("../security/gps.zig");
 const principal_mod = @import("../security/principal.zig");
 const user_mgmt = @import("../security/user_management.zig");
 const statement_undo = @import("../statement_undo.zig");
+const undo_conflicts = @import("../undo_conflicts.zig");
+const cdc_capture = @import("cdc_capture.zig");
 const result_utils = @import("result_utils.zig");
 const tenant_registry = @import("../security/tenant_registry.zig");
 const tenant_quota = @import("../security/tenant_quota.zig");
@@ -616,7 +618,10 @@ fn handleDrop(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, contex
     var result_handed = false;
     errdefer if (!result_handed) result.deinit(allocator);
 
-    if (cascade) try reg.markDropping(tenant_id);
+    if (cascade) {
+        if (graph_store.getCurrentGlobalStore()) |store| try refuseIfRowsClaimed(allocator, store, engine, tenant_id);
+        try reg.markDropping(tenant_id);
+    }
 
     statement_undo.suspendCapture();
     defer statement_undo.resumeCapture();
@@ -647,7 +652,7 @@ fn handleDrop(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, contex
 
     // ── Hierarchy, then the registry record (last). ──────────────────────────
     if (engine) |e| try removeFromHierarchy(e, tenant_id);
-    try reg.drop(tenant_id);
+    try reg.dropThen(tenant_id, &cdc_capture.tenantDropped);
 
     // Summary audit: subject is logged by the authz gate; here we record the
     // destructive outcome (counts) so a cascade drop is attributable.
@@ -704,6 +709,7 @@ fn deleteTenantRows(
 ) !struct { edges: usize, nodes: usize } {
     var edges: usize = 0;
     var nodes: usize = 0;
+    try checkRows(store, tenant_id, edge_ids, node_ids);
     for (edge_ids) |eid| {
         store.deleteEdgeChecked(eid) catch |err| {
             logDropDeleteFailed(tenant_id, err, edges, edge_ids.len, nodes, node_ids.len);
@@ -719,6 +725,32 @@ fn deleteTenantRows(
         nodes += 1;
     }
     return .{ .edges = edges, .nodes = nodes };
+}
+
+/// Neither the drop nor what it removes is undone, so a row an open
+/// transaction has changed, or would give back, refuses it (40001).
+fn checkRows(store: *graph_store.GraphStore, tenant_id: []const u8, edge_ids: []const u64, node_ids: []const u64) !void {
+    if (undo_conflicts.live.openTxns() == 0) return;
+    try undo_conflicts.check(.{ .drop_tenant = tenant_id });
+    for (edge_ids) |id| {
+        const edge = (try store.getEdgeHydratedChecked(id)) orelse continue;
+        try undo_conflicts.check(.{ .delete_edge = .{ .id = id, .from = edge.from_id, .to = edge.to_id } });
+    }
+    for (node_ids) |id| try undo_conflicts.check(.{ .delete_node = id });
+}
+
+/// `checkRows` for the tenant and its descendants, before anything changes.
+fn refuseIfRowsClaimed(allocator: std.mem.Allocator, store: *graph_store.GraphStore, engine: ?*rls_core.RLSEngine, tenant_id: []const u8) !void {
+    if (undo_conflicts.live.openTxns() == 0) return;
+    const edge_ids = try store.getAllEdgesForTenant(allocator, tenant_id);
+    defer allocator.free(edge_ids);
+    const node_ids = try store.getAllNodesForTenant(allocator, tenant_id);
+    defer allocator.free(node_ids);
+    try checkRows(store, tenant_id, edge_ids, node_ids);
+    const e = engine orelse return;
+    const children = try e.hierarchy_manager.getChildrenAlloc(allocator, tenant_id);
+    defer rls_core.HierarchyManager.freeChildren(allocator, children);
+    for (children) |child| try refuseIfRowsClaimed(allocator, store, engine, child);
 }
 
 fn logDropDeleteFailed(tenant_id: []const u8, err: anyerror, edges_done: usize, edges_total: usize, nodes_done: usize, nodes_total: usize) void {
@@ -777,8 +809,8 @@ fn dropChildrenCascade(
         // Registry record for the child (a child in the hierarchy may not be
         // in the registry). The registry is the caller's; it was looked up
         // again here, and a failure to find it skipped the record.
-        reg.drop(child) catch |err| switch (err) {
-            tenant_registry.RegistryError.TenantNotFound => {},
+        reg.dropThen(child, &cdc_capture.tenantDropped) catch |err| switch (err) {
+            tenant_registry.RegistryError.TenantNotFound => cdc_capture.tenantDropped(child),
             else => return err,
         };
 

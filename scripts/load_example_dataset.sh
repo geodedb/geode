@@ -53,6 +53,24 @@ echo "Server: quic://${HOST}:${PORT}"
 echo "Data directory: ${DATA_DIR}"
 echo ""
 
+MIGRATIONS=(
+    "migrations/001_social_network_schema.gql"
+    "migrations/002_social_network_data.gql"
+    "migrations/003_social_network_relationships.gql"
+    "migrations/004_social_network_events_products.gql"
+)
+
+# Fail before touching any server when a dataset file is absent.
+MISSING=()
+for migration in "${MIGRATIONS[@]}"; do
+    [ -f "$migration" ] || MISSING+=("$migration")
+done
+if [ ${#MISSING[@]} -gt 0 ]; then
+    echo -e "${RED}Error: dataset migration files not found:${NC}" >&2
+    printf '  %s\n' "${MISSING[@]}" >&2
+    exit 1
+fi
+
 # Check if geode binary exists
 if [ ! -x "$GEODE" ]; then
     echo -e "${RED}Error: geode binary not found at ${GEODE}${NC}"
@@ -97,21 +115,11 @@ run_migration() {
 echo ""
 echo -e "${GREEN}Loading dataset migrations:${NC}"
 
-MIGRATIONS=(
-    "migrations/001_social_network_schema.gql"
-    "migrations/002_social_network_data.gql"
-    "migrations/003_social_network_relationships.gql"
-    "migrations/004_social_network_events_products.gql"
-)
 
 for migration in "${MIGRATIONS[@]}"; do
-    if [ -f "$migration" ]; then
-        if ! run_migration "$migration"; then
-            echo -e "${RED}Migration failed. Stopping.${NC}"
-            exit 1
-        fi
-    else
-        echo -e "${YELLOW}Warning: Migration file not found: ${migration}${NC}"
+    if ! run_migration "$migration"; then
+        echo -e "${RED}Migration failed. Stopping.${NC}"
+        exit 1
     fi
 done
 

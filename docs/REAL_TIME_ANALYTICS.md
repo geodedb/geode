@@ -226,7 +226,7 @@ pub fn detectAnomaly(self: *AnomalyDetector, event: *const AnalyticsEvent) !Anom
 
 ## CDC Integration
 
-> A server captures no changes (SONNY-6570; capture is SONNY-6572), so no
+> A server feeds no captured change to this library (SONNY-6572), so no
 > CDC event reaches this integration from a write. `CDCAnalyticsIntegration`
 > takes an event handed to it directly, and does not read it:
 > `convertCDCEvent` queues a `node_creation` event whose only property is

@@ -67,6 +67,8 @@
 //!   the full model, including a documented narrow-race residual.
 
 const std = @import("std");
+const poll_lock = @import("poll_lock.zig");
+const builtin = @import("builtin");
 const fts = @import("fts_storage_lib");
 
 /// A single search result. `node_id == doc_id` by construction.
@@ -100,7 +102,50 @@ pub const Error = error{
     /// for an index name that is already mid-rebuild (a prior `beginRebuild`
     /// has not yet been paired with `endRebuild`).
     RebuildInProgress,
+    /// ST-2: the index's segments are encrypted and no key was given.
+    FulltextIndexEncrypted,
+    /// ST-2: the index's segments are encrypted under another key.
+    FulltextIndexKeyMismatch,
+    /// I-3: a segment of the index could not be read; `dropIndex` and
+    /// `createIndex` (a rebuild) make it whole again.
+    FulltextIndexDamaged,
+    /// The name is no plain directory name (index names are identifiers).
+    InvalidIndexName,
 };
+
+// CANARY: REQ=REQ-AUDIT-ST2-FTS-TDE; FEATURE="TDEFileLevelEncryption"; ASPECT=FulltextSegmentsEncrypted; STATUS=TESTED; TEST=tests/test_audit_storage_hardening.zig; OWNER=security; UPDATED=2026-12-22
+/// ST-2: the key full-text segments are encrypted under (AES-256-GCM, by the
+/// library) and a value derived beside it that identifies the key without
+/// revealing it.
+pub const SegmentKey = struct { key: [32]u8, check: [32]u8 };
+
+// CANARY: REQ=REQ-AUDIT-FTS-INDEX-KEY; FEATURE="TDEFileLevelEncryption"; ASPECT=KeyPerFulltextIndex; STATUS=TESTED; TEST=tests/test_fts_storage_adapter.zig; OWNER=security; UPDATED=2026-12-22
+/// Where the `SegmentKey` of each index of the graph comes from: one key per
+/// index name, so a segment moved to another index does not decrypt there
+/// (the library binds a segment to nothing but its key). `derive` is the
+/// caller's, from the at-rest key.
+pub const SegmentKeys = struct {
+    at_rest_key: [32]u8,
+    graph_uuid: [16]u8,
+    derive: *const fn (keys: *const SegmentKeys, index_name: []const u8) anyerror!SegmentKey,
+};
+
+/// ST-2: what an index opened under a `SegmentKey` still has in plaintext.
+pub const PlaintextExposure = enum {
+    /// The library does not encrypt `wal/fts.wal`.
+    wal,
+    /// An index written without a key: its segments are plaintext too.
+    segments_and_wal,
+};
+pub const ExposureHook = *const fn (base_path: []const u8, index_name: []const u8, exposure: PlaintextExposure) void;
+
+/// Present in the directory of an index whose segments are encrypted: magic,
+/// then `SegmentKey.check`. The library renames a segment it cannot decrypt
+/// to `seg_<id>.corrupt` and goes on without it, so the engine is opened with
+/// the key only when this file names that key.
+const key_marker_name = "geode.key-check";
+const key_marker_tmp = "geode.key-check.tmp";
+const key_marker_magic = "GFTSKEY1";
 
 pub const FtsStorageAdapter = struct {
     allocator: std.mem.Allocator,
@@ -117,6 +162,9 @@ pub const FtsStorageAdapter = struct {
     /// `io`) rather than `std.Thread.Mutex`; we use it so the scheduler can see
     /// contention. Stored `self.io` is passed to every lock/unlock.
     mu: std.Io.Mutex = .init,
+    /// Held while an index is created or opened, before `mu`: opening one
+    /// flushes, and a backup copies the files with none being opened.
+    open_mu: std.Io.Mutex = .init,
     /// Paired with `mu`: `dropIndex` waits on this until the target engine's
     /// `refs` drains to zero; `releaseIndex` broadcasts when the last
     /// reference on a dropped engine goes away. Shared adapter-wide (drops
@@ -189,8 +237,17 @@ pub const FtsStorageAdapter = struct {
     /// starts over from the store. Guarded by `mu`; keys owned.
     rebuild_again: std.StringHashMapUnmanaged(void) = .{},
 
+    /// ST-2: set right after `init`, before any index is opened.
+    segment_keys: ?SegmentKeys = null,
+    /// The indexes found damaged (keys owned), so that not each search and
+    /// each write reads the index again. Under `open_mu`.
+    damaged: std.StringHashMapUnmanaged(void) = .{},
+    exposure_hook: ?ExposureHook = null,
+
     pub const IndexEngine = struct {
         engine: *fts.Engine,
+        /// What `engine` borrows as its key; zero without one.
+        segment_key: [32]u8 = @splat(0),
         /// `{base_dir}/<name>`. Opened by the adapter; closed in `deinit`.
         dir: std.Io.Dir,
         /// Owned copy of the index name.
@@ -278,9 +335,11 @@ pub const FtsStorageAdapter = struct {
             ie.engine.flush() catch {};
             ie.engine.deinit();
             ie.dir.close(self.io);
-            self.allocator.free(ie.name);
-            self.allocator.destroy(ie);
+            self.freeIndexEngine(ie);
         }
+        var dit = self.damaged.keyIterator();
+        while (dit.next()) |k| self.allocator.free(k.*);
+        self.damaged.deinit(self.allocator);
         self.indexes.deinit(self.allocator);
 
         // Defensive: a rebuild should always have paired begin/end by the
@@ -297,8 +356,78 @@ pub const FtsStorageAdapter = struct {
         while (ait.next()) |k| self.allocator.free(k.*);
         self.rebuild_again.deinit(self.allocator);
 
+        if (self.segment_keys) |*k| std.crypto.secureZero(u8, &k.at_rest_key);
         self.allocator.free(self.base_path);
         self.allocator.destroy(self);
+    }
+
+    fn freeIndexEngine(self: *FtsStorageAdapter, ie: *IndexEngine) void {
+        std.crypto.secureZero(u8, &ie.segment_key);
+        self.allocator.free(ie.name);
+        self.allocator.destroy(ie);
+    }
+
+    // CANARY: REQ=REQ-AUDIT-FTS-DAMAGE; FEATURE="FullText"; ASPECT=DamagedSegmentRefused; STATUS=TESTED; TEST=tests/test_fts_storage_adapter.zig; OWNER=fts; UPDATED=2026-12-22
+    /// I-3: whether the library left out a segment it could not read. It
+    /// renames an encrypted one to `seg_<id>.corrupt`, logs that and goes on;
+    /// the manifest names the segment until the next flush.
+    fn segmentsMissing(self: *FtsStorageAdapter, engine: *fts.Engine, dir: std.Io.Dir) !bool {
+        if (engine.segments.items.len != engine.current_manifest.segments.items.len) return true;
+        var segments = dir.openDir(self.io, "segments", .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        defer segments.close(self.io);
+        var it = segments.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (std.mem.endsWith(u8, entry.name, ".corrupt")) return true;
+        }
+        return false;
+    }
+
+    fn noteDamaged(self: *FtsStorageAdapter, name: []const u8) void {
+        if (self.damaged.contains(name)) return;
+        const key = self.allocator.dupe(u8, name) catch return;
+        self.damaged.put(self.allocator, key, {}) catch self.allocator.free(key);
+    }
+
+    /// ST-2: whether the segments of the index in `dir` are, or for an empty
+    /// directory from now on will be, encrypted under `key`.
+    fn segmentsEncrypted(self: *FtsStorageAdapter, dir: std.Io.Dir, key: ?*const SegmentKey) !bool {
+        var buf: [key_marker_magic.len + 32 + 1]u8 = undefined;
+        const marker: ?[]const u8 = dir.readFile(self.io, key_marker_name, &buf) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (marker) |m| {
+            const k = key orelse return Error.FulltextIndexEncrypted;
+            if (m.len != key_marker_magic.len + 32 or
+                !std.mem.eql(u8, m[0..key_marker_magic.len], key_marker_magic) or
+                !std.mem.eql(u8, m[key_marker_magic.len..], &k.check)) return Error.FulltextIndexKeyMismatch;
+            return true;
+        }
+        const k = key orelse return false;
+        // Anything but a cut-short marker write: an index from before ST-2.
+        var it = dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (!std.mem.eql(u8, entry.name, key_marker_tmp)) return false;
+        }
+        {
+            const f = try dir.createFile(self.io, key_marker_tmp, .{ .permissions = filePermissions() });
+            defer f.close(self.io);
+            try f.writeStreamingAll(self.io, key_marker_magic ++ "");
+            try f.writeStreamingAll(self.io, &k.check);
+            try f.sync(self.io);
+        }
+        try dir.rename(key_marker_tmp, dir, key_marker_name, self.io);
+        if (comptime builtin.os.tag == .linux) {
+            if (std.os.linux.errno(std.os.linux.fsync(dir.handle)) != .SUCCESS) return error.InputOutput;
+        }
+        return true;
+    }
+
+    fn filePermissions() std.Io.File.Permissions {
+        return if (comptime builtin.os.tag == .windows) .default_file else .fromMode(0o600);
     }
 
     /// Create-vs-open intent for `openOrCreate`. `create` requires the on-disk
@@ -314,6 +443,13 @@ pub const FtsStorageAdapter = struct {
     fn indexDirExists(self: *FtsStorageAdapter, name: []const u8) bool {
         self.base_dir.access(self.io, name, .{}) catch return false;
         return true;
+    }
+
+    /// An index's name is the name of its directory in `base_dir`: one path
+    /// component, never a path out of it.
+    pub fn isDirName(name: []const u8) bool {
+        return name.len > 0 and name.len <= std.Io.Dir.max_name_bytes and name[0] != '.' and
+            std.mem.indexOfAny(u8, name, "/\\\x00") == null;
     }
 
     /// Create a brand-new index named `name`. Errors `IndexExists` if one is
@@ -337,6 +473,9 @@ pub const FtsStorageAdapter = struct {
     /// dir and `Engine.init` over it (Engine.init replays whatever is on disk,
     /// so it is correct for both a fresh and an existing directory).
     fn openOrCreate(self: *FtsStorageAdapter, name: []const u8, intent: Intent) !void {
+        if (!isDirName(name)) return Error.InvalidIndexName;
+        self.open_mu.lockUncancelable(self.io);
+        defer self.open_mu.unlock(self.io);
         // Pre-check the in-memory registry (brief lock) and the on-disk state
         // before doing any allocation or directory I/O. The definitive
         // duplicate-name guard is re-checked under the lock at insert time.
@@ -348,15 +487,28 @@ pub const FtsStorageAdapter = struct {
         const exists = self.indexDirExists(name);
         switch (intent) {
             .create => if (exists) return Error.IndexExists,
-            .open => if (!exists) return Error.IndexNotFound,
+            .open => {
+                if (!exists) return Error.IndexNotFound;
+                if (self.damaged.contains(name)) return Error.FulltextIndexDamaged;
+            },
         }
 
         // Open (creating if needed) the per-index child dir base_dir-relative
         // via std.Io.Dir.createDirPathOpen(dir, io, sub_path, options) — this
         // is the same call the fts-storage example uses, but rooted at our
         // base_dir instead of cwd so child paths stay tidy.
-        var child = try self.base_dir.createDirPathOpen(self.io, name, .{});
+        var child = try self.base_dir.createDirPathOpen(self.io, name, .{ .open_options = .{ .iterate = true } });
         errdefer child.close(self.io);
+
+        var index_key: ?SegmentKey = if (self.segment_keys) |*keys| try keys.derive(keys, name) else null;
+        defer if (index_key) |*k| std.crypto.secureZero(u8, std.mem.asBytes(k));
+        const encrypted = try self.segmentsEncrypted(child, if (index_key) |*k| k else null);
+
+        const ie = try self.allocator.create(IndexEngine);
+        errdefer self.allocator.destroy(ie);
+        const segment_key: [32]u8 = if (encrypted) index_key.?.key else @splat(0);
+        ie.* = .{ .engine = undefined, .segment_key = segment_key, .dir = child, .name = undefined };
+        errdefer std.crypto.secureZero(u8, &ie.segment_key);
 
         // single_writer_thread_check = false: geode's QUIC server drives the engine
         // from a worker-thread pool, so init and a later flush/deinit/index/delete
@@ -367,8 +519,18 @@ pub const FtsStorageAdapter = struct {
         // tripped assertOwnedByCurrentThread and crashed the server (fts-storage 0.1.1).
         const engine = try fts.Engine.initWithConfig(self.io, self.allocator, child, .{
             .single_writer_thread_check = false,
+            .aead_key = if (encrypted) &ie.segment_key else null,
         });
         errdefer engine.deinit();
+        // Before the flush below, which would drop the entry of a segment left
+        // out from the manifest.
+        if (try self.segmentsMissing(engine, child)) {
+            self.noteDamaged(name);
+            return Error.FulltextIndexDamaged;
+        }
+        if (self.segment_keys != null) {
+            if (self.exposure_hook) |hook| hook(self.base_path, name, if (encrypted) .wal else .segments_and_wal);
+        }
 
         // Segment-order guard priming (WAL-replay reopen hole): Engine.init
         // replays the WAL into a fresh memtable, which may already contain
@@ -383,35 +545,22 @@ pub const FtsStorageAdapter = struct {
 
         const name_copy = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(name_copy);
-
-        const ie = try self.allocator.create(IndexEngine);
-        errdefer self.allocator.destroy(ie);
-        ie.* = .{
-            .engine = engine,
-            .dir = child,
-            .name = name_copy,
-            .write_mu = .init,
-        };
+        ie.engine = engine;
+        ie.name = name_copy;
 
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        // Re-check under the lock to close the create/open race: another thread
-        // may have inserted the same name between our pre-check and here.
-        if (self.indexes.contains(name)) {
-            // Roll back everything we built optimistically.
-            engine.deinit();
-            child.close(self.io);
-            self.allocator.free(name_copy);
-            self.allocator.destroy(ie);
-            return Error.IndexExists;
-        }
+        // Not taken meanwhile: only this function adds one, under `open_mu`.
         try self.indexes.put(self.allocator, name_copy, ie);
     }
 
     /// Remove the registry entry, wait for every in-flight reference to
-    /// drain, then flush + tear down the engine, close its dir, best-effort
-    /// delete its on-disk tree, and free the wrapper. Errors `IndexNotFound`
-    /// if no such index.
+    /// drain, then flush + tear down the engine, close its dir, free the
+    /// wrapper and delete its on-disk tree. An index that is not open (since a
+    /// restart, engines open at first use) loses its tree just the same.
+    /// Errors `IndexNotFound` if there is neither an engine nor a tree. A
+    /// tree that cannot be deleted is an error: it holds the indexed text.
+    /// The engine is closed all the same, and the call can be repeated.
     ///
     /// Refcounted quiescence (REQ-FTS-DROP-WRITER-RACE-001): every operation
     /// that touches `ie.engine` — writers (`indexNode`, `indexNodeBatch`,
@@ -433,11 +582,36 @@ pub const FtsStorageAdapter = struct {
     /// does drop→create on the same name, so the on-disk tree must be gone
     /// before this returns.
     // CANARY: REQ=REQ-FTS-DROP-WRITER-RACE-001; FEATURE="FullText"; ASPECT=DropDrainsWriters; STATUS=TESTED; TEST=tests/test_fts_storage_adapter.zig; OWNER=fts; UPDATED=2026-08-29
+    // CANARY: REQ=REQ-AUDIT-FTS-DROP-DELETES-FILES; FEATURE="FullText"; ASPECT=DropDeletesTree; STATUS=TESTED; TEST=tests/test_audit_fle_migrate_leftovers.zig; OWNER=fts; UPDATED=2026-12-24
     pub fn dropIndex(self: *FtsStorageAdapter, name: []const u8) !void {
+        // Below it deletes the directory of that name.
+        if (!isDirName(name)) return Error.InvalidIndexName;
+        var was_open = self.closeForDrop(name);
+        self.open_mu.lockUncancelable(self.io);
+        defer self.open_mu.unlock(self.io);
+        // Opened again before the lock was held.
+        while (self.getIndex(name) != null) {
+            self.open_mu.unlock(self.io);
+            was_open = self.closeForDrop(name) or was_open;
+            self.open_mu.lockUncancelable(self.io);
+        }
+        if (self.damaged.fetchRemove(name)) |kv| self.allocator.free(kv.key);
+        if (!was_open) {
+            self.base_dir.access(self.io, name, .{}) catch |err| switch (err) {
+                error.FileNotFound => return Error.IndexNotFound,
+                else => {}, // deleting it says why
+            };
+        }
+        try self.base_dir.deleteTree(self.io, name);
+    }
+
+    /// Take `name`'s engine out of the registry and tear it down once nothing
+    /// uses it. False when it is not open.
+    fn closeForDrop(self: *FtsStorageAdapter, name: []const u8) bool {
         self.mu.lockUncancelable(self.io);
         const kv = self.indexes.fetchRemove(name) orelse {
             self.mu.unlock(self.io);
-            return Error.IndexNotFound;
+            return false;
         };
         const ie = kv.value;
         // Semantic refusal marker for stragglers that pinned `ie` before the
@@ -459,13 +633,24 @@ pub const FtsStorageAdapter = struct {
         ie.engine.flush() catch {};
         ie.engine.deinit();
         ie.dir.close(self.io);
-        // error-policy: A — best-effort on-disk cleanup. std.Io.Dir.deleteTree
-        // exists, so we can recursively remove the child tree base_dir-relative.
-        // Failure (e.g. ENOENT, EACCES) is non-fatal: the index is already gone
-        // from the registry and a stale on-disk dir is harmless until next boot.
-        self.base_dir.deleteTree(self.io, name) catch {};
-        self.allocator.free(ie.name);
-        self.allocator.destroy(ie);
+        self.freeIndexEngine(ie);
+        return true;
+    }
+
+    /// What `base_dir` holds beside the indexes `known` (allocated in `arena`).
+    pub fn strayNames(self: *FtsStorageAdapter, arena: std.mem.Allocator, known: []const []const u8) ![]const []const u8 {
+        // `base_dir` may have been opened without `iterate`.
+        var dir = try std.Io.Dir.cwd().openDir(self.io, self.base_path, .{ .iterate = true });
+        defer dir.close(self.io);
+        var out: std.ArrayListUnmanaged([]const u8) = .empty;
+        var it = dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (entry.kind != .directory) continue;
+            for (known) |k| {
+                if (std.mem.eql(u8, k, entry.name)) break;
+            } else try out.append(arena, try arena.dupe(u8, entry.name));
+        }
+        return out.items;
     }
 
     /// Resolve the engine wrapper for `name`, or null. Brief registry lookup.
@@ -478,6 +663,53 @@ pub const FtsStorageAdapter = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         return self.indexes.get(name);
+    }
+
+    /// What `holdWrites` took.
+    pub const WriteHold = struct { engines: []*IndexEngine };
+
+    /// Hold off every write to every index of the graph, and the opening of
+    /// an index (which may flush), until `releaseWrites`: a backup copies
+    /// their files. Null when one is busy past `deadline_ns`
+    /// (`poll_lock.now`).
+    pub fn holdWrites(self: *FtsStorageAdapter, allocator: std.mem.Allocator, deadline_ns: u64) !?WriteHold {
+        if (!poll_lock.mutex(&self.open_mu, deadline_ns)) return null;
+        var pinned: std.ArrayList(*IndexEngine) = .empty;
+        var locked: usize = 0;
+        var held = false;
+        defer if (!held) {
+            for (pinned.items, 0..) |ie, i| {
+                if (i < locked) ie.write_mu.unlock(self.io);
+                self.releaseIndex(ie);
+            }
+            pinned.deinit(allocator);
+            self.open_mu.unlock(self.io);
+        };
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            try pinned.ensureTotalCapacityPrecise(allocator, self.indexes.count());
+            var it = self.indexes.valueIterator();
+            while (it.next()) |ie| {
+                ie.*.refs += 1;
+                pinned.appendAssumeCapacity(ie.*);
+            }
+        }
+        while (locked < pinned.items.len) : (locked += 1) {
+            if (!poll_lock.mutex(&pinned.items[locked].write_mu, deadline_ns)) return null;
+        }
+        const engines = try pinned.toOwnedSlice(allocator);
+        held = true;
+        return .{ .engines = engines };
+    }
+
+    pub fn releaseWrites(self: *FtsStorageAdapter, allocator: std.mem.Allocator, hold: *WriteHold) void {
+        for (hold.engines) |ie| {
+            ie.write_mu.unlock(self.io);
+            self.releaseIndex(ie);
+        }
+        allocator.free(hold.engines);
+        self.open_mu.unlock(self.io);
     }
 
     /// Resolve the engine wrapper for `name` and pin it with an in-flight

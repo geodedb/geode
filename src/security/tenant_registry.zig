@@ -279,6 +279,12 @@ pub const TenantRegistry = struct {
     ///     wired: the durable registry's parent links are the source of truth
     ///     for the hierarchy, so we refuse to orphan descendants here too.
     pub fn drop(self: *TenantRegistry, tenant_id: []const u8) !void {
+        return self.dropThen(tenant_id, null);
+    }
+
+    /// `drop`, then `dropped` once the record is gone from the file too and
+    /// before a tenant can be created again under the name.
+    pub fn dropThen(self: *TenantRegistry, tenant_id: []const u8, dropped: ?*const fn (tenant_id: []const u8) void) !void {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
@@ -303,6 +309,7 @@ pub const TenantRegistry = struct {
             self.tenants.putAssumeCapacity(entry.key, entry.value);
             return err;
         };
+        if (dropped) |hook| hook(tenant_id);
         var rec = entry.value;
         self.freeRecord(&rec);
     }

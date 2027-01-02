@@ -199,7 +199,7 @@ This task runs the same `edges_contains`-only repro from the prior plan, but wit
   INGEST_LOG="$REPRO_DIR/repro-ingest.log"
   STACKS="$REPRO_DIR/cascade-stacks.txt"
 
-  pkill -9 -f "geode serve --data-dir /tmp/geode-rwlock-fairness" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf /tmp/geode-rwlock-fairness && mkdir -p /tmp/geode-rwlock-fairness
 
   rm -rf /tmp/rwlock-fairness-data && mkdir -p /tmp/rwlock-fairness-data

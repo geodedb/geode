@@ -138,6 +138,7 @@ fn handleGrantPlaintext(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx:
 /// SONNY-6688: `geode fle migrate-encrypt <tenant> <schema> <field>
 /// [batch_size] [geode query options]` sends `CALL
 /// geode.fle.migrateEncrypt('<schema>', '<field>', <batch_size>, '<tenant>')`
+/// (with the graph as the last argument when --graph or the DSN names one)
 /// to the server (`geode query`, so the connection, TLS and credential
 /// options and the exit status are the query command's). The server
 /// migrates (Admin only, audited, the session's tenant) and answers the
@@ -170,7 +171,12 @@ fn handleMigrateEncrypt(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx:
         rest += 1;
     }
     const run_query = query_command orelse return error.Unsupported;
-    const call = try std.fmt.allocPrintSentinel(allocator, "CALL geode.fle.migrateEncrypt('{s}', '{s}', {d}, '{s}')", .{ schema, field, batch_size, tenant }, 0);
+    const graph = try connectionGraph(allocator, argv[rest..]);
+    defer if (graph) |g| allocator.free(g);
+    const call = if (graph) |g|
+        try std.fmt.allocPrintSentinel(allocator, "CALL geode.fle.migrateEncrypt('{s}', '{s}', {d}, '{s}', '{s}')", .{ schema, field, batch_size, tenant, g }, 0)
+    else
+        try std.fmt.allocPrintSentinel(allocator, "CALL geode.fle.migrateEncrypt('{s}', '{s}', {d}, '{s}')", .{ schema, field, batch_size, tenant }, 0);
     defer allocator.free(call);
     const query_argv = try allocator.alloc([:0]u8, 3 + (argv.len - rest));
     defer allocator.free(query_argv);
@@ -179,6 +185,33 @@ fn handleMigrateEncrypt(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx:
     query_argv[2] = call;
     for (argv[rest..], query_argv[3..]) |a, *d| d.* = a;
     try run_query(allocator, query_argv, 1);
+}
+
+/// The graph `geode query` runs on with `options`: the DSN's, else
+/// --graph's, else null. The caller frees it.
+fn connectionGraph(allocator: std.mem.Allocator, options: []const [:0]u8) !?[]u8 {
+    var flag: ?[]const u8 = null;
+    var dsn: ?[]const u8 = null;
+    for (options, 0..) |o, i| {
+        if (i + 1 >= options.len) break;
+        if (std.mem.eql(u8, o, "--graph") or std.mem.eql(u8, o, "-g")) flag = options[i + 1];
+        if (std.mem.eql(u8, o, "--dsn")) dsn = options[i + 1];
+    }
+    if (dsn) |text| named: {
+        // `geode query` refuses a DSN that does not parse.
+        var parsed = geode.dsn_params.parse(allocator, text) catch break :named;
+        defer parsed.deinit(allocator);
+        if (parsed.config.graph) |g| return try checkedGraph(allocator, g);
+    }
+    return if (flag) |g| try checkedGraph(allocator, g) else null;
+}
+
+fn checkedGraph(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+    if (!isPlainName(name)) {
+        std.debug.print("Error: '{s}' is not a graph name (letters, digits, '_' and '-' only)\n", .{name});
+        return error.InvalidArguments;
+    }
+    return allocator.dupe(u8, name);
 }
 
 fn isPlainName(name: []const u8) bool {

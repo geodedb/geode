@@ -562,7 +562,9 @@ pub const UserManager = struct {
         // and the store never disagree.
         try self.rls_engine.createPolicy(policy);
         self.persistPolicy(policy, .create) catch |err| {
-            self.rls_engine.deletePolicy(policy_id) catch {};
+            // error-policy: B — the primary error is returned; the policy is
+            // then enforced until a restart, and stored nowhere.
+            self.rls_engine.deletePolicy(policy_id) catch |undo| log.err("a policy that could not be stored could not be taken out either", &.{Attr.string("error", @errorName(undo))});
             return err;
         };
         self.policy_strings.putAssumeCapacity(policy_id, strings);

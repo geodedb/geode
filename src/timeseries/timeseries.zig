@@ -23,6 +23,7 @@ const ts_lib = @import("timeseries_lib");
 const ts_storage = @import("timeseries_storage_lib");
 const thread_pool = @import("thread_pool");
 const std = @import("std");
+const poll_lock = @import("../storage/poll_lock.zig");
 
 // Re-export core store types at the same names the rest of Geode expects.
 pub const Point = ts_lib.Point;
@@ -360,6 +361,31 @@ pub const Store = struct {
     pub fn loadFromDisk(self: *Store) !void {
         // Engine's init() already replays WAL and loads segments.
         _ = self;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-BACKUP-CAPTURE; FEATURE="Timeseries"; ASPECT=HeldWithNoWorker; STATUS=TESTED; TEST=tests/test_audit_backup_capture.zig; OWNER=storage; UPDATED=2026-12-23
+    /// Hold off every write until `releaseHold`, for a backup that copies the
+    /// store's files. False when it is busy past `deadline_ns` (`poll_lock.now`).
+    /// A flush or compaction in progress writes files on a thread of its own,
+    /// without `store_mutex`: its end is waited for. No new one starts, since
+    /// writes start them.
+    pub fn holdUntil(self: *Store, deadline_ns: u64) bool {
+        if (!poll_lock.mutex(&self.store_mutex, deadline_ns)) return false;
+        if (poll_lock.until(deadline_ns, self, workersIdle)) return true;
+        self.unlockHere();
+        return false;
+    }
+
+    /// Whether no flush or compaction thread is at work.
+    pub fn workersIdle(self: *Store) bool {
+        const eng = self.engine orelse return true;
+        if (!eng.mu.tryLock()) return false;
+        defer eng.mu.unlock(eng.io);
+        return eng.flushing_mem == null and eng.flush_workers_active == 0 and !eng.compaction_running;
+    }
+
+    pub fn releaseHold(self: *Store) void {
+        self.unlockHere();
     }
 
     pub fn sync(self: *Store) !void {

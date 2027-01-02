@@ -472,7 +472,7 @@ pub fn UUID(uuid_str: []const u8) EvaluatorError!Value {
 }
 
 pub fn Array(allocator: std.mem.Allocator, elements: []const Value) EvaluatorError!Value {
-    if (elements.len == 0) return Value{ .Array = arrays.DynamicArray{ .elem_type = .int, .data = &.{}, .allocator = allocator } };
+    if (elements.len == 0) return Value{ .Array = arrays.DynamicArray{ .elem_type = .int, .data = &.{} } };
 
     const first_type = elements[0];
     switch (first_type) {
@@ -757,13 +757,13 @@ fn jsonTextTypeName(text: []const u8) []const u8 {
     };
 }
 
-pub fn jsonb_exists(val: Value, key: []const u8) EvaluatorError!Value {
+pub fn jsonb_exists(allocator: std.mem.Allocator, val: Value, key: []const u8) EvaluatorError!Value {
     const doc = switch (val) {
         .Jsonb => |j| j,
         else => return EvaluatorError.TypeMismatch,
     };
 
-    return Value{ .Bool = doc.exists(key) };
+    return Value{ .Bool = doc.exists(allocator, key) };
 }
 
 pub fn xml_is_well_formed(val: Value) Value {
@@ -819,7 +819,7 @@ pub fn domain_labels(allocator: std.mem.Allocator, val: Value) EvaluatorError!Va
     }
 
     const array_data = try allocator.alloc(u8, elements.items.len * 32);
-    const array = arrays.DynamicArray{ .elem_type = .text, .data = array_data, .allocator = allocator };
+    const array = arrays.DynamicArray{ .elem_type = .text, .data = array_data };
     return Value{ .Array = array };
 }
 

@@ -423,7 +423,6 @@ pub const GraphSchemaCatalog = struct {
         errdefer self.allocator.free(key);
 
         if (self.schemas.contains(key)) {
-            self.allocator.free(key);
             return error.TypeAlreadyExists;
         }
 

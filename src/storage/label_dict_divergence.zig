@@ -102,7 +102,7 @@ fn byShardId(_: void, a: Pair, b: Pair) bool {
 /// policy refused a plaintext dictionary in a sealed store
 /// (`SideFileNotSealed`) before it could report `LabelDictionaryDiverged`,
 /// and a repair goes through the engine again.
-fn loadShardDict(allocator: std.mem.Allocator, graph_root: []const u8, shard_uuid: [16]u8, encryption_key: ?[32]u8) !gs.label_dict.LabelDictionary {
+pub fn loadShardDict(allocator: std.mem.Allocator, graph_root: []const u8, shard_uuid: [16]u8, encryption_key: ?[32]u8) !gs.label_dict.LabelDictionary {
     const hex = std.fmt.bytesToHex(shard_uuid, .lower);
     const path = try std.fmt.allocPrint(allocator, "{s}/graphs/{s}/labels.dict", .{ graph_root, &hex });
     defer allocator.free(path);

@@ -152,7 +152,14 @@ fn cdcEngineAllocator() std.mem.Allocator {
 /// operator's switch, and the captured events are tenant-bound. `CALL
 /// cdc.enable()` from a session is process-wide control, refused under
 /// strict tenancy by `executeCdc`.
+///
+/// GS-3: refused in cluster mode (`error.CdcUnavailableInCluster`). A node
+/// applies the Raft log, not statements, and replays the entries after its
+/// last snapshot when it restarts, so it can neither see each change here nor
+/// tell a replayed one from a new one.
+// CANARY: REQ=REQ-AUDIT-GS3-CDC-CLUSTER-REFUSED; FEATURE="CDCProcedures"; ASPECT=RefusedInCluster; STATUS=TESTED; TEST=tests/test_audit_cdc.zig; OWNER=cdc; UPDATED=2026-12-22
 pub fn enableCdc() !void {
+    if (cluster_mod.getGlobalClusterCoordinator() != null) return error.CdcUnavailableInCluster;
     global_cdc_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer global_cdc_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     if (global_cdc_engine != null) return;
@@ -967,8 +974,8 @@ const cdc_refused = std.StaticStringMap([]const u8).initComptime(.{
     .{ "cdc.get_performance_alerts", "the engine raises no performance alerts" },
     .{ "cdc.get_malformed_records", "no change record is ingested, so none is malformed (the engine's malformed-record counters are in CALL cdc.export_diagnostics())" },
     .{ "cdc.get_corruption_analysis", "no change record is ingested, so none is analysed for corruption" },
-    .{ "cdc.pause", "the engine has no paused state (CALL cdc.stop() and CALL cdc.start() stop and start it)" },
-    .{ "cdc.resume", "the engine has no paused state (CALL cdc.stop() and CALL cdc.start() stop and start it)" },
+    .{ "cdc.pause", "the engine has no paused state (on a standalone server CALL cdc.stop() and CALL cdc.start() stop and start it)" },
+    .{ "cdc.resume", "the engine has no paused state (on a standalone server CALL cdc.stop() and CALL cdc.start() stop and start it)" },
     .{ "cdc.set_guardrail", "the engine does not use these thresholds (its guardrails are the malformed-record ratios GEODE_CDC_MALFORMED_WARN_PCT and GEODE_CDC_MALFORMED_ABORT_PCT)" },
     .{ "cdc.configure_adaptive_flush", "the engine flushes no change events, and the procedure configured nothing" },
     .{ "cdc.configure_change_stream", "there is no change stream to configure" },
@@ -1035,6 +1042,8 @@ pub fn executeCdc(
         return error.CdcNotImplemented;
     }
     if (cdc_table.get(proc_name)) |handler| {
+        // GS-3: not a write to retry on the leader; no node has an engine.
+        if (cdc_mutating_set.has(proc_name) and cluster_mod.getGlobalClusterCoordinator() != null) return error.CdcUnavailableInCluster;
         // Cluster fail-closed: see GateStorageProcs (mutating procs only).
         if (cdc_mutating_set.has(proc_name)) try cluster_mod.gateUnreplicatedWrite();
         return try handler(allocator, call_stmt);
@@ -1090,7 +1099,7 @@ fn handleCdcStatus(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, c
     if (global_cdc_engine) |engine| {
         const status = cdc_mod.getCDCStatus(engine);
         enabled = true;
-        streaming = status.is_running;
+        streaming = status.is_running and cdc_capture.isCapturing();
         if (cdc_capture.streamIfPresent()) |st| event_count = @intCast(st.countFor(scope.tenant));
     }
     return oneRow(allocator, &.{ "enabled", "streaming", "event_count" }, &.{ Value{ .Bool = enabled }, Value{ .Bool = streaming }, Value{ .Int = event_count } });
@@ -1193,7 +1202,8 @@ const cdc_get_events_max_rows: usize = 10_000;
 /// graph, change_type, entity_type, entity_id, timestamp: the retained
 /// change events of the session's tenant (`cdcSessionScope`) with sequence
 /// >= `since` (0: from the oldest retained), oldest first, at most 10000 per
-/// call (read on from the last sequence + 1).
+/// call (read on from the last sequence + 1). GS-4: a `since` the stream
+/// cannot continue from is `error.CdcResumeGap`, never a silent skip.
 fn handleCdcGetEvents(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: execution.ExecutionContext) !ExecutionResult {
     // CANARY: REQ=REQ-CDC-PROC-005; FEATURE="CDCProcedures"; ASPECT=GetEvents; STATUS=TESTED; TEST=tests/test_sonny7111_cdc_tenant_binding.zig; OWNER=cdc; UPDATED=2026-12-04
     if (cdcArgs(call_stmt).len > 2) return error.InvalidArgs;
@@ -1423,8 +1433,9 @@ pub fn executeFle(
 /// audited (`fle_mutating_set`), refused in cluster mode (no replicated
 /// slice). The tenant is the session's: one naming another is refused
 /// (`Unauthorized`, 42501); an unscoped session may name one (null: every
-/// tenant). The graph passes the gate every graph-naming procedure takes
-/// (`storageGraph`). YIELDs graph, scanned, encrypted, already_encrypted,
+/// tenant). The graph (`default` without one) must be the one the request
+/// runs on, whose write lock it holds; another is refused (`GraphLockOrder`,
+/// 0A000) before anything is written. YIELDs graph, scanned, encrypted, already_encrypted,
 /// non_string, skipped_tenant, skipped_rls, batches, complete.
 pub fn executeFleMigrate(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: execution.ExecutionContext) !ExecutionResult {
     try cluster_mod.gateUnreplicatedWrite();
@@ -1456,14 +1467,16 @@ pub fn executeFleMigrate(allocator: std.mem.Allocator, call_stmt: ast.CallProced
     try execution.session_graph.refuseInternal(opts.graph);
     if (!execution.session_graph.mayBind(context.principal, opts.graph)) return error.Unauthorized;
     if (!execution.session_graph.exists(context.catalog, opts.graph)) return error.GraphNotFound;
+    if (!std.mem.eql(u8, opts.graph, execution.session_graph.current(context))) return error.GraphLockOrder;
 
     const store = graph_store.getGlobalStore(allocator);
-    const report = fle_migration.migrateField(allocator, store, opts) catch |err| switch (err) {
+    // Not the request's allocator, which frees nothing before the request ends.
+    const report = fle_migration.migrateField(std.heap.smp_allocator, store, opts) catch |err| switch (err) {
         error.InvalidBatchSize => return error.InvalidArgs,
         else => return err,
     };
 
-    const names = [_][]const u8{ "graph", "scanned", "encrypted", "already_encrypted", "non_string", "skipped_tenant", "skipped_rls", "batches", "complete", "dead_pages_zeroed", "dead_bytes_zeroed" };
+    const names = [_][]const u8{ "graph", "scanned", "encrypted", "already_encrypted", "non_string", "skipped_tenant", "skipped_rls", "batches", "complete", "dead_pages_zeroed", "dead_bytes_zeroed", "repaired", "too_large", "values_left" };
     const columns = try allocator.alloc([]const u8, names.len);
     for (names, columns) |n, *c| c.* = try allocator.dupe(u8, n);
     const row = try allocator.alloc(Value, names.len);
@@ -1478,6 +1491,9 @@ pub fn executeFleMigrate(allocator: std.mem.Allocator, call_stmt: ast.CallProced
     row[8] = .{ .Bool = report.complete() };
     row[9] = .{ .Int = @intCast(report.dead_pages_zeroed) };
     row[10] = .{ .Int = @intCast(report.dead_bytes_zeroed) };
+    row[11] = .{ .Int = @intCast(report.repaired) };
+    row[12] = .{ .Int = @intCast(report.too_large) };
+    row[13] = .{ .Int = @intCast(report.valuesLeft()) };
     const rows = try allocator.alloc([]Value, 1);
     rows[0] = row;
     return .{ .columns = columns, .rows = rows, .flags = std.ArrayList([]const u8).empty };
@@ -1899,8 +1915,9 @@ pub fn auditStorageScrub(allocator: std.mem.Allocator, context: execution.Execut
 /// every graph (graph-storage `scrubDeadSpace`: freed property and var-store
 /// pages, tombstoned property slab blobs, freed var-store slab runs, and
 /// allocated pages no live record owns, after a walk that proves what every
-/// live record owns) and checkpoint it in full, so no superseded value stays
-/// in the store files or the WAL. Admin only and audited
+/// live record owns), checkpoint it in full and remove its hydration snapshot
+/// of property values, so no superseded value stays in the store files, the
+/// WAL or a snapshot. Admin only and audited
 /// (`isStorageAdministrationProcedure`). It takes each graph's lock itself,
 /// one graph after another, waiting at most `scrub_graph_lock_timeout_ns`
 /// for each; so it must be the only statement in its request (the handlers

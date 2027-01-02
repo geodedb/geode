@@ -394,6 +394,7 @@ pub fn dispatch(
         var path: []const u8 = "audit.jsonl";
         var is_default_path = true;
         var require_digest = false;
+        var allow_missing_start = false;
         // SONNY-6322: one --pubkey per audit key epoch, in order (epoch 0 is
         // audit.jsonl.pub, epoch n audit.jsonl.pub.<n>).
         var pubkeys: [64][32]u8 = undefined;
@@ -425,6 +426,8 @@ pub fn dispatch(
                 };
             } else if (std.mem.eql(u8, arg, "--require-digest")) {
                 require_digest = true;
+            } else if (std.mem.eql(u8, arg, "--allow-missing-start")) {
+                allow_missing_start = true;
             } else if (std.mem.startsWith(u8, arg, "-") and !std.mem.eql(u8, arg, "--pubkey")) {
                 std.debug.print("Error: geode audit verify: unknown option '{s}' (see geode audit --help)\n", .{arg});
                 std.process.exit(@intFromEnum(ExitCode.usage_error));
@@ -450,7 +453,7 @@ pub fn dispatch(
         // OK summary only when everything verified; a failure ends with this
         // FAILED line and a non-zero exit (3 for a broken chain link, as
         // before; 1 otherwise). No record contents are printed.
-        _ = audit_cli.verifyFileEpochs(allocator, path, algo, 100, require_digest, pubkeys[0..pubkey_count], is_default_path) catch |err| {
+        _ = audit_cli.verifyLog(allocator, path, algo, 100, require_digest, pubkeys[0..pubkey_count], is_default_path, allow_missing_start) catch |err| {
             std.debug.print("FAILED ❌  audit log {s} did not verify: {s}\n", .{ path, @errorName(err) });
             std.process.exit(if (err == error.ChainMismatch) 3 else @intFromEnum(ExitCode.general_error));
         };
@@ -946,7 +949,10 @@ fn printAuditHelp() void {
     std.debug.print("Subcommands:\n", .{});
     std.debug.print("  verify                  Verify audit log integrity\n\n", .{});
     std.debug.print("Options:\n", .{});
-    std.debug.print("  --file <path>          Audit log file path (default: audit.jsonl)\n", .{});
+    std.debug.print("  --file <path>          Audit log file path (default: audit.jsonl); its rotated files\n", .{});
+    std.debug.print("                         (<path>.<ms>) are verified before it, as one chain\n", .{});
+    std.debug.print("  --allow-missing-start  The oldest rotated files are archived elsewhere: start at the first\n", .{});
+    std.debug.print("                         record found\n", .{});
     std.debug.print("  --algo <algorithm>     Hash algorithm: sha256, blake3 (default: sha256)\n", .{});
     std.debug.print("  --require-digest       Require all entries to have digest\n", .{});
     std.debug.print("  --pubkey <hex>         Ed25519 public key of an audit key epoch, once per epoch in order\n", .{});
@@ -1462,6 +1468,42 @@ pub fn parseAuditConfigFromEnv(allocator: std.mem.Allocator) !CliAuditConfig {
     return cli_config;
 }
 
+// CANARY: REQ=REQ-AUDIT-ST3-CLI-LOG-APPEND; FEATURE="CLI Audit Events"; ASPECT=FileAppend; STATUS=TESTED; TEST=tests/test_audit_storage_hardening.zig; OWNER=audit; UPDATED=2026-12-22
+/// ST-3: every write goes to the end of the file (O_APPEND), so a command
+/// adds to the records of the ones before it, and commands running at the
+/// same time do not write over each other. A new file is 0600. A symbolic
+/// link is refused: whoever placed it would choose the file written to.
+fn openAuditFileForAppend(path: []const u8) !std.Io.File {
+    if (comptime builtin.os.tag == .windows) {
+        return std.Io.Dir.cwd().createFile(std.Io.Threaded.global_single_threaded.io(), path, .{ .truncate = false });
+    }
+    const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+        .CLOEXEC = true,
+        .NOFOLLOW = true,
+    }, 0o600) catch |err| {
+        if (err == error.SymLinkLoop) log.err("the CLI audit file is a symbolic link, which is not followed", &.{Attr.string("path", path)});
+        return err;
+    };
+    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+}
+
+/// Windows has no O_APPEND: write at the current end.
+fn appendAuditLine(file: std.Io.File, line: []const u8) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    if (comptime builtin.os.tag == .windows) return file.writePositionalAll(io, line, try file.length(io));
+    return file.writeStreamingAll(io, line);
+}
+
+fn writeAuditRecord(file: std.Io.File, timestamp: i64, category: []const u8, action: []const u8, outcome: []const u8) !void {
+    const gpa = std.heap.smp_allocator;
+    const line = try geode.cli_audit_record.line(gpa, timestamp, category, action, outcome);
+    defer gpa.free(line);
+    try appendAuditLine(file, line);
+}
+
 pub fn initializeAuditLogger(allocator: std.mem.Allocator, cli_config: CliAuditConfig) !void {
     if (!cli_config.enabled) return;
 
@@ -1477,23 +1519,7 @@ pub fn initializeAuditLogger(allocator: std.mem.Allocator, cli_config: CliAuditC
             };
         }
 
-        global_audit_file = std.Io.Dir.cwd().createFile(std.Io.Threaded.global_single_threaded.io(), path, .{ .truncate = false }) catch |err| switch (err) {
-            error.FileNotFound => blk: {
-                // Try to create the file
-                break :blk try std.Io.Dir.cwd().createFile(std.Io.Threaded.global_single_threaded.io(), path, .{});
-            },
-            else => return err,
-        };
-
-        // Seek to end for append mode
-        if (global_audit_file) |file| {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            const len = file.length(io) catch 0;
-            // Use writePositionalAll at end to effectively seek; or write a no-op
-            // The streaming writer will begin at the current OS position, so we
-            // set the position by writing nothing at the end offset.
-            _ = file.writePositionalAll(io, "", len) catch {};
-        }
+        global_audit_file = try openAuditFileForAppend(path);
     }
 
     // GAP-0075: Initialize syslog logging if enabled
@@ -1542,10 +1568,7 @@ pub fn logAuditEvent(category: []const u8, action: []const u8, outcome: []const 
         const timestamp = compat_timestamp();
 
         // Create simple JSON audit event
-        var buf: [1024]u8 = undefined;
-        const json_line = std.fmt.bufPrint(&buf, "{{\"timestamp\":{d},\"category\":\"{s}\",\"action\":\"{s}\",\"outcome\":\"{s}\",\"actor\":\"geode-cli\"}}\n", .{ timestamp, category, action, outcome }) catch return;
-
-        file.writeStreamingAll(std.Io.Threaded.global_single_threaded.io(), json_line) catch |err| {
+        writeAuditRecord(file, timestamp, category, action, outcome) catch |err| {
             log.warn("Failed to write audit event", &.{
                 Attr.string("error", @errorName(err)),
             });

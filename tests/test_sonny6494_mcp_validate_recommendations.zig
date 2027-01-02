@@ -54,8 +54,8 @@ test "SONNY-6494: MCP validate shows every documented recommendation kind" {
         // geode/suggest-coalesce: IS NULL on a property.
         .{ .query = "MATCH (n:Person) WHERE n.nick IS NULL RETURN n", .expect = "coalesce(n.nick, default_value)" },
         // geode/suggest-encrypted / -searchable: sensitive pattern properties.
-        .{ .query = "CREATE (u:User {password: 'x'})", .expect = "Consider using @encrypted annotation" },
-        .{ .query = "INSERT (u:User {email: 'a@b.c'})", .expect = "Consider using @searchable annotation" },
+        .{ .query = "CREATE (u:User {password: 'x'})", .expect = "CALL geode.fle.configureField('<label>', 'password'" },
+        .{ .query = "INSERT (u:User {email: 'a@b.c'})", .expect = "CALL geode.fle.configureField('<label>', 'email'" },
         // geode/suggest-encrypted: a graph type field.
         .{ .query = "CREATE GRAPH TYPE T AS { ssn text }", .expect = "Field 'ssn' in graph type 'T' may contain sensitive data" },
         // geode/suggest-vector-index.

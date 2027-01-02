@@ -123,6 +123,23 @@ pub fn refuseUnusableKeyConfig(allocator: std.mem.Allocator) !void {
     }
 }
 
+// CANARY: REQ=REQ-AUDIT-GS7-METRICS-PORT; FEATURE="Prometheus Metrics Endpoint"; ASPECT=MalformedPortRefused; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=monitoring; UPDATED=2026-12-22
+/// The metrics and /health port GEODE_METRICS_PORT names; null (no listener)
+/// when it is unset or empty. Anything but a port refuses startup: it used to
+/// open the listener on 9090, where nothing configured to look for it did.
+pub fn metricsPortFromEnv() !?u16 {
+    const raw = std.mem.span(std.c.getenv("GEODE_METRICS_PORT") orelse return null);
+    if (raw.len == 0) return null;
+    // Digits only: parseInt also takes "+9090" and "9_090".
+    const port = if (std.mem.indexOfNone(u8, raw, "0123456789") == null) std.fmt.parseInt(u16, raw, 10) catch 0 else 0;
+    if (port == 0) {
+        std.debug.print("[startup] GEODE_METRICS_PORT='{s}' is not a port (1 to 65535). Refusing to start: /metrics and /health would not be where you configured them. Nothing was written.\n", .{raw});
+        log.err("GEODE_METRICS_PORT is not a port: refusing to start", &.{});
+        return error.InvalidMetricsPort;
+    }
+    return port;
+}
+
 // CANARY: REQ=REQ-SONNY-6430-MASTER-KEY-FORMAT; FEATURE="Key configuration"; ASPECT=ServerStartupRefusalAndLegacyWarning; STATUS=TESTED; TEST=tests/test_sonny6430_master_key_format.zig; OWNER=security; UPDATED=2026-11-12
 /// SONNY-6422 / SONNY-6430: GEODE_MASTER_KEY read in the format
 /// GEODE_MASTER_KEY_FORMAT names (`fle_key_manager.parseMasterKey`). A
@@ -333,15 +350,19 @@ pub const EnvironmentConfig = struct {
     // overall setup latency bounded. Override via
     // GEODE_QUIC_HELLO_READ_TIMEOUT_MS when slower clients require a wider
     // post-handshake application-auth window.
-    quic_hello_read_timeout_ms: u64 = 1_000,
-    // FIX #1 (scan cancellation): per-query wall-clock budget for a streaming
-    // node scan (`NodeScanStream`). When non-zero, a scan whose total wall-clock
-    // exceeds this is canceled at the next batch boundary (releases its per-graph
-    // SHARED read lock and ends the stream) — a backstop against lingering scans
-    // that keep burning CPU + lock churn after their client has disconnected but
-    // the close was not (yet) observed. Generous by default so legitimate large
-    // analytical scans complete; 0 disables the deadline. Override via
-    // GEODE_SCAN_QUERY_TIMEOUT_MS.
+    //
+    // I5: 1000 refused clients a round trip or a busy scheduler away. What an
+    // unauthenticated connection holds is one stream and one admission thread
+    // (GEODE_QUIC_CONNECTION_ADMISSION_THREADS, or the connection pool without
+    // detached admission), and past that cap a connection is refused; before
+    // its first stream it could already hold them for 30 s.
+    quic_hello_read_timeout_ms: u64 = 5_000,
+    // FIX #1 (scan cancellation), GAP-0959: how long a read may take, the
+    // waits before it and, for a node scan (`NodeScanStream`), the fetching of
+    // its pages included. After it the read ends with 57014, so a lingering
+    // read cannot hold its graph's writers back for good. Generous by default
+    // so legitimate large analytical reads complete; 0 disables the deadline.
+    // Override via GEODE_SCAN_QUERY_TIMEOUT_MS.
     scan_query_timeout_ms: u64 = 300_000,
 };
 
@@ -602,6 +623,9 @@ pub fn initialize(
 
     // Process environment variables
     const env_config = try processEnvironmentVariables(allocator, memcurve_profile_ref);
+    // GAP-0959: for every read and every bulk write, on QUIC and gRPC.
+    geode.read_budget.read_timeout_ns.store(env_config.scan_query_timeout_ms *| std.time.ns_per_ms, .monotonic);
+    geode.read_gate.writer_timeout_ns.store(env_config.graph_write_lock_timeout_ms *| std.time.ns_per_ms, .monotonic);
 
     // Apply ORDER BY key policy
     const order_expr = if (order_keys_mode_expr) true else env_config.order_keys_expr;
@@ -648,9 +672,13 @@ pub fn initialize(
     // graph) returns before main's shutdown tail, which closes the log on a
     // normal stop (SONNY-6758); close it here instead of leaking it.
     errdefer if (geode.txn_durable_undo.uninstall()) |undo_log| undo_log.close();
-    // SONNY-6688: an FLE migration batch a crash cut short is finished.
+    // SONNY-6688: an FLE migration batch a crash of an older version cut short is finished.
     geode.fle_migration.recoverAtStartup(allocator, store) catch |err| {
-        std.debug.print("[startup] finishing the FLE migration batch in fle_migration.journal failed ({s}); refusing to start: a migrated value may be missing until it is finished\n", .{@errorName(err)});
+        std.debug.print(
+            \\[startup] {s}/{s}, left by a geode.fle.migrateEncrypt of version 0.8.27 or older that was cut short, cannot be finished ({s}). Refusing to start: it may hold the only copy of one value.
+            \\[startup] What to do is in docs/FIELD_LEVEL_ENCRYPTION.md, "A journal that cannot be finished": check GEODE_MASTER_KEY; else copy the data directory, move the journal out of it and keep it, start, and look for a record whose encrypted field is NULL.
+            \\
+        , .{ data_dir, geode.fle_migration.journal_file_name, @errorName(err) });
         return err;
     };
 
@@ -930,7 +958,7 @@ pub fn initialize(
     const ast_cache_size = blk: {
         if (getEnvVarOwned(allocator, "GEODE_AST_CACHE_SIZE")) |v| {
             defer allocator.free(v);
-            const parsed = std.fmt.parseInt(usize, v, 10) catch 0;
+            const parsed = std.fmt.parseInt(usize, v, 10) catch 2048;
             break :blk parsed;
         } else |_| {}
         break :blk 2048;
@@ -956,7 +984,7 @@ pub fn initialize(
     const plan_cache_size = blk: {
         if (getEnvVarOwned(allocator, "GEODE_PLAN_CACHE_SIZE")) |v| {
             defer allocator.free(v);
-            const parsed = std.fmt.parseInt(usize, v, 10) catch 0;
+            const parsed = std.fmt.parseInt(usize, v, 10) catch 512;
             break :blk parsed;
         } else |_| {}
         break :blk 512;

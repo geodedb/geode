@@ -78,6 +78,13 @@ const Harness = struct {
         defer parsed.deinit();
         return execution.executeStatementWithContext(aa, parsed.program.statements[0], self.ctx);
     }
+
+    /// The index and its catalog row, without which no `geode.fts.*` call
+    /// opens an index.
+    pub fn createIndex(self: *Harness, comptime name: []const u8, comptime label: []const u8) !void {
+        var res = try self.runQuery("CREATE INDEX " ++ name ++ " FOR (n:" ++ label ++ ") ON (n.body) USING fulltext");
+        res.deinit(self.arena.allocator());
+    }
 };
 
 test "geode.fts.rebuild reindexes nodes missed by out-of-band writes" {
@@ -86,13 +93,7 @@ test "geode.fts.rebuild reindexes nodes missed by out-of-band writes" {
     const aa = h.arena.allocator();
 
     // 1. Bootstrap the fulltext index on an empty label (no nodes exist yet).
-    try execution.fts_index_ops.createFulltextIndex(
-        h.allocator,
-        graph_store.DEFAULT_GRAPH_NAME,
-        "rebuild_doc_idx",
-        "RebuildDoc",
-        &.{"body"},
-    );
+    try h.createIndex("rebuild_doc_idx", "RebuildDoc");
 
     // 2. Insert 3 :RebuildDoc nodes via the bulk-MERGE fast-path writer,
     //    BYPASSING the FTS maintenance hook (adapter.bulkMergeNodeWithReservedId
@@ -259,13 +260,7 @@ test "write during rebuild window is queued, indexed exactly once" {
         var res = try h.runQuery("CREATE (:RbwDoc {body: 'beta term document'})");
         defer res.deinit(aa);
     }
-    try execution.fts_index_ops.createFulltextIndex(
-        h.allocator,
-        graph_store.DEFAULT_GRAPH_NAME,
-        "rbw_idx",
-        "RbwDoc",
-        &.{"body"},
-    );
+    try h.createIndex("rbw_idx", "RbwDoc");
     {
         var res = try h.runQuery("CALL geode.fts.search('rbw_idx', 'term')");
         defer res.deinit(aa);
@@ -341,13 +336,7 @@ test "write during rebuild window is queued, indexed exactly once" {
     //    parity against a reference node with byte-identical text indexed
     //    exactly once (the double-append tell — see
     //    tests/test_fts_bulk_merge_maintenance.zig for the same pattern).
-    try execution.fts_index_ops.createFulltextIndex(
-        h.allocator,
-        graph_store.DEFAULT_GRAPH_NAME,
-        "rbw_full_idx",
-        "RbwFull",
-        &.{"body"},
-    );
+    try h.createIndex("rbw_full_idx", "RbwFull");
 
     // Filler nodes give the rebuild's backfill real (I/O-bound) work, widening
     // the window the racer's write has a chance to land inside — the

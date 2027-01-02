@@ -6,10 +6,6 @@ echo "QUIC Comprehensive Test Suite"
 echo "=========================================="
 echo ""
 
-# Ensure clean state
-pkill -9 geode 2>/dev/null || true
-sleep 1
-
 # Start geode server
 echo "Starting Geode server..."
 ./zig-out/bin/geode serve --listen 127.0.0.1:3141 > quic_tests/server.log 2>&1 &
@@ -42,8 +38,7 @@ cd ..
 # Cleanup
 echo ""
 echo "Cleaning up..."
-kill -9 $SERVER_PID 2>/dev/null || true
-pkill -9 geode 2>/dev/null || true
+kill "$SERVER_PID" 2>/dev/null || true
 
 if [ $TEST_RESULT -eq 0 ]; then
     echo ""

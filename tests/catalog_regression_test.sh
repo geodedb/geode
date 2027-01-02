@@ -1,5 +1,8 @@
 #!/bin/bash
 set -euo pipefail
+# Queries go to a server of this script's own.
+source "$(dirname "${BASH_SOURCE[0]:-$0}")/../scripts/lib/throwaway_server.sh"
+start_throwaway_server
 
 # CANARY: REQ=REQ-GQL-CATALOG-005; FEATURE="Catalog Regression Test Suite"; ASPECT=TestAutomation; STATUS=EXEMPT; TEST=CatalogRegressionSuite; OWNER=testing; UPDATED=2025-10-04
 
@@ -24,25 +27,6 @@ if [ ! -f "$GEODE_BIN" ]; then
     exit 1
 fi
 
-SERVER_PORT=8454
-ADMIN_USER="${GEODE_ADMIN_USERNAME:-geode}"
-ADMIN_PASS="${GEODE_DEFAULT_PASSWORD:-Geode Test Admin Passphrase}"
-DATA_DIR=$(mktemp -d /tmp/geode_catalog_regression_XXXXXX)
-GEODE_ADMIN_USERNAME="${ADMIN_USER}" GEODE_DEFAULT_PASSWORD="${ADMIN_PASS}" \
-    "$GEODE_BIN" serve --listen 127.0.0.1:${SERVER_PORT} --data-dir "${DATA_DIR}" > /tmp/geode_catalog_regression.log 2>&1 &
-SERVER_PID=$!
-sleep 2
-
-cleanup() {
-    kill $SERVER_PID 2>/dev/null || true
-    wait $SERVER_PID 2>/dev/null || true
-    rm -rf "${DATA_DIR}"
-    rm -f /tmp/geode_catalog_regression.log
-}
-trap cleanup EXIT
-
-SERVER_ADDR="127.0.0.1:${SERVER_PORT}"
-
 # Test counter
 TOTAL_TESTS=0
 PASSED_TESTS=0
@@ -61,7 +45,7 @@ run_test() {
     # Run the query
     if [ "$should_fail" = "true" ]; then
         # Test should fail
-        if "$GEODE_BIN" query --server "$SERVER_ADDR" "$query" --insecure --user "${ADMIN_USER}" --password "${ADMIN_PASS}" >/dev/null 2>&1; then
+        if gq "$query" >/dev/null 2>&1; then
             echo -e "${RED}FAIL${NC} (expected failure but succeeded)"
             FAILED_TESTS=$((FAILED_TESTS + 1))
             return 1
@@ -73,7 +57,7 @@ run_test() {
     else
         # Test should succeed
         local output
-        output=$("$GEODE_BIN" query --server "$SERVER_ADDR" "$query" --insecure --user "${ADMIN_USER}" --password "${ADMIN_PASS}" 2>&1)
+        output=$(gq "$query" 2>&1)
         local exit_code=$?
 
         if [ $exit_code -eq 0 ]; then

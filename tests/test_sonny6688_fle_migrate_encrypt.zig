@@ -37,6 +37,7 @@ const execution = geode.execution;
 const fle_integration = geode.fle_integration;
 const fle_catalog = fle_integration.catalog_mod;
 const proto_util = geode.proto_util;
+const index_manager = geode.index_manager;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -273,35 +274,289 @@ test "SONNY-6688 (1): a migration stopped after a batch, as a crash would stop i
     try testing.expectEqual(@as(usize, 3), (try e.strs("pii", "MATCH (n:P6688) RETURN n.ssn")).len);
 }
 
-test "SONNY-6688 (1): a crash between a value's removal and its encrypted write is repaired from the journal at the next start" {
+test "audit 2026-12-22: a canceled migration stops after its batch with 57014, loses nothing and is finished by running it again" {
+    var e: Env = undefined;
+    try e.init();
+    defer e.deinit();
+    try seedPlaintext(&e);
+    try e.encrypt("P6688", "ssn");
+    {
+        // As the QUIC CANCEL of the statement sets it.
+        var flag = std.atomic.Value(bool).init(true);
+        geode.read_budget.setWatchdogCancelSource(&flag);
+        defer geode.read_budget.setWatchdogCancelSource(null);
+        const stopped = e.refused(null, "CALL geode.fle.migrateEncrypt('P6688', 'ssn', 1)");
+        try testing.expectEqualStrings("MigrationCancelled", @errorName(stopped));
+        try expectSqlstate(stopped, "57014");
+    }
+    try testing.expectEqual(@as(usize, 3), (try e.strs("pii", "MATCH (n:P6688) WHERE n.ssn IS NOT NULL RETURN n.ssn")).len);
+    const rest = try e.migrate(null, "CALL geode.fle.migrateEncrypt('P6688', 'ssn')");
+    try testing.expectEqual(Counts{ .encrypted = 2, .already = 1, .skipped_tenant = 0, .batches = 1, .complete = true }, rest);
+    try testing.expect(!try e.anyOnDisk(&secrets));
+    const got = try e.strs("pii", "MATCH (n:P6688) RETURN n.ssn");
+    try testing.expectEqual(@as(usize, 3), got.len);
+    for (got, [_][]const u8{ secrets[0], secrets[2], secrets[1] }) |g, want| try testing.expectEqualStrings(want, g);
+}
+
+// ---------------------------------------------------------------------------
+// The journal of versions up to 0.8.27
+// ---------------------------------------------------------------------------
+
+const Item = struct { edge: bool = false, id: u64, envelope: []const u8 };
+
+/// `fle_migration.journal` as 0.8.27 wrote it (`writeJournal`, format GFLEMJ1).
+fn writeOldJournal(data_dir: []const u8, field: []const u8, items: []const Item) !void {
+    const gpa = testing.allocator;
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(gpa);
+    var w8: [8]u8 = undefined;
+    try buf.appendSlice(gpa, "GFLEMJ1\n");
+    std.mem.writeInt(u16, w8[0..2], @intCast(field.len), .little);
+    try buf.appendSlice(gpa, w8[0..2]);
+    try buf.appendSlice(gpa, field);
+    std.mem.writeInt(u32, w8[0..4], @intCast(items.len), .little);
+    try buf.appendSlice(gpa, w8[0..4]);
+    for (items) |p| {
+        try buf.append(gpa, if (p.edge) 2 else 1);
+        std.mem.writeInt(u64, &w8, p.id, .little);
+        try buf.appendSlice(gpa, &w8);
+        std.mem.writeInt(u32, w8[0..4], @intCast(p.envelope.len), .little);
+        try buf.appendSlice(gpa, w8[0..4]);
+        try buf.appendSlice(gpa, p.envelope);
+    }
+    std.mem.writeInt(u32, w8[0..4], std.hash.Crc32.hash(buf.items), .little);
+    try buf.appendSlice(gpa, w8[0..4]);
+    const path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ data_dir, geode.fle_migration.journal_file_name });
+    defer gpa.free(path);
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = path, .data = buf.items });
+}
+
+fn journalThere(e: *Env) !bool {
+    return journalIn(e.f.h.data_dir);
+}
+
+fn journalIn(data_dir: []const u8) !bool {
+    const journal = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ data_dir, geode.fle_migration.journal_file_name });
+    defer testing.allocator.free(journal);
+    std.Io.Dir.cwd().access(io(), journal, .{}) catch return false;
+    return true;
+}
+
+/// The store and the journal as 0.8.27 leaves them when a batch over the
+/// P6688 nodes stops between the removal of value number `window` and its
+/// write: those before it are sealed, those after it still plaintext.
+fn interruptOld(e: *Env, window: usize) !void {
+    const aa = e.arena.allocator();
+    const st = geode.graph_store.getGlobalStore(testing.allocator);
+    const ids = try aa.dupe(u64, st.getNodesByLabel("default", "P6688") orelse return error.NoNodes);
+    const items = try aa.alloc(Item, ids.len);
+    for (ids, items) |id, *item| {
+        const node = (try st.getNodePtrHydratedChecked(id)) orelse return error.NoNode;
+        const sealed = try geode.fle_values.seal(aa, geode.fle_values.nodeOwner(node), "ssn", node.properties.get("ssn").?);
+        item.* = .{ .id = id, .envelope = sealed.owned orelse return error.NotSealed };
+    }
+    try writeOldJournal(e.f.h.data_dir, "ssn", items);
+    for (items[0..window]) |item| try st.setNodeProperty(item.id, "ssn", .{ .String = item.envelope });
+    st.removeNodeProperty(ids[window], "ssn");
+}
+
+/// What the server does at its start.
+fn recover() !void {
+    return geode.fle_migration.recoverAtStartup(testing.allocator, geode.graph_store.getGlobalStore(testing.allocator));
+}
+
+const present = "MATCH (n:P6688) WHERE n.ssn IS NOT NULL RETURN n.ssn";
+
+test "SONNY-6688 (1): a value 0.8.27 had removed and not yet written is written back from its journal" {
     // SONNY-6770: raw Linux syscalls (SIGSYS on macOS).
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for (0..3) |window| {
+        var e: Env = undefined;
+        try e.init();
+        defer e.deinit();
+        try seedPlaintext(&e);
+        try e.encrypt("P6688", "ssn");
+        try interruptOld(&e, window);
+        try testing.expectEqual(@as(usize, 2), (try e.strs("pii", present)).len);
+        try testing.expectEqual(3 - window, try geode.fle_migration.recoverJournal(testing.allocator, e.f.st));
+        try testing.expect(!try journalThere(&e));
+        const plain = try e.strs("pii", "MATCH (n:P6688) RETURN n.ssn");
+        try testing.expectEqual(@as(usize, 3), plain.len);
+        for (plain, [_][]const u8{ secrets[0], secrets[2], secrets[1] }) |got, want| try testing.expectEqualStrings(want, got);
+        const again = try e.migrate(null, "CALL geode.fle.migrateEncrypt('P6688', 'ssn')");
+        try testing.expectEqual(@as(i64, 0), again.encrypted);
+        try testing.expectEqual(@as(i64, 3), again.already);
+        try testing.expect(again.complete);
+        try testing.expect(!try e.anyOnDisk(&secrets));
+    }
+}
+
+test "audit 2026-12-22: finishing an old batch keeps a value written since it stopped" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var e: Env = undefined;
     try e.init();
     defer e.deinit();
     try seedPlaintext(&e);
     try e.encrypt("P6688", "ssn");
-    if (!has_migration) return error.FleMigrationMissing;
-    if (comptime has_migration) {
-        geode.fle_migration.crash_between_remove_and_write_for_testing.store(true, .release);
-        defer geode.fle_migration.crash_between_remove_and_write_for_testing.store(false, .release);
-        const stopped = e.refused(null, "CALL geode.fle.migrateEncrypt('P6688', 'ssn', 10)");
-        try testing.expectEqualStrings("MigrationInterrupted", @errorName(stopped));
-        // One value is gone from the store; its envelope is in the journal.
-        const journal = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ e.f.h.data_dir, geode.fle_migration.journal_file_name });
-        defer testing.allocator.free(journal);
-        std.Io.Dir.cwd().access(io(), journal, .{}) catch return error.NoJournal;
-        try testing.expectEqual(@as(usize, 2), (try e.strs("pii", "MATCH (n:P6688) WHERE n.ssn IS NOT NULL RETURN n.ssn")).len);
-        // What the server does at start.
-        try testing.expectEqual(@as(usize, 3), try geode.fle_migration.recoverJournal(testing.allocator, e.f.st));
-        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io(), journal, .{}));
-        const plain = try e.strs("pii", "MATCH (n:P6688) RETURN n.ssn");
-        try testing.expectEqual(@as(usize, 3), plain.len);
-        for (plain, [_][]const u8{ secrets[0], secrets[2], secrets[1] }) |got, want| try testing.expectEqualStrings(want, got);
-        try testing.expect(!try e.anyOnDisk(&secrets));
-        const again = try e.migrate(null, "CALL geode.fle.migrateEncrypt('P6688', 'ssn')");
-        try testing.expectEqual(@as(i64, 0), again.encrypted);
-        try testing.expectEqual(@as(i64, 3), again.already);
+    try interruptOld(&e, 0);
+    try e.run("MATCH (n:P6688) SET n.ssn = 'NEWER-6688'");
+    try recover();
+    try testing.expect(!try journalThere(&e));
+    const got = try e.strs("pii", "MATCH (n:P6688) RETURN n.ssn");
+    try testing.expectEqual(@as(usize, 3), got.len);
+    for (got) |v| try testing.expectEqualStrings("NEWER-6688", v);
+}
+
+test "audit 2026-12-22: finishing an old batch does not bring back a value the user removed, done or not reached yet" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var e: Env = undefined;
+    try e.init();
+    defer e.deinit();
+    for ([_][]const u8{ "'V-0'", "'V-1'", "'V-2'", "'V-3'", "'V-4'" }, 0..) |v, k| try e.run(try std.fmt.allocPrint(e.arena.allocator(), "CREATE (:P6688 {{k: {d}, ssn: {s}}})", .{ k, v }));
+    try e.encrypt("P6688", "ssn");
+    try interruptOld(&e, 2);
+    try e.run("MATCH (n:P6688 {k: 0}) REMOVE n.ssn"); // the batch was done with it
+    try e.run("MATCH (n:P6688 {k: 4}) REMOVE n.ssn"); // and never came to this one
+    try recover();
+    try testing.expect(!try journalThere(&e));
+    const got = try e.strs("pii", present);
+    try testing.expectEqual(@as(usize, 3), got.len);
+    for (got, [_][]const u8{ "V-1", "V-2", "V-3" }) |v, want| try testing.expectEqualStrings(want, v);
+}
+
+test "audit 2026-12-22: a journaled value that cannot be opened keeps the journal and refuses the start; with the right key it is written" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var e: Env = undefined;
+    try e.init();
+    defer e.deinit();
+    try seedPlaintext(&e);
+    try e.encrypt("P6688", "ssn");
+    try interruptOld(&e, 0);
+    _ = setenv("GEODE_MASTER_KEY", "77" ** 32, 1);
+    fle_integration.resetGlobalKeyStateForTesting();
+    try testing.expectError(error.FleMigrationJournalUndecided, recover());
+    try testing.expect(try journalThere(&e));
+    _ = setenv("GEODE_MASTER_KEY", master_key, 1);
+    fle_integration.resetGlobalKeyStateForTesting();
+    try recover();
+    try testing.expect(!try journalThere(&e));
+    try testing.expectEqual(@as(usize, 3), (try e.strs("pii", present)).len);
+}
+
+test "audit 2026-12-22: finishing an old batch skips deleted nodes" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var e: Env = undefined;
+    try e.init();
+    defer e.deinit();
+    try seedPlaintext(&e);
+    try e.encrypt("P6688", "ssn");
+    try interruptOld(&e, 0);
+    try e.run("MATCH (n:P6688) DETACH DELETE n");
+    try recover();
+    try testing.expect(!try journalThere(&e));
+}
+
+test "audit 2026-12-22: a failed batch leaves no journal, no missing value and nothing that brings back a value removed since; another graph's migration runs" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var e: Env = undefined;
+    try e.init();
+    defer e.deinit();
+    try seedPlaintext(&e);
+    try e.run("CREATE GRAPH g6688");
+    try e.run("USE GRAPH g6688");
+    try e.run("CREATE (:P6688 {k: 9, ssn: 'in g6688'})");
+    try e.run("USE GRAPH default");
+    try e.encrypt("P6688", "ssn");
+    stopAfterBatches(1);
+    defer stopAfterBatches(0);
+    try testing.expectEqualStrings("MigrationInterrupted", @errorName(e.refused(null, "CALL geode.fle.migrateEncrypt('P6688', 'ssn', 2)")));
+    stopAfterBatches(0);
+    try testing.expect(!try journalThere(&e));
+    try testing.expectEqual(@as(usize, 3), (try e.strs("pii", present)).len);
+    try e.run("MATCH (n:P6688) REMOVE n.ssn");
+    try e.run("USE GRAPH g6688");
+    try testing.expectEqual(@as(i64, 1), (try e.migrate(null, "CALL geode.fle.migrateEncrypt('P6688', 'ssn', 10, null, 'g6688')")).encrypted);
+    try e.run("USE GRAPH default");
+    try recover();
+    try testing.expect((try e.migrate(null, "CALL geode.fle.migrateEncrypt('P6688', 'ssn')")).complete);
+    try testing.expectEqual(@as(usize, 0), (try e.strs("pii", present)).len);
+    try testing.expect(!try e.anyOnDisk(&secrets));
+}
+
+/// Counts the bytes in use and their maximum.
+const Meter = struct {
+    child: std.mem.Allocator = testing.allocator,
+    now: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(self: *Meter) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn moved(self: *Meter, from: usize, to: usize) void {
+        self.now = self.now - from + to;
+        self.peak = @max(self.peak, self.now);
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Meter = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(len, a, ra) orelse return null;
+        self.moved(0, len);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ra: usize) bool {
+        const self: *Meter = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(m, a, len, ra)) return false;
+        self.moved(m.len, len);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        const self: *Meter = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(m, a, len, ra) orelse return null;
+        self.moved(m.len, len);
+        return p;
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *Meter = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(m, a, ra);
+        self.moved(m.len, 0);
+    }
+};
+
+test "audit 2026-12-22: migrateEncrypt keeps no batch's values once the batch is written" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var e: Env = undefined;
+    try e.init();
+    defer e.deinit();
+    const each = 16 * 1024;
+    const count = 400;
+    const text = "x" ** each;
+    for (0..count) |_| {
+        var one = std.heap.ArenaAllocator.init(testing.allocator);
+        defer one.deinit();
+        std.mem.swap(std.heap.ArenaAllocator, &one, &e.arena);
+        defer std.mem.swap(std.heap.ArenaAllocator, &one, &e.arena);
+        try e.run("CREATE (:Big6688 {ssn: '" ++ text ++ "'})");
+    }
+    try e.encrypt("Big6688", "ssn");
+    for ([_]i64{ count, 0 }) |encrypted| { // the second run only recognizes them
+        // The request's memory, whose allocator frees nothing before its end.
+        const before = e.arena.queryCapacity();
+        const c = c: {
+            if (encrypted == 0) break :c try e.migrate(null, "CALL geode.fle.migrateEncrypt('Big6688', 'ssn', 10)");
+            // The allocator the batches are kept in.
+            var meter: Meter = .{};
+            const r = try geode.fle_migration.migrateField(meter.allocator(), geode.graph_store.getGlobalStore(testing.allocator), .{ .type_name = "Big6688", .field_name = "ssn", .batch_size = 10 });
+            std.debug.print("at most {d} bytes in use for {d} bytes of values, 10 per batch\n", .{ meter.peak, count * each });
+            try testing.expect(meter.peak >= 10 * each); // it is the one
+            try testing.expect(meter.peak < count * each / 4);
+            try testing.expectEqual(@as(usize, 0), meter.now);
+            break :c Counts{ .encrypted = @intCast(r.encrypted) };
+        };
+        try testing.expectEqual(encrypted, c.encrypted);
+        const grown = e.arena.queryCapacity() - before;
+        if (grown > count * each / 4) {
+            std.debug.print("the run kept {d} bytes for {d} bytes of values, 10 per batch\n", .{ grown, count * each });
+            return error.BatchesNotFreed;
+        }
     }
 }
 
@@ -482,4 +737,242 @@ test "SONNY-6688 (2): geode fle migrate-encrypt against a real server encrypts t
     var a = try server.admin("admin");
     defer a.deinit();
     try testing.expectEqual(@as(usize, 2), (try quicStrs(aa, &a, "MATCH (n:Person6688) RETURN n.ssn")).len);
+}
+
+// ---------------------------------------------------------------------------
+// (3) a real server and the journal of 0.8.27
+// ---------------------------------------------------------------------------
+
+fn quicInt(client: *util.QuicProtoClient, query: []const u8) !u64 {
+    var r = try client.executeAndCollect(testing.allocator, query, util.emptyParams(), 10);
+    defer r.deinit(testing.allocator);
+    if (r.error_code != null or r.rows.len != 1 or r.rows[0][0] != .int) {
+        std.debug.print("{s}: {?s} {?s}\n", .{ query, r.error_code, r.error_message });
+        return error.UnexpectedAnswer;
+    }
+    return @intCast(r.rows[0][0].int);
+}
+
+/// A directory as 0.8.27 leaves it when it is killed between the removal of
+/// a value and its write: four people, the ssn of k = 1 gone, and a
+/// relationship. `sealed` gets the journal entries of the nodes and, last, of
+/// the relationship.
+const OldDir = struct {
+    path_buf: [64]u8 = undefined,
+    path: []const u8 = "",
+    arena: std.heap.ArenaAllocator,
+    items: [5]Item = undefined,
+
+    fn init(self: *OldDir, comptime name: []const u8) !void {
+        self.* = .{ .arena = std.heap.ArenaAllocator.init(testing.allocator) };
+        self.path = try std.fmt.bufPrint(&self.path_buf, "/tmp/geode-6688-" ++ name ++ "-{d}", .{std.os.linux.getpid()});
+        std.Io.Dir.cwd().deleteTree(io(), self.path) catch {};
+        try std.Io.Dir.cwd().createDirPath(io(), self.path);
+        errdefer self.deinit();
+        var server = try Server.start(self.path);
+        defer server.stop(); // SIGKILL
+        var a = try server.admin("pii");
+        defer a.deinit();
+        try quicOk(&a, "CREATE (:Old {k: 1, ssn: 'OLD-SECRET-1'}), (:Old {k: 2, ssn: 'OLD-SECRET-2'}), (:Old {k: 3, ssn: 'OLD-SECRET-3'})-[:OldR {ssn: 'OLD-SECRET-R'}]->(:Old {k: 4, ssn: 'OLD-SECRET-4'})");
+        try quicOk(&a, "CREATE GRAPH g6688");
+        try quicOk(&a, "USE GRAPH g6688");
+        for (0..30) |_| try quicOk(&a, "CREATE (:Q {body: 'unrelated6688'})");
+        try quicOk(&a, "USE GRAPH default");
+        try quicOk(&a, "CALL geode.fle.configureField('Old', 'ssn', {visibility: ['pii']})");
+        try quicOk(&a, "CALL geode.fle.configureField('OldR', 'ssn', {visibility: ['pii']})");
+        try quicOk(&a, "CALL geode.fle.grantRole('geode', 'pii')");
+
+        _ = setenv("GEODE_MASTER_KEY", master_key, 1);
+        fle_integration.resetGlobalKeyStateForTesting();
+        fle_catalog.resetGlobalCatalog(testing.allocator);
+        defer {
+            fle_catalog.resetGlobalCatalog(testing.allocator);
+            fle_integration.setHasEncryptedFields(false);
+            fle_integration.resetGlobalKeyStateForTesting();
+            _ = unsetenv("GEODE_MASTER_KEY");
+        }
+        const catalog = try fle_catalog.globalCatalog(testing.allocator);
+        var roles = [_][]const u8{"pii"};
+        for ([_][]const u8{ "Old", "OldR" }) |t| try catalog.configureField(t, .{ .field_name = "ssn", .encryption = .{ .enabled = true }, .visibility = .{ .to_roles = &roles } });
+        fle_integration.setHasEncryptedFields(true);
+        const aa = self.arena.allocator();
+        for (&self.items, 1..) |*item, k| {
+            const edge = k == 5;
+            const id = try quicInt(&a, if (edge) "MATCH ()-[r:OldR]->() RETURN id(r)" else try std.fmt.allocPrint(aa, "MATCH (n:Old {{k: {d}}}) RETURN id(n)", .{k}));
+            const text = if (edge) "OLD-SECRET-R" else try std.fmt.allocPrint(aa, "OLD-SECRET-{d}", .{k});
+            const labels: []const []const u8 = if (edge) &.{"OldR"} else &.{"Old"};
+            const sealed = try geode.fle_values.seal(aa, .{ .kind = if (edge) .edge else .node, .labels = labels, .id = id, .tenant = "default" }, "ssn", .{ .String = text });
+            item.* = .{ .edge = edge, .id = id, .envelope = sealed.owned orelse return error.NotSealed };
+        }
+        try quicOk(&a, "MATCH (n:Old {k: 1}) REMOVE n.ssn");
+        try quicOk(&a, "MATCH ()-[r:OldR]->() REMOVE r.ssn");
+    }
+
+    fn deinit(self: *OldDir) void {
+        std.Io.Dir.cwd().deleteTree(io(), self.path) catch {};
+        self.arena.deinit();
+    }
+
+    /// The start is refused, and says what to do; its output's end.
+    fn refusedStart(self: *OldDir) !void {
+        const addr = try util.formatAddr(testing.allocator, try util.getRandomPort());
+        defer testing.allocator.free(addr);
+        var h = try util.spawnServer(testing.allocator, &.{ geode_test_bin.geode_exe, "serve", "--listen", addr, "--data-dir", self.path }, &.{"GEODE_MASTER_KEY=" ++ master_key});
+        defer h.deinit();
+        const exited = for (0..600) |_| {
+            if (!util.processAlive(h.child.id.?)) break true;
+            std.Io.sleep(io(), .{ .nanoseconds = 100 * std.time.ns_per_ms }, .awake) catch {};
+        } else false;
+        const log = try h.readLogTail(testing.allocator, 1 << 20);
+        defer testing.allocator.free(log);
+        for ([_][]const u8{ "Refusing to start", "A journal that cannot be finished", "FIELD_LEVEL_ENCRYPTION.md" }) |want| {
+            if (std.mem.indexOf(u8, log, want) == null) {
+                std.debug.print("the refusal does not say '{s}':\n{s}\n", .{ want, log[log.len -| 4000..] });
+                return error.NoWayOutGiven;
+            }
+        }
+        if (!exited) return error.Started;
+        try testing.expect(try journalIn(self.path));
+    }
+
+    fn shell(self: *OldDir, comptime script: []const u8) !void {
+        var threaded = std.Io.Threaded.init(testing.allocator, .{});
+        defer threaded.deinit();
+        const res = try std.process.run(testing.allocator, threaded.io(), .{ .argv = &.{ "sh", "-ec", script, "sh", self.path }, .stdout_limit = .limited(1 << 16), .stderr_limit = .limited(1 << 16) });
+        defer testing.allocator.free(res.stdout);
+        defer testing.allocator.free(res.stderr);
+        if (res.term != .exited or res.term.exited != 0) {
+            std.debug.print("{s}: {any}\n{s}\n", .{ script, res.term, res.stderr });
+            return error.ShellFailed;
+        }
+    }
+};
+
+test "audit 2026-12-22: the start after a killed 0.8.27 writes the removed value back, a node's and a relationship's" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var d: OldDir = undefined;
+    try d.init("old");
+    defer d.deinit();
+    try writeOldJournal(d.path, "ssn", d.items[0..4]);
+    {
+        var server = try Server.start(d.path);
+        defer server.stop(); // SIGKILL
+        try testing.expect(!try journalIn(d.path));
+        var a = try server.admin("pii");
+        defer a.deinit();
+        const got = try quicStrs(d.arena.allocator(), &a, "MATCH (n:Old) WHERE n.ssn IS NOT NULL RETURN n.ssn");
+        try testing.expectEqual(@as(usize, 4), got.len);
+        try testing.expectEqualStrings("OLD-SECRET-1", got[0]);
+    }
+    try writeOldJournal(d.path, "ssn", d.items[4..]);
+    var server = try Server.start(d.path);
+    defer server.stop();
+    try testing.expect(!try journalIn(d.path));
+    var a = try server.admin("pii");
+    defer a.deinit();
+    const note = try quicStrs(d.arena.allocator(), &a, "MATCH ()-[r:OldR]->() WHERE r.ssn IS NOT NULL RETURN r.ssn");
+    try testing.expectEqual(@as(usize, 1), note.len);
+    try testing.expectEqualStrings("OLD-SECRET-R", note[0]);
+    try testing.expectEqual(@as(usize, 4), (try quicStrs(d.arena.allocator(), &a, "MATCH (n:Old) WHERE n.ssn IS NOT NULL RETURN n.ssn")).len);
+}
+
+test "audit 2026-12-22: a damaged journal refuses the start, and the way out in FIELD_LEVEL_ENCRYPTION.md works as written" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var d: OldDir = undefined;
+    try d.init("damaged");
+    defer d.deinit();
+    try writeOldJournal(d.path, "ssn", d.items[0..4]);
+    defer d.shell("rm -rf \"$1-copy\" \"$1-kept.journal\"") catch {};
+    // One bit in the middle.
+    const journal = try std.fmt.allocPrint(d.arena.allocator(), "{s}/{s}", .{ d.path, geode.fle_migration.journal_file_name });
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io(), journal, d.arena.allocator(), .limited(1 << 20));
+    bytes[bytes.len / 2] ^= 1;
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = journal, .data = bytes });
+    try d.refusedStart();
+    try d.refusedStart();
+    // The documented steps.
+    try d.shell("cp -a \"$1\" \"$1-copy\"");
+    try d.shell("mv \"$1/fle_migration.journal\" \"$1-kept.journal\"");
+    var server = try Server.start(d.path);
+    defer server.stop();
+    var a = try server.admin("pii");
+    defer a.deinit();
+    try testing.expectEqual(d.items[0].id, try quicInt(&a, "MATCH (n:Old) WHERE n.ssn IS NULL RETURN id(n)"));
+    try testing.expectEqual(d.items[4].id, try quicInt(&a, "MATCH ()-[r:OldR]->() WHERE r.ssn IS NULL RETURN id(r)"));
+    try quicOk(&a, "MATCH (n:Old {k: 1}) SET n.ssn = 'OLD-SECRET-1'"); // from a backup
+    try quicOk(&a, "CALL geode.fle.migrateEncrypt('Old', 'ssn')");
+    try testing.expectEqual(@as(usize, 4), (try quicStrs(d.arena.allocator(), &a, "MATCH (n:Old) WHERE n.ssn IS NOT NULL RETURN n.ssn")).len);
+}
+
+/// Overwrite with zeros every used page of the node store of each graph under
+/// `data_dir` that holds `marker`, and drop what it could be read from instead.
+fn damageGraph(data_dir: []const u8, marker: []const u8) !usize {
+    const gpa = testing.allocator;
+    const page_size = 8192;
+    var zeroed: usize = 0;
+    var root = try std.Io.Dir.cwd().openDir(io(), data_dir, .{ .iterate = true });
+    defer root.close(io());
+    var dirs = try root.walk(gpa);
+    defer dirs.deinit();
+    while (try dirs.next(io())) |entry| {
+        if (entry.kind != .directory) continue;
+        const path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ data_dir, entry.path });
+        defer gpa.free(path);
+        // A graph's own directory holds its shards or stores directly.
+        if (std.mem.indexOfScalar(u8, entry.path, '/') != null and !std.mem.startsWith(u8, entry.path, "graphs/")) continue;
+        if (std.mem.eql(u8, entry.path, "graphs")) continue;
+        if (std.mem.count(u8, entry.path, "/") > 1) continue;
+        if (!try dirContains(gpa, path, marker)) continue;
+        var dir = try std.Io.Dir.cwd().openDir(io(), path, .{ .iterate = true });
+        defer dir.close(io());
+        var files = try dir.walk(gpa);
+        defer files.deinit();
+        while (try files.next(io())) |f| {
+            if (f.kind != .file) continue;
+            if (std.mem.eql(u8, f.basename, "labels.idx") or (std.mem.startsWith(u8, f.basename, "hydration_") and std.mem.endsWith(u8, f.basename, ".snap"))) {
+                try f.dir.writeFile(io(), .{ .sub_path = f.basename, .data = "" });
+                continue;
+            }
+            if (!std.mem.eql(u8, f.basename, "nodes.store")) continue;
+            var file = try f.dir.openFile(io(), f.basename, .{ .mode = .read_write });
+            defer file.close(io());
+            const len = try file.length(io());
+            var page: u64 = 0;
+            while ((page + 1) * page_size <= len) : (page += 1) {
+                var head: [32]u8 = undefined;
+                _ = try file.readPositionalAll(io(), &head, page * page_size);
+                if (std.mem.allEqual(u8, &head, 0)) continue;
+                try file.writePositionalAll(io(), &([_]u8{0} ** page_size), page * page_size);
+                zeroed += 1;
+            }
+        }
+    }
+    return zeroed;
+}
+
+test "audit 2026-12-22: damage in another graph does not keep an old journal from being finished, deleted records included; only when all its records are gone does it refuse the start" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var d: OldDir = undefined;
+    try d.init("othergraph");
+    defer d.deinit();
+    {
+        var server = try Server.start(d.path);
+        var a = try server.admin("pii");
+        try quicOk(&a, "MATCH (n:Old {k: 2}) DELETE n");
+        a.deinit();
+        try server.stopClean();
+    }
+    try testing.expect(try damageGraph(d.path, "unrelated6688") > 0);
+    try writeOldJournal(d.path, "ssn", d.items[0..4]);
+    {
+        var server = try Server.start(d.path);
+        defer server.stop();
+        try testing.expect(!try journalIn(d.path));
+        var a = try server.admin("pii");
+        defer a.deinit();
+        try testing.expectEqual(@as(usize, 3), (try quicStrs(d.arena.allocator(), &a, "MATCH (n:Old) WHERE n.ssn IS NOT NULL RETURN n.ssn")).len);
+    }
+    // The record may be the damaged graph's.
+    try writeOldJournal(d.path, "ssn", d.items[1..2]);
+    try d.refusedStart();
 }

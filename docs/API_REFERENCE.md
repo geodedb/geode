@@ -334,8 +334,9 @@ DROP CONSTRAINT IF EXISTS person_email;  -- no error
 > `--local`, which needs `--data-dir` or `GEODE_DATA_DIR`; it is written
 > once, at `--output` (until SONNY-6323 it also left `full_<id>.backup` and
 > `metadata.json` beside it). The CLI waits up to 300 s for the server's
-> answer to a backup or a server restore; `--timeout <seconds>` changes
-> that (SONNY-6300; it was a fixed 30 s), and the QUIC handshake counts
+> answer to a server restore and up to an hour for a backup to be made, and
+> then for as long as its bytes arrive; `--timeout <seconds>` sets a limit for
+> all of it (SONNY-6300; it was a fixed 30 s), and the QUIC handshake counts
 > against it, up to an hour (SONNY-6606). A server restore cannot replace a
 > running server's live store: there is no in-place restore.
 >
@@ -345,7 +346,12 @@ DROP CONSTRAINT IF EXISTS person_email;  -- no error
 > and `gzip`.** `--compress` / the wire `compress` flag applies a real gzip
 > (DEFLATE) encoder and the backup header/metadata record the codec actually
 > applied; requesting `zstd`/`lz4` fails with `UnsupportedCompression`
-> (decode-only zstd support is retained for old artifacts). Restore
+> (decode-only zstd support is retained for old artifacts). A backup, of any
+> kind, is unpacked to at most `GEODE_BACKUP_MAX_UNPACKED_BYTES` bytes and at
+> most the size its gzip trailer records; past that it is refused with
+> `BackupUnpackedTooLarge` and nothing is restored. Without the variable the
+> limit is half of the free space where it is restored to (`RestoreNoSpace`);
+> the memory of a restore does not depend on the size of the backup. Restore
 > data-integrity (node/edge counts + property round-trip + checksum
 > rejection) is regression-tested by `zig build test-gap0862`; the gzip
 > round-trip + magic-byte verification by `zig build test-gap0880`. The GQL

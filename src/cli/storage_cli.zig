@@ -66,6 +66,8 @@ fn printStorageUsage() void {
 const verify_usage =
     "Usage: geode storage verify [--data-dir <dir>] [--check <name>]\n" ++
     "Checks: graph_store, tde-page-tail\n" ++
+    "  graph_store opens and builds every graph, and lists the node records\n" ++
+    "  without an id, which no read returns (exit 1 while there is any).\n" ++
     "  tde-page-tail reads the store files without opening the store and\n" ++
     "  reports, as JSON, the pages still in the page-encryption envelope of\n" ++
     "  graph_storage <= 0.4.11 (AES-GCM tag over the last 16 page bytes) and\n" ++
@@ -109,7 +111,7 @@ fn cmdStorageVerify(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usi
     defer allocator.free(data_dir);
     std.debug.print("Verifying the data directory {s}\n", .{data_dir});
     // As `geode serve` does (GAP-0909): create it, so the lock file can be.
-    std.Io.Dir.cwd().createDirPath(std.Io.Threaded.global_single_threaded.io(), data_dir) catch |err| {
+    cli_auth.graph_store.ensureDataDir(data_dir) catch |err| {
         std.debug.print("Error: cannot open the data directory {s} ({s}); nothing was verified.\n", .{ data_dir, @errorName(err) });
         std.process.exit(@intFromEnum(ExitCode.general_error));
     };
@@ -164,10 +166,37 @@ fn cmdStorageVerify(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usi
     }
 }
 
+/// Builds every graph; an error when one cannot be.
+fn findUnnamed(store: *graph_store.GraphStore, allocator: std.mem.Allocator, out: *std.ArrayList(geode.unnamed_nodes.Found)) !void {
+    const adapter = graph_store.getGlobalAdapter() orelse return;
+    const names = try adapter.listGraphNames(allocator);
+    defer {
+        for (names) |n| allocator.free(n);
+        allocator.free(names);
+    }
+    for (names) |name| {
+        try store.requireGraphHydrated(name);
+        const found = try adapter.unnamedNodes(name, allocator);
+        defer allocator.free(found);
+        errdefer for (found) |f| f.deinit(allocator);
+        try out.appendSlice(allocator, found);
+    }
+}
+
 fn runCheck(store: *graph_store.GraphStore, check_name: []const u8, json_output: bool) !void {
     const stdout = getStdOut() catch return error.StdioUnavailable;
 
     if (std.mem.eql(u8, check_name, "graph_store")) {
+        const allocator = store.allocator;
+        var unnamed: std.ArrayList(geode.unnamed_nodes.Found) = .empty;
+        defer {
+            for (unnamed.items) |f| f.deinit(allocator);
+            unnamed.deinit(allocator);
+        }
+        findUnnamed(store, allocator, &unnamed) catch |err| {
+            if (json_output) try printTo(stdout, "{{\"graph_store_ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
+            return err;
+        };
         const node_count = store.getNodeCount();
         // Checkpoint via adapter (no more graph_store.dat)
         store.saveToFile() catch |err| {
@@ -178,6 +207,21 @@ fn runCheck(store: *graph_store.GraphStore, check_name: []const u8, json_output:
             }
             return err;
         };
+        if (unnamed.items.len > 0) {
+            if (json_output) {
+                const text = try std.fmt.allocPrint(allocator, "{{\"graph_store_ok\":false,\"error\":\"NodesWithoutId\",\"node_count\":{d},\"nodes_without_id\":{f}}}\n", .{ node_count, std.json.fmt(unnamed.items, .{}) });
+                defer allocator.free(text);
+                writeStdout(text);
+            } else {
+                std.debug.print("{d} node record(s) without an id ({d} nodes). No read returns them; they are kept, as they can be the last trace of a node:\n", .{ unnamed.items.len, node_count });
+                for (unnamed.items) |f| {
+                    std.debug.print("    graph {s}, slot {d}: labels", .{ f.graph, f.slot });
+                    for (f.labels) |l| std.debug.print(" {s}", .{l});
+                    std.debug.print("; {d} properties; {s}\n", .{ f.properties, if (f.relationships) "relationships" else "no relationships" });
+                }
+            }
+            return error.NodesWithoutId;
+        }
         if (json_output) {
             try printTo(stdout, "{{\"graph_store_ok\":true,\"node_count\":{}}}\n", .{@as(u64, @intCast(node_count))});
         } else {
@@ -224,7 +268,7 @@ fn runTdePageTailCheck(allocator: std.mem.Allocator, data_dir: []const u8) bool 
     if (report.needs_key) {
         std.debug.print("Error: pages in the graph_storage <= 0.4.11 envelope were found; set GEODE_TDE_KEY to list the records they lost.\n", .{});
     } else if (!report.ok()) {
-        std.debug.print("Records were lost from pages written by graph_storage <= 0.4.11 (SONNY-6441); see geode storage repair --tde-page-tail.\n", .{});
+        std.debug.print("Records were lost from pages written by graph_storage <= 0.4.11 (SONNY-6441); {s}\n", .{if (report.needsDecisions()) "geode storage repair --tde-page-tail cannot repair this store yet: do not start this release on it (docs/TDE_FILE_LEVEL_ENCRYPTION.md)." else "see geode storage repair --tde-page-tail."});
     }
     return report.ok();
 }
@@ -233,17 +277,19 @@ const repair_usage =
     "Usage: geode storage repair --tde-page-tail --i-have-a-backup [--data-dir <dir>]\n" ++
     "Repairs a page-encrypted store written by graph_storage <= 0.4.11, whose\n" ++
     "pager wrote the AES-GCM tag over the last 16 bytes of every page:\n" ++
-    "  - node records in the last slot of a page get their label count back\n" ++
-    "    (from the node's label block) and their creation stamp; whether such a\n" ++
-    "    node had been deleted is not recorded anywhere else, so it stays as the\n" ++
-    "    engine reads it (present) and is listed as liveness unknown;\n" ++
+    "  - a store with node records that lost the mark of a deleted node, or\n" ++
+    "    with nodes stored under another shard's id, or with lost records of\n" ++
+    "    __geode_security, is refused and not changed: a deleted node could come\n" ++
+    "    back. Do not start this release on such a store;\n" ++
     "  - a node whose whole record was the lost tail is listed as lost;\n" ++
+    "  - the numbers of live nodes and the next ids are set right;\n" ++
     "  - the incoming-edge directory is rebuilt from the outgoing edges.\n" ++
     "Repaired pages are rewritten in the current envelope: a geode built on\n" ++
     "graph_storage <= 0.4.11 cannot read them. Offline: stop the server (repair\n" ++
     "takes the data directory's lock). Needs GEODE_TDE_KEY. Prints JSON: the\n" ++
     "report before, what was repaired, the report after. Keep that output.\n" ++
-    "--i-have-a-backup confirms a backup of the data directory exists.\n";
+    "--i-have-a-backup confirms a backup of the data directory exists.\n" ++
+    "Exit code 0: the store can be used. Otherwise the last line says what is left.\n";
 
 // CANARY: REQ=REQ-SONNY-6452-TDE-PAGE-TAIL-REPAIR; FEATURE="Storage CLI"; ASPECT=RepairsDerivableOldEnvelopeDamage; STATUS=TESTED; TEST=tests/test_sonny6452_tde_page_tail_repair.zig; OWNER=storage; UPDATED=2026-11-13
 fn cmdStorageRepair(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !void {
@@ -294,14 +340,14 @@ fn cmdStorageRepair(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usi
         }
         std.process.exit(@intFromEnum(ExitCode.general_error));
     };
-    const ok = runTdePageTailRepair(allocator, data_dir, key);
+    const ok = runTdePageTailRepair(allocator, data_dir, key, &.{});
     lock.release();
     std.process.exit(if (ok) @intFromEnum(ExitCode.success) else @intFromEnum(ExitCode.general_error));
 }
 
 /// Scan (before opening anything), repair, scan again; print
 /// {"before":..,"repaired":..,"after":..}. True when the after-scan is clean.
-fn runTdePageTailRepair(allocator: std.mem.Allocator, data_dir: []const u8, key: [32]u8) bool {
+fn runTdePageTailRepair(allocator: std.mem.Allocator, data_dir: []const u8, key: [32]u8, choices: []tde_page_tail.Choice) bool {
     var before = tde_page_tail.scan(allocator, data_dir, key) catch |err| {
         std.debug.print("Error: cannot read the store files in {s} ({s}); nothing was changed.\n", .{ data_dir, @errorName(err) });
         return false;
@@ -316,15 +362,21 @@ fn runTdePageTailRepair(allocator: std.mem.Allocator, data_dir: []const u8, key:
     writeStdout(aw.written());
     aw.clearRetainingCapacity();
 
+    if (before.needsDecisions()) {
+        writeStdout("}\n");
+        std.debug.print("Error: the store has nodes of which it is not known whether they had been deleted (\"nodes_liveness_unknown\" above), nodes stored under another shard's id (\"foreign_nodes\"), or lost records of __geode_security (\"nodes_lost\"). This release cannot repair such a store yet: a deleted node, a dropped user among them, could come back. Do not start this release on it, it would read those nodes as live. Keep the store and its backup as they are. Nothing was changed.\n", .{});
+        return false;
+    }
+
     var summary: tde_page_tail.RepairSummary = .{};
     defer summary.deinit(allocator);
     var repair_err: ?anyerror = null;
-    if (!before.ok()) {
+    if (before.graphs.items.len != 0) {
         const adapter = graph_store.openDetachedAdapter(allocator, data_dir) catch |err| {
             std.debug.print("\nError: cannot open the store in {s} ({s}); nothing was repaired.\n", .{ data_dir, @errorName(err) });
             return false;
         };
-        summary = tde_page_tail.repair(allocator, adapter, &before) catch |err| blk: {
+        summary = tde_page_tail.repair(allocator, adapter, &before, choices) catch |err| blk: {
             repair_err = err;
             break :blk summary;
         };
@@ -352,6 +404,39 @@ fn runTdePageTailRepair(allocator: std.mem.Allocator, data_dir: []const u8, key:
     after.writeJson(w, data_dir) catch return false;
     w.writeAll("}\n") catch return false;
     writeStdout(aw.written());
-    if (!after.ok()) std.debug.print("Some damage is not repairable (see \"after\").\n", .{});
-    return after.ok();
+    const security = for (before.graphs.items) |g| {
+        if (g.name == null or std.mem.eql(u8, g.name.?, "__geode_security")) break true;
+    } else false;
+    return sayWhatIsLeft(&summary, choices, after.ok(), security);
+}
+
+/// The last line of a repair: whether the store can be used now. True for yes.
+fn sayWhatIsLeft(summary: *const tde_page_tail.RepairSummary, choices: []const tde_page_tail.Choice, clean: bool, security: bool) bool {
+    var ok = true;
+    for (choices) |c| if (!c.used) {
+        ok = false;
+        std.debug.print("Error: {s}-nodes {s}: ", .{ if (c.keep) "--keep" else "--delete", c.graph });
+        if (c.node) |n| std.debug.print("node {d} is not one whose state is unknown; nothing was done to it.\n", .{n}) else std.debug.print("the graph has no node whose state is unknown.\n", .{});
+    };
+    for (summary.decisions.items) |d| if (d.evidence == .relationship) for (choices) |c| {
+        if (c.keep or !std.mem.eql(u8, c.graph, d.graph) or c.node != d.node) continue;
+        ok = false;
+        std.debug.print("Error: node {d} of graph {s} has relationships, so it had not been deleted, and is kept.\n", .{ d.node, d.graph });
+    };
+    if (summary.nodes_undecided != 0) {
+        const not_yet = if (summary.security_undecided != 0) "NOT READY: do not start the server on this store yet" else "NOT FINISHED: the store can be used, but nodes that had been deleted may be back";
+        std.debug.print("{s}. Of {d} node(s) it is not known whether they had been deleted (\"undecided\" above).\n", .{ not_yet, summary.nodes_undecided });
+        return false;
+    }
+    if (!clean or summary.foreign_left != 0 or summary.graphs_skipped != 0) {
+        std.debug.print("NOT FINISHED: some damage is not repairable (see \"after\"); what it lists stays lost or cannot be found by queries.\n", .{});
+        return false;
+    }
+    // A record that was overwritten leaves no trace; the chain knows the number.
+    if (ok and security) {
+        std.debug.print("The repair is complete. Run `geode auth verify` before you start the server. If it finds the number of records in __geode_security wrong, some were lost; `geode auth reseal` signs the records as they are now.\n", .{});
+        return true;
+    }
+    std.debug.print("{s}\n", .{if (ok) "The repair is complete; the store can be used." else "The store can be used, but not everything that was asked for was done (see above)."});
+    return ok;
 }

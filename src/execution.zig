@@ -34,6 +34,7 @@ const diagnostics = @import("diagnostics.zig");
 // Phase 5 M5.2: Import shared value types from value_types.zig module
 const value_types = @import("value_types.zig");
 const value_order = @import("execution/value_order.zig");
+const polled_sort = @import("execution/polled_sort.zig");
 const value_equality = @import("execution/value_equality.zig");
 
 // CANARY: REQ=REQ-M5.2-EXECUTION-REFACTOR-002; FEATURE="Circular Dependency Resolution"; ASPECT=TypeAliases; STATUS=EXEMPT; OWNER=execution; UPDATED=2025-11-13
@@ -46,6 +47,7 @@ const eval = @import("eval.zig");
 // CANARY: REQ=REQ-M5.3-EXECUTION-CALLBACKS-001; FEATURE="Circular Dependency Resolution"; ASPECT=CallbacksProvider; STATUS=EXEMPT; OWNER=execution; UPDATED=2025-11-13
 // Phase 5 M5.3: Import evaluator_adapter to provide callbacks to eval module
 const evaluator_adapter = @import("execution/evaluator_adapter.zig");
+const graph_layout = @import("storage/graph_layout_lock.zig");
 const graph_store = @import("graph_store.zig");
 const storage_adapter = @import("storage/graph_storage_adapter.zig");
 const index_manager = @import("index/index_manager.zig");
@@ -60,6 +62,7 @@ const recursion_handler = @import("execution/recursion_handler.zig");
 const call_operations = @import("execution/call_operations.zig");
 const execution_helpers = @import("execution/execution_helpers.zig");
 const match_operations = @import("execution/match_operations.zig");
+pub const scan_warning = @import("execution/scan_warning.zig");
 const statement_handlers = @import("execution/statement_handlers.zig");
 // SONNY-2775: the one gate for a change of a session's graph.
 pub const session_graph = @import("execution/session_graph.zig");
@@ -84,6 +87,8 @@ const result_utils = @import("execution/result_utils.zig");
 // SONNY-2696: the query's scratch arena (GAP-0755), for a lifted item's
 // hidden aggregates.
 const query_arena = @import("server/query_arena.zig");
+const read_budget = @import("read_budget.zig");
+const write_budget = @import("write_budget.zig");
 pub const procedure_registry = @import("execution/procedure_registry.zig");
 // REQ-RLS-DDL-001: rls_dispatch is exported so server/main.zig can install
 // runtime callbacks for the geode.rls.* procedure handlers without taking a
@@ -107,6 +112,7 @@ const txn_durable_undo = @import("txn_durable_undo.zig");
 // import statements are deliberately kept so the path can be re-enabled by
 // reverting a single block once QUIC intra-cluster transport is stabilized.
 const cluster_mod = @import("distributed/cluster.zig");
+const cdc_capture = @import("execution/cdc_capture.zig");
 const raft_consensus = @import("distributed/raft_consensus.zig");
 comptime {
     // Silence unused-import warnings while the propose path is disabled.
@@ -129,8 +135,6 @@ pub const executePatternComprehension = graph_algorithms.executePatternComprehen
 // Re-export set operation functions for backward compatibility (M1 Phase 2 extraction)
 pub const rowsEqual = set_operations.rowsEqual;
 pub const executeUnion = set_operations.executeUnion;
-pub const executeIntersect = set_operations.executeIntersect;
-pub const executeExcept = set_operations.executeExcept;
 pub const executeUnionWithContext = set_operations.executeUnionWithContext;
 
 // Re-export centrality algorithm helper functions (exposed for unit testing)
@@ -346,6 +350,8 @@ pub const executeLegacyQueryWithResolvedParams = query_execution.executeLegacyQu
 // Re-export value utilities for backward compatibility (M1 Phase 12 extraction)
 pub const duplicateResult = value_utilities.duplicateResult;
 pub const ownGraphEntities = value_utilities.ownGraphEntities;
+pub const ownResultValues = value_utilities.ownResultValues;
+pub const ownResult = value_utilities.ownResult;
 pub const duplicateValue = value_utilities.duplicateValue;
 pub const freeValue = value_utilities.freeValue;
 pub const writeValue = value_utilities.writeValue;
@@ -648,10 +654,6 @@ pub fn cleanupCatalogInstance() void {
     }
 }
 
-// Re-export FLE hooks for backward compatibility (made public for CRUD module)
-pub const encryptPropertyIfNeeded = fle_hooks_mod.encryptPropertyIfNeeded;
-pub const encryptEdgePropertyIfNeeded = fle_hooks_mod.encryptEdgePropertyIfNeeded;
-
 // CANARY: REQ=REQ-M10-CONSTANTS-001; FEATURE="CodeQuality"; ASPECT=MAGIC_NUMBERS; STATUS=EXEMPT; OWNER=core; UPDATED=2025-10-17
 // Execution limits and validation thresholds
 const MAX_COLUMNS_PER_RESULT = 1_000_000; // Maximum columns in ExecutionResult (memory safety validation)
@@ -669,6 +671,9 @@ pub const Binding = union(enum) {
 pub const SessionState = struct {
     schema: ?[]const u8 = null,
     graph: ?[]const u8 = null,
+    /// The user put the session on `graph` (null: the default one), rather than
+    /// starting there. Read for forwarded users (server/acting_identity.zig).
+    graph_chosen: bool = false,
     timezone: ?[]const u8 = null,
     parameters: std.StringHashMap([]const u8),
     allocator: std.mem.Allocator,
@@ -796,6 +801,10 @@ pub const ExecutionContext = struct {
     strict_offset_validation: bool = false, // If true, reject OFFSET without ORDER BY
     // Match guard overrides (when null, env-based defaults apply)
     match_max_results: ?usize = null,
+    /// The rows the transport can send: a statement that changes something
+    /// and answers more is undone (error.ResultTooLarge) instead of
+    /// committed with an answer that cannot be sent.
+    max_result_rows: ?usize = null,
     match_max_frontier: ?usize = null,
     // Node/edge bindings from MATCH clauses (variable name -> node/edge ID)
     bindings: ?*std.StringHashMap(Binding) = null,
@@ -949,6 +958,10 @@ pub const OwnedGraphEntities = struct {
     /// result's rows keep (`adoptPath`), allocated on `allocator`. The nodes
     /// and relationships they point at are not the arrays' to free.
     path_nodes: std.ArrayList([]const *const graph_store.Node) = .empty,
+    // CANARY: REQ=REQ-RD-5-READ-CHECKPOINT; FEATURE="ExecutionResultOwnership"; ASPECT=ExtendedValues; STATUS=TESTED; TEST=tests/test_audit_read_escape.zig; OWNER=execution; UPDATED=2026-12-23
+    /// RD-5: the memory of the rows' extended values (a stored list, a Text, a
+    /// Url, a vector), which `freeValue` does not free: an arena on `allocator`.
+    values: std.heap.ArenaAllocator.State = .init,
     path_edges: std.ArrayList([]const *const graph_store.Edge) = .empty,
     /// SONNY-6613: the trackers `link` keeps alive with this one.
     next: ?*OwnedGraphEntities = null,
@@ -1010,7 +1023,8 @@ pub const OwnedGraphEntities = struct {
             other.next = null;
             self.link(rest);
         }
-        other.deinit();
+        // An arena stays with its tracker, which has nothing else left.
+        if (other.values.used_list != null) self.link(other) else other.deinit();
     }
 
     /// SONNY-6613: keep `other` (and the trackers linked to it) alive until
@@ -1116,6 +1130,7 @@ pub const OwnedGraphEntities = struct {
         self.path_nodes.deinit(allocator);
         for (self.path_edges.items) |edges| allocator.free(edges);
         self.path_edges.deinit(allocator);
+        self.values.promote(allocator).deinit();
         allocator.destroy(self);
     }
 };
@@ -1798,15 +1813,48 @@ pub fn validateProgramShapes(program: *const ast.Program, context: ExecutionCont
 /// SONNY-6449: an executor entry point runs its statements with a scratch
 /// arena (`query_arena.StatementScratch`): the transport's, or one it opens
 /// for an embedded caller. A result that may borrow from an arena it opened
-/// is copied out of it first: its values (`ownResultValues`) and its nodes
-/// and relationships (`ownGraphEntities`), as the gRPC server keeps a result
+/// is copied out of it first (`value_utilities.ownResult`), as the gRPC server keeps a result
 /// past its request.
 pub fn detachFromStatementScratch(allocator: std.mem.Allocator, scratch: *const query_arena.StatementScratch, result: *ExecutionResult) !void {
     if (!scratch.used()) return;
     errdefer result.deinit(allocator);
-    try value_utilities.ownResultValues(allocator, result);
-    try value_utilities.ownGraphEntities(allocator, result);
+    try value_utilities.ownResult(allocator, result);
 }
+
+// CANARY: REQ=REQ-AUDIT-R4-M1-STORED-BY-EARLIER; FEATURE="WireProtocol"; ASPECT=ProgramStored; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=execution; UPDATED=2026-12-23
+/// What this thread's last program (`executeProgramWithContext`) has stored,
+/// whether it then succeeded or failed.
+pub const ProgramStored = struct {
+    /// It committed changes of its own: outside a transaction, or by COMMIT.
+    own: bool = false,
+    /// It committed the transaction that was open when it began.
+    earlier_txn: bool = false,
+    /// Its open transaction changed something.
+    pending: bool = false,
+
+    fn note(self: *ProgramStored, stmt: *const ast.Statement, changed: bool, in_txn: bool, txn_was_open: bool) void {
+        switch (stmt.*) {
+            .Commit => {
+                self.own = self.own or self.pending;
+                self.earlier_txn = self.earlier_txn or txn_was_open;
+                self.pending = false;
+            },
+            .Rollback => self.pending = false,
+            else => if (changed) {
+                if (in_txn and !writesTimeSeries(stmt)) self.pending = true else self.own = true;
+            },
+        }
+    }
+
+    /// The time-series store has no transactions: a ROLLBACK leaves the points.
+    fn writesTimeSeries(stmt: *const ast.Statement) bool {
+        if (stmt.* != .Call or stmt.Call != .Procedure or stmt.Call.Procedure.procedure != .Call) return false;
+        var buf: [64]u8 = undefined;
+        const name = @import("eval/function_arity.zig").calleeName(stmt.Call.Procedure.procedure.Call.callee, &buf) orelse return false;
+        return std.ascii.startsWithIgnoreCase(name, "geode.ts.");
+    }
+};
+pub threadlocal var program_stored: ProgramStored = .{};
 
 pub fn executeProgramWithContext(allocator: std.mem.Allocator, program: *const ast.Program, context: ExecutionContext) !ExecutionResult {
     try @import("execution/tenancy.zig").refuseDroppingTenant(context.tenant_id); // SONNY-6607 (4)
@@ -1822,6 +1870,7 @@ pub fn executeProgramWithContext(allocator: std.mem.Allocator, program: *const a
     defer if (counts_open) {
         _ = update_counts.endProgram(outer_counts);
     };
+    if (t_entry_depth == 0) program_stored = .{};
     var result = try executeProgramInScratch(allocator, program, context);
     try detachFromStatementScratch(allocator, &scratch, &result);
     counts_open = false;
@@ -1945,6 +1994,21 @@ fn executeProgramInScratch(allocator: std.mem.Allocator, program: *const ast.Pro
     // transaction open before the program: none of its counts), so a
     // ROLLBACK takes back what its body counted.
     var txn_counts_mark: UpdateCounts = .{};
+    // The open transaction is one this program began.
+    var began_txn = false;
+
+    // The statement whose rows are the program's answer.
+    const answering = blk: {
+        var i = program.statements.len;
+        while (i > 0) {
+            i -= 1;
+            switch (program.statements[i]) {
+                .StartTransaction, .Commit, .Rollback => {},
+                else => break :blk i,
+            }
+        }
+        break :blk program.statements.len;
+    };
 
     for (program.statements, 0..) |stmt, stmt_idx| {
         // Determine if this statement is transaction control
@@ -1990,10 +2054,14 @@ fn executeProgramInScratch(allocator: std.mem.Allocator, program: *const ast.Pro
         // SONNY-6659: an auto-commit statement refused by a concurrent
         // writer (WriteConflict) was undone; it runs again, a bounded number
         // of times (`retryAfterWriteConflict`).
+        const counts_before = update_counts.committed();
+        var stmt_context = current_context;
+        // A read has nothing to undo: the transport sends what it can.
+        if (reads_only or stmt_idx != answering) stmt_context.max_result_rows = null;
         const stmt_result = retry: {
             var attempt: u32 = 0;
             while (true) : (attempt += 1) {
-                const r = executeStatementWithContext(allocator, stmt, current_context);
+                const r = executeStatementWithContext(allocator, stmt, stmt_context);
                 if (r) |_| {} else |err| {
                     if (retryAfterWriteConflict(err, current_context.transaction_state, attempt)) continue;
                 }
@@ -2016,6 +2084,13 @@ fn executeProgramInScratch(allocator: std.mem.Allocator, program: *const ast.Pro
             }
             return err;
         };
+        if (t_entry_depth == 1) {
+            const actions = write_walk.statementActions(&program.statements[stmt_idx], .{});
+            const changed = actions.schema or actions.write or actions.security or !std.meta.eql(counts_before, update_counts.committed());
+            const in_txn = current_context.transaction_state == .Active;
+            program_stored.note(&program.statements[stmt_idx], changed, in_txn, in_txn and !began_txn);
+            if (is_transaction_control) began_txn = stmt == .StartTransaction;
+        }
 
         // Track last data-bearing result (not transaction control) only for multi-statement programs.
         // Optimization: instead of duplicating every intermediate result, only duplicate
@@ -2188,6 +2263,10 @@ fn executeStatementInScratch(allocator: std.mem.Allocator, stmt: ast.Statement, 
     // SONNY-3348 (round 19): on a cluster leader, its replicated writes
     // are held and proposed as one entry once it succeeded, or dropped.
     beginStatementScope(owns_in_predicate_scope);
+    if (owns_in_predicate_scope) statement_proposals.prepareFleWrite(&stmt) catch |err| {
+        _ = eval.exitInPredicateScope(true);
+        return endStatementFailed(true, err);
+    };
     var result = executeStatementWithContextInner(allocator, stmt, context) catch |err| {
         _ = eval.exitInPredicateScope(owns_in_predicate_scope);
         _ = eval.takeDeferredLimitError(owns_in_predicate_scope);
@@ -2216,6 +2295,10 @@ fn executeStatementInScratch(allocator: std.mem.Allocator, stmt: ast.Statement, 
         result.deinit(allocator);
         return endStatementFailed(owns_in_predicate_scope, err);
     }
+    if (owns_in_predicate_scope) if (context.max_result_rows) |max| if (result.rows.len > max) {
+        result.deinit(allocator);
+        return endStatementFailed(owns_in_predicate_scope, error.ResultTooLarge);
+    };
     endStatementSucceeded(owns_in_predicate_scope, context.catalog) catch |err| {
         result.deinit(allocator);
         return err;
@@ -2241,7 +2324,7 @@ pub var session_txn_replay_joined_total: std.atomic.Value(u64) = .init(0);
 /// The errors a failed statement's scope can answer instead of its own.
 /// SONNY-6658: or the auto-commit statement's undo could not be put on disk,
 /// or its engine transaction did not commit (its changes are undone).
-pub const StatementScopeError = error{ WriteQueryBudgetExceeded, StatementUndoIncomplete, StatementUndoNotDurable, StatementCommitFailed };
+pub const StatementScopeError = error{ WriteQueryBudgetExceeded, StatementUndoIncomplete, StatementUndoNotDurable, StatementCommitFailed, RollbackNotRecorded };
 
 // CANARY: REQ=REQ-SONNY-3348-LIMIT-ATOMICITY; FEATURE="Execution"; ASPECT=StatementScopeFailed; STATUS=TESTED; TEST=tests/test_sonny3348_statement_undo.zig; OWNER=execution; UPDATED=2026-09-29
 /// SONNY-3348: the statement that opened the scope `owns` failed with
@@ -2263,17 +2346,25 @@ pub const StatementScopeError = error{ WriteQueryBudgetExceeded, StatementUndoIn
 /// store kept a node the engine no longer had). The failed statement's own
 /// transaction, which `StatementTxn.fail` kept open for the replay, is
 /// committed once it is done.
+///
+/// After a failed engine commit the engine has taken its changes back, and
+/// the undo is not made there again (`storage_adapter.beginAbortedReplay`).
 pub fn endStatementFailed(owns: bool, err: anytype) (@TypeOf(err) || StatementScopeError) {
     statement_proposals.finishFailed(owns);
     if (owns and statement_undo.pendingCount() > 0 and txn_undo_log.threadInTxn() and storage_adapter.hasThreadSessionTxn())
         _ = session_txn_replay_joined_total.fetchAdd(1, .monotonic);
     const over_budget = owns and statement_undo.budgetExceeded();
-    const durable_id = if (owns) statement_undo.takeDurableId() else 0; // SONNY-6658
+    const graphs: txn_durable_undo.Graphs = if (owns) statement_undo.changedGraphs() else .{};
+    const taken_back = storage_adapter.beginAbortedReplay(&graphs);
     const undone = statement_undo.finishFailed(owns);
+    if (taken_back) storage_adapter.endAbortedReplay();
+    const durable_id = if (owns) statement_undo.takeDurableId() else 0; // SONNY-6658
+    if (owns and (!undone or taken_back)) txn_durable_undo.keepThreadTxnForRestart(graphs, error.StatementUndoIncomplete);
     if (owns) storage_adapter.settleFailedStatementTxn();
-    if (owns) endFailedAutoCommitStatement(durable_id, undone);
+    if (owns) endFailedAutoCommitStatement(durable_id, undone and !taken_back, graphs);
     flushFulltextRebuilds(owns, null); // SONNY-6368
-    if (!undone) return error.StatementUndoIncomplete;
+    // Taken back: no change of it is there, or will be after the restart.
+    if (!undone and !taken_back) return error.StatementUndoIncomplete;
     if (over_budget) return error.WriteQueryBudgetExceeded;
     return err;
 }
@@ -2316,7 +2407,8 @@ pub fn endStatementSucceeded(owns: bool, catalog: *catalog_mod.Catalog) (stateme
 /// changes on that shard); then a COMMITTED record seals it, its commit
 /// point. An error fails the statement, which undoes its changes
 /// (`endStatementFailed`). No-op in an explicit transaction.
-fn commitAutoCommitStatement() (statement_undo.DurableError || error{StatementCommitFailed})!void {
+fn commitAutoCommitStatement() (statement_undo.DurableError || error{ StatementCommitFailed, RollbackNotRecorded })!void {
+    if (statement_undo.pendingCount() > 0 and !txn_undo_log.threadInTxn()) try txn_durable_undo.ensureSealed();
     try statement_undo.flushBeforeStatementCommit(storage_adapter.autoStatementSpansShards());
     storage_adapter.commitAutoStatementTxn() catch |err| {
         log.warn("an auto-commit statement's engine transaction did not commit", &.{Attr.string("error", @errorName(err))});
@@ -2335,16 +2427,18 @@ fn commitAutoCommitStatement() (statement_undo.DurableError || error{StatementCo
 /// undo replayed: its engine transaction, which the replay's compensations
 /// joined, commits; then, when it went durable (`durable_id`) and every
 /// change was undone, a ROLLED_BACK record says a restart has nothing to
-/// undo. Otherwise the restart undoes it again (each entry checks what is
-/// there).
-fn endFailedAutoCommitStatement(durable_id: u64, undone: bool) void {
+/// undo. When a change could not be undone, the restart undoes the statement
+/// again, so its graphs are quarantined until then: a later commit would be
+/// undone with it.
+fn endFailedAutoCommitStatement(durable_id: u64, undone: bool, graphs: txn_durable_undo.Graphs) void {
     const committed = if (storage_adapter.commitAutoStatementTxn()) |_| true else |err| blk: {
         log.warn("a failed auto-commit statement's engine transaction did not commit after its undo", &.{Attr.string("error", @errorName(err))});
         break :blk false;
     };
-    if (durable_id == 0 or !undone or !committed) return;
+    if (durable_id == 0 or !committed) return;
+    if (!undone) return txn_durable_undo.keepForRestart(durable_id, graphs, error.StatementUndoIncomplete);
     txn_durable_undo.markStatementEnded(durable_id, .rolled_back) catch |err| {
-        log.err("could not record a failed auto-commit statement's rollback; the next start undoes it again", &.{Attr.string("error", @errorName(err))});
+        log.err("could not record a failed auto-commit statement's rollback; writes are refused until it is recorded", &.{Attr.string("error", @errorName(err))});
     };
 }
 
@@ -2574,7 +2668,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                 };
                 // SONNY-2979: the durable undo log's COMMITTED record is the
                 // body's commit point; without it the body is rolled back.
-                undo_log.commit(body_store) catch {
+                undo_log.commitInStatement(body_store, context.pending_index_rebuilds, context.pending_index_rebuilds_allocator orelse allocator) catch {
                     undo_log.rollback(body_store) catch |rb_err| {
                         log.err("Failed to roll back a transaction body", &.{
                             Attr.string("error", @errorName(rb_err)),
@@ -2621,11 +2715,14 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                 // served. SONNY-3031: first, and a failure fails the COMMIT
                 // (the transaction is then rolled back, GAP-0917): it was
                 // logged, and the undo log committed as if it had not failed.
+                // It is rolled back here, under the lock the COMMIT holds, as
+                // ROLLBACK does, so that the answer can say when that failed.
                 storage_adapter.commitThreadSessionTxn() catch |err| {
                     log.warn("Failed to commit the session engine transaction at COMMIT", &.{
                         Attr.string("error", @errorName(err)),
                     });
-                    return error.SessionCommitFailed;
+                    defer graph_store.releaseThreadTxnHold(.rolled_back);
+                    return txn_undo_log.getGlobalUndoLog(allocator).rollbackFailedCommit(graph_store.getWritableGlobalStore(allocator), .engine_commit);
                 };
                 // CANARY: REQ=REQ-TXN-UNDO-006; FEATURE="TransactionUndoLog"; ASPECT=CommitTransaction; STATUS=TESTED; TEST=geodetestlab/specs/transaction_state_basic.yml; OWNER=engine; UPDATED=2025-12-23
                 // Commit the undo log - clears the log and keeps changes
@@ -2635,11 +2732,14 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                 // commit point. Without it the COMMIT fails like a failed
                 // engine commit (the transaction is then rolled back,
                 // GAP-0917).
-                undo_log.commit(commit_store) catch return error.SessionCommitFailed;
+                undo_log.commitInStatement(commit_store, context.pending_index_rebuilds, context.pending_index_rebuilds_allocator orelse allocator) catch {
+                    defer graph_store.releaseThreadTxnHold(.rolled_back);
+                    return undo_log.rollbackFailedCommit(commit_store, .commit_record);
+                };
                 // SONNY-3191 (N-4): the transaction is over; its session lets
                 // the graph hold (SONNY-3134) go now, not after the program,
                 // so `COMMIT; DROP GRAPH g` runs.
-                graph_store.releaseThreadTxnHold();
+                graph_store.releaseThreadTxnHold(.committed);
 
                 break :blk "transaction committed";
             } else "no transaction active";
@@ -2695,7 +2795,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                     rollback_complete = false;
                 };
                 // SONNY-3191 (N-4): as at COMMIT.
-                graph_store.releaseThreadTxnHold();
+                graph_store.releaseThreadTxnHold(.rolled_back);
                 if (!rollback_complete) return error.RollbackIncomplete;
 
                 break :blk "transaction rolled back";
@@ -2910,7 +3010,10 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             // GAP-0922: reject a fulltext index over an exclusively non-string
             // property BEFORE writing the catalog row, so a rejected index
             // never appears in SHOW INDEXES.
+            // CANARY: REQ=REQ-AUDIT-FTS-INDEX-NAME-REFUSED; FEATURE="FullText"; ASPECT=NameCheckedBeforeRow; STATUS=TESTED; TEST=tests/test_audit_fts_index_names.zig; OWNER=fts; UPDATED=2026-12-24
             if (ci.index_type == .fulltext) {
+                if (!fts_index_ops.isIndexName(index_name)) return error.InvalidIndexName;
+                try fts_index_ops.refusePlaintextUnderTde();
                 fts_index_ops.validateTextProperty(index_graph, ci.label, ci.properties) catch |err| switch (err) {
                     fts_index_ops.Error.FulltextRequiresTextProperty => return error.FulltextRequiresTextProperty,
                     else => return err,
@@ -3112,18 +3215,19 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             }
             try graph_store.addUniqueFence(constraint_graph);
             fenced = true;
+            try unique_constraints.refuseWhileUndoTouches(constraint_graph, cc.label, cc.properties);
             if (catalog_mod.enforcesExistence(probe_row)) {
                 const missing = try unique_constraints.countNodesMissing(graph_store.getGlobalStore(allocator), constraint_graph, cc.label, cc.properties);
                 if (missing > 0) {
                     unique_constraints.setMissingMessage(cc.name, cc.label, cc.properties, missing);
-                    return error.NotNullConstraintViolation;
+                    return unique_constraints.violationOrConflict(constraint_graph, error.NotNullConstraintViolation);
                 }
             }
             if (catalog_mod.enforcesUnique(probe_row)) {
                 const groups = try unique_constraints.countDuplicateGroups(graph_store.getGlobalStore(allocator), constraint_graph, cc.label, cc.properties);
                 if (groups > 0) {
                     unique_constraints.setDuplicatesMessage(cc.name, cc.label, cc.properties, groups);
-                    return error.UniqueConstraintViolation;
+                    return unique_constraints.violationOrConflict(constraint_graph, error.UniqueConstraintViolation);
                 }
             }
 
@@ -3262,6 +3366,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             }
 
             var dropped: usize = 0;
+            var files_left = false;
             if (found.keys.items.len > 0) {
                 const removed_rows = try allocator.alloc(std.StringHashMap(catalog_mod.IndexInfo).KV, found.keys.items.len);
                 defer allocator.free(removed_rows);
@@ -3280,7 +3385,9 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                         // engine is the default graph's.
                         const target_graph = if (removed.value.graph.len > 0) removed.value.graph else graph_store.DEFAULT_GRAPH_NAME;
                         fts_index_ops.dropFulltextIndex(target_graph, removed.value.name, true) catch |err| {
-                            log.warn("DROP INDEX: fulltext engine drop failed", &.{
+                            files_left = true;
+                            log.err("DROP INDEX: the files of the fulltext index could not be deleted and still hold the indexed text", &.{
+                                Attr.string("graph", target_graph),
                                 Attr.string("index", removed.value.name),
                                 Attr.string("error", @errorName(err)),
                             });
@@ -3318,6 +3425,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             } else if (!di.if_exists) {
                 return error.IndexNotFound;
             }
+            if (files_left) return error.FulltextFilesNotDeleted;
 
             var result = ExecutionResult{
                 .columns = try allocator.alloc([]const u8, 0),
@@ -3474,6 +3582,8 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             // SONNY-2803: schema and bind_graph on the graph to create, before
             // whether it exists.
             try session_graph.authorizeSchemaChange(context, cg.name);
+            const layout = graph_layout.changing(); // against a backup
+            defer layout.release();
             // CREATE GRAPH implementation with duplicate detection (Catalog instance)
             const graph_name = cg.name;
             const cat = context.catalog;
@@ -3490,12 +3600,14 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                 // SONNY-3028: the graph a transaction changed is not replaced
                 // under it, and a refusal leaves the catalog as it was.
                 try refuseDropInTransaction(context);
-                store.dropGraph(graph_name) catch |err| switch (err) {
+                const cdc_drop = cdc_capture.GraphDrop.init(store, graph_name);
+                defer cdc_drop.deinit();
+                if (store.dropGraph(graph_name)) |_| cdc_drop.publish(graph_name) else |err| switch (err) {
                     // SONNY-6433: OutOfMemory: no room to record the graph
                     // lock, nothing dropped.
-                    error.ObjectInUse, error.CannotDropDefaultGraph, error.OutOfMemory => return err,
+                    error.ObjectInUse, error.CannotDropDefaultGraph, error.OutOfMemory, error.AuditLogNotKept => return err,
                     else => {},
-                };
+                }
                 cat.removeGraph(graph_name) catch |err| {
                     if (err != error.GraphNotFound) return err;
                 };
@@ -3521,7 +3633,8 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             // its own local graph (the same standalone path that has worked
             // for 302 specs). Tracked separately.
             try store.createGraph(graph_name);
-            errdefer store.dropGraph(graph_name) catch {};
+            // error-policy: B — the primary error is returned; the graph stays, in no catalog.
+            errdefer store.dropGraph(graph_name) catch |e| log.err("The graph just created could not be dropped again", &.{ Attr.string("graph", graph_name), Attr.string("error", @errorName(e)) });
             const uuid = graph_store.GraphStore.getGraphUuid(graph_name) orelse return error.GraphUuidUnavailable;
             cat.addGraphWithUuid(graph_name, uuid) catch |err| switch (err) {
                 // dsn_graph_binding.yml race fix (2026-05-23): another
@@ -3548,8 +3661,10 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             };
         },
         .CreateGraphType => |cgt| {
-            // CREATE GRAPH TYPE implementation
-            _ = cgt;
+            // CANARY: REQ=REQ-AUDIT-FLE-ANNOTATION-REFUSED; FEATURE="FieldLevelEncryption"; ASPECT=GraphTypeAnnotation; STATUS=TESTED; TEST=tests/test_audit_fle_annotation.zig; OWNER=security; UPDATED=2026-12-22
+            // Audit 2026-12-22: a graph type is parsed, not stored, so
+            // `ssn text @encrypted` answered OK and encrypted nothing.
+            for (cgt.fields) |f| if (f.annotations.len > 0) return error.FieldAnnotationNotSupported;
             return ExecutionResult{
                 .columns = try allocator.alloc([]const u8, 0),
                 .rows = try allocator.alloc([]Value, 0),
@@ -3582,6 +3697,8 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             // whether it exists. A ReadWrite user refused `USE GRAPH g1`
             // dropped g1.
             try session_graph.authorizeSchemaChange(context, dg.name);
+            const layout = graph_layout.changing(); // against a backup
+            defer layout.release();
             // DROP GRAPH implementation with existence check (Catalog instance)
             const graph_name = dg.name;
             const cat = context.catalog;
@@ -3600,16 +3717,18 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             // the store goes first, so a refusal (ObjectInUse, 55006) leaves
             // the catalog as it was.
             try refuseDropInTransaction(context);
-            store.dropGraph(graph_name) catch |err| switch (err) {
+            const cdc_drop = cdc_capture.GraphDrop.init(store, graph_name);
+            defer cdc_drop.deinit();
+            if (store.dropGraph(graph_name)) |_| cdc_drop.publish(graph_name) else |err| switch (err) {
                 // SONNY-3132: the default graph's refusal was logged, and the
                 // statement answered ok. SONNY-6433: OutOfMemory: no room to
                 // record the graph lock, nothing dropped.
-                error.ObjectInUse, error.CannotDropDefaultGraph, error.OutOfMemory => return err,
+                error.ObjectInUse, error.CannotDropDefaultGraph, error.OutOfMemory, error.AuditLogNotKept => return err,
                 else => log.warn("dropGraphStore failed", &.{
                     Attr.string("graph_name", graph_name),
                     Attr.string("error", @errorName(err)),
                 }),
-            };
+            }
 
             if (in_catalog) {
                 cat.removeGraph(graph_name) catch |err| {
@@ -4091,18 +4210,18 @@ pub const VariableLengthPath = struct {
 /// caches each node's verdict for the traversal.
 pub const PathStepFilter = struct {
     ctx: *anyopaque,
-    allowFn: *const fn (ctx: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) bool,
+    allowFn: *const fn (ctx: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool,
 
     /// Admits every step. Only for a caller with no session to apply (unit
     /// tests and benchmarks); every query traversal passes its HopScope.
     pub const unrestricted: PathStepFilter = .{ .ctx = &unrestricted_ctx, .allowFn = allowEveryStep };
     var unrestricted_ctx: u8 = 0;
 
-    fn allowEveryStep(_: *anyopaque, _: *graph_store.GraphStore, _: *const graph_store.Edge, _: u64) bool {
+    fn allowEveryStep(_: *anyopaque, _: *graph_store.GraphStore, _: *const graph_store.Edge, _: u64) anyerror!bool {
         return true;
     }
 
-    pub fn allows(self: PathStepFilter, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) bool {
+    pub fn allows(self: PathStepFilter, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool {
         return self.allowFn(self.ctx, store, edge, next_node_id);
     }
 };
@@ -4195,7 +4314,7 @@ pub const PathIterator = struct {
     }
 
     /// SONNY-2679: may the BFS take `edge` onto `next_node_id`?
-    fn stepVisible(self: *const PathIterator, edge: *const graph_store.Edge, next_node_id: u64) bool {
+    fn stepVisible(self: *const PathIterator, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool {
         return self.scope.allows(self.store, edge, next_node_id);
     }
 
@@ -4411,7 +4530,7 @@ pub const PathIterator = struct {
                         if (!std.mem.eql(u8, edge_ptr.label, rt)) continue;
                     }
                     if (self.shouldSkipByPathMode(&current_path, edge_ptr.id, edge_ptr.to_id)) continue;
-                    if (!self.stepVisible(edge_ptr, edge_ptr.to_id)) continue;
+                    if (!try self.stepVisible(edge_ptr, edge_ptr.to_id)) continue;
                     try self.expandEdge(&current_path, edge_ptr.id, edge_ptr.to_id, depth);
                 }
             }
@@ -4425,7 +4544,7 @@ pub const PathIterator = struct {
                     }
                     const next_node_id = edge_ptr.from_id;
                     if (self.shouldSkipByPathMode(&current_path, edge_ptr.id, next_node_id)) continue;
-                    if (!self.stepVisible(edge_ptr, next_node_id)) continue;
+                    if (!try self.stepVisible(edge_ptr, next_node_id)) continue;
                     try self.expandEdge(&current_path, edge_ptr.id, next_node_id, depth);
                 }
             }
@@ -4712,7 +4831,16 @@ pub const ExactIntSum = struct {
 /// the other rows, or NULL; the same expression outside an aggregate fails
 /// the query, and now does inside one.
 fn evalAggregateArgument(allocator: std.mem.Allocator, arg: ast.Expr, env: Env) !Value {
+    try checkBudgets();
     return eval.evalExpr(allocator, arg, env);
+}
+
+/// The statement's budget and cancel, polled for each row a stage reads: a
+/// projection, a grouping or a FOR over many rows ran to its end.
+pub fn checkBudgets() !void {
+    // First: a statement that writes says so (`WriteQueryCancelled`).
+    try write_budget.check();
+    try read_budget.check();
 }
 
 // CANARY: REQ=REQ-GQL-WITH-GROUPBY-002; FEATURE="WithGroupByAggregation"; ASPECT=AggregationComputation; STATUS=TESTED; TEST=geodetestlab/specs/gql_query_comprehensive.yml; OWNER=execution; UPDATED=2025-12-22
@@ -5077,6 +5205,7 @@ const HavingFilter = struct {
     /// and any result but the Boolean True, fails the row (SONNY-6425: a
     /// nonzero Int passed).
     fn evaluate(self: *HavingFilter, allocator: std.mem.Allocator, names: []const []const u8, values: []const Value) !bool {
+        try checkBudgets();
         const env = Env{
             .names = names,
             .values = values,
@@ -5289,6 +5418,7 @@ fn sortWithStageRows(
     const ka = key_arena.allocator();
     var computed: usize = 0;
     for (rows) |row| {
+        try checkBudgets();
         const env = Env{ .names = columns, .values = row, .param_names = param_names, .param_values = param_values, .allocator = ka };
         for (keys) |key| {
             key_values[computed] = try eval.evalExpr(ka, key.expr, env);
@@ -5360,7 +5490,9 @@ fn sortWithStageRows(
     const order = try allocator.alloc(usize, rows.len);
     defer allocator.free(order);
     for (order, 0..) |*o, i| o.* = i;
-    std.mem.sort(usize, order, SortContext{ .keys = keys, .values = key_values, .width = width }, SortContext.lessThan);
+    const merge_buffer = try allocator.alloc(usize, rows.len);
+    defer allocator.free(merge_buffer);
+    try polled_sort.stable(order, merge_buffer, SortContext{ .keys = keys, .values = key_values, .width = width }, SortContext.lessThan, checkBudgets);
     const sorted = try allocator.alloc([]Value, rows.len);
     defer allocator.free(sorted);
     for (order, sorted) |i, *row| row.* = rows[i];
@@ -5468,6 +5600,7 @@ pub fn executeWithClauseWithGroupByAndParams(allocator: std.mem.Allocator, input
         var key_arena = std.heap.ArenaAllocator.init(allocator);
         defer key_arena.deinit();
         for (input_result.rows) |input_row| {
+            try checkBudgets();
             _ = key_arena.reset(.retain_capacity);
             // Create environment for evaluating GROUP BY key
             const env = Env{
@@ -5548,6 +5681,7 @@ pub fn executeWithClauseWithGroupByAndParams(allocator: std.mem.Allocator, input
                 var key_arena = std.heap.ArenaAllocator.init(allocator);
                 defer key_arena.deinit();
                 for (input_result.rows) |input_row| {
+                    try checkBudgets();
                     _ = key_arena.reset(.retain_capacity);
                     const env = Env{
                         .names = input_result.columns,
@@ -5593,6 +5727,7 @@ pub fn executeWithClauseWithGroupByAndParams(allocator: std.mem.Allocator, input
         } else {
             // No aggregations - transform each row individually
             for (input_result.rows) |input_row| {
+                try checkBudgets();
                 var new_row = try allocator.alloc(Value, with_items.len);
                 // SONNY-2696: an item that fails frees the row.
                 errdefer allocator.free(new_row);
@@ -5648,36 +5783,18 @@ pub fn executeWithClauseWithGroupByAndParams(allocator: std.mem.Allocator, input
     const with_offset: ?u64 = with_clause.offset orelse if (try withWindowParam(with_clause.offset_param, param_names, param_values)) |v| @as(u64, v) else null;
     const with_limit: ?u64 = with_clause.limit orelse if (try withWindowParam(with_clause.limit_param, param_names, param_values)) |v| @as(u64, v) else null;
 
-    // Apply OFFSET if present
+    // The rows cut (SONNY-3046: they leaked) leave the list as they are
+    // freed, and nothing here allocates: a refused allocation after they were
+    // freed freed them again.
     if (with_offset) |offset_val| {
-        const offset_usize = @min(offset_val, new_rows.items.len);
-        if (offset_usize > 0) {
-            // Remove the first offset_usize rows (SONNY-3046: and free them;
-            // they were dropped and leaked)
-            for (new_rows.items[0..offset_usize]) |row| allocator.free(row);
-            const remaining = new_rows.items[offset_usize..];
-            // GAP-0220 FIX: Use try for proper error propagation
-            var remaining_rows = try std.ArrayList([]Value).initCapacity(allocator, remaining.len);
-            try remaining_rows.appendSlice(allocator, remaining);
-            new_rows.deinit(allocator);
-            new_rows = remaining_rows;
-        }
+        const cut: usize = @intCast(@min(offset_val, new_rows.items.len));
+        for (new_rows.items[0..cut]) |row| allocator.free(row);
+        new_rows.replaceRangeAssumeCapacity(0, cut, &.{});
     }
-
-    // Apply LIMIT if present
     if (with_limit) |limit_val| {
-        const limit_usize = @min(limit_val, new_rows.items.len);
-        if (limit_usize < new_rows.items.len) {
-            // Keep only the first limit_usize rows (SONNY-3046: and free the
-            // rest; they were dropped and leaked)
-            for (new_rows.items[limit_usize..]) |row| allocator.free(row);
-            const limited = new_rows.items[0..limit_usize];
-            // GAP-0220 FIX: Use try for proper error propagation
-            var limited_rows = try std.ArrayList([]Value).initCapacity(allocator, limited.len);
-            try limited_rows.appendSlice(allocator, limited);
-            new_rows.deinit(allocator);
-            new_rows = limited_rows;
-        }
+        const kept: usize = @intCast(@min(limit_val, new_rows.items.len));
+        for (new_rows.items[kept..]) |row| allocator.free(row);
+        new_rows.shrinkRetainingCapacity(kept);
     }
 
     // Create a new flags list to avoid sharing references

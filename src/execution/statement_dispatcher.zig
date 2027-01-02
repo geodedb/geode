@@ -263,7 +263,14 @@ pub fn ensureAdvancedVectorIndexForPropertyInGraph(allocator: std.mem.Allocator,
     // deferral queue exists to get a backfill out of the CREATE INDEX EXCLUSIVE
     // write lock, and this path runs under a read query, which holds no
     // exclusive lock and needs the index for the query in hand.
-    try manager.rebuildAdvancedIndex(graph_store.getGlobalStore(allocator), key);
+    // CANARY: REQ=REQ-AUDIT-I2-FIRST-KNN-BUILD; FEATURE="VectorIndex"; ASPECT=FirstUseSnapshotBuild; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-23
+    // The SHARED lock lets the MERGE fast paths write, so the build is from a
+    // snapshot, with a window for their writes. While another builds the index
+    // the query scans: waiting with a graph lock held could deadlock.
+    _ = manager.rebuildAdvancedVectorIndexNonBlocking(manager.allocator, graph orelse graph_store.DEFAULT_GRAPH_NAME, key) catch |err| switch (err) {
+        error.RebuildInProgress => 0,
+        else => return err,
+    };
     dropRuntimeIndexWithoutRow(catalog, manager, key, info.graph, info.name, info.label, property);
 }
 

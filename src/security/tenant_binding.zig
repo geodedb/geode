@@ -150,6 +150,9 @@ pub const BindArgs = struct {
     is_admin: bool = false,
     trusted_peer: bool = false,
     claimed: ?[]const u8,
+    /// Binds nothing: a session or request bound before is asked about again.
+    /// Only a refusal is audited.
+    asks_again: bool = false,
 };
 
 /// Decide the tenant a new session is bound to (see `decide`) with the live
@@ -192,10 +195,10 @@ pub fn bindSessionTenant(allocator: std.mem.Allocator, args: BindArgs) (BindingE
         return err;
     };
 
-    switch (decision.reason) {
+    if (!args.asks_again) switch (decision.reason) {
         .granted_any, .admin_registered, .home_tenant => auditBind(allocator, args.principal orelse "", decision),
         .not_enforced, .trusted_peer, .unscoped, .granted => {},
-    }
+    };
     const t = decision.tenant orelse return null;
     return try allocator.dupe(u8, t);
 }

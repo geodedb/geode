@@ -36,6 +36,7 @@
 const std = @import("std");
 const ast = @import("../gql/ast.zig");
 const grouped_having = @import("grouped_having.zig");
+const name_set = @import("../gql/name_set.zig");
 const function_arity = @import("../eval/function_arity.zig");
 
 pub const Error = error{ VariableNotInScope, OutOfMemory };
@@ -59,22 +60,21 @@ pub fn checkCallArity(e: *const ast.Expr) error{WrongArgumentCount}!void {
     try function_arity.check(name, call.args.len);
 }
 
-/// The variables in scope at a point: every name (`open`: not known, so
-/// every name), and the expression-local ones around it.
-const Scope = struct {
-    open: bool,
-    names: []const []const u8 = &.{},
+/// The variables in scope at a point.
+const Scope = name_set.Scope(name_set.IgnoreCaseOrdered);
 
-    const any: Scope = .{ .open = true };
-
-    fn has(s: Scope, name: []const u8) bool {
-        if (s.open) return true;
-        for (s.names) |n| {
-            if (std.ascii.eqlIgnoreCase(n, name)) return true;
-        }
-        return false;
-    }
-};
+/// The positions of the names in `known` that `root` may read, in any case:
+/// all of them when a subquery or a pattern is in it. The list is `arena`'s.
+pub fn namesRead(arena: std.mem.Allocator, root: *const ast.Expr, known: []const []const u8) Error![]const usize {
+    var c = Checker.init(arena);
+    var read: std.ArrayList([]const u8) = .empty;
+    const nested = try c.collectRefs(root, &read);
+    var set: name_set.Map(void) = .empty;
+    for (read.items) |name| try set.put(arena, name, {});
+    var at: std.ArrayList(usize) = .empty;
+    for (known, 0..) |name, i| if (nested or set.contains(name)) try at.append(arena, i);
+    return at.items;
+}
 
 /// An expression-local variable (a comprehension's, a pattern's inside an
 /// expression), linked to the ones around it.
@@ -159,7 +159,7 @@ pub const Checker = struct {
         }
     }
 
-    const empty: Scope = .{ .open = false };
+    const empty: Scope = .empty;
 
     /// A CREATE or INSERT statement: its pattern binds, its property maps
     /// and RETURN read what it binds.
@@ -247,7 +247,10 @@ pub const Checker = struct {
             try c.projection(wc, s, q.withStageGroupBy());
             post = try c.project(wc.items, s);
             if (q.with_where) |*w| try c.expr(w, post);
-            if (q.withStageGroupBy()) |g| for (g.keys) |*k| try c.expr(k, try c.merged(s, try c.names(wc.items, post)));
+            if (q.withStageGroupBy()) |g| {
+                const both = try c.merged(s, try c.names(wc.items, post));
+                for (g.keys) |*k| try c.expr(k, both);
+            }
             if (q.withStageHaving()) |*h| try c.expr(h, try c.merged(s, try c.names(wc.items, post)));
             // The CREATE before the WITH (`CREATE ... WITH ... MATCH`)
             // binds for the part after it only through the WITH.
@@ -261,6 +264,7 @@ pub const Checker = struct {
             if (q.filter_clause) |*f| try c.expr(f, s);
         }
         if (ret_projects) {
+            if (q.let_definitions) return c.letDefinitions(q.ret.items, post);
             for (q.ret.items) |*item| try c.expr(&item.expr, post);
             const out = try c.project(q.ret.items, post);
             if (q.where_clause) |*w| try c.expr(w, try c.merged(post, out));
@@ -303,6 +307,17 @@ pub const Checker = struct {
             if (q.order_by) |ob| try c.orderKeys(ob, q.ret.items, q.ret.distinct, q.returnStageGroupBy(), with_ret);
         }
         return post;
+    }
+
+    /// SONNY-6637 item 5: the definitions of one LET, each reading the ones
+    /// before it, the first what comes in (`ast.Query.let_definitions`).
+    fn letDefinitions(c: *Checker, items: []const ast.ReturnItem, in: Scope) Error!Scope {
+        var out = empty;
+        for (items, 0..) |*item, i| {
+            try c.expr(&item.expr, if (i == 0) in else out);
+            out = try c.with(out, item.alias.?);
+        }
+        return out;
     }
 
     /// A WITH's items, ORDER BY: against `s` and the names it projects (an
@@ -349,21 +364,31 @@ pub const Checker = struct {
                 else => {},
             }
         }
-        if (group_by) |g| for (g.keys) |*k| try c.collectRefs(k, &allowed);
-        const restricted: Scope = .{ .open = false, .names = allowed.items };
+        if (group_by) |g| for (g.keys) |*k| {
+            _ = try c.collectRefs(k, &allowed);
+        };
+        const restricted = try c.scopeOf(allowed.items);
         const prev = c.agg_scope;
         c.agg_scope = full;
         defer c.agg_scope = prev;
+        // The items under their hash, not each compared with each key.
+        var by_hash: std.AutoHashMapUnmanaged(u64, std.ArrayList(*const ast.Expr)) = .empty;
+        for (items) |*item| {
+            const slot = try by_hash.getOrPutValue(c.alloc(), grouped_having.exprHash(item.expr), .empty);
+            try slot.value_ptr.append(c.alloc(), &item.expr);
+        }
         keys: for (ob.keys) |*k| {
-            for (items) |item| {
-                if (grouped_having.exprEql(item.expr, k.expr)) continue :keys;
-            }
+            if (by_hash.get(grouped_having.exprHash(k.expr))) |same| for (same.items) |item| {
+                if (grouped_having.exprEql(item.*, k.expr)) continue :keys;
+            };
             try c.expr(&k.expr, restricted);
         }
     }
 
     /// The variables `root` references (a grouping key's), into `out`.
-    fn collectRefs(c: *Checker, root: *const ast.Expr, out: *std.ArrayList([]const u8)) Error!void {
+    /// Whether it holds a subquery or a pattern, whose names are left out.
+    fn collectRefs(c: *Checker, root: *const ast.Expr, out: *std.ArrayList([]const u8)) Error!bool {
+        var nested = false;
         const Item = struct { e: *const ast.Expr, locals: ?*const Local };
         var stack: std.ArrayList(Item) = .empty;
         defer stack.deinit(c.alloc());
@@ -374,30 +399,33 @@ pub const Checker = struct {
             .HasLabel => |h| try out.append(c.alloc(), h.node),
             // A subquery or pattern below a grouping key: its own names are
             // not the key's.
-            .InSubquery, .NotInSubquery, .PatternComp, .Exists, .PatternCount, .ShortestPath => {},
+            .InSubquery, .NotInSubquery, .PatternComp, .Exists, .PatternCount, .ShortestPath => nested = true,
             inline else => |payload| try c.pushChildren(@TypeOf(payload), payload, null, &stack),
         };
+        return nested;
     }
 
     /// The scope a projection of `items` from `s` leaves.
     fn project(c: *Checker, items: []const ast.ReturnItem, s: Scope) Error!Scope {
-        var out: std.ArrayList([]const u8) = .empty;
+        var out = empty;
         for (items) |item| {
             if (item.alias) |alias| {
-                try out.append(c.alloc(), alias);
+                out = try c.with(out, alias);
                 continue;
             }
             switch (item.expr) {
                 .Ident => |id| if (std.mem.eql(u8, id.orig, "*")) {
                     if (s.open) return Scope.any;
-                    try out.appendSlice(c.alloc(), s.names);
-                } else try out.append(c.alloc(), id.orig),
+                    out = try c.withAll(out, s);
+                } else {
+                    out = try c.with(out, id.orig);
+                },
                 // An item with no name: the column it makes is not one
                 // this check knows a name for.
                 else => return Scope.any,
             }
         }
-        return .{ .open = false, .names = try out.toOwnedSlice(c.alloc()) };
+        return out;
     }
 
     /// The aliases `items` define (a closed scope), for a clause that reads
@@ -405,25 +433,30 @@ pub const Checker = struct {
     /// alias defines no name: a bare variable must itself be in scope.
     fn names(c: *Checker, items: []const ast.ReturnItem, s: Scope) Error!Scope {
         _ = s;
-        var out: std.ArrayList([]const u8) = .empty;
-        for (items) |item| if (item.alias) |alias| try out.append(c.alloc(), alias);
-        return .{ .open = false, .names = try out.toOwnedSlice(c.alloc()) };
+        var out = empty;
+        for (items) |item| if (item.alias) |alias| {
+            out = try c.with(out, alias);
+        };
+        return out;
+    }
+
+    fn scopeOf(c: *Checker, list: []const []const u8) Error!Scope {
+        var out = empty;
+        for (list) |name| out = try c.with(out, name);
+        return out;
     }
 
     fn merged(c: *Checker, a: Scope, b: Scope) Error!Scope {
         if (a.open or b.open) return Scope.any;
-        const all = try c.alloc().alloc([]const u8, a.names.len + b.names.len);
-        @memcpy(all[0..a.names.len], a.names);
-        @memcpy(all[a.names.len..], b.names);
-        return .{ .open = false, .names = all };
+        return c.withAll(a, b);
+    }
+
+    fn withAll(c: *Checker, s: Scope, b: Scope) Error!Scope {
+        return s.withAll(c.alloc(), b);
     }
 
     fn with(c: *Checker, s: Scope, name: []const u8) Error!Scope {
-        if (s.open) return s;
-        const all = try c.alloc().alloc([]const u8, s.names.len + 1);
-        @memcpy(all[0..s.names.len], s.names);
-        all[s.names.len] = name;
-        return .{ .open = false, .names = all };
+        return s.with(c.alloc(), name);
     }
 
     fn bindPattern(c: *Checker, p: ast.GraphPattern, s: Scope) Error!Scope {

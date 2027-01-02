@@ -36,6 +36,7 @@ fn compat_microTimestamp() i64 {
 }
 const Allocator = std.mem.Allocator;
 const graph_store = @import("geode").graph_store;
+const graph_layout_lock = @import("geode").graph_layout_lock;
 /// SONNY-6329: the io `user_cache_lock` is taken with (as PolicyCatalog's).
 const cache_lock_io = std.Io.Threaded.global_single_threaded.io();
 const auth_hmac = @import("auth_lib").hmac;
@@ -120,6 +121,10 @@ pub fn userRecordHmac(hmac_key: *const [32]u8, record: *const UserStorageBackend
     };
     return computeRecordHmacChecked(hmac_key, &props);
 }
+
+/// Test instrumentation: called by the readers of stored graph grants with a
+/// grant's graph name, before they use it.
+pub var grant_name_read_hook: ?*const fn (graph_name: []const u8) void = null;
 
 pub const UserStorageBackend = struct {
     allocator: Allocator,
@@ -454,6 +459,8 @@ pub const UserStorageBackend = struct {
     }
 
     fn ensureSecurityGraph(store: *graph_store.GraphStore) !void {
+        const changing = graph_layout_lock.changing();
+        defer changing.release();
         store.createGraph(SECURITY_GRAPH_NAME) catch |err| switch (err) {
             error.GraphAlreadyExists => {},
             else => return err,
@@ -1078,7 +1085,9 @@ pub const UserStorageBackend = struct {
             var record = blankGraphGrantRecord(grant_id);
             const uid_val = (try getIntProp(self.store, node_id, "user_id", 0));
             record.user_id = if (uid_val >= 0) @intCast(uid_val) else 0;
-            record.graph_name_len = copyIntoField(&record.graph_name, (try getStringProp(self.store, node_id, "graph_name", "")));
+            const graph_name = try getStringProp(self.store, node_id, "graph_name", "");
+            if (grant_name_read_hook) |hook| hook(graph_name);
+            record.graph_name_len = copyIntoField(&record.graph_name, graph_name);
             // SONNY-2757 (P29): out of range, the record is tampered: not listed.
             record.action = storedInt(u8, (try getIntProp(self.store, node_id, "action", 0)), "action", grant_id) orelse continue;
             record.granted_at = try getIntProp(self.store, node_id, "granted_at", compat_timestamp());
@@ -1672,7 +1681,7 @@ pub const UserStorageBackend = struct {
         // signal (root deleted/corrupted on disk) stays loud. SONNY-6594 (5):
         // a root that cannot be READ is the read's error, not "no root" (which
         // `verifyChain` reports as MissingChainRoot, "POSSIBLE TAMPERING").
-        const node = (try self.store.getNodePtrHydratedChecked(node_id)) orelse return null;
+        const node = (try self.store.nodes.getOrHydrate(node_id)) orelse return null;
         if (!std.mem.eql(u8, node.graph_name, SECURITY_GRAPH_NAME)) return null;
 
         self.chain_root_node = node_id;

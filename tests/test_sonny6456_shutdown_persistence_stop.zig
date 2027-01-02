@@ -32,7 +32,10 @@ const ADMIN_PASSWORD = "Sonny Shutdown Persistence Passphrase";
 /// Loopback addresses no other cluster test uses.
 const CLUSTER_IP = "127.0.0.71";
 const STARTUP_DEADLINE_MS: i64 = 60_000;
-/// Bound on "[shutdown] persistence thread stopped (<n>ms)".
+/// Bound on "[shutdown] persistence thread stopped (<n>ms, of it <m>ms to end
+/// a write to the disk)" without the <m> ms: the thread ends at its next step,
+/// and how long the step it is in takes is the disk's (one fsync took 24 s on
+/// a loaded host).
 const PERSISTENCE_STOP_BOUND_MS: i64 = 3_000;
 /// Bound on SIGTERM to process exit for an idle server (the clean-shutdown
 /// full checkpoint and the teardown are included; both are sub-second idle).
@@ -41,6 +44,7 @@ const EXIT_BOUND_MS: i64 = 10_000;
 /// the 45 s the test waits for the process.
 const EXIT_CEILING_MS: i64 = 45_000;
 const STOPPED_PREFIX = "[shutdown] persistence thread stopped (";
+const STOPPED_STEP_INFIX = "ms, of it ";
 const SKIP_MARKER = "bounded checkpoint skipped";
 
 fn posixGetenv(name: [*:0]const u8) ?[:0]const u8 {
@@ -104,12 +108,13 @@ const Server = struct {
     }
 };
 
-fn spawnServer(aa: std.mem.Allocator, io: std.Io, args: []const []const u8, cluster_env: bool, cluster_port: []const u8, peers: []const u8) !Server {
+fn spawnServer(aa: std.mem.Allocator, io: std.Io, args: []const []const u8, cluster_env: bool, cluster_port: []const u8, peers: []const u8, step_ms: ?[]const u8) !Server {
     const env = try aa.create(std.process.Environ.Map);
     env.* = std.process.Environ.Map.init(aa);
     try env.put("GEODE_AUTH_HMAC_KEY", "6456" ** 16);
     try env.put("GEODE_ADMIN_PASSWORD", ADMIN_PASSWORD);
     try env.put("GEODE_LSP_PORT", "0");
+    if (step_ms) |ms| try env.put("GEODE_TEST_CHECKPOINT_STEP_MS", ms);
     if (cluster_env) {
         try env.put("GEODE_CLUSTER_TOKEN", "sonny6456-shutdown-token");
         try env.put("GEODE_NODE_ID", "1");
@@ -163,7 +168,8 @@ fn runQuery(aa: std.mem.Allocator, port: u16, gql: []const u8) !void {
     }
 }
 
-const Outcome = struct { exit_ms: ?i64, persistence_stop_ms: ?i64 };
+/// `persistence_step_ms`: how much of the stop was the write in progress.
+const Outcome = struct { exit_ms: ?i64, persistence_stop_ms: ?i64, persistence_step_ms: ?i64 };
 
 /// The number in "<prefix><n>ms" in `log`, if present.
 fn loggedMs(log: []const u8, prefix: []const u8) ?i64 {
@@ -183,7 +189,9 @@ fn loggedMs(log: []const u8, prefix: []const u8) ?i64 {
 fn exitWithinBound(exit_ms: ?i64, log: []const u8) bool {
     const ms = exit_ms orelse return false;
     if (ms > EXIT_CEILING_MS) return false;
-    const disk_ms = (loggedMs(log, "[shutdown] data flush complete (") orelse 0) +
+    const stopped = log[std.mem.indexOf(u8, log, STOPPED_PREFIX) orelse log.len ..];
+    const disk_ms = (loggedMs(stopped, STOPPED_STEP_INFIX) orelse 0) +
+        (loggedMs(log, "[shutdown] data flush complete (") orelse 0) +
         (loggedMs(log, "[shutdown] store closed (") orelse 0);
     return ms - disk_ms <= EXIT_BOUND_MS;
 }
@@ -237,14 +245,15 @@ fn sigtermAndMeasure(server: *Server, gpa: std.mem.Allocator, io: std.Io) !Outco
     }
     server.drain(gpa, io);
     const log = server.out.items;
-    return .{ .exit_ms = exit_ms, .persistence_stop_ms = loggedMs(log, STOPPED_PREFIX) };
+    const stopped = log[std.mem.indexOf(u8, log, STOPPED_PREFIX) orelse log.len ..];
+    return .{ .exit_ms = exit_ms, .persistence_stop_ms = loggedMs(log, STOPPED_PREFIX), .persistence_step_ms = loggedMs(stopped, STOPPED_STEP_INFIX) };
 }
 
 fn check(name: []const u8, outcome: Outcome, log: []const u8) bool {
     var ok = true;
-    std.debug.print("{s}: SIGTERM to exit {?d} ms, persistence thread stop {?d} ms\n", .{ name, outcome.exit_ms, outcome.persistence_stop_ms });
-    if (outcome.persistence_stop_ms == null or outcome.persistence_stop_ms.? > PERSISTENCE_STOP_BOUND_MS) {
-        std.debug.print("{s}: persistence thread stop missing or over {d} ms\n", .{ name, PERSISTENCE_STOP_BOUND_MS });
+    std.debug.print("{s}: SIGTERM to exit {?d} ms, persistence thread stop {?d} ms, of it {?d} ms in a write\n", .{ name, outcome.exit_ms, outcome.persistence_stop_ms, outcome.persistence_step_ms });
+    if (outcome.persistence_stop_ms == null or outcome.persistence_step_ms == null or outcome.persistence_stop_ms.? - outcome.persistence_step_ms.? > PERSISTENCE_STOP_BOUND_MS) {
+        std.debug.print("{s}: persistence thread stop missing or over {d} ms outside the write in progress\n", .{ name, PERSISTENCE_STOP_BOUND_MS });
         ok = false;
     }
     if (!exitWithinBound(outcome.exit_ms, log)) {
@@ -288,7 +297,7 @@ test "SONNY-6456: SIGTERM stops the persistence thread promptly on an idle singl
         "--data-dir",         data_dir, "--log-level",  "info",
         "--persist-interval", "1000",   "--lsp-port=0",
     };
-    var server = try spawnServer(aa, io, &args, false, "", "");
+    var server = try spawnServer(aa, io, &args, false, "", "", null);
     defer server.deinit(gpa, io);
     if (!waitForLine(&server, gpa, io, "[startup] server ready", STARTUP_DEADLINE_MS)) {
         std.debug.print("server never became ready:\n{s}\n", .{server.out.items});
@@ -337,7 +346,7 @@ test "SONNY-6456: SIGTERM stops the persistence thread promptly on an idle clust
         "--data-dir",         data_dir, "--log-level",  "info",
         "--persist-interval", "1000",   "--lsp-port=0",
     };
-    var server = try spawnServer(aa, io, &args, true, cport, peers);
+    var server = try spawnServer(aa, io, &args, true, cport, peers, null);
     defer server.deinit(gpa, io);
     if (!waitForLine(&server, gpa, io, "[startup] server ready", STARTUP_DEADLINE_MS)) {
         std.debug.print("cluster node never became ready:\n{s}\n", .{server.out.items});
@@ -351,4 +360,54 @@ test "SONNY-6456: SIGTERM stops the persistence thread promptly on an idle clust
 
     const outcome = try sigtermAndMeasure(&server, gpa, io);
     if (!check("cluster node", outcome, server.out.items)) return error.SlowPersistenceStop;
+}
+
+// CANARY: REQ=REQ-AUDIT-STOP-LIGHT-CHECKPOINT; FEATURE="Shutdown"; ASPECT=LightCheckpointEndsAtItsNextStep; STATUS=TESTED; TEST=tests/test_sonny6456_shutdown_persistence_stop.zig; OWNER=storage; UPDATED=2026-12-24
+// A checkpoint on a slow disk wrote all 16 shards, with a pause as long as
+// each write after it, before the thread stopped: 5.5 s on a loaded host.
+test "audit 2026-12-22: a stop ends a slow checkpoint after the write in progress" {
+    if (builtin.os.tag != .linux or builtin.mode != .Debug) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", aa);
+    const data_dir = try std.fmt.allocPrint(aa, "{s}/data", .{dir});
+    try std.Io.Dir.cwd().createDirPath(io, data_dir);
+    const args = [_][]const u8{
+        BINARY_PATH,          "serve",  "--listen",     "127.0.0.1:0",
+        "--data-dir",         data_dir, "--log-level",  "info",
+        "--persist-interval", "1000",   "--lsp-port=0",
+    };
+    const step_ms = 1000;
+    var server = try spawnServer(aa, io, &args, false, "", "", std.fmt.comptimePrint("{d}", .{step_ms}));
+    defer server.deinit(gpa, io);
+    if (!waitForLine(&server, gpa, io, "[startup] server ready", STARTUP_DEADLINE_MS)) return error.ServerNotReady;
+    const port = boundPort(server.out.items) orelse return error.NoBoundPort;
+    try runQuery(aa, port, "CREATE (:Sonny6456 {x: 1})");
+    const mark = "a slow step of a light checkpoint";
+    if (!waitForLine(&server, gpa, io, mark, 30_000)) return error.NoCheckpoint;
+    server.drain(gpa, io);
+    // At the start of a step: 15 or fewer follow.
+    const before = std.mem.count(u8, server.out.items, mark);
+    while (std.mem.count(u8, server.out.items, mark) == before) {
+        server.drain(gpa, io);
+        sleepMs(10);
+    }
+
+    const outcome = try sigtermAndMeasure(&server, gpa, io);
+    const log = server.out.items;
+    if (!check("slow checkpoint", outcome, log)) return error.SlowPersistenceStop;
+    const signal = std.mem.indexOf(u8, log, "[shutdown] signal received") orelse return error.NoSignalLine;
+    const after = std.mem.count(u8, log[signal..], mark);
+    std.debug.print("slow checkpoint: {d} step(s) begun after the signal\n", .{after});
+    // The connection drain before it takes a moment, in which one can begin.
+    try std.testing.expect(after <= 2);
+    try std.testing.expect(outcome.persistence_stop_ms.? < 3 * step_ms);
 }

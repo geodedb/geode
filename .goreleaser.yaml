@@ -106,7 +106,7 @@ builds:
   # FIPS provider. The provider must be present at /usr/local/ssl on the BUILD
   # host (see GoReleaser build-env concern in release notes / CI design).
   # NOTE: GoReleaser's zig builder runs inside the build-release docker:dind
-  # container which uses docker:latest + zig installed via zvm — that image does
+  # container which uses the pinned docker image plus the pinned Zig tarball — that image does
   # NOT include the FIPS provider. As a result, this build will fail in the
   # standard build-release job unless the job image is changed to one that has
   # /usr/local/ssl (e.g. the ci-catalog/zig-fips image, or a pre-install step).

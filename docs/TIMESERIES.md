@@ -191,10 +191,12 @@ A float (`f64`) value lane is a deferred, explicit follow-up.
   `{data_dir}/timeseries/` tree and every per-graph
   `{graph_dir}/timeseries/` tree (WAL + segments + manifest + identity).
   Restore round-trips time-series points (verified by
-  `tests/ts_durability.zig`). Residual: a backup taken during heavy live
-  ingest copies the WAL file without quiescing the engine, equivalent to a
-  crash snapshot at copy time — points accepted after the copy point are not
-  in that artifact.
+  `tests/ts_durability.zig`). A backup of a running server holds the points
+  acknowledged before it, with one exception: points inserted while a flush
+  runs count as flushed and are on no disk until the next flush, so a backup
+  made in between, and a crash, lose them. The fault is in
+  `timeseries-storage` 0.2.27 (`zig build test-audit-timeseries-flush-loss`
+  reproduces it).
 - **Inclusive range:** `range` returns points in `[start_ts, end_ts]` inclusive
   of **both** bounds, in both the in-memory and durable paths.
 

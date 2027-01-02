@@ -2265,7 +2265,7 @@ ListenerStart failed: status=98
 **Fix Applied**:
 
 ```bash
-pkill -9 -f "geode serve"
+kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
 ```
 
 **Result**: ✅ Server now starts successfully on all requested ports
@@ -2769,7 +2769,7 @@ self.client = Client(
     host=host,
     port=int(port),
     ca_cert=str(ca_cert_path),
-    skip_verify=True  # MSQUIC migration: self-signed cert without proper SAN validation
+    skip_verify=True,  # MSQUIC migration: self-signed cert without proper SAN validation
 )
 ```
 

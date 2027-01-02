@@ -113,6 +113,10 @@ pub fn validateArchive(allocator: std.mem.Allocator, payload: []const u8) !Archi
     return stats;
 }
 
+/// Test instrumentation: called by `Builder.appendTree` after each file it
+/// copied. A test writes and checkpoints there, between two files of a graph.
+pub var file_copied_hook: ?*const fn (archive_name: []const u8) void = null;
+
 /// An archive being written: `init`, `appendFile` / `appendTree`, then
 /// `finish` (which patches the file count) or `deinit`.
 pub const Builder = struct {
@@ -183,6 +187,7 @@ pub const Builder = struct {
                     if (isExcludedNestedFile(entry.name)) continue;
                     try self.appendFile(allocator, full_path, archive_name);
                     count += 1;
+                    if (file_copied_hook) |hook| hook(archive_name);
                 },
                 .directory => count += try self.appendTree(allocator, full_path, archive_name),
                 else => {},
@@ -224,41 +229,79 @@ pub fn writeTree(allocator: std.mem.Allocator, dir: []const u8, payload: []const
     _ = try validateArchive(allocator, payload);
 
     const io = std.Io.Threaded.global_single_threaded.io();
-    const sync_after = comptime builtin.os.tag == .linux;
-    var syncs: u32 = 0;
-    // SONNY-6956: what to sync once everything is written (Linux).
-    var written: SyncSet = .{};
-    defer written.deinit(allocator);
-    if (durable and sync_after) {
-        try written.addDir(allocator, dir);
-        // `dir`'s own entry, as syncfs made it durable.
-        if (std.fs.path.dirname(dir)) |parent| try written.addDir(allocator, parent);
-    }
+    var tree = try TreeWriter.init(allocator, dir, durable);
+    defer tree.deinit();
     var it = try ArchiveIterator.init(payload);
     while (try it.next()) |entry| {
         if (std.mem.eql(u8, entry.name, lock_file_name)) continue;
         const rel = stripPrefix(entry.name, prefix) orelse continue;
-        const full_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, rel });
-        defer allocator.free(full_path);
+        const out = try tree.create(rel);
+        defer out.close(io);
+        try out.writeStreamingAll(io, entry.data);
+        try tree.written(out, rel);
+    }
+    return tree.finish();
+}
 
+/// Writes files under `dir` as `writeTree` describes, whatever their bytes
+/// come from.
+pub const TreeWriter = struct {
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    durable: bool,
+    syncs: u32 = 0,
+    // SONNY-6956: what to sync once everything is written (Linux).
+    set: SyncSet = .{},
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const sync_after = builtin.os.tag == .linux;
+
+    pub fn init(allocator: std.mem.Allocator, dir: []const u8, durable: bool) !TreeWriter {
+        var self: TreeWriter = .{ .allocator = allocator, .dir = dir, .durable = durable };
+        errdefer self.deinit();
+        if (durable and sync_after) {
+            try self.set.addDir(allocator, dir);
+            // `dir`'s own entry, as syncfs made it durable.
+            if (std.fs.path.dirname(dir)) |parent| try self.set.addDir(allocator, parent);
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *TreeWriter) void {
+        self.set.deinit(self.allocator);
+    }
+
+    /// `rel` must be a safe entry name. The caller closes the file.
+    pub fn create(self: *TreeWriter, rel: []const u8) !std.Io.File {
+        const full_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.dir, rel });
+        defer self.allocator.free(full_path);
         if (std.mem.lastIndexOfScalar(u8, full_path, '/')) |last_slash| {
             // error-policy: A — ensure-parent-dirs is best-effort (the dir may
             // already exist); a real failure surfaces on the createFile below.
             std.Io.Dir.cwd().createDirPath(io, full_path[0..last_slash]) catch {};
         }
-
-        const out = try std.Io.Dir.cwd().createFile(io, full_path, .{ .permissions = file_perms });
-        defer out.close(io);
-        try out.writeStreamingAll(io, entry.data);
-        if (durable and !sync_after) {
-            try out.sync(io);
-            syncs += 1;
-        }
-        if (durable and sync_after) try written.addFile(allocator, dir, full_path);
+        return std.Io.Dir.cwd().createFile(io, full_path, .{ .permissions = file_perms });
     }
-    if (durable and sync_after) syncs += try written.syncAll();
-    return syncs;
-}
+
+    /// All of `rel` is in `file`.
+    pub fn written(self: *TreeWriter, file: std.Io.File, rel: []const u8) !void {
+        if (!self.durable) return;
+        if (!sync_after) {
+            try file.sync(io);
+            self.syncs += 1;
+            return;
+        }
+        const full_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.dir, rel });
+        defer self.allocator.free(full_path);
+        try self.set.addFile(self.allocator, self.dir, full_path);
+    }
+
+    /// The number of sync calls made.
+    pub fn finish(self: *TreeWriter) !u32 {
+        if (self.durable and sync_after) self.syncs += try self.set.syncAll();
+        return self.syncs;
+    }
+};
 
 /// SONNY-6956: the most threads a durable `writeTree` syncs on. fsync waits
 /// on the disk, not the CPU, and concurrent fsyncs on one filesystem share

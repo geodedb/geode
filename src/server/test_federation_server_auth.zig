@@ -16,8 +16,9 @@ test "server: validateFederationAuth present in quic_connection_handler (GAP-049
 // "geode-cluster" federation identity.
 test "server: shouldTrustEnvelope gate wired at principal_envelope_bytes in quic_connection_handler (NEW-8)" {
     const src = @embedFile("quic_connection_handler.zig");
-    // The handler must call shouldTrustEnvelope before decoding field 4.
-    try std.testing.expect(std.mem.indexOf(u8, src, "shouldTrustEnvelope") != null);
-    // The gate must guard the principal_envelope_bytes decode block.
-    try std.testing.expect(std.mem.indexOf(u8, src, "principal_envelope_bytes") != null);
+    // Field 4 is read in one place, through `forwardedPrincipal`, which asks
+    // shouldTrustEnvelope first (test-audit-forwarded-identity).
+    const call = "forwardedPrincipal(state.authenticated_user, exec_req.principal_envelope_bytes,";
+    try std.testing.expect(std.mem.indexOf(u8, src, call) != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, "exec_req.principal_envelope_bytes"));
 }

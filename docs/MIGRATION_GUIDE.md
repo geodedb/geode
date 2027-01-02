@@ -39,12 +39,17 @@ older build (`DecryptionFailed`).
   `GEODE_TDE_KEY` set.
 - If it reports damage, run
   `geode storage repair --tde-page-tail --i-have-a-backup --data-dir <dir>`,
-  keep its output, and review the nodes it lists as `nodes_liveness_unknown`
-  (deleted or not cannot be derived) and `nodes_lost`, and the edges it
-  lists under `adjacency_unrepaired`. Damaged adjacency entries are restored
+  keep its output, and review `nodes_lost` and the edges it lists under
+  `adjacency_unrepaired`. Damaged adjacency entries are restored
   from the edge's other-direction copy (geode with graph_storage 0.4.13 or
   later; a build with 0.4.12 reported them but could not repair them, so
   run the repair again with the new build).
+- If the repair refuses the store, stop here: do not start the new build on
+  it, and keep the store and the backup as they are. It refuses a store with
+  `nodes_liveness_unknown`, `foreign_nodes` or lost records of
+  `__geode_security`, because deleted nodes, dropped users among them, would
+  read as live. Expect that for a store with a graph of more than about 170
+  nodes (TDE_FILE_LEVEL_ENCRYPTION.md).
 - To roll back, restore the backup; do not start an older build on the
   upgraded directory.
 

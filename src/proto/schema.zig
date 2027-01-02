@@ -1270,11 +1270,14 @@ pub const BackupRequest = struct {
     backup_type: []const u8 = "",
     session_id: []const u8 = "",
     compress: bool = false,
+    /// Back up damaged graphs too, as they are; refused otherwise.
+    allow_damaged: bool = false,
 
     pub const _desc_table = .{
         .backup_type = fd(1, .{ .scalar = .string }),
         .session_id = fd(2, .{ .scalar = .string }),
         .compress = fd(3, .{ .scalar = .bool }),
+        .allow_damaged = fd(4, .{ .scalar = .bool }),
     };
 
     pub fn deinit(self: *BackupRequest, allocator: std.mem.Allocator) void {

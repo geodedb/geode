@@ -40,6 +40,7 @@
 // the owning thread only counts.
 
 const std = @import("std");
+const poll_lock = @import("../storage/poll_lock.zig");
 
 const lock_io = std.Io.Threaded.global_single_threaded.io();
 
@@ -49,6 +50,14 @@ threadlocal var depth: u32 = 0;
 /// Hold the auth DDL lock until the returned guard's `release`.
 pub fn acquire() Guard {
     if (depth == 0) mutex.lockUncancelable(lock_io);
+    depth += 1;
+    return .{};
+}
+
+/// `acquire`, or null when the lock is not free by `deadline_ns`
+/// (`poll_lock.now`): for a caller that holds locks which come after this one.
+pub fn tryAcquireUntil(deadline_ns: u64) ?Guard {
+    if (depth == 0 and !poll_lock.mutex(&mutex, deadline_ns)) return null;
     depth += 1;
     return .{};
 }

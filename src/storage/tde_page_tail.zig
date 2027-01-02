@@ -35,6 +35,7 @@
 const std = @import("std");
 const gs = @import("graph_storage");
 const graph_storage_adapter = @import("graph_storage_adapter.zig");
+const graph_store = @import("../graph_store.zig");
 
 const Allocator = std.mem.Allocator;
 const slog = @import("logging").scoped("storage");
@@ -83,17 +84,26 @@ pub const AdjEntry = struct {
 
 pub const ShardReport = struct {
     uuid: [16]u8,
+    /// The shard's index, which is the class (`id % 16`) of the ids it gives out.
+    class: u64,
     page_size: u32,
+    /// What the manifest says; null when it could not be read.
+    node_count: ?u64,
     /// Pages per store file still in the legacy envelope.
     old_pages: [paged_files.len]u64 = [_]u64{0} ** paged_files.len,
     /// Pages per store file in the header-tag envelope.
     new_pages: [paged_files.len]u64 = [_]u64{0} ** paged_files.len,
-    /// Node records that lost label_count/flags/txn_stamp: present, but
-    /// whether the node had been deleted is not recorded anywhere else.
+    /// Node records that lost label_count/flags/txn_stamp, and with the flags
+    /// whether the node had been deleted. A record keeps its zero stamp, which
+    /// geode never writes, until that is decided.
     nodes_liveness_unknown: std.ArrayList(u64) = .empty,
     /// Allocated node ids whose whole record was the lost tail: they read
     /// as empty slots, and whether they existed is not derivable.
     nodes_lost: std.ArrayList(u64) = .empty,
+    /// Live records under an id of another shard's class: written while the
+    /// shard's counter was there (`healSecurityEngineCounters` before 0.8.28).
+    /// An id is looked up in the shard it names, so no query finds them.
+    foreign_nodes: std.ArrayList(u64) = .empty,
     /// Destination ids whose incoming-chain head was in the lost tail.
     in_dir_lost_heads: std.ArrayList(u64) = .empty,
     /// Chain-block entries whose bytes reached the lost tail.
@@ -102,13 +112,14 @@ pub const ShardReport = struct {
     fn deinit(self: *ShardReport, allocator: Allocator) void {
         self.nodes_liveness_unknown.deinit(allocator);
         self.nodes_lost.deinit(allocator);
+        self.foreign_nodes.deinit(allocator);
         self.in_dir_lost_heads.deinit(allocator);
         self.adjacency.deinit(allocator);
     }
 
     pub fn damaged(self: *const ShardReport) bool {
         return self.nodes_liveness_unknown.items.len != 0 or self.nodes_lost.items.len != 0 or
-            self.in_dir_lost_heads.items.len != 0 or self.adjacency.items.len != 0;
+            self.foreign_nodes.items.len != 0 or self.in_dir_lost_heads.items.len != 0 or self.adjacency.items.len != 0;
     }
 
     fn adjacencyIn(self: *const ShardReport, fid: gs.FileId) usize {
@@ -151,6 +162,17 @@ pub const Report = struct {
         return true;
     }
 
+    // CANARY: REQ=REQ-AUDIT-TDE-LIVENESS; FEATURE="Storage CLI"; ASPECT=RepairRefusedWhereNodesMayComeBack; STATUS=TESTED; TEST=tests/test_audit_tde_liveness.zig; OWNER=storage; UPDATED=2026-12-24
+    /// Whether a repair would have to tell deleted nodes from live ones, or
+    /// would leave the security graph without records that were in it.
+    pub fn needsDecisions(self: *const Report) bool {
+        for (self.graphs.items) |g| {
+            const security = if (g.name) |n| std.mem.eql(u8, n, "__geode_security") else true;
+            for (g.shards.items) |s| if (s.nodes_liveness_unknown.items.len != 0 or s.foreign_nodes.items.len != 0 or (security and s.nodes_lost.items.len != 0)) return true;
+        }
+        return false;
+    }
+
     fn sumPages(self: *const Report, comptime field: []const u8) u64 {
         var n: u64 = 0;
         for (self.graphs.items) |g| {
@@ -182,6 +204,8 @@ pub const Report = struct {
                 try writeIds(w, s.nodes_liveness_unknown.items);
                 try w.writeAll(",\"nodes_lost\":");
                 try writeIds(w, s.nodes_lost.items);
+                try w.writeAll(",\"foreign_nodes\":");
+                try writeIds(w, s.foreign_nodes.items);
                 try w.writeAll(",\"in_dir_lost_heads\":");
                 try writeIds(w, s.in_dir_lost_heads.items);
                 try w.writeAll(",\"adjacency_entries\":[");
@@ -206,6 +230,15 @@ fn writeIds(w: *std.Io.Writer, ids: []const u64) !void {
     for (ids, 0..) |id, i| {
         if (i != 0) try w.writeByte(',');
         try w.print("{d}", .{id});
+    }
+    try w.writeByte(']');
+}
+
+fn writeNames(w: *std.Io.Writer, names: []const []const u8) !void {
+    try w.writeByte('[');
+    for (names, 0..) |name, i| {
+        if (i != 0) try w.writeByte(',');
+        try std.json.Stringify.encodeJsonString(name, .{}, w);
     }
     try w.writeByte(']');
 }
@@ -244,7 +277,7 @@ fn pathExists(path: []const u8) bool {
     return true;
 }
 
-const ShardMeta = struct { page_size: u32, next_node_id: u64 };
+const ShardMeta = struct { page_size: u32, next_node_id: u64, class: u64 = 0, node_count: ?u64 = null };
 /// `next_node_id` when no manifest could be read: lost slots are not
 /// reported (an empty slot cannot be told from a never-allocated one).
 const unknown_next = std.math.maxInt(u64);
@@ -259,7 +292,7 @@ fn readShardMeta(allocator: Allocator, shard_dir: []const u8, key: ?[32]u8) Shar
             (gs.manifest.Manifest.readFromFileWithKey(allocator, path, null) catch null);
     }
     const m = gs.manifest.Manifest.selectManifest(picked[0], picked[1]) catch return fallback;
-    return .{ .page_size = m.page_size, .next_node_id = m.next_node_id };
+    return .{ .page_size = m.page_size, .next_node_id = m.next_node_id, .node_count = m.node_count };
 }
 
 /// Read the store files under `data_dir` (`<graph uuid>/graphs/<shard uuid>/`)
@@ -316,7 +349,10 @@ pub fn scan(allocator: Allocator, data_dir: []const u8, key: ?[32]u8) !Report {
                 allocator.free(shard_dir);
                 continue;
             }
-            const meta = readShardMeta(allocator, shard_dir, key);
+            var meta = readShardMeta(allocator, shard_dir, key);
+            meta.class = for (0..gs.sharded_store.SHARD_COUNT) |i| {
+                if (std.mem.eql(u8, &gs.shard_uuid.deriveShardUuid(guuid, i), &suuid)) break i;
+            } else meta.next_node_id % gs.sharded_store.SHARD_COUNT;
             if (meta.next_node_id != unknown_next) graph_next = @max(graph_next, meta.next_node_id);
             try dirs.append(allocator, shard_dir);
             try metas.append(allocator, meta);
@@ -333,7 +369,7 @@ pub fn scan(allocator: Allocator, data_dir: []const u8, key: ?[32]u8) !Report {
         }
         if (registry.findByUuid(guuid)) |entry| g.name = try allocator.dupe(u8, entry.name);
         for (dirs.items, metas.items, uuids.items) |shard_dir, meta, suuid| {
-            var s: ShardReport = .{ .uuid = suuid, .page_size = meta.page_size };
+            var s: ShardReport = .{ .uuid = suuid, .class = meta.class, .page_size = meta.page_size, .node_count = meta.node_count };
             errdefer s.deinit(allocator);
             try scanShard(allocator, &report, &s, shard_dir, meta, graph_next, key);
             try g.shards.append(allocator, s);
@@ -352,10 +388,8 @@ fn scanShard(allocator: Allocator, report: *Report, s: *ShardReport, shard_dir: 
     defer allocator.free(frame);
     const tail_start = ps - TAG_SIZE;
     // A sharded store allocates node ids at a fixed stride in one residue
-    // class per shard (graph_storage `allocNode`): an id outside it was
-    // never this shard's.
+    // class per shard (graph_storage `allocNode`).
     const stride: u64 = gs.sharded_store.SHARD_COUNT;
-    const residue = meta.next_node_id % stride;
 
     for (paged_files, 0..) |fid, fi| {
         const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ shard_dir, gs.file_manager.FILE_NAMES[@intFromEnum(fid)] });
@@ -376,7 +410,7 @@ fn scanShard(allocator: Allocator, report: *Report, s: *ShardReport, shard_dir: 
                 .unwritten, .plaintext => continue,
                 .header_tag => {
                     s.new_pages[fi] += 1;
-                    continue;
+                    if (fid != .nodes or key == null) continue;
                 },
                 .legacy => s.old_pages[fi] += 1,
             }
@@ -395,13 +429,18 @@ fn scanShard(allocator: Allocator, report: *Report, s: *ShardReport, shard_dir: 
                     var slot: u64 = 0;
                     while (slot < npp) : (slot += 1) {
                         const off = PAGE_HEADER_SIZE + slot * @sizeOf(NodeRec);
-                        if (off + @sizeOf(NodeRec) <= tail_start) continue;
                         const id = pid * npp + slot;
+                        const own = id % stride == meta.class;
                         const rec = std.mem.bytesToValue(NodeRec, frame[off..][0..@sizeOf(NodeRec)]);
-                        if (!gs.node.isEmpty(&rec)) {
+                        if (gs.node.isEmpty(&rec)) {
+                            const lost = classify(raw) == .legacy and off + @sizeOf(NodeRec) > tail_start;
+                            if (lost and own and meta.next_node_id != unknown_next and id < meta.next_node_id) try s.nodes_lost.append(allocator, id);
+                        } else if (gs.node.isDeleted(&rec)) {
+                            continue;
+                        } else if (!own) {
+                            try s.foreign_nodes.append(allocator, id);
+                        } else if (graph_storage_adapter.livenessUnknown(id, npp, rec)) {
                             try s.nodes_liveness_unknown.append(allocator, id);
-                        } else if (meta.next_node_id != unknown_next and id < meta.next_node_id and id % stride == residue) {
-                            try s.nodes_lost.append(allocator, id);
                         }
                     }
                 },
@@ -435,15 +474,52 @@ fn scanChainBlock(allocator: Allocator, s: *ShardReport, fid: gs.FileId, pid: u6
     try s.adjacency.append(allocator, .{ .file = fid, .page = pid, .slot = loss.slot, .edge_id = e.edge_id, .neighbor = e.neighbor });
 }
 
+/// What the operator says about nodes whose liveness is unknown.
+pub const Choice = struct {
+    graph: []const u8,
+    /// Null for every such node of the graph.
+    node: ?u64,
+    keep: bool,
+    used: bool = false,
+};
+
+/// What became of a node whose DELETED flag was lost, and why.
+pub const Decision = struct {
+    graph: []const u8,
+    node: u64,
+    /// What `id(n)` answers; null for a record that never got one.
+    public_id: ?u64,
+    result: enum { kept, deleted, undecided },
+    evidence: enum { operator, relationship, node_count, none },
+    /// Undecided, but the count of its shard speaks for a deleted node.
+    likely_deleted: bool = false,
+    labels: []const []const u8,
+    /// Names only.
+    properties: []const []const u8,
+};
+
 pub const RepairSummary = struct {
-    /// Slot-169 records given back their label_count (from the label block)
-    /// and txn_stamp, and so rewritten in the current envelope.
+    /// Records that lost their flags and are live: given back their
+    /// label_count (from the label block) and txn_stamp.
     nodes_repaired: u64 = 0,
-    /// Pages holding a lost record moved to the current envelope by
-    /// rewriting a live record on them unchanged (the lost record stays absent).
+    /// Such records that had been deleted, and are again.
+    nodes_deleted: u64 = 0,
+    /// Such records of which neither is known. They read as live nodes, and
+    /// keep the mark that `StorageAdapter.nodesOfUnknownLiveness` finds.
+    nodes_undecided: u64 = 0,
+    /// The undecided ones in `__geode_security`.
+    security_undecided: u64 = 0,
+    /// Records under another shard's id: given an id of their own shard ...
+    foreign_moved: u64 = 0,
+    /// ... or taken out: a create that failed half way, never seen by a query.
+    foreign_removed: u64 = 0,
+    /// ... or left, because they have relationships.
+    foreign_left: u64 = 0,
+    /// Pages holding a lost record moved to the current envelope (the lost
+    /// record stays absent).
     lost_pages_rewritten: u64 = 0,
-    /// Lost records left on a legacy page (no live record on it to rewrite).
-    lost_pages_left: u64 = 0,
+    /// Graphs whose records of `__geode_security` changed in number.
+    security_changed: bool = false,
     /// Shards whose incoming-edge directory was rebuilt from outgoing edges.
     in_dir_rebuilt_shards: u64 = 0,
     /// Shards whose directory was NOT rebuilt because an outgoing adjacency
@@ -460,27 +536,41 @@ pub const RepairSummary = struct {
     /// the edge index before the adjacency repair, because geode had left it
     /// stale (see `realignInMirrorPropHeads`).
     adjacency_mirrors_realigned: u64 = 0,
-    /// Lost nodes taken out of their shard's live-node count, which
-    /// otherwise promises records that no longer exist and keeps the graph
-    /// from loading (hydration refuses a shard with fewer live records than
-    /// its count, REQ-GQL-028).
+    /// By how much the live-node counts of the shards were wrong. A count
+    /// that is too high keeps the graph from loading (hydration refuses a
+    /// shard with fewer live records than its count, REQ-GQL-028).
     node_count_corrected: u64 = 0,
     /// Graph directories on disk the registry does not name (not opened).
     graphs_skipped: u64 = 0,
     /// The entries counted in `adjacency_entries_unrepaired`.
     adjacency_unrepaired: std.ArrayList(gs.engine.AdjTailIssue) = .empty,
+    decisions: std.ArrayList(Decision) = .empty,
+    /// Owns what `decisions` points to.
+    names: ?std.heap.ArenaAllocator = null,
 
     pub fn deinit(self: *RepairSummary, allocator: Allocator) void {
         self.adjacency_unrepaired.deinit(allocator);
+        self.decisions.deinit(allocator);
+        if (self.names) |*n| n.deinit();
     }
 
     pub fn writeJson(self: RepairSummary, w: *std.Io.Writer) !void {
-        try w.print("{{\"nodes_repaired\":{d},\"lost_pages_rewritten\":{d},\"lost_pages_left\":{d},\"node_count_corrected\":{d},\"in_dir_rebuilt_shards\":{d},\"in_dir_blocked_shards\":{d},\"adjacency_entries_repaired\":{d},\"adjacency_entries_unrepaired\":{d},\"adjacency_mirrors_realigned\":{d},\"graphs_skipped\":{d},\"adjacency_unrepaired\":[", .{
-            self.nodes_repaired,             self.lost_pages_rewritten,         self.lost_pages_left,
-            self.node_count_corrected,       self.in_dir_rebuilt_shards,        self.in_dir_blocked_shards,
-            self.adjacency_entries_repaired, self.adjacency_entries_unrepaired, self.adjacency_mirrors_realigned,
-            self.graphs_skipped,
-        });
+        try w.writeByte('{');
+        inline for (.{ "nodes_repaired", "nodes_deleted", "nodes_undecided", "foreign_moved", "foreign_removed", "foreign_left", "lost_pages_rewritten", "node_count_corrected", "in_dir_rebuilt_shards", "in_dir_blocked_shards", "adjacency_entries_repaired", "adjacency_entries_unrepaired", "adjacency_mirrors_realigned", "graphs_skipped" }) |field| {
+            try w.print("\"{s}\":{d},", .{ field, @field(self, field) });
+        }
+        try w.writeAll("\"decisions\":[");
+        for (self.decisions.items, 0..) |d, i| {
+            if (i != 0) try w.writeByte(',');
+            try w.writeAll("{\"graph\":");
+            try std.json.Stringify.encodeJsonString(d.graph, .{}, w);
+            try w.print(",\"node\":{d},\"id\":{?d},\"result\":\"{t}\",\"evidence\":\"{t}\",\"likely_deleted\":{},\"labels\":", .{ d.node, d.public_id, d.result, d.evidence, d.likely_deleted });
+            try writeNames(w, d.labels);
+            try w.writeAll(",\"properties\":");
+            try writeNames(w, d.properties);
+            try w.writeByte('}');
+        }
+        try w.writeAll("],\"adjacency_unrepaired\":[");
         for (self.adjacency_unrepaired.items, 0..) |is, i| {
             if (i != 0) try w.writeByte(',');
             try w.print("{{\"file\":\"{s}\",\"page\":{d},\"slot\":{d},\"owner\":{d},\"edge_id\":{d},\"neighbor\":{d},\"reason\":\"{s}\"}}", .{
@@ -494,28 +584,220 @@ pub const RepairSummary = struct {
 /// Repair what `report` (a `scan` taken BEFORE the store was opened) found,
 /// through `adapter` (the same data directory, opened with the key). The
 /// caller holds the data-directory lock and checkpoints afterwards.
-pub fn repair(allocator: Allocator, adapter: *graph_storage_adapter.StorageAdapter, report: *const Report) !RepairSummary {
-    var summary: RepairSummary = .{};
+///
+/// Every graph is looked at, also where the scan found nothing: a repair by an
+/// earlier release left the counts and the ids of a shard as they were.
+pub fn repair(allocator: Allocator, adapter: *graph_storage_adapter.StorageAdapter, report: *const Report, choices: []Choice) !RepairSummary {
+    var summary: RepairSummary = .{ .names = .init(allocator) };
     errdefer summary.deinit(allocator);
-    for (report.graphs.items) |g| {
-        var any = false;
-        for (g.shards.items) |*s| any = any or s.damaged() or s.old_pages[pagedIndex(.in_dir)] != 0;
-        if (!any) continue;
+    for (report.graphs.items) |*g| {
         const name = g.name orelse {
-            summary.graphs_skipped += 1;
+            for (g.shards.items) |*s| if (s.damaged()) {
+                summary.graphs_skipped += 1;
+                break;
+            };
             continue;
         };
-        const mg = try adapter.getOrCreateGraph(name);
-        if (!std.mem.eql(u8, &mg.uuid, &g.uuid)) return error.GraphUuidMismatch;
-        for (g.shards.items) |*s| {
-            const shard = for (mg.engine.shards) |sh| {
-                if (std.mem.eql(u8, &sh.graph_dir.graph_uuid, &s.uuid)) break sh;
-            } else return error.ShardNotFound;
-            try repairShard(allocator, shard, s, &summary);
-        }
-        try mg.engine.checkpoint();
+        try repairGraph(allocator, adapter, name, g, choices, &summary);
     }
     return summary;
+}
+
+fn repairGraph(allocator: Allocator, adapter: *graph_storage_adapter.StorageAdapter, name: []const u8, g: *const GraphReport, choices: []Choice, summary: *RepairSummary) !void {
+    const mg = try adapter.getOrCreateGraph(name);
+    if (!std.mem.eql(u8, &mg.uuid, &g.uuid)) return error.GraphUuidMismatch;
+    const shards = &mg.engine.shards;
+    var counts: [gs.sharded_store.SHARD_COUNT]u64 = undefined;
+    var live: [gs.sharded_store.SHARD_COUNT]u64 = undefined;
+    for (shards, &counts, &live) |shard, *count, *n| {
+        count.* = shard.manifest.node_count;
+        n.* = try liveRecords(shard);
+    }
+    for (g.shards.items) |*s| {
+        if (!std.mem.eql(u8, &shards[s.class].graph_dir.graph_uuid, &s.uuid)) return error.ShardNotFound;
+        try repairShard(allocator, shards[s.class], s, summary);
+    }
+
+    // The nodes, once every relationship can be seen from both ends.
+    var changed: u64 = 0;
+    for (g.shards.items) |*s| {
+        if (s.foreign_nodes.items.len != 0) changed += try repairForeignNodes(allocator, adapter, name, mg, s, summary);
+        var unknown: std.ArrayList(u64) = .empty;
+        defer unknown.deinit(allocator);
+        try graph_storage_adapter.unknownLivenessInShard(allocator, shards[s.class], s.class, &unknown);
+        const security = std.mem.eql(u8, name, "__geode_security");
+        const count = counts[s.class];
+        const known = live[s.class] - unknown.items.len;
+        // What the shard counted as live tells only when it leaves no choice.
+        // A count can be too low (a release counted a second delete of a node),
+        // never too high: hydration refuses that. So it proves a node live; that
+        // a node had been deleted it only makes likely.
+        // The count of `__geode_security` is raised at each start to what
+        // reads as live: there it proves nothing but that all are deleted,
+        // and that only as it was before this start.
+        const by_count: ?bool = if (count == known and (!security or s.node_count == known)) false else if (count == live[s.class] and s.nodes_lost.items.len == 0 and !security) true else null;
+        for (unknown.items) |id| {
+            if (try decide(allocator, adapter, name, mg, id, by_count, choices, summary) == .deleted) changed += 1;
+        }
+    }
+    if (std.mem.eql(u8, name, "__geode_security") and changed != 0) summary.security_changed = true;
+    for (shards, counts) |shard, count| {
+        const n = try liveRecords(shard);
+        summary.node_count_corrected += @max(n, count) - @min(n, count);
+        if (shard.manifest.node_count == n) continue;
+        shard.manifest.node_count = n;
+        shard.markPersistenceDirty();
+    }
+    try mg.engine.checkpoint();
+}
+
+fn liveRecords(shard: *gs.GraphEngine) !u64 {
+    const Count = struct {
+        n: u64 = 0,
+        fn add(self: *@This(), _: u64, _: NodeRec) void {
+            self.n += 1;
+        }
+    };
+    var live: Count = .{};
+    const pages = try shard.file_manager.getPager(.nodes).?.pageCount();
+    try shard.node_store.scanNodes(pages * shard.node_store.nodes_per_page, &live, Count.add);
+    return live.n;
+}
+
+/// Whether the node has a relationship: deleting a node takes them all.
+fn hasRelationship(mg: *graph_storage_adapter.ManagedGraph, id: u64) !bool {
+    var out = try mg.engine.expandOutIter(id, null);
+    defer out.deinit();
+    if (try out.next() != null) return true;
+    var in = try mg.engine.expandInIter(id, null);
+    defer in.deinit();
+    return try in.next() != null;
+}
+
+const Names = struct { public_id: ?u64 = null, labels: []const []const u8, properties: []const []const u8 };
+
+fn namesOf(arena: Allocator, mg: *graph_storage_adapter.ManagedGraph, shard: *gs.GraphEngine, rec: NodeRec) !Names {
+    const ids = try shard.label_store.getLabels(rec.label_head, arena);
+    const labels = try arena.alloc([]const u8, ids.len);
+    for (ids, labels) |id, *l| l.* = try arena.dupe(u8, mg.label_dict.getString(id) orelse "?");
+    var props: std.StringHashMap(gs.PropertyValue) = .init(arena);
+    if (rec.prop_head != 0) {
+        var it = try shard.getAllProperties(rec.prop_head);
+        defer it.deinit();
+        while (try it.next()) |e| try graph_storage_adapter.putDecodedProperty(arena, &props, e.key, e.encoded_value);
+    }
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = props.keyIterator();
+    while (it.next()) |k| {
+        if (graph_storage_adapter.shouldExposePropertyKey(k.*)) try names.append(arena, k.*);
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    const id = props.get(graph_store.INTERNAL_NODE_ID_PROPERTY_KEY);
+    return .{
+        .public_id = if (id != null and id.? == .string) graph_store.parsePersistedPublicId(id.?.string) else null,
+        .labels = labels,
+        .properties = names.items,
+    };
+}
+
+// CANARY: REQ=REQ-AUDIT-TDE-LIVENESS; FEATURE="Storage CLI"; ASPECT=LostDeletedFlagDecided; STATUS=IMPL; TEST=tests/test_audit_tde_liveness.zig; OWNER=storage; UPDATED=2026-12-24
+/// Settle whether a node that lost its flags is live. `by_count`: what the
+/// count of its shard says, if anything: live, or likely deleted. The operator's word goes first, but
+/// a node with relationships is not deleted here.
+fn decide(allocator: Allocator, adapter: *graph_storage_adapter.StorageAdapter, graph: []const u8, mg: *graph_storage_adapter.ManagedGraph, id: u64, by_count: ?bool, choices: []Choice, summary: *RepairSummary) !@FieldType(Decision, "result") {
+    const shard = mg.shardEngineForNode(id);
+    var rec = (try shard.getNode(id)) orelse return error.NodeNotFound;
+    const arena = summary.names.?.allocator();
+    const names = try namesOf(arena, mg, shard, rec);
+    var d: Decision = .{
+        .graph = try arena.dupe(u8, graph),
+        .node = id,
+        .public_id = names.public_id,
+        .result = .undecided,
+        .evidence = .none,
+        .labels = names.labels,
+        .properties = names.properties,
+    };
+    for (choices) |*c| {
+        if (!std.mem.eql(u8, c.graph, graph) or (c.node != null and c.node.? != id)) continue;
+        c.used = true;
+        d.evidence = .operator;
+        d.result = if (c.keep) .kept else .deleted;
+    }
+    if (d.result != .kept and try hasRelationship(mg, id)) {
+        d.result = .kept;
+        d.evidence = .relationship;
+    } else if (d.evidence == .none) if (by_count) |live| {
+        if (live) d.result = .kept else d.likely_deleted = true;
+        d.evidence = .node_count;
+    };
+    if (d.result == .deleted) {
+        try adapter.deleteNode(graph, id);
+        summary.nodes_deleted += 1;
+    } else {
+        rec.label_count = @intCast(names.labels.len);
+        if (d.result == .kept) rec.txn_stamp = geode_node_txn_stamp;
+        const txn = try shard.beginTxn();
+        errdefer abortRepairTxn(shard, txn);
+        try shard.putNodeTxn(id, rec, txn);
+        try shard.commitTxn(txn);
+        if (d.result == .kept) {
+            summary.nodes_repaired += 1;
+        } else {
+            summary.nodes_undecided += 1;
+            if (std.mem.eql(u8, graph, "__geode_security")) summary.security_undecided += 1;
+        }
+    }
+    try summary.decisions.append(allocator, d);
+    return d.result;
+}
+
+/// Records under an id that names another shard. A node gets its id for
+/// queries as a property right after it is created, and that write went to the
+/// other shard: a record without it is a create that failed. One that has it
+/// is written again as a node of its own, which keeps that id.
+fn repairForeignNodes(allocator: Allocator, adapter: *graph_storage_adapter.StorageAdapter, graph: []const u8, mg: *graph_storage_adapter.ManagedGraph, s: *const ShardReport, summary: *RepairSummary) !u64 {
+    const shard = mg.engine.shards[s.class];
+    var changed: u64 = 0;
+    for (s.foreign_nodes.items) |id| {
+        const rec = (try shard.getNode(id)) orelse continue;
+        if (rec.out_head != 0 or rec.in_head != 0) {
+            summary.foreign_left += 1;
+            continue;
+        }
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const names = try namesOf(a, mg, shard, rec);
+        if (names.public_id != null) {
+            const new = try adapter.createNode(graph, names.labels);
+            var it = try shard.getAllProperties(rec.prop_head);
+            defer it.deinit();
+            var props: std.StringHashMap(gs.PropertyValue) = .init(a);
+            while (try it.next()) |e| try graph_storage_adapter.putDecodedProperty(a, &props, e.key, e.encoded_value);
+            var p = props.iterator();
+            while (p.next()) |e| try adapter.setNodeProperty(graph, new, e.key_ptr.*, try graph_storage_adapter.fromStorageProperty(a, e.value_ptr.*));
+            summary.foreign_moved += 1;
+        } else {
+            summary.foreign_removed += 1;
+        }
+        const txn = try shard.beginTxn();
+        errdefer abortRepairTxn(shard, txn);
+        // Without its properties: a scrub of deleted nodes must not take what
+        // another record may have by now.
+        var gone = rec;
+        gone.prop_head = 0;
+        try shard.putNodeTxn(id, gone, txn);
+        try shard.deleteNodeTxn(id, txn);
+        try shard.commitTxn(txn);
+        changed += 1;
+    }
+    if (changed != 0) graph_storage_adapter.discardExactIndex(mg);
+    return changed;
 }
 
 /// SONNY-6529: abort a repair transaction after the repair failed. The
@@ -552,44 +834,20 @@ fn repairShard(allocator: Allocator, shard: *gs.GraphEngine, s: *const ShardRepo
         try summary.adjacency_unrepaired.appendSlice(allocator, adj.unrepairable.items);
         for (adj.unrepairable.items) |is| out_damaged = out_damaged or is.file == .adj_out;
     }
-    // 2. Node records: label_count is the label block's count (the block
-    //    lives in var.store and was not in the tail); txn_stamp is the stamp
-    //    geode writes at creation. flags stay 0: whether the node had been
-    //    deleted is recorded nowhere else (the label index keeps deleted
-    //    nodes' postings, deleteNode keeps every head), so it is reported.
-    for (s.nodes_liveness_unknown.items) |id| {
-        var rec = (try shard.getNode(id)) orelse continue;
-        const labels = try shard.label_store.getLabels(rec.label_head, allocator);
-        defer allocator.free(labels);
-        rec.label_count = @intCast(labels.len);
-        rec.txn_stamp = geode_node_txn_stamp;
+    // 2. Pages with a lost record: nothing to restore. The page is written
+    //    again as the engine reads it, in the current envelope.
+    const npp: u64 = shard.node_store.nodes_per_page;
+    for (s.nodes_lost.items) |lost| {
+        const page = lost / npp;
         const txn = try shard.beginTxn();
         errdefer abortRepairTxn(shard, txn);
-        try shard.putNodeTxn(id, rec, txn);
+        const frame = try shard.buffer_pool.pin(.nodes, page);
+        shard.buffer_pool.unpin(shard.buffer_pool.frameIndex(frame), true);
+        try shard.logPagePublic(txn, .nodes, page);
         try shard.commitTxn(txn);
-        summary.nodes_repaired += 1;
+        summary.lost_pages_rewritten += 1;
     }
-    // 3. Pages with a lost record: nothing to restore; rewrite a live record
-    //    of the same page unchanged so the page moves to the current
-    //    envelope (the lost slot stays empty, as the engine already reads it).
-    const npp: u64 = shard.node_store.nodes_per_page;
-    const stride: u64 = gs.sharded_store.SHARD_COUNT;
-    for (s.nodes_lost.items) |lost| {
-        const first = (lost / npp) * npp;
-        var id = first + (lost % stride + stride - first % stride) % stride;
-        const done = while (id < first + npp) : (id += stride) {
-            if (id == lost) continue;
-            const rec = (try shard.getNode(id)) orelse continue;
-            const txn = try shard.beginTxn();
-            errdefer abortRepairTxn(shard, txn);
-            try shard.putNodeTxn(id, rec, txn);
-            try shard.commitTxn(txn);
-            break true;
-        } else false;
-        if (done) summary.lost_pages_rewritten += 1 else summary.lost_pages_left += 1;
-    }
-    if (s.nodes_lost.items.len != 0) summary.node_count_corrected += try reconcileNodeCount(shard);
-    // 4. The incoming-edge directory and chains (in_dir + in_idx): rebuilt
+    // 3. The incoming-edge directory and chains (in_dir + in_idx): rebuilt
     //    from this shard's outgoing edges, the authoritative copy (repaired
     //    in step 1), rewriting every directory page. Not when an outgoing
     //    entry is still damaged: the rebuild would copy that damage over the
@@ -658,23 +916,4 @@ fn realignInMirrorPropHeads(shard: *gs.GraphEngine, s: *const ShardReport) !u64 
         try shard.commitTxn(t);
     }
     return rewritten;
-}
-
-/// Lower the shard's live-node count to the live records it holds, after
-/// lost nodes (whole record in the tail: they read as empty slots) were
-/// reported. Returns by how much it was lowered.
-fn reconcileNodeCount(shard: *gs.GraphEngine) !u64 {
-    const Count = struct {
-        n: u64 = 0,
-        fn add(self: *@This(), _: u64, _: NodeRec) void {
-            self.n += 1;
-        }
-    };
-    var live: Count = .{};
-    try shard.node_store.scanNodes(shard.manifest.next_node_id, &live, Count.add);
-    if (live.n >= shard.manifest.node_count) return 0;
-    const lowered = shard.manifest.node_count - live.n;
-    shard.manifest.node_count = live.n;
-    shard.markPersistenceDirty();
-    return lowered;
 }

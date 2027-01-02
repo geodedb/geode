@@ -73,6 +73,13 @@ const cases = [_]Case{
     // A parameter in the aggregating part's window.
     .{ .q = "MATCH (z:C6540) WITH z WITH z.g AS g, sum(z.k) AS s ORDER BY s DESC LIMIT $n RETURN g", .params = &.{.{ .name = "n", .value = harness.int(2) }}, .want = &.{ "3", "2" } },
 
+    // Audit 2026-12-22: a part after the stage that fails: the stage's rows
+    // were freed twice, for a WITH after its MATCH and for one before it.
+    .{ .q = "MATCH (z:C6540) WITH z WITH z.g AS g, count(*) AS c WITH 1 / (g - g) AS d RETURN d", .err = error.DivisionByZero },
+    .{ .q = "MATCH (z:C6540) WITH z WITH z.g AS g, count(*) AS c MATCH (w:C6540) WHERE 1 / (g - g) = c RETURN w.k", .err = error.DivisionByZero },
+    .{ .q = "FOR x IN [1, 2] LET a = x, c = count(*), d = a RETURN 1 / (d - d) AS e", .err = error.DivisionByZero },
+    .{ .q = "MATCH (z:C6540) WITH z WITH DISTINCT z.g AS g WITH 1 / (g - g) AS d, g MATCH (w:C6540) WITH count(w) AS n RETURN n", .err = error.DivisionByZero },
+
     // A plain later part still runs per row (no regression).
     .{ .q = "MATCH (z:C6540) WITH z MATCH (z)-[:R6540]->(y:Y6540) RETURN z.k, y.v", .want = &.{ "1, 10", "1, 20", "2, 30", "4, 40" } },
 };

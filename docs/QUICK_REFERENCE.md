@@ -225,7 +225,7 @@ export GEODE_ORDER_KEYS_EXPR=0       # Identifier-only ORDER BY keys (expression
 
 # Performance
 export GEODE_TELEMETRY_PAGING=1      # Enable telemetry
-export GEODE_CDC_ENABLE=1            # Start the CDC engine (it captures no changes: SONNY-6570)
+export GEODE_CDC_ENABLE=1            # Capture committed changes (standalone servers only)
 
 # QUIC settings
 export GEODE_QUIC_FORCE_CLOSE=1      # Force connection close
@@ -292,7 +292,7 @@ curl http://localhost:9090/metrics
 ### Log Locations
 
 - Server logs: stderr or `--log-file`
-- Audit logs: `data_dir/audit/`
+- Audit logs: `<data dir>/<graph uuid>/audit.jsonl` (`__geode_security`, and the graphs in `GEODE_AUDIT_GRAPHS`)
 - WAL: `data_dir/wal/`
 
 ## Status Codes

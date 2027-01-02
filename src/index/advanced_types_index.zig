@@ -9,6 +9,8 @@ const patricia = @import("patricia.zig");
 const interval_tree = @import("interval_tree.zig");
 const jsonb_inverted = @import("jsonb_inverted.zig");
 const domain_trie = @import("domain_trie.zig");
+const read_budget = @import("../read_budget.zig");
+const vector_graph_check = @import("vector_graph_check.zig");
 
 // CANARY: REQ=REQ-GQL-ADVANCED-INDEX-INTEGRATION; FEATURE="Advanced Types Index Integration"; ASPECT=Index; STATUS=TESTED; TEST=src/index/advanced_types_index.zig; OWNER=index; UPDATED=2026-01-15
 
@@ -406,18 +408,49 @@ pub const AdvancedIndexManager = struct {
     }
 };
 
+/// Test-only: runs before a comparison looks at its next chunk of vectors.
+pub var test_before_compare_chunk: ?*const fn (w: *VectorIndexWrapper) void = null;
+
 /// Wrapper for HNSW vector index with our VectorF32 types
 pub const VectorIndexWrapper = struct {
     allocator: std.mem.Allocator,
     hnsw_index: ?hnsw.Hnsw,
     metric: DistanceMetric,
     dimension: u16,
-    // geode#875 RC-1: the set of entity ids currently inserted into the HNSW
-    // graph. HNSW has no in-place update/remove, so the incremental-insert fast
-    // path (property_mutation) must detect an OVERWRITE of an already-present id
-    // and fall back to a full rebuild rather than append a stale duplicate. Reset
-    // implicitly on rebuild (the wrapper is dropped+recreated).
-    ids: std.AutoHashMapUnmanaged(u64, void) = .{},
+    // CANARY: REQ=REQ-AUDIT-PS8-VECTOR-OVERWRITE; FEATURE="VectorIndex"; ASPECT=RetiredIds; STATUS=TESTED; TEST=tests/test_audit_vector_overwrite.zig; OWNER=index; UPDATED=2026-12-22
+    /// The entities indexed, each with the id its vector has in the HNSW
+    /// graph. HNSW cannot update or remove, so an overwrite inserts the new
+    /// vector under a new internal id and a removal only forgets the old one:
+    /// an internal id this map does not name is RETIRED, and a search drops it.
+    /// A rebuild starts a wrapper without any.
+    ids: std.AutoHashMapUnmanaged(u64, u32) = .{},
+    /// Internal id -> entity id, retired ones included.
+    owners: std.ArrayListUnmanaged(u64) = .empty,
+    /// Guards `ids` and `owners` against a search, which holds only its pin.
+    /// Writers also hold `IndexManager.rebuild_mutex` (or own the wrapper), so
+    /// they read both without it. Taken before the HNSW index's own lock, and
+    /// never held across an insert into it.
+    map_lock: std.Io.RwLock = .init,
+    /// A rebuild that drops the retired ids is due at this many: a request
+    /// moves it on, so one that was lost is made again.
+    compaction_at: usize = 0,
+    // CANARY: REQ=REQ-AUDIT-I1-UNBUILT-INDEX; FEATURE="VectorIndex"; ASPECT=ScanUntilBuilt; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-22
+    /// It holds the store's vectors, not only those written since it was
+    /// created (`IndexManager.queryAdvancedVectorIndexWithMetric`). Guarded by
+    /// `IndexManager.rebuild_mutex`.
+    built: bool = false,
+    // CANARY: REQ=REQ-AUDIT-I3-GRAPH-REACH; FEATURE="VectorIndex"; ASPECT=CompareUnreachable; STATUS=TESTED; TEST=tests/test_audit_vector_overwrite.zig; OWNER=index; UPDATED=2026-12-23
+    /// What the last `checkGraph` found, and whether it still holds: until the
+    /// graph is judged every vector is compared. Guarded by `map_lock`.
+    graph: vector_graph_check.Verdict = .{},
+    judged: bool = false,
+    /// Vectors inserted in a dense place (`Verdict.dense`), which may hide
+    /// others, and at how many the graph is judged again: twice those of the
+    /// last time. Guarded by `map_lock`.
+    dense_inserts: usize = 0,
+    dense_at: usize = 0,
+    /// Ends a running `checkGraph`: the index was dropped or replaced.
+    stop: std.atomic.Value(bool) = .init(false),
 
     // CANARY: REQ=REQ-VECTOR-INDEX-READER-QUIESCENCE-001; FEATURE="VectorIndex"; ASPECT=ReaderHandleApi; STATUS=TESTED; TEST=tests/test_vector_index_reader_quiescence.zig; OWNER=index; UPDATED=2026-09-01
     /// In-flight reader references, and the "retired, awaiting quiescence"
@@ -468,6 +501,26 @@ pub const VectorIndexWrapper = struct {
             self.hnsw_index = null;
         }
         self.ids.deinit(self.allocator);
+        self.owners.deinit(self.allocator);
+        self.allocator.free(self.graph.lost);
+    }
+
+    /// How many vectors in the HNSW graph no entity has any more.
+    pub fn retired(self: *const VectorIndexWrapper) usize {
+        return self.owners.items.len - self.ids.count();
+    }
+
+    /// Fewer retired ids than this are not worth a rebuild.
+    pub const compaction_min_retired = 1024;
+
+    /// Whether a quarter of a large index (or `compaction_min_retired` ids of a
+    /// small one) is retired once `more` vectors are overwritten; the caller
+    /// then has it rebuilt.
+    pub fn takeCompactionDue(self: *VectorIndexWrapper, more: usize) bool {
+        if (self.retired() + more < @max(compaction_min_retired, self.ids.count() / 4, self.compaction_at)) return false;
+        // Not from `more`: the statement that announced them may fail.
+        self.compaction_at = 2 * self.retired();
+        return true;
     }
 
     /// geode#875 RC-1: is `node_id` already present in the HNSW graph?
@@ -475,11 +528,61 @@ pub const VectorIndexWrapper = struct {
         return self.ids.contains(node_id);
     }
 
+    /// Index `vec` for `node_id`, in place of the vector it has. A search
+    /// finds the old one until the new one is in the graph. On error the
+    /// entity keeps what it had.
     pub fn insert(self: *VectorIndexWrapper, node_id: u64, vec: vector.VectorF32) !void {
         try self.ensureInitialized(vec.dim);
         if (self.dimension != vec.dim) return error.DimensionMismatch;
-        try self.hnsw_index.?.insert(node_id, vec.data);
-        try self.ids.put(self.allocator, node_id, {});
+        if (self.storedVector(node_id)) |stored| {
+            if (std.mem.eql(u8, std.mem.sliceAsBytes(stored), std.mem.sliceAsBytes(vec.data))) return;
+        }
+        const internal = blk: {
+            self.map_lock.lockUncancelable(lockIo());
+            defer self.map_lock.unlock(lockIo());
+            const next = std.math.cast(u32, self.owners.items.len) orelse return error.OutOfMemory;
+            try self.ids.ensureUnusedCapacity(self.allocator, 1);
+            try self.owners.append(self.allocator, node_id);
+            break :blk next;
+        };
+        try self.hnsw_index.?.insert(internal, vec.data);
+        {
+            self.map_lock.lockUncancelable(lockIo());
+            defer self.map_lock.unlock(lockIo());
+            self.ids.putAssumeCapacity(node_id, internal);
+            // No other writer runs, and a search changes nothing.
+            const nodes = self.hnsw_index.?.nodes.items;
+            if (self.judged and self.graph.use and vector_graph_check.spacing(self, nodes, nodes.len - 1) < self.graph.dense) {
+                self.dense_inserts += 1;
+                if (self.dense_inserts >= self.dense_at) self.judged = false;
+            }
+        }
+    }
+
+    /// Take `node_id` out of the index. False when it was not in it.
+    pub fn remove(self: *VectorIndexWrapper, node_id: u64) bool {
+        self.map_lock.lockUncancelable(lockIo());
+        defer self.map_lock.unlock(lockIo());
+        return self.ids.remove(node_id);
+    }
+
+    fn lockIo() std.Io {
+        return std.Io.Threaded.global_single_threaded.io();
+    }
+
+    /// The vector indexed for `node_id`. The caller is a writer.
+    fn storedVector(self: *const VectorIndexWrapper, node_id: u64) ?[]const f32 {
+        const internal = self.ids.get(node_id) orelse return null;
+        const nodes = self.hnsw_index.?.nodes.items;
+        // Internal ids ascend; one whose insert failed may have no node, so a
+        // vector's position is at most its id.
+        var i: usize = @min(nodes.len, @as(usize, internal) + 1);
+        while (i > 0) {
+            i -= 1;
+            if (nodes[i].id == internal) return nodes[i].vector;
+            if (nodes[i].id < internal) break;
+        }
+        return null;
     }
 
     /// geode#875 RC-2b: bulk-load `ids`/`vectors` with the HNSW write lock
@@ -494,9 +597,90 @@ pub const VectorIndexWrapper = struct {
         const dim: u16 = @intCast(vectors[0].len);
         try self.ensureInitialized(dim);
         if (self.dimension != dim) return error.DimensionMismatch;
-        try self.ids.ensureUnusedCapacity(self.allocator, @intCast(ids.len));
-        try self.hnsw_index.?.batchInsert(ids, vectors);
-        for (ids) |id| self.ids.putAssumeCapacity(id, {});
+        const internals = try self.allocator.alloc(u64, ids.len);
+        defer self.allocator.free(internals);
+        const first = self.owners.items.len;
+        _ = std.math.cast(u32, first + ids.len) orelse return error.OutOfMemory;
+        for (internals, first..) |*internal, i| internal.* = i;
+        {
+            self.map_lock.lockUncancelable(lockIo());
+            defer self.map_lock.unlock(lockIo());
+            try self.ids.ensureUnusedCapacity(self.allocator, @intCast(ids.len));
+            try self.owners.appendSlice(self.allocator, ids);
+        }
+        try self.hnsw_index.?.batchInsert(internals, vectors);
+        {
+            self.map_lock.lockUncancelable(lockIo());
+            defer self.map_lock.unlock(lockIo());
+            for (ids, internals) |id, internal| self.ids.putAssumeCapacity(id, @intCast(internal));
+            self.judged = false;
+        }
+    }
+
+    /// Whether the graph is to be judged: it never was, or has grown by a
+    /// sixteenth since, or by many vectors in a dense place.
+    pub fn checkDue(self: *VectorIndexWrapper) bool {
+        self.map_lock.lockSharedUncancelable(lockIo());
+        defer self.map_lock.unlockShared(lockIo());
+        const nodes = self.owners.items.len;
+        if (nodes <= compare_all_max) return false;
+        return !self.judged or nodes - self.graph.checked > @max(compare_all_max / 16, self.graph.checked / 16);
+    }
+
+    pub fn graphInUse(self: *VectorIndexWrapper) bool {
+        self.map_lock.lockSharedUncancelable(lockIo());
+        defer self.map_lock.unlockShared(lockIo());
+        return self.owners.items.len > compare_all_max and self.judged and self.graph.use;
+    }
+
+    /// Judge the graph as it is now (`vector_graph_check.judge`); without
+    /// memory for it, every vector is compared. `stop` ends it, and nothing
+    /// changes then. One runs at a time, and the caller keeps the wrapper.
+    pub fn checkGraph(self: *VectorIndexWrapper) void {
+        const dense = blk: {
+            self.map_lock.lockSharedUncancelable(lockIo());
+            defer self.map_lock.unlockShared(lockIo());
+            if (self.owners.items.len <= compare_all_max) return;
+            break :blk self.dense_inserts;
+        };
+        const verdict = vector_graph_check.judge(self, &self.stop) catch |err| switch (err) {
+            error.Stopped => return,
+            error.OutOfMemory => vector_graph_check.Verdict{ .checked = self.graph.checked },
+        };
+        // CANARY: REQ=REQ-AUDIT-I1-DENSE-DURING-CHECK; FEATURE="VectorIndex"; ASPECT=CountInsertsDuringCheck; STATUS=TESTED; TEST=tests/test_audit_vector_overwrite.zig; OWNER=index; UPDATED=2026-12-23
+        // Those inserted meanwhile were not judged, and `insert` had no
+        // measure for them. A group that grows during each check has to double
+        // for the next, so that ends; every vector is compared until then.
+        var late: usize = 0;
+        var at = verdict.checked;
+        const index = &self.hnsw_index.?;
+        while (verdict.use) {
+            if (self.stop.load(.acquire)) {
+                self.allocator.free(verdict.lost);
+                return;
+            }
+            self.map_lock.lockSharedUncancelable(lockIo());
+            defer self.map_lock.unlockShared(lockIo());
+            index.rw_lock.lockSharedUncancelable(lockIo());
+            defer index.rw_lock.unlockShared(lockIo());
+            const nodes = index.nodes.items;
+            if (nodes.len - at <= late_chunk) break;
+            const until = at + late_chunk;
+            while (at < until) : (at += 1) late += @intFromBool(vector_graph_check.spacing(self, nodes, at) < verdict.dense);
+        }
+        self.map_lock.lockUncancelable(lockIo());
+        defer self.map_lock.unlock(lockIo());
+        if (verdict.use) {
+            index.rw_lock.lockSharedUncancelable(lockIo());
+            defer index.rw_lock.unlockShared(lockIo());
+            const nodes = index.nodes.items;
+            while (at < nodes.len) : (at += 1) late += @intFromBool(vector_graph_check.spacing(self, nodes, at) < verdict.dense);
+        }
+        self.allocator.free(self.graph.lost);
+        self.graph = verdict;
+        self.dense_inserts = dense + late;
+        self.dense_at = @max(64, verdict.checked / 512, 2 * dense);
+        self.judged = self.dense_inserts < self.dense_at;
     }
 
     pub fn search(self: *VectorIndexWrapper, query: vector.VectorF32, k: u32, allocator: std.mem.Allocator) ![]VectorSearchResult {
@@ -521,14 +705,7 @@ pub const VectorIndexWrapper = struct {
         // CANARY: REQ=REQ-VECTOR-KNN-METRIC-VALIDATE-001; FEATURE="VectorIndex"; ASPECT=QueryMetricMatchesIndex; STATUS=TESTED; TEST=tests/test_knn_metric_mismatch.zig; OWNER=index; UPDATED=2026-08-28
         if (metric != self.metric) return error.VectorMetricMismatch;
 
-        const results = try self.hnsw_index.?.knnSearch(query.data, k);
-        // `Hnsw.knnSearch` allocates its result slice with the HNSW's OWN
-        // allocator (`self.allocator`, the one `init` was handed), NOT with the
-        // caller's. Freeing it with `allocator` is an invalid free whenever the
-        // two differ — latent while every caller happened to pass
-        // `IndexManager.allocator`, and an immediate DebugAllocator "Invalid
-        // free" panic for any caller that does not. Only `search_results` below
-        // belongs to the caller.
+        const results = try self.liveNeighbours(query.data, k);
         defer self.allocator.free(results);
 
         const search_results = try allocator.alloc(VectorSearchResult, results.len);
@@ -548,6 +725,206 @@ pub const VectorIndexWrapper = struct {
         }
 
         return search_results;
+    }
+
+    /// Up to this many vectors, comparing each costs what a graph search does
+    /// (its beam of 200 looks at up to 32 neighbours of each), and is exact.
+    pub const compare_all_max = 4096;
+    /// How many vectors a comparison looks at before it lets a writer in and
+    /// polls the query's cancellation and budget.
+    const compare_chunk = 1024;
+    /// Vectors whose spacing is measured in one hold of the locks.
+    const late_chunk = 32;
+
+    /// The `k` nearest entities: from the graph, with the vectors it does not
+    /// lead to compared, or by comparing every vector where that is no dearer
+    /// or the graph is no use or not judged yet.
+    fn liveNeighbours(self: *VectorIndexWrapper, query: []const f32, k: u32) ![]hnsw.SearchResult {
+        return try self.graphNeighbours(query, k, null) orelse self.compareLive(query, k);
+    }
+
+    /// Null when the vectors must all be compared. `trial`: the verdict being
+    /// reached, for a search that is part of it.
+    pub fn graphNeighbours(self: *VectorIndexWrapper, query: []const f32, k: u32, trial: ?vector_graph_check.Verdict) !?[]hnsw.SearchResult {
+        self.map_lock.lockSharedUncancelable(lockIo());
+        defer self.map_lock.unlockShared(lockIo());
+        const graph = trial orelse self.graph;
+        if (trial == null and (self.owners.items.len <= compare_all_max or !self.judged or !graph.use)) return null;
+        const wanted: usize = @min(k, self.ids.count());
+        const index = &self.hnsw_index.?;
+        // The library's beam is as wide as what it is asked for.
+        var fetch: usize = @max(@as(usize, k) +| @min(self.retired(), @as(usize, k) + 16), if (graph.beam > vector_graph_check.beams[0]) graph.beam else 0);
+        while (true) : (fetch *|= 2) {
+            // Allocated with the index's own allocator, `self.allocator`. The
+            // graph also returns retired ids: it is asked for more until
+            // enough live ones came back or it has no more to give.
+            const found = try index.knnSearch(query, std.math.lossyCast(u32, fetch));
+            defer self.allocator.free(found);
+            var live: usize = 0;
+            for (found) |r| live += @intFromBool(self.isLive(r.id));
+            if (live < wanted) {
+                if (found.len < fetch) return null;
+                continue;
+            }
+            var nearest: Nearest = try .init(self.allocator, wanted);
+            defer nearest.deinit(self.allocator);
+            index.rw_lock.lockSharedUncancelable(lockIo());
+            defer index.rw_lock.unlockShared(lockIo());
+            const nodes = index.nodes.items;
+            for (graph.lost, 0..) |at, n| {
+                if (n % compare_chunk == 0) try read_budget.check();
+                self.compareNode(&nearest, query, nodes[at]);
+            }
+            for (nodes[graph.checked..], 0..) |node, n| {
+                if (n % compare_chunk == 0) try read_budget.check();
+                self.compareNode(&nearest, query, node);
+            }
+            for (found) |r| if (self.isLive(r.id) and !isCompared(graph, nodes, r.id)) nearest.add(r);
+            return try self.takeNearest(&nearest, wanted);
+        }
+    }
+
+    pub fn isLive(self: *const VectorIndexWrapper, internal: u64) bool {
+        return (self.ids.get(self.owners.items[@intCast(internal)]) orelse return false) == internal;
+    }
+
+    /// Whether `graphNeighbours` compares the node of `internal` itself.
+    fn isCompared(graph: vector_graph_check.Verdict, nodes: []const hnsw.hnsw.Node, internal: u64) bool {
+        if (graph.checked < nodes.len and internal >= nodes[graph.checked].id) return true;
+        const Key = struct { nodes: []const hnsw.hnsw.Node, id: u64 };
+        return std.sort.binarySearch(u32, graph.lost, Key{ .nodes = nodes, .id = internal }, struct {
+            fn order(key: Key, at: u32) std.math.Order {
+                return std.math.order(key.id, key.nodes[at].id);
+            }
+        }.order) != null;
+    }
+
+    fn compareNode(self: *const VectorIndexWrapper, nearest: *Nearest, query: []const f32, node: hnsw.hnsw.Node) void {
+        if (!self.isLive(node.id)) return;
+        nearest.add(.{ .id = node.id, .distance = self.distanceTo(query, node) });
+    }
+
+    pub fn distanceTo(self: *const VectorIndexWrapper, query: []const f32, node: hnsw.hnsw.Node) f32 {
+        return hnsw.distance.compute(toHnswMetric(self.metric), query, node.vector);
+    }
+
+    // CANARY: REQ=REQ-AUDIT-COMPARE-POLLS; FEATURE="VectorIndex"; ASPECT=ComparisonCancelBudget; STATUS=TESTED; TEST=tests/test_audit_vector_overwrite.zig; OWNER=index; UPDATED=2026-12-22
+    /// The nearest `k` entities, by comparing every vector. The locks are let
+    /// go between chunks, so a writer waits for one chunk.
+    fn compareLive(self: *VectorIndexWrapper, query: []const f32, k: u32) ![]hnsw.SearchResult {
+        const wanted: usize = blk: {
+            self.map_lock.lockSharedUncancelable(lockIo());
+            defer self.map_lock.unlockShared(lockIo());
+            break :blk @min(k, self.ids.count());
+        };
+        // Some more are kept, for the entities written or removed meanwhile;
+        // when even those were too few, the vectors are compared again.
+        var spare: usize = 16;
+        while (true) : (spare *|= 8) {
+            if (try self.compareOnce(query, wanted, wanted +| spare)) |found| return found;
+        }
+    }
+
+    /// Null when more than `room - wanted` of the nearest ones seen were
+    /// retired meanwhile, and what they had pushed out is missing.
+    fn compareOnce(self: *VectorIndexWrapper, query: []const f32, wanted: usize, room: usize) !?[]hnsw.SearchResult {
+        const index = &self.hnsw_index.?;
+        const slots = blk: {
+            self.map_lock.lockSharedUncancelable(lockIo());
+            defer self.map_lock.unlockShared(lockIo());
+            break :blk if (wanted == 0) 0 else @min(room, self.owners.items.len);
+        };
+        const bytes = slots * @sizeOf(hnsw.SearchResult);
+        read_budget.charge(bytes);
+        defer read_budget.credit(bytes);
+        try read_budget.check();
+        var nearest: Nearest = try .init(self.allocator, slots);
+        defer nearest.deinit(self.allocator);
+        var at: usize = 0;
+        while (true) {
+            if (comptime @import("builtin").is_test) {
+                if (test_before_compare_chunk) |hook| hook(self);
+            }
+            try read_budget.check();
+            self.map_lock.lockSharedUncancelable(lockIo());
+            defer self.map_lock.unlockShared(lockIo());
+            index.rw_lock.lockSharedUncancelable(lockIo());
+            defer index.rw_lock.unlockShared(lockIo());
+            const nodes = index.nodes.items;
+            // An id older than the latest does not come to life any more: the
+            // latest is compared under the locks the answer is taken under.
+            const settled = self.owners.items.len -| 1;
+            const end = @min(at + compare_chunk, nodes.len);
+            while (at < end and nodes[at].id < settled) : (at += 1) self.compareNode(&nearest, query, nodes[at]);
+            if (at < nodes.len and nodes[at].id < settled) continue;
+            for (nodes[at..]) |node| self.compareNode(&nearest, query, node);
+            nearest.keepLive(self);
+            if (nearest.items.items.len < wanted and nearest.overflowed) return null;
+            return try self.takeNearest(&nearest, wanted);
+        }
+    }
+
+    /// The nearest nodes seen, by internal id: a heap with the farthest first.
+    const Nearest = struct {
+        items: std.ArrayListUnmanaged(hnsw.SearchResult),
+        wanted: usize,
+        /// Some were left out.
+        overflowed: bool = false,
+
+        fn init(allocator: std.mem.Allocator, wanted: usize) !Nearest {
+            return .{ .items = try .initCapacity(allocator, wanted), .wanted = wanted };
+        }
+        fn deinit(self: *Nearest, allocator: std.mem.Allocator) void {
+            self.items.deinit(allocator);
+        }
+        fn nearer(_: void, a: hnsw.SearchResult, b: hnsw.SearchResult) bool {
+            if (std.math.isNan(a.distance) or std.math.isNan(b.distance)) return !std.math.isNan(a.distance) and std.math.isNan(b.distance);
+            return a.distance < b.distance;
+        }
+        fn add(self: *Nearest, r: hnsw.SearchResult) void {
+            const near = &self.items;
+            if (near.items.len < self.wanted) {
+                near.appendAssumeCapacity(r);
+                var i = near.items.len - 1;
+                while (i > 0) {
+                    const up = (i - 1) / 2;
+                    if (!nearer({}, near.items[up], near.items[i])) break;
+                    std.mem.swap(hnsw.SearchResult, &near.items[up], &near.items[i]);
+                    i = up;
+                }
+                return;
+            }
+            self.overflowed = true;
+            if (self.wanted == 0 or !nearer({}, r, near.items[0])) return;
+            near.items[0] = r;
+            var i: usize = 0;
+            while (true) {
+                var far = i;
+                for ([_]usize{ 2 * i + 1, 2 * i + 2 }) |c| {
+                    if (c < near.items.len and nearer({}, near.items[far], near.items[c])) far = c;
+                }
+                if (far == i) return;
+                std.mem.swap(hnsw.SearchResult, &near.items[far], &near.items[i]);
+                i = far;
+            }
+        }
+        /// Drop the ids retired since they were added.
+        fn keepLive(self: *Nearest, w: *const VectorIndexWrapper) void {
+            var kept: usize = 0;
+            for (self.items.items) |r| if (w.isLive(r.id)) {
+                self.items.items[kept] = r;
+                kept += 1;
+            };
+            self.items.shrinkRetainingCapacity(kept);
+        }
+    };
+
+    /// The `wanted` first of `nearest` as entity ids, the nearest first.
+    fn takeNearest(self: *VectorIndexWrapper, nearest: *Nearest, wanted: usize) ![]hnsw.SearchResult {
+        std.mem.sortUnstable(hnsw.SearchResult, nearest.items.items, {}, Nearest.nearer);
+        nearest.items.shrinkRetainingCapacity(@min(wanted, nearest.items.items.len));
+        for (nearest.items.items) |*r| r.id = self.owners.items[@intCast(r.id)];
+        return nearest.items.toOwnedSlice(self.allocator);
     }
 
     fn ensureInitialized(self: *VectorIndexWrapper, dim: u16) !void {

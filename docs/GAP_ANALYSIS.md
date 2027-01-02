@@ -519,7 +519,7 @@ property read by merge key, point-read by a non-merge key, MERGE dedup (re-MERGE
 count unchanged, exactly one node per key), and clean-restart reopen recovery.
 
 **Recommended data-ingest seed settings:** `GEODE_WAL_SYNC=deferred` (Layer-2) + default
-`GEODE_AST_CACHE_BYTES=256MB` (Fix 1, automatic) + `GEODE_INDEX_MERGE_KEYS_ONLY=1` (Fix 2, opt-in) —
+`GEODE_AST_CACHE_BYTES=268435456` (Fix 1, automatic) + `GEODE_INDEX_MERGE_KEYS_ONLY=1` (Fix 2, opt-in) —
 the ingest only ever looks up Taxon nodes by `taxon_id`, so lean indexing is safe for this workload
 and removes the dead 19-property index weight.
 

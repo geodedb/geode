@@ -32,14 +32,18 @@ pub const Stream = tenant_stream.Stream;
 pub const freeEvents = tenant_stream.freeEvents;
 const UndoEntry = txn_undo_log.UndoEntry;
 
-fn nowMs() i64 {
+fn nowUs() i64 {
     var ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
     if (comptime builtin.os.tag == .linux) {
         if (std.os.linux.clock_gettime(.REALTIME, &ts) != 0) return 0;
     } else {
         if (std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts) != 0) return 0;
     }
-    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+    return @as(i64, ts.sec) * 1_000_000 + @divTrunc(@as(i64, ts.nsec), 1000);
+}
+
+fn nowMs() i64 {
+    return @divTrunc(nowUs(), 1000);
 }
 
 fn allocator() std.mem.Allocator {
@@ -50,10 +54,12 @@ var g_capturing: std.atomic.Value(bool) = .init(false);
 var g_stream_mutex: std.Io.Mutex = std.Io.Mutex.init;
 var g_stream: ?*Stream = null;
 
-/// Capture on or off (the CDC engine started or stopped).
+/// Capture on or off (the CDC engine started or stopped). Turning it on
+/// marks a gap: what was committed while it was off is not in the stream.
 pub fn setCapturing(on: bool) void {
     if (on) installHooks();
-    g_capturing.store(on, .release);
+    const was_on = g_capturing.swap(on, .acq_rel);
+    if (on and !was_on) if (streamIfPresent()) |s| s.markGap();
 }
 
 pub fn isCapturing() bool {
@@ -76,6 +82,9 @@ pub fn stream() !*Stream {
     const s = try allocator().create(Stream);
     errdefer allocator().destroy(s);
     s.* = try Stream.init(allocator(), retainCapacity());
+    // GS-4: numbered from the wall clock in microseconds (below 2^53, so a
+    // client's double holds it), above anything an earlier run gave out.
+    s.startAt(@max(1, @as(u64, @intCast(@max(0, nowUs())))));
     g_stream = s;
     return s;
 }
@@ -221,10 +230,65 @@ fn onTxnTruncated(txn_id: u64, keep_pos: usize) void {
     s.truncateStaged(txn_id, keep_pos);
 }
 
+// CANARY: REQ=REQ-AUDIT-GS5-CDC-DROP-GRAPH; FEATURE="CDC Engine"; ASPECT=DropGraphEvent; STATUS=TESTED; TEST=tests/test_audit_cdc.zig; OWNER=streaming; UPDATED=2026-12-22
+/// GS-5: the change events of a graph drop: one `delete` of the `graph` per
+/// tenant with data in it, not one per node and edge. Made before the drop
+/// (`init`), while the data can still be attributed; published once it
+/// succeeded. A graph with no data gets one event of no tenant, which only an
+/// unscoped reader sees. Never fails the statement (`captureFailed`).
+pub const GraphDrop = struct {
+    tenants: ?[][]u8 = null,
+
+    pub fn init(store: *graph_store.GraphStore, graph_name: []const u8) GraphDrop {
+        if (!isCapturing() or !store.graphExists(graph_name)) return .{};
+        return .{ .tenants = store.tenantsOfGraph(allocator(), graph_name) catch |err| {
+            captureFailed(err);
+            return .{};
+        } };
+    }
+
+    pub fn deinit(self: GraphDrop) void {
+        const tenants = self.tenants orelse return;
+        graph_store.GraphStore.freeTenants(allocator(), tenants);
+    }
+
+    pub fn publish(self: GraphDrop, graph_name: []const u8) void {
+        const tenants = self.tenants orelse return;
+        const s = stream() catch |err| return captureFailed(err);
+        if (tenants.len == 0) {
+            _ = s.publish(&.{graphDeleted("", graph_name)}, nowMs()) catch |err| return captureFailed(err);
+            return;
+        }
+        const events = allocator().alloc(Event, tenants.len) catch |err| return captureFailed(err);
+        defer allocator().free(events);
+        for (tenants, events) |t, *e| e.* = graphDeleted(t, graph_name);
+        _ = s.publish(events, nowMs()) catch |err| return captureFailed(err);
+    }
+
+    fn graphDeleted(tenant: []const u8, graph_name: []const u8) Event {
+        return .{ .tenant = tenant, .graph = graph_name, .change_type = .delete, .entity_type = .graph, .entity_id = 0 };
+    }
+};
+
+/// SR-3: `tenant` is dropped with its data (`Stream.retireTenant`), the
+/// tenant's counterpart of `GraphDrop`. Once its registry record is gone, and
+/// before it can be created again (`TenantRegistry.dropThen`): a drop that
+/// failed leaves its events. The events retained from before capture stopped
+/// are retired too.
+pub fn tenantDropped(tenant: []const u8) void {
+    const s = streamIfPresent() orelse return;
+    s.retireTenant(tenant, nowMs()) catch |err| {
+        // Its events must not stay readable under the name.
+        s.clear();
+        captureFailed(err);
+    };
+}
+
 /// Changes committed whose events could not be captured (out of memory).
 pub var capture_failures_total: std.atomic.Value(u64) = .init(0);
 
 fn captureFailed(err: anyerror) void {
     _ = capture_failures_total.fetchAdd(1, .monotonic);
+    if (streamIfPresent()) |s| s.markGap();
     log.err("CDC: a committed change could not be captured; its change events are missing from the stream", &.{Attr.string("error", @errorName(err))});
 }
