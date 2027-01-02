@@ -826,7 +826,7 @@ fn lspTokenVerifyFn(ctx: *anyopaque, token: []const u8) lsp_auth_mod.Verifier.Ou
 /// first is refused (the HELLO admits it only to change the password). The
 /// LSP's AuthProvider had no credential at all, so every `initialize` was
 /// refused.
-fn lspCredentialsVerifyFn(ctx: *anyopaque, username: []const u8, password: []const u8) lsp_auth_mod.Verifier.Outcome {
+fn lspCredentialsVerifyFn(ctx: *anyopaque, username: []const u8, password: []const u8, totp: ?[]const u8, recovery: ?[]const u8) lsp_auth_mod.Verifier.Outcome {
     const args: *LspSessionArgs = @ptrCast(@alignCast(ctx));
     const user_mgmt = geode.user_management;
     const auth_rate_limiter = @import("auth_rate_limiter.zig");
@@ -853,9 +853,10 @@ fn lspCredentialsVerifyFn(ctx: *anyopaque, username: []const u8, password: []con
         });
         return .invalid;
     };
-    // This credential callback cannot carry a second factor. Never let it
-    // bypass the stored MFA policy; MFA users must use a proof-capable login.
-    geode.auth_dispatch.enforceLoginMfa(args.allocator, username, null, null) catch return .invalid;
+    geode.auth_dispatch.enforceLoginMfa(args.allocator, username, totp, recovery) catch |err| {
+        audit.logLoginRefusal(args.allocator, username, err);
+        return .invalid;
+    };
     if (limiter) |l| l.recordSuccessForPrincipal(peer_ip, username);
     if (result.password_reset_required) {
         log.warn("LSP login refused: the user must change their password first", &.{Attr.string("username", username)});

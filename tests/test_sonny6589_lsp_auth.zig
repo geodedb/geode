@@ -231,7 +231,7 @@ test "SONNY-6589 (3): the embedded LSP authenticates with the HELLO credentials 
     var lsp_env_buf: [32]u8 = undefined;
     const lsp_env = try std.fmt.bufPrint(&lsp_env_buf, "GEODE_LSP_PORT={d}", .{lsp_port});
 
-    var server = try util.spawnServer(allocator, &.{ geode_test_bin.geode_exe, "serve", "--listen", addr, "--data-dir", data_dir }, &.{lsp_env});
+    var server = try util.spawnServer(allocator, &.{ geode_test_bin.geode_exe, "serve", "--listen", addr, "--data-dir", data_dir }, &.{ lsp_env, "GEODE_ENABLE_MFA=1" });
     defer server.deinit();
     try util.waitForServerReady(allocator, addr, 60_000);
 
@@ -342,5 +342,42 @@ test "SONNY-6589 (3): the embedded LSP authenticates with the HELLO credentials 
         // Refused by the lifecycle gate (-32002 "server not initialized").
         try expectHas("completion after a refused initialize", labels, "-32002");
         try expectLacks("completion after a refused initialize", labels, "Visible6589");
+    }
+
+    // SONNY-6603: enable via QUIC, then consume one recovery proof over LSP.
+    var admin = try util.QuicProtoClient.connect(allocator, addr);
+    defer admin.deinit();
+    var hello = try admin.hello(allocator, util.defaultUsername(), util.defaultPassword());
+    defer hello.deinit(allocator);
+    try testing.expect(hello.success);
+    var setup = try admin.executeAndCollect(allocator, "CALL geode.auth.mfa_setup('" ++ alice ++ "')", util.emptyParams(), 10);
+    defer setup.deinit(allocator);
+    try testing.expect(setup.rows.len == 1);
+    var codes = std.mem.tokenizeScalar(u8, setup.rows[0][1].string["Recovery codes: ".len..], ' ');
+    const recovery = codes.next() orelse return error.NoRecoveryCode;
+    const geode = @import("geode");
+    const flags = geode.util_feature_flags.global();
+    defer flags.mfa.clearTestOverride();
+    flags.mfa.enableForTests();
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+    const now = @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
+    const code = try geode.mfa_test_support.generateCodeFromBase32(allocator, setup.rows[0][0].string["MFA secret: ".len..], now, 30, 6);
+    const enable = try std.fmt.allocPrint(allocator, "CALL geode.auth.mfa_enable('" ++ alice ++ "', '{d:0>6}')", .{code});
+    defer allocator.free(enable);
+    var enabled = try admin.executeAndCollect(allocator, enable, util.emptyParams(), 10);
+    defer enabled.deinit(allocator);
+    try testing.expect(enabled.error_code == null);
+    const proved = try std.fmt.allocPrint(allocator, "{{\"username\":\"" ++ alice ++ "\",\"password\":\"" ++ alice_pw ++ "\",\"graph\":\"" ++ graph_a ++ "\",\"recoveryCode\":\"{s}\"}}", .{recovery});
+    defer allocator.free(proved);
+    const plain = try credentials(allocator, alice, alice_pw, graph_a);
+    defer allocator.free(plain);
+    for ([_][]const u8{ plain, proved, proved }, 0..) |options, i| {
+        var lsp = Lsp{ .fd = try connectLsp(lsp_port, 30_000) };
+        defer lsp.close(allocator);
+        const response = try initialize(allocator, &lsp, options);
+        defer allocator.free(response);
+        try testing.expect(std.mem.indexOf(u8, response, recovery) == null);
+        try testing.expectEqual(i == 1, std.mem.indexOf(u8, response, "\"capabilities\"") != null);
     }
 }

@@ -1016,8 +1016,9 @@ SONNY-6600 carries the rule to the remaining checks:
 For users with MFA enabled, QUIC and gRPC HELLO require the password and
 exactly one of `totp_code` (field 11) or `recovery_code` (field 12).
 A successful TOTP check consumes the time step; a recovery code can be
-redeemed once. Password-only clients, including the LSP password callback,
-cannot log in to these accounts. Confirm client support before enabling MFA.
+redeemed once. The embedded LSP accepts `totpCode` or `recoveryCode` in
+`initializationOptions.geode` over trusted loopback or a protected tunnel.
+Password-only clients cannot log in to these accounts. Confirm client support before enabling MFA.
 For MFA-enabled sessions, the proof is valid for five minutes for state-changing
 GQL statements and self-service password changes. After expiry, reconnect with
 a fresh proof before writing. Reads do not renew the window. This check does

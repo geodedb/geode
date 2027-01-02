@@ -106,7 +106,11 @@ non-`initialize` request is honored. The handshake is:
    (`user_management.authenticate`, behind the same per-(peer IP, user)
    brute-force rate limiter, `lspCredentialsVerifyFn` in
    `src/server/main.zig`); a user who must change their password first is
-   refused. The password is zeroed and freed as soon as it is checked.
+   refused. For an MFA-enabled account provide exactly one string field,
+   `totpCode` or `recoveryCode`, in `initializationOptions.geode`. Use only
+   over trusted loopback or a protected tunnel; TCP LSP itself does not encrypt
+   these credentials. The verifier zeroes and frees its copies of the password
+   and proof after checking them.
    A check that could not run (e.g. out of memory) is not a wrong
    credential: `initialize` is answered JSON-RPC `-32603` "authentication
    temporarily unavailable ..." and the session stays unbound (SONNY-6600).

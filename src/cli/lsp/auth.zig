@@ -55,7 +55,7 @@ pub const Verifier = struct {
     /// SONNY-6589 (3): checks `initializationOptions.geode.username` /
     /// `.password`, the credentials a QUIC HELLO carries. Null: a verifier
     /// that takes no password (every such `initialize` is refused).
-    verifyCredentialsFn: ?*const fn (ctx: *anyopaque, username: []const u8, password: []const u8) Outcome = null,
+    verifyCredentialsFn: ?*const fn (ctx: *anyopaque, username: []const u8, password: []const u8, totp: ?[]const u8, recovery: ?[]const u8) Outcome = null,
 
     pub const Outcome = union(enum) {
         ok: struct {
@@ -95,6 +95,8 @@ pub const AuthState = struct {
     /// (owned; the password is zeroed when freed). The password is released
     /// as soon as `verify` has checked it.
     login_user: ?[]const u8 = null,
+    totp_code: ?[]u8 = null,
+    recovery_code: ?[]u8 = null,
     login_password: ?[]u8 = null,
 
     /// GAP-0818 follow-up: a derived, non-reversible session handle exposed
@@ -165,6 +167,14 @@ pub const AuthState = struct {
         errdefer allocator.free(s.token);
         errdefer if (s.login_user) |u| allocator.free(u);
         errdefer s.releasePassword(allocator);
+        const totp = geode_obj.object.get("totpCode");
+        const recovery = geode_obj.object.get("recoveryCode");
+        if (totp != null and recovery != null) return AuthError.BadFormat;
+        if (totp orelse recovery) |proof| {
+            if (s.login_user == null or proof != .string or proof.string.len == 0 or proof.string.len > 128) return AuthError.BadFormat;
+            const owned = try allocator.dupe(u8, proof.string);
+            if (totp != null) s.totp_code = owned else s.recovery_code = owned;
+        }
 
         if (geode_obj.object.get("graph")) |g| {
             if (g == .string) s.graph = try allocator.dupe(u8, g.string);
@@ -185,18 +195,18 @@ pub const AuthState = struct {
         if (self.tenant_id) |t| allocator.free(t);
         if (self.user.len > 0) allocator.free(self.user);
         if (self.login_user) |u| allocator.free(u);
-        if (self.login_password) |p| {
-            std.crypto.secureZero(u8, p);
-            allocator.free(p);
-        }
+        var owned = self;
+        owned.releasePassword(allocator);
     }
 
-    /// Zero and free the login password (SONNY-6589).
+    /// Erase password and second factor on verification, parse failure or teardown.
     fn releasePassword(self: *AuthState, allocator: std.mem.Allocator) void {
-        const p = self.login_password orelse return;
-        std.crypto.secureZero(u8, p);
-        allocator.free(p);
-        self.login_password = null;
+        for ([_]*?[]u8{ &self.login_password, &self.totp_code, &self.recovery_code }) |field| {
+            const p = field.* orelse continue;
+            std.crypto.secureZero(u8, p);
+            allocator.free(p);
+            field.* = null;
+        }
     }
 
     /// Validate the bearer token bound at construction time. On
@@ -242,7 +252,7 @@ pub const AuthState = struct {
             if (login_user.len == 0 or password.len == 0) return AuthError.MissingToken;
             const v = verifier orelse return AuthError.InvalidToken;
             const check = v.verifyCredentialsFn orelse return AuthError.InvalidToken;
-            break :blk check(v.ctx, login_user, password);
+            break :blk check(v.ctx, login_user, password, self.totp_code, self.recovery_code);
         } else blk: {
             if (self.token.len == 0) return AuthError.MissingToken;
             const v = verifier orelse return AuthError.InvalidToken;

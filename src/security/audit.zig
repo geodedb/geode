@@ -267,7 +267,7 @@ pub fn logSecurityGraphEvent(allocator: Allocator, event: SecurityGraphEvent) vo
 /// (at most 256 bytes of it); the password is never recorded.
 pub fn logLoginRefusal(allocator: Allocator, username: []const u8, err: anyerror) void {
     const name = username[0..@min(username.len, 256)];
-    if (err == error.Unauthenticated) {
+    if (err == error.Unauthenticated or err == error.MfaRequired or err == error.InvalidMfaCode or err == error.MfaRateLimited) {
         logSecurityGraphEvent(allocator, .{
             .event_type = .authentication_failure,
             .action = "LOGIN",
