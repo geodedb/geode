@@ -174,7 +174,7 @@ test "raft GNC2 create apply maintains the fulltext index like the executor path
     // 5. RESTART-REPLAY DEDUP PIN: re-apply the SAME payload at the SAME raft
     //    index — exactly what a restarted follower does when replaying its
     //    committed log on top of the persisted store. The create is tolerated
-    //    as NodeAlreadyExists and the FTS hook must NOT re-fire: the engine is
+    //    as NodeAlreadyExists and the node must NOT be indexed again: the engine is
     //    append-only with no doc dedup, so a second upsert duplicates the
     //    node's postings. Search DEDUPS rows per doc_id (count stays 1), but
     //    the duplicated term frequency inflates the restarted follower's BM25
@@ -184,6 +184,31 @@ test "raft GNC2 create apply maintains the fulltext index like the executor path
     _ = try cr.applyMultiCreatePayload(a, store, payload, 9001);
     try testing.expectEqual(@as(usize, 1), try h.searchCount("doc_idx", "zraven"));
     try testing.expectEqual(score_before_replay, try h.searchTopScore("doc_idx", "zraven"));
+}
+
+// CANARY: REQ=REQ-AUDIT-M1-FTS-CREATE-OWED; FEATURE="DistributedCluster"; ASPECT=ReplayIndexesMissingNode; STATUS=IMPL; TEST=tests/test_fts_apply_symmetry.zig; OWNER=distributed; UPDATED=2026-12-22
+test "a replayed create indexes a node the fulltext index lacks (stopped between the node and its index write)" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const a = testing.allocator;
+    try h.run("CREATE INDEX owed_idx FOR (d:Doc) ON (d.body) USING fulltext");
+    const store = graph_store.getGlobalStore(a);
+    const props = [_]cr.Prop{.{ .key = "body", .value = .{ .String = "replayed zmerlin doc" } }};
+    const one = try cr.serializeNodeCreate(a, graph_store.DEFAULT_GRAPH_NAME, &.{"Doc"}, &props);
+    defer a.free(one);
+    const multi = try cr.serializeMultiCreate(a, graph_store.DEFAULT_GRAPH_NAME, &.{.{ .labels = &.{"Doc"}, .props = &props }}, &.{});
+    defer a.free(multi);
+
+    // The process stopped once the node was stored and before it was indexed.
+    cr.setFtsApplyHook(null);
+    _ = try cr.applyNodeCreatePayload(a, store, one, 9100);
+    _ = try cr.applyMultiCreatePayload(a, store, multi, 9101);
+    execution.fts_index_ops.registerFtsApplyHook();
+    try testing.expectEqual(@as(usize, 0), try h.searchCount("owed_idx", "zmerlin"));
+
+    _ = try cr.applyNodeCreatePayload(a, store, one, 9100);
+    _ = try cr.applyMultiCreatePayload(a, store, multi, 9101);
+    try testing.expectEqual(@as(usize, 2), try h.searchCount("owed_idx", "zmerlin"));
 }
 
 test "raft GUPD update apply maintains the fulltext index (new term indexed, old term dropped like the executor)" {

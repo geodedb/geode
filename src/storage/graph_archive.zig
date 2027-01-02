@@ -113,11 +113,16 @@ pub fn validateArchive(allocator: std.mem.Allocator, payload: []const u8) !Archi
     return stats;
 }
 
+/// How much of a file is read between two looks at `Builder.cancel`.
+const cancel_check_bytes: usize = 16 << 20;
+
 /// An archive being written: `init`, `appendFile` / `appendTree`, then
 /// `finish` (which patches the file count) or `deinit`.
 pub const Builder = struct {
     buffer: std.ArrayList(u8) = .empty,
     files: u32 = 0,
+    /// Once true, `appendFile` ends with `error.ArchiveCancelled`.
+    cancel: ?*const std.atomic.Value(bool) = null,
 
     pub fn init(allocator: std.mem.Allocator) !Builder {
         var b: Builder = .{};
@@ -150,8 +155,14 @@ pub const Builder = struct {
         const size: usize = @intCast(stat.size);
         const data = try allocator.alloc(u8, size);
         defer allocator.free(data);
-        const n = try file.readPositionalAll(io, data, 0);
-        if (n != size) return error.FileChangedWhileArchived;
+        var n: usize = 0;
+        while (true) {
+            if (self.cancel) |c| if (c.load(.acquire)) return error.ArchiveCancelled;
+            if (n == size) break;
+            const end = @min(size, n + cancel_check_bytes);
+            if (try file.readPositionalAll(io, data[n..end], n) != end - n) return error.FileChangedWhileArchived;
+            n = end;
+        }
         try self.appendBytes(allocator, archive_name, data);
     }
 

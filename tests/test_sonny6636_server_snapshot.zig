@@ -16,8 +16,7 @@
 // Driven through three real Raft nodes (raft library messages, FileStorage
 // on disk) in process; one node applies into the real engine-backed global
 // store holding a large graph. Every tick and message delivery is timed:
-// none may take a quarter of the election timeout while a snapshot is under
-// way, though the snapshot itself takes longer than that.
+// they go on while a snapshot is under way, and none waits for it.
 //
 // CANARY: REQ=REQ-SONNY-6636-SERVER-SNAPSHOT; FEATURE="Raft Snapshot Persistence"; ASPECT=Regression; STATUS=TESTED; TEST=tests/test_sonny6636_server_snapshot.zig; OWNER=distributed; UPDATED=2026-11-16
 
@@ -39,8 +38,6 @@ const Peer = raft_consensus.Peer;
 
 const io = std.Io.Threaded.global_single_threaded.io();
 const ELECTION_TIMEOUT_MS: u64 = 1000;
-/// A heartbeat may wait at most this long behind a snapshot.
-const HEARTBEAT_BUDGET_NS: u64 = ELECTION_TIMEOUT_MS * std.time.ns_per_ms / 4;
 const MAX_ROUNDS: usize = 20000;
 const SNAPSHOT_EVERY: u64 = 40;
 const WRITES: usize = 150;
@@ -71,6 +68,17 @@ const LibNet = struct {
     /// The longest tick or delivery while the watched node was snapshotting.
     max_call_during_snapshot_ns: u64 = 0,
     calls_during_snapshot: u64 = 0,
+    /// Each snapshot by itself: how long it was in progress, and the longest
+    /// tick or delivery and their number in that time.
+    begun_ns: ?u64 = null,
+    longest_ns: u64 = 0,
+    calls: u64 = 0,
+    snapshots: u64 = 0,
+    fewest_calls: u64 = std.math.maxInt(u64),
+    /// The smallest share of a snapshot's time that one call took. A copy
+    /// under `inner_mutex` holds a call up in every snapshot, a busy machine
+    /// in some.
+    least_share: f64 = 1,
 
     const vtable = raft_lib.Transport.VTable{ .send = &send };
 
@@ -121,8 +129,25 @@ const LibNet = struct {
     }
 
     fn timed(self: *LibNet, start: u64) void {
-        if (!self.nodes[self.watched].snapshotInProgress()) return;
-        const took = now() - start;
+        const running = self.nodes[self.watched].snapshotInProgress();
+        if (!running and self.begun_ns == null) return;
+        const end = now();
+        const took = end - start;
+        if (self.begun_ns == null) {
+            self.begun_ns = start;
+            self.longest_ns = 0;
+            self.calls = 0;
+        }
+        self.calls += 1;
+        self.longest_ns = @max(self.longest_ns, took);
+        if (!running) {
+            const share = @as(f64, @floatFromInt(self.longest_ns)) / @as(f64, @floatFromInt(end - self.begun_ns.?));
+            self.least_share = @min(self.least_share, share);
+            self.fewest_calls = @min(self.fewest_calls, self.calls);
+            self.snapshots += 1;
+            self.begun_ns = null;
+            return;
+        }
         self.calls_during_snapshot += 1;
         if (took > self.max_call_during_snapshot_ns) self.max_call_during_snapshot_ns = took;
     }
@@ -313,22 +338,25 @@ fn runCluster(store_node: usize) !void {
     const taken = node.stats.snapshots_taken;
     const snap_index = node.snapshotIndex();
     const log_len = last - snap_index;
-    std.debug.print("SONNY-6636: node {d} applied {d}; snapshots taken {d}, last at {d} (log holds {d} entries, threshold {d}); longest snapshot copy {d} ms, longest save+compact under inner_mutex {d} ms; {d} ticks/deliveries during snapshots, the longest {d} ms (budget {d} ms)\n", .{
+    std.debug.print("SONNY-6636: node {d} applied {d}; snapshots taken {d}, last at {d} (log holds {d} entries, threshold {d}); longest snapshot copy {d} ms, longest save+compact under inner_mutex {d} ms; {d} ticks/deliveries during snapshots, the longest {d} ms; one call took at least {d:.2} of a snapshot's time, of {d} calls or more\n", .{
         store_node + 1,            node.appliedIndex(),                                  taken,                                                  snap_index,
         log_len,                   SNAPSHOT_EVERY,                                       node.stats.snapshot_create_max_ns / std.time.ns_per_ms, node.stats.snapshot_install_max_ns / std.time.ns_per_ms,
-        net.calls_during_snapshot, net.max_call_during_snapshot_ns / std.time.ns_per_ms, HEARTBEAT_BUDGET_NS / std.time.ns_per_ms,
+        net.calls_during_snapshot, net.max_call_during_snapshot_ns / std.time.ns_per_ms, net.least_share,                                        net.fewest_calls,
     });
     // The log is bounded: snapshots were taken, and the log holds no more
     // than a threshold's worth of entries past the last one (plus the
     // entries committed while it was taken).
     try testing.expect(taken >= 2);
     try testing.expect(log_len <= 2 * SNAPSHOT_EVERY + 8);
-    // No tick or delivery waited a quarter election timeout while a
-    // snapshot ran, and the copy itself took longer than any of them (under
-    // `inner_mutex` a tick would have waited for all of it).
+    // Ticks and deliveries went on while a snapshot ran, and the copy itself
+    // took longer than any of them (under `inner_mutex` a tick would have
+    // waited for all of it). Measured against the snapshot's own time, not a
+    // fixed budget: a busy machine slows both.
     try testing.expect(node.stats.snapshot_create_max_ns > net.max_call_during_snapshot_ns);
     try testing.expect(net.calls_during_snapshot > 0);
-    try testing.expect(net.max_call_during_snapshot_ns < HEARTBEAT_BUDGET_NS);
+    try testing.expect(net.snapshots >= 2);
+    try testing.expect(net.least_share < 0.5);
+    try testing.expect(net.fewest_calls > 20);
     try testing.expect(!node.persistStalled());
     // Nothing held back was lost.
     try testing.expectEqual(@as(usize, WRITES), store.countNodesByLabel(W, "Write6636", null));

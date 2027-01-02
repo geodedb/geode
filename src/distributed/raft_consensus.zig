@@ -67,6 +67,11 @@ fn posixGetenv(name: [*:0]const u8) ?[:0]const u8 {
 }
 const Allocator = std.mem.Allocator;
 const txn_coordinator = @import("txn_coordinator.zig");
+const raft_skip = @import("raft_skip.zig");
+const raft_peer_versions = @import("raft_peer_versions.zig");
+const raft_store_base = @import("raft_store_base.zig");
+const raft_membership = @import("raft_membership.zig");
+const raft_snapshot_manager = @import("raft_snapshot_manager.zig");
 const graph_storage_adapter = @import("../storage/graph_storage_adapter.zig");
 const protobuf = @import("protobuf");
 const raft_schema = @import("raft_schema");
@@ -337,12 +342,15 @@ pub const SnapshotPointer = struct {
 pub const LogEntry = struct {
     term: u64,
     index: u64,
-    command: Command,
+    /// ST-1: null when the entry's bytes (`owned_wire_bytes`) are empty or
+    /// do not decode here; they are still logged and forwarded as they are.
+    command: ?Command,
     timestamp: i64,
     client_id: ?u64,
     serial_number: ?u64,
-    /// Inbound-only ownership handle.  When a LogEntry is reconstructed from
-    /// the protobuf wire (`protoToMessage`), `command` is the result of
+    /// The entry's exact bytes, when it came from the wire
+    /// (`protoToMessage`) or from the log (`raftLibMessageToGeode`): what
+    /// `logEntryBytes` logs and forwards.  `command` is the result of
     /// `deserializeCommand` aliasing into this allocator-owned buffer (a dup
     /// of the proto `command_bytes`).  The proto decode buffer is freed
     /// immediately after `protoToMessage` returns, so we keep our own copy
@@ -360,7 +368,24 @@ pub const Peer = struct {
     /// inbound handlers (`ClusterCoordinator.noteHeardFrom`) while other
     /// threads read it, so access it with `@atomicLoad` / `@atomicStore`.
     last_contact: i64,
+    /// ST-1c: the highest command version the peer advertised (0: none yet).
+    /// Read and written with `@atomicLoad` / `@atomicStore`, as above.
+    command_version: u32 = 0,
+    /// What the peer's store held when its log began (`raft_store_base`).
+    /// Accessed atomically, as above.
+    store_base: u64 = unheard,
+
+    /// No frame of the peer has arrived.
+    pub const unheard = std.math.maxInt(u64);
 };
+
+/// I1: where a paused node stands (`RaftNode.pausedAt`): the committed entry
+/// it could not apply (null: a Raft storage write or a snapshot restore) and
+/// the last attempt's error (null: a snapshot is being restored). Also a node
+/// that takes no entries: its store is not the one the log began with
+/// (`RaftStoreNotThisLog`), or it lost log entries the leader has counted on
+/// (`RaftLogLost`).
+pub const PausedAt = struct { entry_index: ?u64, error_name: ?[]const u8 };
 
 pub const Statistics = struct {
     elections_called: u64,
@@ -371,7 +396,10 @@ pub const Statistics = struct {
     entries_committed: u64,
     entries_applied: u64,
     // CANARY: REQ=QUAL-D005; FEATURE="Raft Apply Callback Error Visibility"; ASPECT=ApplyErrorCount; STATUS=TESTED; OWNER=distributed; UPDATED=2026-04-06
+    /// Entries whose apply failed; the retries of one this node paused at
+    /// are `apply_retries` (M4).
     apply_errors: u64,
+    apply_retries: u64,
     // GAP-0889 (F1): committed entries whose command bytes failed to decode.
     // These entries are NOT applied (no silent `.write` fabrication) — a
     // non-zero count means a poisoned/future-format entry reached commit.
@@ -598,6 +626,9 @@ const test_quic = struct {
         allocator: ?std.mem.Allocator = null,
         real: ?*real_quic.QuicClientStream = null,
 
+        pub fn cancelWhen(self: *QuicClientStream, flag: *const std.atomic.Value(bool)) void {
+            if (self.real) |s| s.cancelWhen(flag);
+        }
         pub fn writeAll(self: *QuicClientStream, data: []const u8) !void {
             if (self.real) |s| return s.writeAll(data);
         }
@@ -893,6 +924,12 @@ pub const Transport = struct {
         /// index/commit (or any later advance) counts as an advance.
         last_seen_prev_log_index: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
         last_seen_leader_commit: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+        /// Set by `evictPeerConnection`: a write that still waits for the peer
+        /// (a killed process acknowledges nothing) ends, and the next frame
+        /// takes a new connection.
+        // CANARY: REQ=REQ-AUDIT-R2-PEER-RESTARTED; FEATURE="DistributedCluster"; ASPECT=EvictionEndsBlockedWrite; STATUS=TESTED; TEST=tests/test_audit_raft_cluster.zig; OWNER=distributed; UPDATED=2026-12-24
+        evicted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
         fn deinit(self: *PeerConnection) void {
             if (self.send_stream) |s| {
@@ -1329,9 +1366,13 @@ pub const Transport = struct {
                 // A6f: serialize against send's getStream/finish on the same
                 // QuicClient. The vendor library's stream-tracking HashMap
                 // is not thread-safe.
-                pc.client_mutex.lockUncancelable(io);
-                pc.client.poll(0) catch {};
-                pc.client_mutex.unlock(io);
+                // A sender that holds it polls by itself while it waits, for
+                // up to a minute if the peer is dead: the other peers' polls
+                // and the reaper below must go on.
+                if (pc.client_mutex.tryLock()) {
+                    defer pc.client_mutex.unlock(io);
+                    pc.client.poll(0) catch {};
+                }
                 // IP-change reaper: outside client_mutex (DNS only, never touches
                 // the QUIC client). May evict pc; our snapshot ref keeps it alive
                 // until the release below.
@@ -2016,6 +2057,7 @@ pub const Transport = struct {
                 }
                 return err;
             };
+            conn.send_stream.?.cancelWhen(&conn.evicted);
         }
         const s = conn.send_stream.?;
         writeRaftFrame(self.allocator, s, from, term, msg) catch |err| {
@@ -2027,6 +2069,8 @@ pub const Transport = struct {
             s.finish() catch {};
             s.deinit();
             conn.send_stream = null;
+            // Dropped meanwhile; the peer's entry may be a new connection.
+            if (conn.evicted.load(.acquire)) return err;
             if (shouldEvictOnSendError(err)) {
                 log.warn("raft transport writeRaftFrame failed; evicting peer connection", &.{
                     Attr.string("error", @errorName(err)),
@@ -2201,13 +2245,14 @@ pub const Transport = struct {
     /// Otherwise the transient holder's `release` will observe 1→0 and
     /// deinit. Removing from the map under peers_mutex denies new
     /// acquisitions (getOrCreatePeerConnection has to look it up again).
-    fn evictPeerConnection(self: *Transport, peer_id: u64) void {
+    pub fn evictPeerConnection(self: *Transport, peer_id: u64) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.peers_mutex.lockUncancelable(io);
         const maybe_kv = self.peers.fetchRemove(peer_id);
         self.peers_mutex.unlock(io);
         if (maybe_kv) |kv| {
             const pc = kv.value;
+            pc.evicted.store(true, .release);
             // Drop the map's implicit ref. If the count is now 0 we own
             // the deinit; otherwise a concurrent send/poll holder will.
             if (pc.release()) pc.deinit();
@@ -2361,6 +2406,23 @@ pub const InstallSnapshotResponse = struct {
 // SEC-D009: Import nonce tracker for replay protection.
 const nonce_tracker = @import("nonce_tracker.zig");
 
+// CANARY: REQ=REQ-AUDIT-R2-PEER-RESTARTED; FEATURE="DistributedCluster"; ASPECT=ProcessIncarnation; STATUS=TESTED; TEST=tests/test_audit_raft_cluster.zig; OWNER=distributed; UPDATED=2026-12-22
+var process_incarnation: std.atomic.Value(u64) = .init(0);
+
+/// A random number this process keeps for its life: by it a peer tells that
+/// this node restarted, and drops its connection to the old process, on
+/// which it could otherwise send for up to 20 s without an error.
+fn processIncarnation() u64 {
+    const known = process_incarnation.load(.acquire);
+    if (known != 0) return known;
+    const fresh = nonce_tracker.NonceTracker.generateNonce() | 1;
+    return process_incarnation.cmpxchgStrong(0, fresh, .acq_rel, .acquire) orelse fresh;
+}
+
+pub fn setProcessIncarnationForTest(value: u64) void {
+    process_incarnation.store(value, .release);
+}
+
 pub fn encodeRaftFrame(allocator: Allocator, from: u64, term: u64, msg: Message) ![]u8 {
     var aw: std.Io.Writer.Allocating = std.Io.Writer.Allocating.initCapacity(allocator, 256) catch return error.OutOfMemory;
     errdefer aw.deinit();
@@ -2385,12 +2447,18 @@ pub fn encodeRaftFrame(allocator: Allocator, from: u64, term: u64, msg: Message)
         try allocator.dupe(u8, env_token)
     else
         "";
+    const says = raft_membership.currentSays();
     var envelope = raft_schema.RaftEnvelope{
         .term = term,
         .from = from,
         .nonce = nonce_tracker.NonceTracker.generateNonce(),
         .message = proto_msg,
         .auth_token = owned_token,
+        .command_version = COMMAND_VERSION,
+        .incarnation = processIncarnation(),
+        .store_base = raft_store_base.current(),
+        .cluster_id = says.cluster,
+        .join_number = says.join,
     };
     defer envelope.deinit(allocator);
 
@@ -2407,6 +2475,15 @@ pub const DecodedRaftFrame = struct {
     nonce: u64 = 0,
     /// SEC-D001: Cluster authentication token carried in the Raft envelope.
     auth_token: []const u8 = "",
+    /// ST-1c: the highest command version the sender understands (0: a
+    /// sender that does not say).
+    command_version: u32 = 0,
+    /// The sender's process (`processIncarnation`; 0: it does not say).
+    incarnation: u64 = 0,
+    /// What its store held when its log began (0: it does not say).
+    store_base: u64 = 0,
+    /// Its cluster id and join number (`raft_membership`).
+    says: raft_membership.Says = .{},
     body: Message,
 
     pub fn deinit(self: DecodedRaftFrame, allocator: Allocator) void {
@@ -2416,19 +2493,33 @@ pub const DecodedRaftFrame = struct {
     }
 };
 
+// CANARY: REQ=REQ-AUDIT-ST1-RAFT-DECODE; FEATURE="DistributedCluster"; ASPECT=TokenCheckedBeforeEntries; STATUS=TESTED; TEST=tests/test_audit_raft_cluster.zig; OWNER=distributed; UPDATED=2026-12-22
+/// Decode a frame. With GEODE_CLUSTER_TOKEN set, one that does not carry it
+/// is `error.InvalidClusterToken` before any of its entries is decoded
+/// (ST-1). Without it there is no token to check here (in-process callers);
+/// the network path, `readRaftFrame`, refuses every frame then.
 pub fn decodeRaftFrame(allocator: Allocator, payload: []const u8) !DecodedRaftFrame {
+    return decodeFrame(allocator, payload, posixGetenv("GEODE_CLUSTER_TOKEN") != null);
+}
+
+fn decodeFrame(allocator: Allocator, payload: []const u8, check_token: bool) !DecodedRaftFrame {
+    // I6: nothing is decoded or allocated for a sender without the token.
+    if (check_token and !cluster_auth.payloadHasToken(payload, raft_schema.RaftEnvelope.auth_token_field)) return error.InvalidClusterToken;
     var reader: std.Io.Reader = .fixed(payload);
     var decoded = try protobuf.decode(raft_schema.RaftEnvelope, &reader, allocator);
     defer decoded.deinit(allocator);
 
+    if (check_token and !cluster_auth.validateClusterToken(decoded.auth_token)) return error.InvalidClusterToken;
+
     const msg = decoded.message orelse return error.InvalidFrame;
-    const body = try protoToMessage(allocator, msg);
     // SEC-D001: Carry auth_token through to caller for validation.
     const token_copy = if (decoded.auth_token.len > 0)
         try allocator.dupe(u8, decoded.auth_token)
     else
         @as([]const u8, "");
-    return DecodedRaftFrame{ .term = decoded.term, .from = decoded.from, .nonce = decoded.nonce, .auth_token = token_copy, .body = body };
+    errdefer if (token_copy.len > 0) allocator.free(token_copy);
+    const body = try protoToMessage(allocator, msg);
+    return DecodedRaftFrame{ .term = decoded.term, .from = decoded.from, .nonce = decoded.nonce, .auth_token = token_copy, .command_version = decoded.command_version, .incarnation = decoded.incarnation, .store_base = decoded.store_base, .says = .{ .cluster = decoded.cluster_id, .join = decoded.join_number }, .body = body };
 }
 
 pub fn writeRaftFrame(allocator: Allocator, stream: anytype, from: u64, term: u64, msg: Message) !void {
@@ -2453,29 +2544,17 @@ pub fn writeRaftFrame(allocator: Allocator, stream: anytype, from: u64, term: u6
     try stream.writeAll(framed);
 }
 
-pub fn readRaftFrame(allocator: Allocator, stream: anytype) !DecodedRaftFrame {
+// CANARY: REQ=REQ-AUDIT-R6-FRAME-DEADLINE; FEATURE="DistributedCluster"; ASPECT=TricklingFrame; STATUS=TESTED; TEST=tests/test_audit_raft_cluster.zig; OWNER=distributed; UPDATED=2026-12-24
+/// The next frame of `stream`. `error.WouldBlock`: no byte of one came for a
+/// second; call again. A frame that has begun is read to its end, however
+/// slowly it comes, until `guard.abandoned(begun_ms)` says to give it up
+/// (`error.InboundStreamAbandoned`); `begun_ms` moves on with the frame's
+/// length (`frameAllowanceMs`). Without a deadline a peer that sent a byte now and then
+/// kept its reader, and the worker, for ever.
+pub fn readRaftFrame(allocator: Allocator, stream: anytype, guard: anytype) !DecodedRaftFrame {
     var len_buf: [4]u8 = undefined;
-    var read_len: usize = 0;
-    var retry_count: usize = 0;
-    const max_retries: usize = 200;
-
-    while (read_len < len_buf.len) {
-        const n = stream.read(len_buf[read_len..]) catch |err| {
-            if (err == error.WouldBlock) {
-                retry_count += 1;
-                if (retry_count >= max_retries) return error.WouldBlock;
-                compat_sleep(5 * std.time.ns_per_ms);
-                continue;
-            }
-            return err;
-        };
-        if (n == 0) {
-            if (read_len == 0) return error.EndOfStream;
-            return error.UnexpectedEndOfStream;
-        }
-        read_len += n;
-        retry_count = 0;
-    }
+    var begun_ms: ?i64 = null;
+    try readFramePart(stream, &len_buf, guard, &begun_ms);
 
     const msg_len = std.mem.readInt(u32, &len_buf, .big);
     if (msg_len == 0) return error.InvalidFrame;
@@ -2483,28 +2562,62 @@ pub fn readRaftFrame(allocator: Allocator, stream: anytype) !DecodedRaftFrame {
 
     const payload = try allocator.alloc(u8, msg_len);
     defer allocator.free(payload);
+    if (begun_ms) |*begun| begun.* += frameAllowanceMs(msg_len);
+    try readFramePart(stream, payload, guard, &begun_ms);
 
+    return decodeFrame(allocator, payload, true);
+}
+
+/// What a frame of `len` bytes may take beyond the fixed deadline: a slow
+/// link carries 64 KiB in a second.
+pub fn frameAllowanceMs(len: u32) i64 {
+    return @divTrunc(@as(i64, len) * std.time.ms_per_s, 64 * 1024);
+}
+
+fn readFramePart(stream: anytype, buf: []u8, guard: anytype, begun_ms: *?i64) !void {
+    const max_idle_reads: usize = 200;
+    var idle_reads: usize = 0;
     var got: usize = 0;
-    retry_count = 0;
-    while (got < msg_len) {
-        const n = stream.read(payload[got..]) catch |err| {
-            if (err == error.WouldBlock) {
-                retry_count += 1;
-                if (retry_count >= max_retries) return error.WouldBlock;
-                compat_sleep(5 * std.time.ns_per_ms);
-                continue;
-            }
-            return err;
+    while (got < buf.len) {
+        if (begun_ms.*) |begun| if (guard.abandoned(begun)) return error.InboundStreamAbandoned;
+        const n = stream.read(buf[got..]) catch |err| {
+            if (err != error.WouldBlock) return err;
+            idle_reads += 1;
+            if (begun_ms.* == null and idle_reads >= max_idle_reads) return error.WouldBlock;
+            compat_sleep(5 * std.time.ns_per_ms);
+            continue;
         };
-        if (n == 0) return error.UnexpectedEndOfStream;
+        if (n == 0) return if (begun_ms.* == null) error.EndOfStream else error.UnexpectedEndOfStream;
+        if (begun_ms.* == null) begun_ms.* = compat_milliTimestamp();
         got += n;
-        retry_count = 0;
     }
-
-    return decodeRaftFrame(allocator, payload);
 }
 
 // ---- Protobuf conversion helpers ----
+
+/// The bytes `entry` has in the log: those it was received or logged with,
+/// never re-encoded, so every node holds the same ones at an index (ST-1).
+/// Caller frees them.
+fn logEntryBytes(allocator: Allocator, entry: LogEntry) ![]u8 {
+    if (entry.owned_wire_bytes) |bytes| return allocator.dupe(u8, bytes);
+    if (entry.command) |cmd| return serializeCommand(allocator, cmd);
+    return allocator.alloc(u8, 0);
+}
+
+/// ST-1: the command of an entry on its way through this node, or null when
+/// its bytes are empty (a leader's no-op), the cluster's own
+/// (`raft_membership`) or do not decode. The apply
+/// (`decodeCommittedCommand`) is where such an entry is skipped and counted.
+fn transitCommand(bytes: []const u8, entry_index: u64) ?Command {
+    if (bytes.len == 0 or raft_membership.decode(bytes) != null) return null;
+    return deserializeCommand(bytes) catch |err| {
+        log.warn("Raft entry does not decode here; its bytes are passed on unchanged", &.{
+            Attr.string("error", @errorName(err)),
+            Attr.uint("entry_index", entry_index),
+        });
+        return null;
+    };
+}
 
 fn messageToProto(allocator: Allocator, msg: Message) !raft_schema.RaftMessage {
     return switch (msg) {
@@ -2526,8 +2639,8 @@ fn messageToProto(allocator: Allocator, msg: Message) !raft_schema.RaftMessage {
         } },
         // raft_schema.AppendEntries.entries carries the log entries to
         // replicate.  Serialize each geode LogEntry into a proto
-        // RaftLogEntry whose `command_bytes` holds the canonical
-        // tag-prefixed command encoding (serializeCommand).  This is the
+        // RaftLogEntry whose `command_bytes` holds the
+        // tag-prefixed command encoding (logEntryBytes).  This is the
         // replication payload the cluster bridge MUST carry: dropping it
         // (the historic `.empty`) left every AppendEntries an empty
         // heartbeat, so followers' match_index never advanced past their
@@ -2542,7 +2655,7 @@ fn messageToProto(allocator: Allocator, msg: Message) !raft_schema.RaftMessage {
                 entries.deinit(allocator);
             }
             for (ae.entries) |entry| {
-                const cmd_bytes = try serializeCommand(allocator, entry.command);
+                const cmd_bytes = try logEntryBytes(allocator, entry);
                 errdefer allocator.free(cmd_bytes);
                 try entries.append(allocator, .{
                     .term = entry.term,
@@ -2658,18 +2771,7 @@ fn protoToMessage(allocator: Allocator, msg: raft_schema.RaftMessage) !Message {
             for (items, 0..) |pe, i| {
                 const dup = try allocator.dupe(u8, pe.command_bytes);
                 errdefer allocator.free(dup);
-                // GAP-0889 (F1): transit path — keep the raw bytes moving as an
-                // opaque `.write` (owned_wire_bytes preserves the exact wire
-                // encoding for storage/forwarding) but make the decode failure
-                // visible. The apply site (decodeCommittedCommand) is the
-                // enforcement point that refuses to apply such an entry.
-                const cmd = deserializeCommand(dup) catch |err| fallback: {
-                    log.warn("Raft inbound entry decode failed — forwarding raw bytes", &.{
-                        Attr.string("error", @errorName(err)),
-                        Attr.uint("entry_index", pe.index),
-                    });
-                    break :fallback Command{ .write = dup };
-                };
+                const cmd = transitCommand(dup, pe.index);
                 entries[i] = .{
                     .term = pe.term,
                     .index = pe.index,
@@ -2801,6 +2903,35 @@ const CMD_TAG_CONFIG_CHANGE: u8 = 4;
 const CMD_TAG_SNAPSHOT_POINTER: u8 = 5;
 const CMD_TAG_TXN_PREPARE: u8 = 6;
 const CMD_TAG_TXN_DECIDE: u8 = 7;
+const CMD_TAG_VERSIONED: u8 = 8;
+
+// CANARY: REQ=REQ-AUDIT-ST1C-COMMAND-VERSION; FEATURE="DistributedCluster"; ASPECT=CommandVersionGate; STATUS=TESTED; TEST=tests/test_audit_raft_version_gate.zig; OWNER=distributed; UPDATED=2026-12-22
+/// ST-1c: the highest command version this build understands. Version 1 is
+/// every command and payload format there was when versions were added, and
+/// what a node that advertises none understands. A new format, of a command
+/// or of a payload it carries, gets the next number and is proposed only
+/// wrapped by `versionedCommand`:
+///   tag 8 | version u32 (BE) | the command as that version writes it
+/// A leader proposes it once every configured peer has advertised that
+/// version (`RaftEnvelope.command_version`); a node that finds a version it
+/// does not know in its log pauses there (`RaftCommandTooNew`) until it is
+/// upgraded, where it would skip a command it merely cannot decode.
+/// Version 2: the entries of `raft_membership`.
+pub const COMMAND_VERSION: u32 = raft_membership.command_version;
+
+/// The caller frees the result.
+pub fn versionedCommand(allocator: Allocator, version: u32, command: []const u8) ![]u8 {
+    const buf = try allocator.alloc(u8, 5 + command.len);
+    buf[0] = CMD_TAG_VERSIONED;
+    std.mem.writeInt(u32, buf[1..5], version, .big);
+    @memcpy(buf[5..], command);
+    return buf;
+}
+
+pub fn commandVersion(bytes: []const u8) u32 {
+    if (bytes.len < 5 or bytes[0] != CMD_TAG_VERSIONED) return 1;
+    return std.mem.readInt(u32, bytes[1..5], .big);
+}
 
 /// Proposal-time command validation (GAP-0870).
 ///
@@ -2976,18 +3107,53 @@ fn decodeCommittedCommand(stats: *Statistics, data: []const u8, entry_index: u64
             Attr.uint("entry_index", entry_index),
             Attr.uint("term", term),
         });
-        stats.decode_errors += 1;
+        _ = @atomicRmw(u64, &stats.decode_errors, .Add, 1, .monotonic);
         return null;
+    };
+}
+
+/// PR-7: does every node that applies the entry fail it with `err`? Only
+/// errors that follow from the entry's bytes and the replicated state are
+/// here; the entry is then skipped on every node. Everything else, an error
+/// nobody has classified included, is taken to be this node's own: the node
+/// pauses and retries rather than differ from the others for good. An
+/// error that is deterministic and missing here pauses the whole cluster at
+/// its entry, so add one as soon as an apply can return it.
+fn isDeterministicApplyError(err: anyerror) bool {
+    return switch (err) {
+        // The payload does not decode, or a value's type is not replicated.
+        error.CorruptPayload,
+        error.UnsupportedPropertyType,
+        // The graph was dropped by an earlier entry (SONNY-6492), or its
+        // name or a property's is reserved.
+        error.GraphNotFound,
+        error.ReservedGraphName,
+        error.ReservedPropertyKey,
+        // Fixed size limits.
+        error.PropertyKeyTooLong,
+        error.PropertyValueTooLarge,
+        error.LabelPropKeyTooLarge,
+        error.GraphTenantKeyTooLarge,
+        // Commands proposal-time validation refuses.
+        error.InvalidConfigChange,
+        error.UnsupportedSchemaOperation,
+        => true,
+        else => false,
     };
 }
 
 /// Deserialize a tag-prefixed byte array back into a Command.
 /// The returned Command borrows slices from `data` (zero-copy for the payload).
+/// An enum byte out of range is `error.InvalidData` (ST-1).
 pub fn deserializeCommand(data: []const u8) !Command {
     if (data.len == 0) return error.InvalidData;
     const tag = data[0];
     const payload = data[1..];
     switch (tag) {
+        CMD_TAG_VERSIONED => {
+            if (payload.len < 5 or payload[4] == CMD_TAG_VERSIONED) return error.InvalidData;
+            return deserializeCommand(payload[4..]);
+        },
         CMD_TAG_NOOP => return .noop,
         CMD_TAG_WRITE => return .{ .write = payload },
         CMD_TAG_SCHEMA_CHANGE => {
@@ -3000,7 +3166,7 @@ pub fn deserializeCommand(data: []const u8) !Command {
             if (graph_end > payload.len) return error.InvalidData;
             const schema_start: usize = graph_end;
             return .{ .schema_change = .{
-                .operation = @enumFromInt(op_byte),
+                .operation = std.enums.fromInt(@FieldType(SchemaChange, "operation"), op_byte) orelse return error.InvalidData,
                 .graph = payload[graph_start..graph_end],
                 .schema = payload[schema_start..],
             } };
@@ -3027,7 +3193,7 @@ pub fn deserializeCommand(data: []const u8) !Command {
             const graph = payload[pos .. pos + graph_len];
             pos += graph_len;
             if (pos + 2 > payload.len) return error.InvalidData;
-            const mtype: @FieldType(GraphMutation, "mutation_type") = @enumFromInt(payload[pos]);
+            const mtype = std.enums.fromInt(@FieldType(GraphMutation, "mutation_type"), payload[pos]) orelse return error.InvalidData;
             pos += 1;
             const has_txn = payload[pos];
             pos += 1;
@@ -3050,7 +3216,7 @@ pub fn deserializeCommand(data: []const u8) !Command {
             // GAP-0870: without this case a replicated config_change fell into
             // the legacy `.write` fallback and was applied as an inert no-op.
             if (payload.len < 1 + 8 + 4 + 1) return error.InvalidData;
-            const change_type: @FieldType(ConfigChange, "change_type") = @enumFromInt(payload[0]);
+            const change_type = std.enums.fromInt(@FieldType(ConfigChange, "change_type"), payload[0]) orelse return error.InvalidData;
             const server_id = std.mem.readInt(u64, payload[1..][0..8], .big);
             const ep_len = std.mem.readInt(u32, payload[9..][0..4], .big);
             var pos: usize = 13;
@@ -3240,8 +3406,56 @@ pub const RaftNode = struct {
     persist_backoff: u32 = 1,
     /// Failed persist attempts since the last success (for logs and stats).
     persist_failures: u64 = 0,
-    /// `stalled_ready != null`, readable without `inner_mutex`.
+    /// `paused()`, readable without `inner_mutex`.
     persist_stalled: bool = false,
+
+    // CANARY: REQ=REQ-AUDIT-PR7-APPLY-FAILURE-PAUSES; FEATURE="Raft Consensus Apply"; ASPECT=LocalApplyFailureRetried; STATUS=TESTED; TEST=tests/test_audit_raft_cluster.zig; OWNER=distributed; UPDATED=2026-12-22
+    /// PR-7: a committed entry could not be applied for a reason of this
+    /// node's own (`isDeterministicApplyError` is false). The node pauses at
+    /// that entry as for a failed persist, and `tick` applies it again with
+    /// the same backoff. The entry is the stalled Ready's `ready_applied`-th,
+    /// or with no stalled Ready the first held one (`held_start`).
+    apply_stalled: bool = false,
+    // CANARY: REQ=REQ-AUDIT-I1-PAUSE-VISIBLE; FEATURE="Raft Consensus Apply"; ASPECT=PausedEntryAndError; STATUS=TESTED; TEST=tests/test_audit_raft_cluster.zig; OWNER=distributed; UPDATED=2026-12-22
+    /// I1: for `pausedAt`, readable without `inner_mutex`: the entry an apply
+    /// paused at (0: none) and the last error's code (0: none, a snapshot is
+    /// being restored).
+    paused_index: std.atomic.Value(u64) = .init(0),
+    paused_error: std.atomic.Value(u16) = .init(0),
+    /// ST-1c: the highest command version this node understands
+    /// (`COMMAND_VERSION`; a test sets it to stand for another build).
+    command_version: u32 = COMMAND_VERSION,
+    /// I2: entries an operator told this node to skip. Under `inner_mutex`.
+    skips: raft_skip.SkippedEntries,
+    peer_versions: raft_peer_versions.PeerVersions,
+    // CANARY: REQ=REQ-AUDIT-R2-STORE-BASE; FEATURE="DistributedCluster"; ASPECT=ForeignLogRefused; STATUS=TESTED; TEST=tests/test_audit_raft_store_base.zig; OWNER=distributed; UPDATED=2026-12-22
+    /// What this node's store held when its log began (`raft_store_base`;
+    /// `unsaid`: nothing is compared). Set before the node is ticked.
+    store_base: u64 = raft_store_base.unsaid,
+    // CANARY: REQ=REQ-AUDIT-C1-CLUSTER-ID; FEATURE="DistributedCluster"; ASPECT=ClusterIdAndAdmission; STATUS=TESTED; TEST=tests/test_audit_raft_cluster_id.zig; OWNER=distributed; UPDATED=2026-12-23
+    /// The cluster this node belongs to and whether it votes. The owner's;
+    /// null: every configured peer counts as a member (in-process tests).
+    membership: ?*raft_membership.Membership = null,
+    /// This node leads and the cluster's id is not committed yet: it takes
+    /// no write and says follower.
+    forming: std.atomic.Value(bool) = .init(false),
+    /// The leader's log began on another store than this node's.
+    store_mismatch: std.atomic.Value(bool) = .init(false),
+    // CANARY: REQ=REQ-AUDIT-R5-LOG-GAP; FEATURE="DistributedCluster"; ASPECT=LostLogNeedsLastingGap; STATUS=TESTED; TEST=tests/test_audit_raft_log_gap.zig; OWNER=distributed; UPDATED=2026-12-23
+    /// Since when the leader of `log_gap_term` sends only what lies past the
+    /// end of this log (0: it does not), when it did last, and how long that
+    /// is taken for catching up.
+    log_gap_since_ms: std.atomic.Value(i64) = .init(0),
+    log_gap_last_ms: i64 = 0,
+    log_gap_term: u64 = 0,
+    log_gap_limit_ms: i64 = 30_000,
+    /// An append past the end came after that time: entries this node had
+    /// acknowledged are gone.
+    log_lost: std.atomic.Value(bool) = .init(false),
+    /// The last entry whose apply failed (M4). Under `inner_mutex`.
+    failed_index: u64 = 0,
+    /// How many of the current Ready's committed entries are applied or held.
+    ready_applied: usize = 0,
 
     // CANARY: REQ=REQ-SONNY-6636-RESTORE-OFF-INNER-MUTEX; FEATURE="Raft Snapshot Persistence"; ASPECT=RestoreThreadWhilePaused; STATUS=TESTED; TEST=tests/test_sonny6636_durable_snapshot_restore.zig; OWNER=distributed; UPDATED=2026-11-16
     /// SONNY-6636 (3): the restore of the stalled Ready's snapshot
@@ -3280,6 +3494,12 @@ pub const RaftNode = struct {
     /// `inner_mutex`. null: this node takes no snapshots.
     snapshot_create_callback: ?*const fn (allocator: Allocator, index: u64, term: u64) anyerror![]u8 = null,
     snapshot_policy: SnapshotPolicy = .{},
+    /// `quiesce` was called: no restore or snapshot starts, one that copies
+    /// is given up.
+    stopping: std.atomic.Value(bool) = .init(false),
+    /// This node's snapshot is of an older build and lacks the catalogs: a
+    /// new one is taken once every node can restore it.
+    snapshot_outdated: std.atomic.Value(bool) = .init(false),
     /// Entry bytes applied since the last snapshot (`SnapshotPolicy.bytes`).
     snapshot_bytes_since: u64 = 0,
     snapshot_thread: ?std.Thread = null,
@@ -3298,9 +3518,6 @@ pub const RaftNode = struct {
     snapshot_job_index: u64 = 0,
     snapshot_job_term: u64 = 0,
     snapshot_job_ns: u64 = 0,
-    /// Set when an entry was applied during the copy after all (it could
-    /// not be held): the copy no longer reflects one index and is dropped.
-    snapshot_job_spoiled: bool = false,
     /// Ticks before the next snapshot attempt after a failed one.
     snapshot_retry_wait: u32 = 0,
     snapshot_backoff: u32 = 1,
@@ -3317,6 +3534,12 @@ pub const RaftNode = struct {
     /// The last index the state machine applied (or restored a snapshot
     /// up to); behind `inner.log.applied` while entries are held.
     sm_applied: u64 = 0,
+    /// The highest term among the entries applied here (`appliedTerm`).
+    applied_term: std.atomic.Value(u64) = .init(0),
+    /// `holdSnapshots`: raised under `inner_mutex`.
+    snapshot_holds: std.atomic.Value(u32) = .init(0),
+    /// A snapshot is due and waits for the holds to end; no new one is given.
+    snapshot_wanted: std.atomic.Value(bool) = .init(false),
 
     pub fn init(
         allocator: Allocator,
@@ -3356,8 +3579,20 @@ pub const RaftNode = struct {
         election_timeout_ms: u64,
         storage_dir: ?[]const u8,
     ) !*RaftNode {
+        return initMember(allocator, id, peers, election_timeout_ms, storage_dir, null);
+    }
+
+    /// `initWithStorageDir` for a server's node; `membership` outlives it.
+    pub fn initMember(
+        allocator: Allocator,
+        id: u64,
+        peers: []Peer,
+        election_timeout_ms: u64,
+        storage_dir: ?[]const u8,
+        membership: ?*raft_membership.Membership,
+    ) !*RaftNode {
         const tde_key: ?[raft_tde_storage.KEY_BYTES]u8 = if (storage_dir != null) try tde_file_encryption.loadKey(allocator) else null;
-        return initWithStorageDirKey(allocator, id, peers, election_timeout_ms, storage_dir, tde_key);
+        return initNode(allocator, id, peers, election_timeout_ms, storage_dir, tde_key, .{ .votes = true, .membership = membership });
     }
 
     /// `initWithStorageDir` with the TDE key given instead of read from
@@ -3374,6 +3609,24 @@ pub const RaftNode = struct {
         election_timeout_ms: u64,
         storage_dir: ?[]const u8,
         tde_key: ?[raft_tde_storage.KEY_BYTES]u8,
+    ) !*RaftNode {
+        return initNode(allocator, id, peers, election_timeout_ms, storage_dir, tde_key, .{ .votes = true });
+    }
+
+    /// Only to read the log in `storage_dir`: what the directory lacks is not
+    /// made up for, so the node that starts on it still sees it.
+    pub fn initReader(allocator: Allocator, id: u64, peers: []Peer, storage_dir: []const u8) !*RaftNode {
+        return initNode(allocator, id, peers, 60_000, storage_dir, try tde_file_encryption.loadKey(allocator), .{ .votes = false });
+    }
+
+    fn initNode(
+        allocator: Allocator,
+        id: u64,
+        peers: []Peer,
+        election_timeout_ms: u64,
+        storage_dir: ?[]const u8,
+        tde_key: ?[raft_tde_storage.KEY_BYTES]u8,
+        use: struct { votes: bool, membership: ?*raft_membership.Membership = null },
     ) !*RaftNode {
         const node = try allocator.create(RaftNode);
         // If any subsequent init step fails (most notably raft_lib.RaftNode.init
@@ -3491,6 +3744,14 @@ pub const RaftNode = struct {
         // in-memory storage stages in memory and keeps the library's bound.
         if (backing != .in_memory) raft_config.max_snapshot_size = 0;
 
+        var skips = try raft_skip.SkippedEntries.load(allocator, storage_dir);
+        errdefer skips.deinit();
+        var peer_versions = try raft_peer_versions.PeerVersions.load(allocator, storage_dir, peers);
+        errdefer peer_versions.deinit();
+
+        // In this order: the second hides what the first looks for.
+        if (use.membership) |m| try m.drawIfLost(storage_iface);
+        if (use.votes) try voteAtMissingTerm(storage_iface, id);
         const inner = try raft_lib.RaftNode.init(allocator, raft_config, storage_iface);
 
         node.* = RaftNode{
@@ -3510,9 +3771,25 @@ pub const RaftNode = struct {
             .pending_responses = std.StringHashMap(ClientResponse).init(allocator),
             .applied_index = inner.log.applied,
             .sm_applied = inner.log.applied,
+            .skips = skips,
+            .peer_versions = peer_versions,
+            .membership = use.membership,
         };
 
         return node;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-R2-REBUILD-NODE; FEATURE="DistributedCluster"; ASPECT=NoVoteInCopiedTerm; STATUS=TESTED; TEST=tests/test_audit_raft_store_base.zig; OWNER=distributed; UPDATED=2026-12-22
+    /// A log without the hard state that belongs to it (a node rebuilt from
+    /// another's files): the node may have voted in the last entry's term,
+    /// so it counts as having voted for itself.
+    pub fn voteAtMissingTerm(storage: raft_lib.Storage, id: u64) !void {
+        const last = try storage.lastIndex();
+        if (last == 0) return;
+        const term = try storage.term(last);
+        if ((try storage.loadHardState()).current_term >= term) return;
+        try storage.saveHardState(.{ .current_term = term, .voted_for = id });
+        log.warn("raft: this directory's log is newer than its hard state; the node counts as having voted in the log's last term", &.{ Attr.uint("node_id", id), Attr.uint("term", term) });
     }
 
     pub fn initWithClock(
@@ -3532,8 +3809,19 @@ pub const RaftNode = struct {
     /// targets (the store, the idempotency table): an owner calls this,
     /// once nothing ticks or steps the node (no new thread starts then),
     /// before it frees any of them. `deinit` calls it too. Idempotent.
+    ///
+    /// A snapshot is given up early (`raft_snapshot_manager.cancel_flag`). A
+    /// restore runs to its end: it swaps the graphs' files, and what follows
+    /// (the final flush) needs them whole.
     pub fn quiesce(self: *RaftNode) void {
-        self.state = .shutdown;
+        {
+            // No thread starts after this.
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.inner_mutex.lockUncancelable(io);
+            defer self.inner_mutex.unlock(io);
+            self.state = .shutdown;
+            self.stopping.store(true, .release);
+        }
         // SONNY-6636 (3): the restore thread reads the stalled Ready's data.
         if (self.restore_thread) |t| t.join();
         self.restore_thread = null;
@@ -3551,6 +3839,8 @@ pub const RaftNode = struct {
         self.snapshot_sends.deinit(self.allocator);
         for (self.held_entries.items[self.held_start..]) |h| self.allocator.free(h.data);
         self.held_entries.deinit(self.allocator);
+        self.skips.deinit();
+        self.peer_versions.deinit();
         self.inner.deinit();
         // Deinit + destroy the OWNED storage backing variant. FileStorage.deinit
         // releases the exclusive `.lock` flock so the dir can be re-opened by a
@@ -3621,7 +3911,7 @@ pub const RaftNode = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.inner_mutex.lockUncancelable(io);
         defer self.unlockInner();
-        if (self.stalled_ready != null) return error.RaftStoragePersistFailed;
+        if (self.pausedError()) |err| return err;
         try self.inner.step(from, msg);
         self.drainReady();
     }
@@ -3637,15 +3927,25 @@ pub const RaftNode = struct {
         self.collectSnapshot();
         // SONNY-6617: no election or heartbeat timer runs while a persist
         // failure is pending (a stalled leader lets the cluster fail over).
+        if (self.apply_stalled) return self.retryStalledApply();
         if (self.stalled_ready != null) return self.retryStalledPersist();
+        self.rejoinIfLogLost();
         try self.inner.tick(null);
+        // Its election timeout ran out: no leader sends anything.
+        if (self.inner.role != .follower) self.endLogGap();
         self.drainReady();
+        self.proposeMembership();
         if (self.snapshot_retry_wait > 0) self.snapshot_retry_wait -= 1;
         self.applyHeld();
         self.maybeStartSnapshot();
     }
 
     pub fn handleMessage(self: *RaftNode, from: u64, msg: Message) !void {
+        return self.handleFrame(from, .{}, msg);
+    }
+
+    /// `says`: what the frame that carried `msg` says of its sender.
+    pub fn handleFrame(self: *RaftNode, from: u64, says: raft_membership.Says, msg: Message) !void {
         // SONNY-6665: the Debug-only lost-chunk hook.
         if (msg == .install_snapshot and testDropsSnapshotChunk(from, msg.install_snapshot)) return;
         // SONNY-6567 (6b), SONNY-6631: the graphs the carried entries'
@@ -3653,14 +3953,14 @@ pub const RaftNode = struct {
         // `inner_mutex` (see `prehydrate_callback`). An entry not committed
         // yet only builds the resident indexes any first read builds.
         if (self.prehydrate_callback) |hydrate| switch (msg) {
-            .append_entries => |ae| for (ae.entries) |entry| hydrate(entry.command),
+            .append_entries => |ae| for (ae.entries) |entry| if (entry.command) |cmd| hydrate(cmd),
             else => {},
         };
         // Map geode Message to external raft library Message, preserving all data.
         var converted_entries: ?[]raft_lib.Entry = null;
         defer if (converted_entries) |ce| self.allocator.free(ce);
 
-        const raft_msg: raft_lib.Message = switch (msg) {
+        var raft_msg: raft_lib.Message = switch (msg) {
             .request_vote => |rv| .{ .request_vote = .{
                 .term = rv.term,
                 .candidate_id = rv.candidate_id,
@@ -3677,7 +3977,7 @@ pub const RaftNode = struct {
                 // Convert geode LogEntry[] to raft_lib Entry[]
                 const entries = try self.allocator.alloc(raft_lib.Entry, ae.entries.len);
                 for (ae.entries, 0..) |entry, i| {
-                    const data = try serializeCommand(self.allocator, entry.command);
+                    const data = try logEntryBytes(self.allocator, entry);
                     entries[i] = .{
                         .index = entry.index,
                         .term = entry.term,
@@ -3734,11 +4034,29 @@ pub const RaftNode = struct {
 
         // SONNY-6617: dropped while a persist failure is pending; the sender
         // retries (Raft tolerates message loss).
-        if (self.stalled_ready != null) {
+        if (self.paused()) {
             if (converted_entries) |ce| for (ce) |entry| self.allocator.free(entry.data);
-            log.debug("raft message dropped: Raft storage write pending retry", &.{Attr.uint("from", from)});
+            log.debug("raft message dropped: the node is paused, retrying a failed write, restore or apply", &.{Attr.uint("from", from)});
             return;
         }
+
+        if (self.refusesLogOf(from, msg)) {
+            if (converted_entries) |ce| for (ce) |entry| self.allocator.free(entry.data);
+            return;
+        }
+
+        if (self.membership) |m| {
+            const take = m.receive(&self.inner, from, says, &raft_msg) catch |err| blk: {
+                log.err("raft: this node could not save that it has to be admitted again; it takes nothing until it can", &.{Attr.string("error", @errorName(err))});
+                break :blk false;
+            };
+            if (!take) {
+                if (converted_entries) |ce| for (ce) |entry| self.allocator.free(entry.data);
+                return;
+            }
+        }
+
+        self.noteLogGap(raft_msg);
 
         // raft-0.1.3 RaftNode.step takes (from, msg); the older 3-arg form
         // (with a trailing thread-pool param) is gone.
@@ -3752,6 +4070,114 @@ pub const RaftNode = struct {
             }
         }
         self.drainReady();
+        if (self.membership) |m| m.received(&self.inner, says, raft_msg) catch |err| {
+            log.warn("raft: the cluster's id could not be saved; tried again with the leader's next message", &.{Attr.string("error", @errorName(err))});
+        };
+        self.proposeMembership();
+    }
+
+    /// As leader: the cluster's id, if it has none, and the admission of
+    /// nodes that lost their log. Under `inner_mutex`.
+    fn proposeMembership(self: *RaftNode) void {
+        const m = self.membership orelse return;
+        while (!self.paused() and !self.draining) {
+            const entry = (m.nextEntry(&self.inner, self.clusterCommandVersion()) catch |err| {
+                log.warn("raft: the leader cannot read its log for the cluster's id; tried again", &.{Attr.string("error", @errorName(err))});
+                return;
+            }) orelse break;
+            var buf: [22]u8 = undefined;
+            self.inner.propose(raft_membership.encode(entry, &buf)) catch |err| {
+                log.warn("raft: a cluster entry was not proposed; tried again", &.{Attr.string("error", @errorName(err))});
+                return;
+            };
+            m.noteProposed(entry) catch {};
+            self.drainReady();
+        }
+        self.noteForming();
+    }
+
+    fn noteForming(self: *RaftNode) void {
+        const m = self.membership orelse return;
+        self.forming.store(self.inner.role == .leader and !m.takesWritesNow(&self.inner), .release);
+    }
+
+    /// A node whose log ends before what the leader knows it acknowledged
+    /// may have lost votes too. Under `inner_mutex`.
+    fn rejoinIfLogLost(self: *RaftNode) void {
+        const m = self.membership orelse return;
+        if (!self.log_lost.load(.acquire) or m.says().join != 0) return;
+        m.drawNumber(raft_membership.randomNumber(), "its log lacks entries it had acknowledged") catch |err| {
+            log.err("raft: this node could not save that it has to be admitted again; tried again", &.{Attr.string("error", @errorName(err))});
+        };
+    }
+
+    /// `from`'s frame said what its store held when its log began. The last
+    /// one counts.
+    pub fn notePeerStoreBase(self: *RaftNode, from: u64, base: u64) void {
+        for (self.peers) |*p| if (p.id == from) @atomicStore(u64, &p.store_base, base, .release);
+    }
+
+    /// Whether `msg` is dropped because `from`'s log did not begin on the
+    /// store this node has. Such a node takes no entry, gives no vote and
+    /// gets none, so it neither applies the log to the wrong store nor
+    /// helps to elect a leader without the entries it lost. A snapshot
+    /// replaces the store, so that and what leads to it goes through; a log
+    /// that begins at a snapshot is not checked. Under `inner_mutex`.
+    fn refusesLogOf(self: *RaftNode, from: u64, msg: Message) bool {
+        const last = self.inner.log.lastIndex();
+        const own = self.store_base;
+        const theirs = for (self.peers) |*p| {
+            if (p.id == from) break @atomicLoad(u64, &p.store_base, .acquire);
+        } else return false;
+        const foreign = self.inner.log.snapshot_index == 0 and own > raft_store_base.unknown and
+            theirs != raft_store_base.unsaid and theirs != Peer.unheard and theirs != own and
+            // A leader that cannot tell: only a node without a log is new.
+            (theirs != raft_store_base.unknown or last == 0);
+        switch (msg) {
+            .append_entries => |ae| {
+                self.noteStoreMismatch(foreign, from);
+                // One past the end of the log is rejected by the library, and
+                // the leader then goes back, to its snapshot if it has one.
+                return foreign and ae.prev_log_index <= last;
+            },
+            .request_vote => return foreign,
+            else => return false,
+        }
+    }
+
+    fn noteStoreMismatch(self: *RaftNode, foreign: bool, from: u64) void {
+        if (self.store_mismatch.swap(foreign, .acq_rel) == foreign or !foreign) return;
+        log.err("raft: this node's store is not the one the cluster's log began with: it takes no entries and has no part in elections. Its data directory is empty, or another node's or an older one: rebuild it (src/distributed/README.md, \"Rebuild one node\")", &.{
+            Attr.uint("node_id", self.id),
+            Attr.uint("from", from),
+        });
+    }
+
+    /// `msg` is about to be stepped. One append past the end proves nothing:
+    /// a new leader begins there. Only when they go on for
+    /// `log_gap_limit_ms`, without a pause and from one leader, does the
+    /// leader count on entries that are gone. Under `inner_mutex`.
+    fn noteLogGap(self: *RaftNode, msg: raft_lib.Message) void {
+        const term, const gap = switch (msg) {
+            .append_entries => |ae| .{ ae.term, ae.prev_log_index > self.inner.log.lastIndex() },
+            .install_snapshot => |is| .{ is.term, false },
+            else => return,
+        };
+        if (term < self.inner.current_term) return;
+        if (!gap) return self.endLogGap();
+        const now = compat_milliTimestamp();
+        const since = self.log_gap_since_ms.load(.acquire);
+        const goes_on = since != 0 and self.log_gap_term == term and
+            now - self.log_gap_last_ms <= @divTrunc(@max(self.log_gap_limit_ms, 0), 3);
+        if (!goes_on) self.log_gap_since_ms.store(now, .release);
+        self.log_gap_term = term;
+        self.log_gap_last_ms = now;
+        self.log_lost.store(now - (if (goes_on) since else now) > self.log_gap_limit_ms, .release);
+    }
+
+    fn endLogGap(self: *RaftNode) void {
+        self.log_gap_since_ms.store(0, .release);
+        self.log_lost.store(false, .release);
     }
 
     pub fn proposeCommand(self: *RaftNode, cmd: Command) !u64 {
@@ -3765,6 +4191,12 @@ pub const RaftNode = struct {
     /// entry, which commits. The entry is this one only while the log holds
     /// `term` at `index` (`entryTerm`).
     pub fn proposeCommandTracked(self: *RaftNode, cmd: Command) !Proposal {
+        return self.proposeCommandIn(cmd, null);
+    }
+
+    /// `proposeCommandTracked`, only while this node leads in `term` (null:
+    /// in any).
+    pub fn proposeCommandIn(self: *RaftNode, cmd: Command, term: ?u64) !Proposal {
         // Serialize Command to bytes for the external raft library's propose().
         // Format: 1-byte tag | payload
         // Tags: 0=noop, 1=write, 2=graph_mutation, 3=schema_change,
@@ -3792,15 +4224,51 @@ pub const RaftNode = struct {
         try validateCommand(cmd);
         const cmd_bytes = try serializeCommand(self.allocator, cmd);
         defer self.allocator.free(cmd_bytes);
+        return self.proposeSerializedIn(cmd_bytes, term);
+    }
+
+    /// Propose a serialized command (`serializeCommand`, `versionedCommand`).
+    pub fn proposeSerialized(self: *RaftNode, cmd_bytes: []const u8) !Proposal {
+        return self.proposeSerializedIn(cmd_bytes, null);
+    }
+
+    /// N1: `term` is the one the write was evaluated in. A node that lost
+    /// and won the lead since has entries the write did not see.
+    pub fn proposeSerializedIn(self: *RaftNode, cmd_bytes: []const u8, term: ?u64) !Proposal {
         if (!self.lockInnerForRequest()) return error.GraphNotFound;
         defer self.unlockInner();
         // SONNY-6617: a node whose Raft storage write failed takes no write.
-        if (self.stalled_ready != null) return error.RaftStoragePersistFailed;
+        if (self.pausedError()) |err| return err;
         if (self.inner.role != .leader) return error.NotLeader;
+        if (term) |t| if (t != self.inner.current_term) return error.NotLeader;
+        self.noteForming();
+        if (self.forming.load(.acquire)) return error.ClusterForming;
+        if (commandVersion(cmd_bytes) > self.clusterCommandVersion()) return error.ClusterCommandVersionTooOld;
         try self.inner.propose(cmd_bytes);
         const proposal = Proposal{ .index = self.inner.log.lastIndex(), .term = self.inner.log.lastTerm() };
         self.drainReady();
+        // A node that is its own quorum commits while it persists: the next
+        // Ready has the entry to apply. It waited for the next tick.
+        if (!self.persistStalled() and self.inner.log.committed > self.inner.log.applied) self.drainReady();
         return proposal;
+    }
+
+    /// ST-1c: the highest command version every configured member
+    /// understands. A peer that has not been heard from, or advertises none,
+    /// counts as the oldest.
+    pub fn clusterCommandVersion(self: *const RaftNode) u32 {
+        var lowest = self.command_version;
+        for (self.peers) |*p| {
+            if (p.id == self.id) continue;
+            lowest = @min(lowest, @max(1, @atomicLoad(u32, &p.command_version, .acquire)));
+        }
+        return lowest;
+    }
+
+    /// ST-1c: `from` advertised `version` in a frame that passed the token
+    /// and replay checks. The last one counts: a peer may be downgraded.
+    pub fn notePeerCommandVersion(self: *RaftNode, from: u64, version: u32) void {
+        self.peer_versions.note(self.peers, from, version, compat_milliTimestamp());
     }
 
     /// SONNY-6844: the term of the entry this node's log holds at `index`,
@@ -3860,6 +4328,40 @@ pub const RaftNode = struct {
         return @atomicLoad(u64, &self.applied_index, .acquire);
     }
 
+    /// The highest term an entry applied here has. A leader whose own term it
+    /// is has applied everything the leaders before it left. Safe to call
+    /// from any thread.
+    pub fn appliedTerm(self: *const RaftNode) u64 {
+        return self.applied_term.load(.acquire);
+    }
+
+    /// The term this node leads in, null when it does not (`role`). Takes no
+    /// lock: a proposal checks it again (`proposeSerializedIn`).
+    pub fn leaderTerm(self: *RaftNode) ?u64 {
+        if (self.role() != .leader) return null;
+        return @atomicLoad(u64, &self.inner.current_term, .acquire);
+    }
+
+    /// No snapshot starts until `releaseSnapshots`: the caller waits for an
+    /// apply under a graph's lock, which a snapshot takes while it holds the
+    /// applies. False: one is running, or waits for the holds before.
+    pub fn holdSnapshots(self: *RaftNode) bool {
+        if (!self.lockInnerForRequest()) return false;
+        defer self.inner_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        if (self.snapshotsWanted()) return false;
+        _ = self.snapshot_holds.fetchAdd(1, .acq_rel);
+        return true;
+    }
+
+    pub fn releaseSnapshots(self: *RaftNode) void {
+        _ = self.snapshot_holds.fetchSub(1, .acq_rel);
+    }
+
+    /// A snapshot is running, or starts once the last hold ends.
+    pub fn snapshotsWanted(self: *const RaftNode) bool {
+        return self.snapshotInProgress() or self.snapshot_wanted.load(.acquire);
+    }
+
     /// Returns the COMMIT watermark of this node's inner Raft log -- the highest
     /// index known to be replicated to a quorum (distinct from `appliedIndex`,
     /// which is the highest index the state machine has applied locally). Raft
@@ -3882,8 +4384,45 @@ pub const RaftNode = struct {
     /// Returns the current Raft role of this node mirroring the inner
     /// library's state.  Falls through to `self.state` (which `drainReady`
     /// keeps in sync) so this remains correct under shutdown.
+    ///
+    /// I1: a paused leader sends no heartbeat and takes no write, so it says
+    /// follower: its writes answer "not the leader".
     pub fn role(self: *RaftNode) State {
+        if (self.state == .leader and (self.persistStalled() or self.forming.load(.acquire))) return .follower;
         return self.state;
+    }
+
+    /// I1: where and why this node is paused (`persistStalled`), null while
+    /// it is not. Safe to call from any thread.
+    pub fn pausedAt(self: *RaftNode) ?PausedAt {
+        if (!self.persistStalled()) {
+            if (self.store_mismatch.load(.acquire)) return .{ .entry_index = null, .error_name = "RaftStoreNotThisLog" };
+            if (self.log_lost.load(.acquire)) return .{ .entry_index = null, .error_name = "RaftLogLost" };
+            if (self.membership) |m| if (m.trouble()) |name| return .{ .entry_index = null, .error_name = name };
+            return null;
+        }
+        const index = self.paused_index.load(.acquire);
+        const code = self.paused_error.load(.acquire);
+        return .{
+            .entry_index = if (index == 0) null else index,
+            .error_name = if (code == 0) null else @errorName(@errorFromInt(code)),
+        };
+    }
+
+    fn notePausedError(self: *RaftNode, err: anyerror) void {
+        self.paused_error.store(@intFromError(err), .release);
+    }
+
+    pub fn applyErrors(self: *RaftNode) u64 {
+        return @atomicLoad(u64, &self.stats.apply_errors, .monotonic);
+    }
+
+    pub fn applyRetries(self: *RaftNode) u64 {
+        return @atomicLoad(u64, &self.stats.apply_retries, .monotonic);
+    }
+
+    pub fn decodeErrors(self: *RaftNode) u64 {
+        return @atomicLoad(u64, &self.stats.decode_errors, .monotonic);
     }
 
     /// Returns the current Raft term, read live from the inner library under
@@ -3911,6 +4450,8 @@ pub const RaftNode = struct {
         // SONNY-6541 (1): see `currentTerm`; no leader known then.
         if (!self.lockInnerForRequest()) return null;
         defer self.inner_mutex.unlock(io);
+        // I1: a paused leader leads nobody.
+        if (self.paused() and self.inner.role == .leader) return null;
         return self.inner.leader_id;
     }
 
@@ -3988,6 +4529,9 @@ pub const RaftNode = struct {
             return;
         };
 
+        self.noteForming();
+        // Elected: its store is the one the log goes on from.
+        if (self.inner.role == .leader) self.store_mismatch.store(false, .release);
         // raft-0.1.3 removed `Ready.soft_state`; the role and term live
         // directly on RaftNode now.  Sync our mirror state from there.
         self.state = switch (self.inner.role) {
@@ -4028,6 +4572,7 @@ pub const RaftNode = struct {
         self.notePersist(persist_start);
         persisted catch |err| {
             self.stall(rd);
+            self.notePausedError(err);
             log.err("raft storage write failed: this node sends no vote or reply, applies nothing and takes no Raft input until the write succeeds (retried every few ticks); check the Raft data directory (disk full, read-only, permissions)", &.{
                 Attr.string("error", @errorName(err)),
                 Attr.uint("node_id", self.id),
@@ -4046,6 +4591,7 @@ pub const RaftNode = struct {
             self.restoreSnapshot(snap) catch |err| {
                 self.stall(rd);
                 self.stalled_persisted = true;
+                self.notePausedError(err);
                 log.err("raft snapshot restore failed: this node sends no vote or reply, applies nothing and takes no Raft input until the restore succeeds (retried every few ticks); applying later entries without the snapshot's contents would diverge from the cluster", &.{
                     Attr.string("error", @errorName(err)),
                     Attr.uint("node_id", self.id),
@@ -4067,12 +4613,143 @@ pub const RaftNode = struct {
 
     /// SONNY-6617: keep `rd` and pause the node until `retryStalledPersist`
     /// gets it through.
-    fn stall(self: *RaftNode, rd: raft_lib.Ready) void {
+    fn stall(self: *RaftNode, rd: ?raft_lib.Ready) void {
         self.stalled_ready = rd;
         self.stalled_restored = false;
         self.stalled_persisted = false;
+        self.paused_index.store(0, .release);
+        self.paused_error.store(0, .release);
         @atomicStore(bool, &self.persist_stalled, true, .release);
         self.persist_failures = 1;
+        self.persist_backoff = 1;
+        self.persist_retry_wait = 0;
+    }
+
+    /// The node takes no Raft input: something of a Ready, or a held entry,
+    /// failed and is being retried. Under `inner_mutex`.
+    fn paused(self: *const RaftNode) bool {
+        return self.stalled_ready != null or self.apply_stalled;
+    }
+
+    fn pausedError(self: *const RaftNode) ?error{ RaftApplyFailed, RaftStoragePersistFailed } {
+        if (self.apply_stalled) return error.RaftApplyFailed;
+        if (self.stalled_ready != null) return error.RaftStoragePersistFailed;
+        return null;
+    }
+
+    /// PR-7: pause at the entry whose apply failed with `err`: `rd`'s, which
+    /// is persisted, restored and sent, or (null) the first held one.
+    fn stallApply(self: *RaftNode, rd: ?raft_lib.Ready, err: anyerror) void {
+        self.stall(rd);
+        self.stalled_persisted = rd != null;
+        self.stalled_restored = rd != null;
+        self.apply_stalled = true;
+        self.paused_index.store(self.sm_applied + 1, .release);
+        self.notePausedError(err);
+        log.err("raft: a committed entry could not be applied on this node: it takes no Raft input, applies nothing further and takes no snapshot until the entry applies (retried with backoff)", &.{
+            Attr.string("error", @errorName(err)),
+            Attr.uint("node_id", self.id),
+            Attr.uint("entry_index", self.sm_applied + 1),
+        });
+    }
+
+    /// PR-7: apply the entry `stallApply` paused at, and what follows it.
+    /// Under `inner_mutex`.
+    fn retryStalledApply(self: *RaftNode) void {
+        if (self.persist_retry_wait > 0) {
+            self.persist_retry_wait -= 1;
+            return;
+        }
+        if (self.appliesStopped()) return;
+        const retried = if (self.stalled_ready) |rd| self.applyReady(rd) else self.applyHeldUpTo(self.snapshot_policy.apply_budget_ns);
+        retried catch |err| {
+            self.paused_index.store(self.sm_applied + 1, .release);
+            self.notePausedError(err);
+            self.persist_failures += 1;
+            self.persist_retry_wait = self.persist_backoff;
+            self.persist_backoff = @min(self.persist_backoff * 2, persist_backoff_max_ticks);
+            log.err("raft: a committed entry still cannot be applied on this node; it remains paused", &.{
+                Attr.string("error", @errorName(err)),
+                Attr.uint("node_id", self.id),
+                Attr.uint("entry_index", self.sm_applied + 1),
+                Attr.uint("attempts", self.persist_failures),
+                Attr.uint("next_retry_ticks", self.persist_retry_wait),
+            });
+            self.skipPausedEntry(err);
+            return;
+        };
+        log.info("raft: the committed entry that had failed is applied; node resumes", &.{
+            Attr.uint("node_id", self.id),
+            Attr.uint("applied_index", self.sm_applied),
+            Attr.uint("attempts", self.persist_failures + 1),
+        });
+        self.clearStall();
+    }
+
+    /// I2: skip entry `index` once this node is paused at it. Call before the
+    /// node is ticked: a node past the entry refuses, one paused at another
+    /// entry refuses when it pauses.
+    pub fn requestSkip(self: *RaftNode, index: u64) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.inner_mutex.lockUncancelable(io);
+        defer self.inner_mutex.unlock(io);
+        if (if (self.inner.log.term(index)) |term| self.skips.contains(index, term) else |_| false) {
+            log.warn("raft: " ++ raft_skip.env_name ++ " names an entry this node has skipped already; unset it", &.{Attr.uint("entry_index", index)});
+            return;
+        }
+        if (self.skips.dir == null) return error.RaftSkipNeedsDurableStorage;
+        if (index <= self.inner.log.snapshot_index) {
+            log.err("raft: " ++ raft_skip.env_name ++ " REFUSED: this node applied the entry before its last snapshot; nothing is skipped", &.{
+                Attr.uint("entry_index", index),
+                Attr.uint("snapshot_index", self.inner.log.snapshot_index),
+            });
+            return;
+        }
+        self.skips.requested = index;
+        log.warn("raft: " ++ raft_skip.env_name ++ " is set: this node skips the entry if it pauses at it", &.{Attr.uint("entry_index", index)});
+    }
+
+    /// I2: the entry the node is paused at failed again with `err`: skip it
+    /// if the operator named it. Under `inner_mutex`.
+    fn skipPausedEntry(self: *RaftNode, err: anyerror) void {
+        const wanted = self.skips.requested orelse return;
+        const index = self.sm_applied + 1;
+        // A halted apply fails every entry; the entry is not what is wrong.
+        if (wanted != index or err == error.ReplicatedApplyHalted) {
+            self.skips.requested = null;
+            log.err("raft: " ++ raft_skip.env_name ++ " REFUSED: this node is not paused at that entry, or its applies are halted; nothing is skipped", &.{
+                Attr.uint("node_id", self.id),
+                Attr.uint("requested_index", wanted),
+                Attr.uint("paused_index", index),
+                Attr.string("error", @errorName(err)),
+            });
+            return;
+        }
+        const term = self.inner.log.term(index) catch 0;
+        self.skips.record(.{ .index = index, .term = term }) catch |e| {
+            log.err("raft: the entry to skip could not be recorded; the node remains paused and tries again", &.{
+                Attr.uint("entry_index", index),
+                Attr.string("error", @errorName(e)),
+            });
+            return;
+        };
+        self.skips.requested = null;
+        self.persist_retry_wait = 0;
+        log.err("raft: SKIPPING a committed entry because an operator said so: what it writes is missing here, except for what its failed applies had written. Every node of the cluster must skip the same entry, or they differ", &.{
+            Attr.uint("node_id", self.id),
+            Attr.uint("entry_index", index),
+            Attr.uint("entry_term", term),
+            Attr.string("error", @errorName(err)),
+        });
+    }
+
+    fn clearStall(self: *RaftNode) void {
+        self.stalled_ready = null;
+        self.stalled_restored = false;
+        self.stalled_persisted = false;
+        self.apply_stalled = false;
+        @atomicStore(bool, &self.persist_stalled, false, .release);
+        self.persist_failures = 0;
         self.persist_backoff = 1;
         self.persist_retry_wait = 0;
     }
@@ -4143,6 +4820,11 @@ pub const RaftNode = struct {
     /// SONNY-6636 (3): start restoring `snap` (the stalled Ready's) on the
     /// restore thread. Under `inner_mutex`.
     fn startRestore(self: *RaftNode, snap: raft_lib.Snapshot) void {
+        if (self.stopping.load(.acquire)) {
+            self.restore_error = error.NodeStopping;
+            self.restore_state.store(@intFromEnum(RestoreState.failed), .release);
+            return;
+        }
         self.restore_state.store(@intFromEnum(RestoreState.running), .release);
         self.restore_thread = std.Thread.spawn(.{}, restoreWorker, .{ self, snap }) catch |err| {
             self.restore_error = err;
@@ -4166,7 +4848,9 @@ pub const RaftNode = struct {
         const outcome: anyerror!void = blk: {
             const owned = self.committedSnapshotData(snap) catch |err| break :blk err;
             defer if (owned) |d| self.allocator.free(d);
-            break :blk restore(self.allocator, owned orelse snap.data, snap.metadata.index, snap.metadata.term);
+            const data = owned orelse snap.data;
+            self.snapshot_outdated.store(raft_snapshot_manager.lacksCatalogs(data), .release);
+            break :blk restore(self.allocator, data, snap.metadata.index, snap.metadata.term);
         };
         if (outcome) |_| {
             self.restore_state.store(@intFromEnum(RestoreState.succeeded), .release);
@@ -4216,6 +4900,7 @@ pub const RaftNode = struct {
             }
             const outcome = self.collectRestore() orelse return;
             outcome catch |err| {
+                self.notePausedError(err);
                 self.persist_failures += 1;
                 self.persist_retry_wait = self.persist_backoff;
                 self.persist_backoff = @min(self.persist_backoff * 2, persist_backoff_max_ticks);
@@ -4261,6 +4946,7 @@ pub const RaftNode = struct {
             };
         };
         retried catch |err| {
+            self.notePausedError(err);
             self.persist_failures += 1;
             self.persist_retry_wait = self.persist_backoff;
             self.persist_backoff = @min(self.persist_backoff * 2, persist_backoff_max_ticks);
@@ -4276,13 +4962,7 @@ pub const RaftNode = struct {
             Attr.uint("node_id", self.id),
             Attr.uint("attempts", self.persist_failures + 1),
         });
-        self.stalled_ready = null;
-        self.stalled_restored = false;
-        self.stalled_persisted = false;
-        @atomicStore(bool, &self.persist_stalled, false, .release);
-        self.persist_failures = 0;
-        self.persist_backoff = 1;
-        self.persist_retry_wait = 0;
+        self.clearStall();
         if (rd.snapshot) |snap| self.sm_applied = @max(self.sm_applied, snap.metadata.index);
         self.finishReady(rd);
     }
@@ -4294,8 +4974,8 @@ pub const RaftNode = struct {
     }
 
     /// SONNY-6617: true while a failed Raft storage write (or, SONNY-6622, a
-    /// failed snapshot restore) is pending retry (the node takes no Raft
-    /// input and sends nothing). For health checks.
+    /// failed snapshot restore, or, PR-7, a failed apply) is pending retry
+    /// (the node takes no Raft input and sends nothing). For health checks.
     pub fn persistStalled(self: *RaftNode) bool {
         return @atomicLoad(bool, &self.persist_stalled, .acquire);
     }
@@ -4329,37 +5009,94 @@ pub const RaftNode = struct {
             }
         }
 
-        // Apply committed entries -- deserialize the tag-prefixed command bytes
+        self.ready_applied = 0;
+        self.applyReady(rd) catch |err| self.stallApply(rd, err);
+    }
+
+    /// Steps 4-5 of `drainReady`: apply `rd`'s committed entries from
+    /// `ready_applied` on, then advance past the Ready. An error is the
+    /// entry's there, which this node could not apply (PR-7): the Ready is
+    /// not advanced.
+    fn applyReady(self: *RaftNode, rd: raft_lib.Ready) anyerror!void {
         const apply_io = std.Io.Threaded.global_single_threaded.io();
         const apply_start = std.Io.Clock.awake.now(apply_io);
+        defer @atomicStore(u64, &self.applied_index, self.sm_applied, .release);
         // SONNY-6636 (b): while a snapshot copies the state machine, and
         // until what it held back is applied, entries are held in order.
-        if (self.applies_held or self.heldCount() > 0) {
-            self.holdEntries(rd.committed_entries);
-        } else {
-            for (rd.committed_entries) |entry| self.applyEntry(entry.index, entry.kind, entry.data);
+        while (self.ready_applied < rd.committed_entries.len) : (self.ready_applied += 1) {
+            const entry = rd.committed_entries[self.ready_applied];
+            if (self.appliesStopped() or self.heldCount() > 0) {
+                try self.holdEntry(entry);
+            } else {
+                try self.applyEntry(entry.index, entry.term, entry.kind, entry.data);
+            }
         }
         const apply_ns: u64 = @intCast(@max(0, apply_start.durationTo(std.Io.Clock.awake.now(apply_io)).nanoseconds));
         if (apply_ns > self.stats.apply_max_ns) self.stats.apply_max_ns = apply_ns;
 
-        // `advanceApply()` returns `!void`; this void fn logs on failure —
-        // the next ready() reports ReadyNotAdvanced if it was skipped.
-        self.inner.advanceApply() catch |err| {
+        // `advanceApply()` returns `!void`; this logs on failure — the next
+        // ready() reports ReadyNotAdvanced if it was skipped.
+        advanceInner(&self.inner) catch |err| {
             log.warn("raft advance error", &.{Attr.string("error", @errorName(err))});
         };
-        if (!self.applies_held and self.heldCount() == 0) self.sm_applied = @max(self.sm_applied, self.inner.log.applied);
-        @atomicStore(u64, &self.applied_index, self.sm_applied, .release);
+        if (!self.appliesStopped() and self.heldCount() == 0) self.sm_applied = @max(self.sm_applied, self.inner.log.applied);
     }
 
-    const HeldEntry = struct { index: u64, kind: raft_lib.EntryKind, data: []u8 };
+    // CANARY: REQ=REQ-AUDIT-R3-LOG-END; FEATURE="DistributedCluster"; ASPECT=LogEndAfterTruncation; STATUS=TESTED; TEST=tests/test_audit_raft_log_end.zig; OWNER=distributed; UPDATED=2026-12-23
+    /// `advanceApply()`, then the log's end as storage has it. The raft
+    /// library (v0.2.9, `RaftLog.stableTo`) keeps the old last index when a
+    /// leader replaced the log's end by fewer entries. No entry is there, so
+    /// the last term read as 0 and the node voted for any candidate: one
+    /// without a committed entry could win, and the entry was lost. A
+    /// snapshot installed while `drainReady` synced the one before it is not
+    /// in storage yet.
+    pub fn advanceInner(inner: *raft_lib.RaftNode) !void {
+        try inner.advanceApply();
+        inner.log.cached_storage_last_index = @max(try inner.storage.lastIndex(), inner.log.snapshot_index);
+    }
+
+    // CANARY: REQ=REQ-AUDIT-R2-APPLIES-STOPPED; FEATURE="DistributedCluster"; ASPECT=OneApplyGate; STATUS=TESTED; TEST=tests/test_audit_raft_cluster.zig; OWNER=distributed; UPDATED=2026-12-23
+    /// No entry may be applied now: something copies the state machine's
+    /// files. Whatever stops applies is named here and nowhere else; every
+    /// apply path asks, and `applyEntry`, the only caller of
+    /// `apply_callback`, refuses. Under `inner_mutex`.
+    fn appliesStopped(self: *const RaftNode) bool {
+        return self.applies_held;
+    }
+
+    const HeldEntry = struct { index: u64, term: u64, kind: raft_lib.EntryKind, data: []u8 };
 
     fn heldCount(self: *const RaftNode) usize {
         return self.held_entries.items.len - self.held_start;
     }
 
-    /// Apply one committed entry (`apply_callback`). Under `inner_mutex`.
-    fn applyEntry(self: *RaftNode, index: u64, kind: raft_lib.EntryKind, data: []const u8) void {
+    /// Apply one committed entry (`apply_callback`). An entry that does not
+    /// decode, or that every node fails alike (`isDeterministicApplyError`),
+    /// is skipped here as on the others. Any other failure is this node's
+    /// own and is returned: the entry does not count as applied, or the node
+    /// would differ from the others for good (PR-7). Under `inner_mutex`.
+    fn applyEntry(self: *RaftNode, index: u64, term: u64, kind: raft_lib.EntryKind, data: []const u8) anyerror!void {
+        if (self.appliesStopped()) return error.RaftAppliesStopped;
         if (kind == .normal and data.len > 0) apply: {
+            if (self.skips.contains(index, term)) {
+                log.err("raft: entry SKIPPED on this node, as recorded when an operator told it to (" ++ raft_skip.env_name ++ ")", &.{
+                    Attr.uint("node_id", self.id),
+                    Attr.uint("entry_index", index),
+                });
+                break :apply;
+            }
+            // ST-1c: the other nodes may understand it: wait for the upgrade.
+            if (commandVersion(data) > self.command_version) {
+                self.countApplyFailure(index);
+                return error.RaftCommandTooNew;
+            }
+            if (raft_membership.decode(data)) |entry| {
+                if (self.membership) |m| m.apply(entry) catch |err| {
+                    self.countApplyFailure(index);
+                    return err;
+                };
+                break :apply;
+            }
             const callback = self.apply_callback orelse break :apply;
             // GAP-0889 (F1): a committed entry that fails to decode is
             // skipped loudly — fabricating an inert `.write` here would
@@ -4373,58 +5110,61 @@ pub const RaftNode = struct {
             // free (`raft_apply.applyCommand`); it was dropped, and a
             // create's 8-byte id leaked per committed entry per node.
             const applied = callback(self.allocator, cmd, index) catch |err| blk: {
-                log.err("Raft apply_callback failed — committed entry not applied", &.{
+                self.countApplyFailure(index);
+                if (!isDeterministicApplyError(err)) return err;
+                log.err("Raft apply_callback failed — committed entry not applied, on any node", &.{
                     Attr.string("error", @errorName(err)),
                     Attr.uint("entry_index", index),
                     Attr.uint("term", self.current_term),
                 });
-                self.stats.apply_errors += 1;
                 break :blk null;
             };
             if (applied) |result| self.allocator.free(result);
+            if (self.skips.requested == index) {
+                self.skips.requested = null;
+                log.err("raft: " ++ raft_skip.env_name ++ " REFUSED: this node applied the entry, so it is not skipped here; a node that did skip it now differs from this one and must be rebuilt", &.{
+                    Attr.uint("node_id", self.id),
+                    Attr.uint("entry_index", index),
+                });
+            }
         }
         self.stats.entries_applied += 1;
         self.snapshot_bytes_since +|= data.len;
         self.sm_applied = @max(self.sm_applied, index);
+        if (term > self.applied_term.load(.monotonic)) self.applied_term.store(term, .release);
     }
 
-    /// SONNY-6636 (b): keep copies of `entries` (the Ready's, freed by
-    /// `advanceApply`) to apply after the snapshot. One that cannot be
-    /// copied is applied now, after everything held before it, and the
-    /// running snapshot no longer reflects one index: it is dropped.
-    fn holdEntries(self: *RaftNode, entries: []const raft_lib.Entry) void {
-        for (entries) |entry| {
-            const copied = blk: {
-                const data = self.allocator.dupe(u8, entry.data) catch break :blk false;
-                self.held_entries.append(self.allocator, .{ .index = entry.index, .kind = entry.kind, .data = data }) catch {
-                    self.allocator.free(data);
-                    break :blk false;
-                };
-                break :blk true;
-            };
-            if (copied) continue;
-            log.err("raft: out of memory holding a committed entry during a snapshot; applying it now and dropping the snapshot", &.{Attr.uint("entry_index", entry.index)});
-            self.snapshot_job_spoiled = true;
-            self.applyHeldUpTo(std.math.maxInt(u64));
-            self.applyEntry(entry.index, entry.kind, entry.data);
-        }
+    /// M4: an entry that fails is counted once; its retries apart.
+    fn countApplyFailure(self: *RaftNode, index: u64) void {
+        const counter = if (index == self.failed_index) &self.stats.apply_retries else &self.stats.apply_errors;
+        _ = @atomicRmw(u64, counter, .Add, 1, .monotonic);
+        self.failed_index = index;
+    }
+
+    /// SONNY-6636 (b): keep a copy of `entry` (the Ready's, freed by
+    /// `advanceApply`) to apply after the snapshot.
+    fn holdEntry(self: *RaftNode, entry: raft_lib.Entry) !void {
+        const data = try self.allocator.dupe(u8, entry.data);
+        errdefer self.allocator.free(data);
+        try self.held_entries.append(self.allocator, .{ .index = entry.index, .term = entry.term, .kind = entry.kind, .data = data });
     }
 
     /// SONNY-6636 (b): apply held entries, oldest first, for at most
     /// `SnapshotPolicy.apply_budget_ns` (at least one), once the snapshot no
     /// longer holds them. Under `inner_mutex`.
     fn applyHeld(self: *RaftNode) void {
-        if (self.applies_held or self.heldCount() == 0) return;
-        self.applyHeldUpTo(self.snapshot_policy.apply_budget_ns);
+        if (self.appliesStopped() or self.heldCount() == 0) return;
+        self.applyHeldUpTo(self.snapshot_policy.apply_budget_ns) catch |err| self.stallApply(null, err);
     }
 
-    fn applyHeldUpTo(self: *RaftNode, budget_ns: u64) void {
+    fn applyHeldUpTo(self: *RaftNode, budget_ns: u64) anyerror!void {
         const io = std.Io.Threaded.global_single_threaded.io();
         const start = std.Io.Clock.awake.now(io);
+        defer @atomicStore(u64, &self.applied_index, self.sm_applied, .release);
         while (self.held_start < self.held_entries.items.len) {
             const h = self.held_entries.items[self.held_start];
+            try self.applyEntry(h.index, h.term, h.kind, h.data);
             self.held_start += 1;
-            self.applyEntry(h.index, h.kind, h.data);
             self.allocator.free(h.data);
             const spent: u64 = @intCast(@max(0, start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds));
             if (spent >= budget_ns) break;
@@ -4434,7 +5174,6 @@ pub const RaftNode = struct {
             self.held_start = 0;
             self.sm_applied = @max(self.sm_applied, self.inner.log.applied);
         }
-        @atomicStore(u64, &self.applied_index, self.sm_applied, .release);
     }
 
     /// SONNY-6636 (b): a snapshot from the leader covers the held entries
@@ -4490,15 +5229,21 @@ pub const RaftNode = struct {
     /// state machine reflects exactly the index the snapshot records.
     /// Under `inner_mutex`.
     fn maybeStartSnapshot(self: *RaftNode) void {
-        if (self.snapshot_create_callback == null or !self.snapshot_policy.enabled()) return;
-        if (self.snapshotInProgress() or self.stalled_ready != null) return;
-        if (self.applies_held or self.heldCount() > 0 or self.snapshot_retry_wait > 0) return;
+        self.snapshot_wanted.store(false, .release);
+        if (self.snapshot_create_callback == null or !self.snapshot_policy.enabled() or self.stopping.load(.acquire)) return;
+        if (self.snapshotInProgress() or self.paused()) return;
+        if (self.appliesStopped() or self.heldCount() > 0 or self.snapshot_retry_wait > 0) return;
         const index = self.sm_applied;
         if (index != self.inner.log.applied) return;
         const since = index -| self.inner.log.snapshot_index;
         if (since == 0) return;
         const p = self.snapshot_policy;
-        if (!((p.entries > 0 and since >= p.entries) or (p.bytes > 0 and self.snapshot_bytes_since >= p.bytes))) return;
+        const renew = self.snapshot_outdated.load(.acquire) and self.clusterCommandVersion() >= COMMAND_VERSION;
+        if (!renew and !((p.entries > 0 and since >= p.entries) or (p.bytes > 0 and self.snapshot_bytes_since >= p.bytes))) return;
+        if (self.snapshot_holds.load(.acquire) > 0) {
+            self.snapshot_wanted.store(true, .release);
+            return;
+        }
         _ = self.inner.log.term(index) catch return;
         // SONNY-6665: raft's point for a snapshot taken now (the applied
         // index, its term and the configuration), which the staged snapshot
@@ -4509,7 +5254,6 @@ pub const RaftNode = struct {
         };
         self.snapshot_job_point = point;
         self.applies_held = true;
-        self.snapshot_job_spoiled = false;
         self.snapshot_job_index = point.index;
         self.snapshot_job_term = point.term;
         self.snapshot_job_bytes = 0;
@@ -4536,11 +5280,16 @@ pub const RaftNode = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         const start = std.Io.Clock.awake.now(io);
         const create = self.snapshot_create_callback.?;
-        const outcome = blk: {
+        raft_snapshot_manager.cancel_flag = &self.stopping;
+        const outcome: anyerror![]u8 = blk: {
             // Not while a restore swaps the files.
             self.state_machine_io_mutex.lockUncancelable(io);
             defer self.state_machine_io_mutex.unlock(io);
-            break :blk create(self.allocator, self.snapshot_job_index, self.snapshot_job_term);
+            if (self.stopping.load(.acquire)) break :blk error.SnapshotCancelled;
+            const data = create(self.allocator, self.snapshot_job_index, self.snapshot_job_term) catch |err| break :blk err;
+            if (!self.stopping.load(.acquire)) break :blk data;
+            self.allocator.free(data);
+            break :blk error.SnapshotCancelled;
         };
         self.snapshot_job_ns = @intCast(@max(0, start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds));
         const data = outcome catch |err| {
@@ -4594,13 +5343,13 @@ pub const RaftNode = struct {
             self.backOffSnapshot(self.snapshot_job_error, index);
             return;
         }
-        const dropped = self.snapshot_job_spoiled or self.stalled_ready != null or index <= self.inner.log.snapshot_index;
+        const dropped = self.paused() or index <= self.inner.log.snapshot_index;
         const io = std.Io.Threaded.global_single_threaded.io();
         const start = std.Io.Clock.awake.now(io);
         const committed: anyerror!void = if (dropped) error.SnapshotOutOfDate else self.inner.commitSnapshot(&staged.?);
         committed catch |err| switch (err) {
             error.SnapshotOutOfDate => {
-                log.info("raft: snapshot dropped (an entry was applied during it, or a newer snapshot is installed or pending)", &.{
+                log.info("raft: snapshot dropped (the node is paused, or a newer snapshot is installed)", &.{
                     Attr.uint("node_id", self.id),
                     Attr.uint("snapshot_index", index),
                 });
@@ -4614,6 +5363,7 @@ pub const RaftNode = struct {
         const ns: u64 = @intCast(@max(0, start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds));
         if (ns > self.stats.snapshot_install_max_ns) self.stats.snapshot_install_max_ns = ns;
         self.stats.snapshots_taken += 1;
+        self.snapshot_outdated.store(false, .release);
         self.snapshot_bytes_since = 0;
         self.snapshot_backoff = 1;
         log.info("raft: snapshot taken; the Raft log is compacted up to it", &.{
@@ -4680,16 +5430,19 @@ pub const RaftNode = struct {
             .file => |fs| {
                 var reader = (try fs.openSnapshotReader()) orelse return error.NoSnapshot;
                 defer reader.close();
+                try self.refuseOlderReceiver(req.to, &reader);
                 try raft_lib.streamSnapshot(self.allocator, &reader, req, t);
             },
             .tde_file => |tde| {
                 const snap = (try tde.loadSnapshotUnlocked()) orelse return error.NoSnapshot;
                 defer raft_lib.freeSnapshot(self.allocator, snap);
                 var reader = raft_lib.MemorySnapshotReader.init(snap);
+                try self.refuseOlderReceiver(req.to, &reader);
                 try raft_lib.streamSnapshot(self.allocator, &reader, req, t);
             },
             .in_memory => {
                 var reader = raft_lib.MemorySnapshotReader.init(mem_snap orelse return error.NoSnapshot);
+                try self.refuseOlderReceiver(req.to, &reader);
                 try raft_lib.streamSnapshot(self.allocator, &reader, req, t);
             },
         }
@@ -4699,6 +5452,20 @@ pub const RaftNode = struct {
             Attr.uint("snapshot_index", req.index),
             Attr.uint("offset", req.offset),
         });
+    }
+
+    /// A peer whose frames name no store base is a build that cannot restore
+    /// a snapshot with catalogs: it would pause on it.
+    fn refuseOlderReceiver(self: *RaftNode, to: u64, reader: anytype) !void {
+        const base = for (self.peers) |*p| {
+            if (p.id == to) break @atomicLoad(u64, &p.store_base, .acquire);
+        } else return;
+        if (base != raft_store_base.unsaid) return;
+        var magic: [4]u8 = undefined;
+        if (try reader.readAt(&magic, 0) != magic.len) return;
+        if (!std.mem.eql(u8, &magic, raft_snapshot_manager.durable_snapshot_magic)) return;
+        log.err("raft: a follower needs a snapshot and runs a build that cannot restore this node's; upgrade it", &.{Attr.uint("to", to)});
+        return error.SnapshotReceiverTooOld;
     }
 
     /// Look up a peer by id.  Returns null if the id isn't in `self.peers`.
@@ -4732,6 +5499,7 @@ pub const RaftNode = struct {
     /// mirror is refreshed only in `drainReady`, and the bridge fires while
     /// `inner.step` / `inner.tick` is still running.
     fn dispatchRaftLibMessageWithDest(self: *RaftNode, to: u64, msg: raft_lib.Message) !void {
+        if (msg == .request_vote) if (self.membership) |m| if (!m.asksForVotes(&self.inner)) return;
         return self.dispatchToPeer(to, self.inner.current_term, msg);
     }
 
@@ -4876,19 +5644,7 @@ fn raftLibMessageToGeode(allocator: Allocator, msg: raft_lib.Message) !Message {
             for (ae.entries, 0..) |e, i| {
                 const owned: ?[]u8 = if (e.data.len > 0) try allocator.dupe(u8, e.data) else null;
                 errdefer if (owned) |b| allocator.free(b);
-                // GAP-0889 (F1): outbound transit — same posture as the inbound
-                // path above: forward the raw bytes verbatim, but log so a
-                // poisoned entry in the log is visible while replicating.
-                const cmd = if (owned) |b|
-                    (deserializeCommand(b) catch |err| fallback: {
-                        log.warn("Raft outbound entry decode failed — forwarding raw bytes", &.{
-                            Attr.string("error", @errorName(err)),
-                            Attr.uint("entry_index", e.index),
-                        });
-                        break :fallback Command{ .write = b };
-                    })
-                else
-                    Command{ .write = e.data };
+                const cmd = if (owned) |b| transitCommand(b, e.index) else null;
                 entries[i] = .{
                     .term = e.term,
                     .index = e.index,

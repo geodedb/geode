@@ -60,17 +60,23 @@ fn printStorageUsage() void {
         "Examples:\n" ++
         "  geode storage verify --data-dir /var/lib/geode\n" ++
         "  geode storage verify --check tde-page-tail --data-dir /var/lib/geode\n" ++
+        "  geode storage verify --check raft-log --data-dir /var/lib/geode\n" ++
         "\n", .{});
 }
 
 const verify_usage =
     "Usage: geode storage verify [--data-dir <dir>] [--check <name>]\n" ++
-    "Checks: graph_store, tde-page-tail\n" ++
+    "Checks: graph_store, tde-page-tail, raft-log\n" ++
     "  tde-page-tail reads the store files without opening the store and\n" ++
     "  reports, as JSON, the pages still in the page-encryption envelope of\n" ++
     "  graph_storage <= 0.4.11 (AES-GCM tag over the last 16 page bytes) and\n" ++
     "  the records they lost. Needs GEODE_TDE_KEY to list the records. Exit 1\n" ++
     "  while any record is damaged (see geode storage repair --tde-page-tail).\n" ++
+    "  raft-log reads a cluster node's Raft log without opening the store and\n" ++
+    "  reports, as JSON, the entries a build before 2026-12-22 rewrote, those\n" ++
+    "  that do not decode and those of a newer version. Exit 1 if there are any\n" ++
+    "  (src/distributed/README.md, \"A paused node\").\n" ++
+    "  only_cluster_entries: the log is whole and no write is in it.\n" ++
     "The data directory is the one `geode serve` opens: --data-dir, else\n" ++
     "GEODE_DATA_DIR, else the per-user default (created if missing, as the\n" ++
     "server does). A directory that cannot be opened is an error (exit 1).\n" ++
@@ -131,6 +137,11 @@ fn cmdStorageVerify(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usi
     if (check_filter) |check| {
         if (std.mem.eql(u8, check, "tde-page-tail")) {
             const ok = runTdePageTailCheck(allocator, data_dir);
+            lock.release();
+            std.process.exit(if (ok) @intFromEnum(ExitCode.success) else @intFromEnum(ExitCode.general_error));
+        }
+        if (std.mem.eql(u8, check, "raft-log")) {
+            const ok = runRaftLogCheck(allocator, data_dir);
             lock.release();
             std.process.exit(if (ok) @intFromEnum(ExitCode.success) else @intFromEnum(ExitCode.general_error));
         }
@@ -225,6 +236,25 @@ fn runTdePageTailCheck(allocator: std.mem.Allocator, data_dir: []const u8) bool 
         std.debug.print("Error: pages in the graph_storage <= 0.4.11 envelope were found; set GEODE_TDE_KEY to list the records they lost.\n", .{});
     } else if (!report.ok()) {
         std.debug.print("Records were lost from pages written by graph_storage <= 0.4.11 (SONNY-6441); see geode storage repair --tde-page-tail.\n", .{});
+    }
+    return report.ok();
+}
+
+/// I7: `geode storage verify --check raft-log`: the JSON report on stdout.
+/// True when this build applies every entry of the log.
+fn runRaftLogCheck(allocator: std.mem.Allocator, data_dir: []const u8) bool {
+    const raft_dir = std.fs.path.join(allocator, &.{ data_dir, "raft" }) catch return false;
+    defer allocator.free(raft_dir);
+    const report = geode.distributed.raft_log_check.scan(allocator, raft_dir) catch |err| {
+        std.debug.print("Error: cannot read the Raft log in {s} ({s}); nothing was verified.\n", .{ raft_dir, @errorName(err) });
+        return false;
+    };
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    report.writeJson(&aw.writer) catch return false;
+    writeStdout(aw.written());
+    if (report.rewritten.count > 0) {
+        std.debug.print("This node's Raft log differs from the leader's: rebuild the node from the cluster (src/distributed/README.md, \"A paused node\").\n", .{});
     }
     return report.ok();
 }

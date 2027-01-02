@@ -23,6 +23,8 @@
 //    test-sonny6636-snapshot-over-quic): node 3 starts behind the leader's
 //    compacted log and is shut down (`ClusterCoordinator.deinit`) while its
 //    restore thread runs, under CPU load.
+// 3. A coordinator stops while its snapshot thread copies: the snapshot is
+//    given up, and `stop` returns after the thread ended.
 //
 // CANARY: REQ=REQ-SONNY-6667-DEDUP-RESTORE-RACE; FEATURE="DistributedCluster"; ASPECT=Regression; STATUS=TESTED; TEST=tests/test_sonny6667_dedup_restore_race.zig; OWNER=distributed; UPDATED=2026-11-16
 
@@ -321,4 +323,122 @@ test "SONNY-6667: a coordinator shut down while its restore thread runs frees no
     third.deinit();
     a.destroy(third);
     std.debug.print("SONNY-6667: node 3 shut down in {d} ms\n", .{nowMillis() - t0});
+}
+
+// ---------------------------------------------------------------------------
+// 3. `stop()` ends the snapshot thread: `geode serve` flushes and frees the
+//    store between `stop()` and `deinit()`.
+// ---------------------------------------------------------------------------
+
+const Held = struct {
+    var entered: std.atomic.Value(bool) = .init(false);
+    var left: std.atomic.Value(bool) = .init(false);
+    var saw_stop: bool = false;
+    var result: ?anyerror = null;
+
+    /// Holds the snapshot thread until the node stops (30 s at most), then
+    /// takes the real snapshot of the store.
+    fn create(allocator: std.mem.Allocator, index: u64, term: u64) anyerror![]u8 {
+        entered.store(true, .release);
+        defer left.store(true, .release);
+        const deadline = nowMillis() + 30_000;
+        while (!snapshot_manager.cancelled() and nowMillis() < deadline) sleepMs(5);
+        saw_stop = snapshot_manager.cancelled();
+        sleepMs(500);
+        return geode.distributed.raft_apply.createSnapshotCallbackFn(allocator, index, term) catch |err| {
+            result = err;
+            return err;
+        };
+    }
+};
+
+// CANARY: REQ=REQ-AUDIT-RAFT-STOP-QUIESCE; FEATURE="DistributedCluster"; ASPECT=Regression; STATUS=TESTED; TEST=tests/test_sonny6667_dedup_restore_race.zig; OWNER=distributed; UPDATED=2026-12-24
+test "a coordinator that stops during a snapshot gives it up and returns after its thread ended" {
+    if (comptime builtin.mode != .Debug) return error.SkipZigTest; // insecure peer TLS + self-signed listeners
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+
+    if (setenv("GEODE_CLUSTER_INSECURE", "1", 1) != 0) return error.SetEnvFailed;
+    defer _ = unsetenv("GEODE_CLUSTER_INSECURE");
+    if (setenv("GEODE_CLUSTER_TOKEN", token, 1) != 0) return error.SetEnvFailed;
+    defer _ = unsetenv("GEODE_CLUSTER_TOKEN");
+    raft_consensus.useRealQuicInTests(true);
+    defer raft_consensus.useRealQuicInTests(false);
+    _ = unsetenv("GEODE_DATA_DIR");
+    graph_store.deinitGlobalStore();
+    defer graph_store.setDataDirOverride(a, null);
+
+    const store_dir = try std.fmt.allocPrint(a, "{s}/store", .{dir});
+    defer a.free(store_dir);
+    const store = try graph_store.initGlobalStore(a, store_dir);
+    defer {
+        geode.execution.cleanupCatalogInstance();
+        graph_store.deinitGlobalStore();
+    }
+    try store.loadFromFile();
+    for (0..100) |_| _ = try store.createNode(&.{"StopSnap"});
+
+    for (&ports, 0..) |*p, i| p.* = try test_ports.freeUdpPortExcept(ports[0..i]);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var nodes: [2]*ClusterCoordinator = undefined;
+    var made: usize = 0;
+    defer for (nodes[0..made]) |c| {
+        c.deinit();
+        a.destroy(c);
+    };
+    for (0..2) |i| {
+        nodes[i] = try initNode(a, arena.allocator(), i + 1, dir);
+        made += 1;
+        nodes[i].raft.snapshot_policy = raft_consensus.SnapshotPolicy.disabled;
+        try nodes[i].start();
+    }
+    const two: []const *ClusterCoordinator = nodes[0..2];
+    try waitUntil(nowMillis() + 30_000, two, hasLeader);
+    const leader = leaderOf(two).?;
+    {
+        leader.raft.inner_mutex.lockUncancelable(io);
+        defer leader.raft.inner_mutex.unlock(io);
+        leader.raft.snapshot_create_callback = &Held.create;
+        leader.raft.snapshot_policy = .{ .entries = 1, .bytes = 0 };
+    }
+    _ = try leader.proposeWrite(.{ .write = "stop-snapshot" });
+    const deadline = nowMillis() + 30_000;
+    while (!Held.entered.load(.acquire)) {
+        if (nowMillis() > deadline) return error.SnapshotNeverStarted;
+        sleepMs(1);
+    }
+
+    const t0 = nowMillis();
+    leader.stop();
+    const took = nowMillis() - t0;
+    std.debug.print("stopped during a snapshot in {d} ms\n", .{took});
+    try std.testing.expect(Held.left.load(.acquire));
+    try std.testing.expect(leader.raft.snapshot_thread == null);
+    try std.testing.expect(Held.saw_stop);
+    try std.testing.expectEqual(@as(?anyerror, error.SnapshotCancelled), Held.result);
+    // Not the 30 s a snapshot that ignores the stop would take here.
+    try std.testing.expect(took < 20_000);
+}
+
+test "an archive is given up inside a file once its cancel flag is set" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "page.db", .data = "0123456789" });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var b = try geode.graph_archive.Builder.init(a);
+    defer b.deinit(a);
+    b.cancel = &cancel;
+    try std.testing.expectEqual(@as(u32, 1), try b.appendTree(a, dir, "g"));
+    cancel.store(true, .release);
+    try std.testing.expectError(error.ArchiveCancelled, b.appendTree(a, dir, "g"));
+    try std.testing.expectEqual(@as(u32, 1), b.files);
 }

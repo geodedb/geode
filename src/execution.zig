@@ -20,6 +20,7 @@ pub const UpdateCounts = update_counts.UpdateCounts;
 const undo_index_repair = @import("execution/undo_index_repair.zig");
 // SONNY-3348 (round 19): a statement's replicated writes, one entry or none.
 const statement_proposals = @import("distributed/statement_proposals.zig");
+const write_gate = @import("distributed/write_gate.zig");
 const log = logging.scoped("execution");
 const Attr = logging.Attr;
 
@@ -424,6 +425,14 @@ pub fn ensureCatalogInstance(allocator: std.mem.Allocator) !*catalog_mod.Catalog
     defer if (data_dir_owned) |owned| allocator.free(owned);
 
     const instance = try catalog_mod.Catalog.init(catalog_singleton_allocator, data_dir);
+    // A crash can come between a Raft snapshot restore's writes of the graph
+    // registry and of the catalog. A failure keeps the rows: the registry's
+    // uuid is the one that finds a graph's files.
+    instance.followGraphRegistry(allocator) catch |err| {
+        log.warn("catalog load: the graph uuids could not be brought in line with the graph registry; the next load tries again", &.{
+            Attr.string("error", @errorName(err)),
+        });
+    };
     pruneRowsOfMissingGraphs(allocator, instance);
     // SONNY-2846: the graphs the loaded UNIQUE rows apply in are closed to
     // the server's bulk fast paths (`graph_store.uniqueFenced`). Fail
@@ -1963,11 +1972,14 @@ fn executeProgramInScratch(allocator: std.mem.Allocator, program: *const ast.Pro
                 .Commit => {
                     if (last_result) |*result| result.deinit(allocator);
                     if (last_data_result) |*result| result.deinit(allocator);
+                    const end_error = txn_undo_log.failedTxnEnd(txn_failure orelse error.TransactionAborted);
+                    const answer = txn_undo_log.storedAnswer();
                     if (!context.defer_failed_txn_rollback) {
                         var rb = executeStatementWithContext(allocator, .Rollback, current_context) catch null;
                         if (rb) |*r| r.deinit(allocator);
+                        txn_undo_log.setStoredAnswer(answer); // with its cause
                     }
-                    return txn_failure orelse error.TransactionAborted;
+                    return end_error;
                 },
                 else => continue, // rejected: never executed
             }
@@ -1991,6 +2003,9 @@ fn executeProgramInScratch(allocator: std.mem.Allocator, program: *const ast.Pro
         // writer (WriteConflict) was undone; it runs again, a bounded number
         // of times (`retryAfterWriteConflict`).
         const stmt_result = retry: {
+            // N1: on a cluster leader it reads what the statements before
+            // it wrote.
+            if (stmt_idx > 0 and !is_transaction_control) write_gate.beforeStatement() catch |err| break :retry err;
             var attempt: u32 = 0;
             while (true) : (attempt += 1) {
                 const r = executeStatementWithContext(allocator, stmt, current_context);
@@ -2550,7 +2565,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                             });
                             // SONNY-3348 (round 19, m3): reported, not
                             // only logged: the body is partly applied.
-                            return error.RollbackIncomplete;
+                            return if (rb_err == error.TransactionWritesStored) rb_err else error.RollbackIncomplete;
                         };
                         return err;
                     };
@@ -2568,7 +2583,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                         log.err("Failed to roll back a transaction body", &.{
                             Attr.string("error", @errorName(rb_err)),
                         });
-                        return error.RollbackIncomplete;
+                        return if (rb_err == error.TransactionWritesStored) rb_err else error.RollbackIncomplete;
                     };
                     return error.SessionCommitFailed;
                 };
@@ -2579,7 +2594,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                         log.err("Failed to roll back a transaction body", &.{
                             Attr.string("error", @errorName(rb_err)),
                         });
-                        return error.RollbackIncomplete;
+                        return if (rb_err == error.TransactionWritesStored) rb_err else error.RollbackIncomplete;
                     };
                     return error.SessionCommitFailed;
                 };
@@ -2687,16 +2702,18 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                 // SONNY-3348 (round 19, m3): the undo continues past a
                 // change it cannot undo, and ROLLBACK then fails with
                 // 40003: the transaction is over, and partly applied.
-                var rollback_complete = true;
+                // Audit round 7: or statements of it are stored in the
+                // cluster, and stay (`error.TransactionWritesStored`).
+                var end_error: ?error{ RollbackIncomplete, TransactionWritesStored } = null;
                 undo_log.rollback(store) catch |err| {
                     log.err("Failed to rollback transaction", &.{
                         Attr.string("error", @errorName(err)),
                     });
-                    rollback_complete = false;
+                    end_error = if (err == error.TransactionWritesStored) error.TransactionWritesStored else error.RollbackIncomplete;
                 };
                 // SONNY-3191 (N-4): as at COMMIT.
                 graph_store.releaseThreadTxnHold();
-                if (!rollback_complete) return error.RollbackIncomplete;
+                if (end_error) |err| return err;
 
                 break :blk "transaction rolled back";
             } else "no transaction active";

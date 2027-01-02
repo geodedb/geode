@@ -1859,7 +1859,7 @@ pub const CompactPropertyMap = struct {
     }
 };
 
-fn isInternalPersistedPropertyKey(key: []const u8) bool {
+pub fn isInternalPersistedPropertyKey(key: []const u8) bool {
     return std.mem.eql(u8, key, INTERNAL_NODE_ID_PROPERTY_KEY) or
         std.mem.eql(u8, key, INTERNAL_EDGE_ID_PROPERTY_KEY) or
         std.mem.eql(u8, key, INTERNAL_TENANT_ID_PROPERTY_KEY);
@@ -2646,38 +2646,13 @@ pub const GraphQuarantineError = error{ GraphQuarantined, ChecksumMismatch, Data
 /// Every other error, the storage corruption errors, an authentication
 /// failure of an encrypted page, `LabelDictionaryDiverged`, the side-file
 /// errors and an I/O error (EIO) included, quarantines the graph as before.
-pub const TransientHydrationError = error{
-    OutOfMemory,
-    SystemResources,
-    ProcessFdQuotaExceeded,
-    SystemFdQuotaExceeded,
-    ThreadQuotaExceeded,
-    LockedMemoryLimitExceeded,
-    NoSpaceLeft,
-    DiskQuota,
-    WouldBlock,
-    DeviceBusy,
-};
+pub const TransientHydrationError = graph_storage_adapter.TransientStorageError;
 
 /// What a read that hydrates a graph can fail with: the graph is
 /// quarantined, or this access's build failed transiently.
 pub const HydrationReadError = GraphQuarantineError || TransientHydrationError;
 
-fn transientHydrationError(err: anyerror) ?TransientHydrationError {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.SystemResources => error.SystemResources,
-        error.ProcessFdQuotaExceeded => error.ProcessFdQuotaExceeded,
-        error.SystemFdQuotaExceeded => error.SystemFdQuotaExceeded,
-        error.ThreadQuotaExceeded => error.ThreadQuotaExceeded,
-        error.LockedMemoryLimitExceeded => error.LockedMemoryLimitExceeded,
-        error.NoSpaceLeft => error.NoSpaceLeft,
-        error.DiskQuota => error.DiskQuota,
-        error.WouldBlock => error.WouldBlock,
-        error.DeviceBusy => error.DeviceBusy,
-        else => null,
-    };
-}
+const transientHydrationError = graph_storage_adapter.transientStorageError;
 
 const QuarantineCause = enum(u8) {
     unknown,
@@ -9605,6 +9580,29 @@ pub const GraphStore = struct {
 
     pub fn removeNodeProperty(self: *GraphStore, node_id: u64, key: []const u8) void {
         if (statementWritesFenced()) return; // SONNY-3348
+        var engine_refused = false;
+        self.removeNodePropertyReporting(node_id, key, &engine_refused) catch |err| {
+            if (!engine_refused) return undoRecordFailed(err);
+            log.err("adapter removeNodeProperty failed", &.{
+                Attr.string("error", @errorName(err)),
+                Attr.int("node_id", @intCast(node_id)),
+            });
+            voidWriteFailed(err);
+        };
+    }
+
+    // CANARY: REQ=REQ-AUDIT-C1-APPLY-WRITE-FAILS; FEATURE="DistributedCluster"; ASPECT=CheckedPropertyRemove; STATUS=TESTED; TEST=tests/test_audit_raft_apply_failures.zig; OWNER=storage; UPDATED=2026-12-22
+    /// C1: `removeNodeProperty` that returns its failure, for a caller outside
+    /// a statement (a Raft apply), where the void one only logs it. On error
+    /// nothing changed. A node or a key that is not there is a no-op.
+    pub fn removeNodePropertyChecked(self: *GraphStore, node_id: u64, key: []const u8) !void {
+        try statementWriteFence();
+        var engine_refused = false;
+        return self.removeNodePropertyReporting(node_id, key, &engine_refused);
+    }
+
+    /// `engine_refused` tells a failed engine write from a failure before it.
+    fn removeNodePropertyReporting(self: *GraphStore, node_id: u64, key: []const u8, engine_refused: *bool) !void {
         self.ensureNodeGraphHydrated(node_id); // PHASE 1b chokepoint (hydrate before write)
         // C3 (review-0023): hydrate the node body on miss — without this the
         // resident-only gates below turn a REMOVE on a cold (post-warm-reopen)
@@ -9612,10 +9610,10 @@ pub const GraphStore = struct {
         // rationale and the write-lock safety argument.
         // SONNY-6607 (2): a node that cannot be read fails the statement with
         // the read's error (`undoRecordFailed`); it was the no-op above.
-        _ = self.nodes.getOrHydratePtr(node_id) catch |err| return undoRecordFailed(err);
+        _ = try self.nodes.getOrHydratePtr(node_id);
         if (isInternalPersistedPropertyKey(key)) return;
         // SONNY-3348 (round 18): the value it removes.
-        self.undoRecordNodeProperty(node_id, key, true) catch |err| return undoRecordFailed(err);
+        try self.undoRecordNodeProperty(node_id, key, true);
         // SONNY-6268: the map's shrunken slice is allocated before the
         // adapter write, so the in-memory removal after it cannot fail (it
         // could, and then compacted in place into a slice shorter than its
@@ -9623,27 +9621,13 @@ pub const GraphStore = struct {
         // A failure to allocate it, or of the adapter write, changes nothing
         // and fails the statement (out of memory) or is logged (the adapter).
         const node_meta = self.nodes.get(node_id) orelse return;
-        const reservation = node_meta.properties.reserveRemove(key) catch |err| return undoRecordFailed(err);
+        const reservation = try node_meta.properties.reserveRemove(key);
         var reserved = reservation != null;
         defer if (reserved) node_meta.properties.cancelRemove(reservation.?);
         if (global_vtable) |vt| {
-            const node = node_meta;
-            const slot_id = self.requireNodeSlot(node.graph_name, node_id) catch |err| {
-                log.err("adapter node-slot lookup failed during removeNodeProperty", &.{
-                    Attr.string("error", @errorName(err)),
-                    Attr.int("node_id", @intCast(node_id)),
-                    Attr.string("graph", node.graph_name),
-                });
-                return voidWriteFailed(err);
-            };
-            vt.removeNodePropertyFn(vt.ctx, node.graph_name, slot_id, key) catch |err| {
-                log.err("adapter removeNodeProperty failed", &.{
-                    Attr.string("error", @errorName(err)),
-                    Attr.int("node_id", @intCast(node_id)),
-                    Attr.string("graph", node.graph_name),
-                });
-                return voidWriteFailed(err);
-            };
+            errdefer engine_refused.* = true;
+            const slot_id = try self.requireNodeSlot(node_meta.graph_name, node_id);
+            try vt.removeNodePropertyFn(vt.ctx, node_meta.graph_name, slot_id, key);
         }
         {
             // Caveat "B" COMPLETENESS (GAP-B): if `key` is a composite component,
@@ -9716,6 +9700,7 @@ pub const GraphStore = struct {
     pub fn addNodeLabel(self: *GraphStore, node_id: u64, label: []const u8) !void {
         try statementWriteFence(); // SONNY-3348
         self.ensureNodeGraphHydrated(node_id); // PHASE 1b chokepoint (hydrate before write)
+        _ = try self.nodes.getOrHydratePtr(node_id); // C2: as setNodeProperty
         try self.undoRecordNodeLabel(node_id, label, true); // SONNY-3348 (round 18)
         const adapter_add: ?AdapterVTable = if (global_vtable) |vt| (if (vt.addNodeLabelFn != null) vt else null) else null;
         const node_meta = self.nodes.get(node_id) orelse {
@@ -9833,6 +9818,7 @@ pub const GraphStore = struct {
     pub fn removeNodeLabel(self: *GraphStore, node_id: u64, label: []const u8) !void {
         try statementWriteFence(); // SONNY-3348
         self.ensureNodeGraphHydrated(node_id); // PHASE 1b chokepoint (hydrate before write)
+        _ = try self.nodes.getOrHydratePtr(node_id); // C2: as setNodeProperty
         try self.undoRecordNodeLabel(node_id, label, false); // SONNY-3348 (round 18)
         const adapter_remove: ?AdapterVTable = if (global_vtable) |vt| (if (vt.removeNodeLabelFn != null) vt else null) else null;
         const node_meta = self.nodes.get(node_id) orelse {
@@ -16568,6 +16554,28 @@ pub const GraphStore = struct {
         return (try self.getNodePtrHydratedChecked(node_id)) != null;
     }
 
+    // CANARY: REQ=REQ-AUDIT-C2-APPLY-NOT-FOUND; FEATURE="DistributedCluster"; ASPECT=AbsentOrUnreadable; STATUS=TESTED; TEST=tests/test_audit_raft_apply_failures.zig; OWNER=storage; UPDATED=2026-12-22
+    /// C2: make `graph_name` ready for a Raft entry's writes, or fail: it
+    /// exists, its first-touch build ran, and it is not quarantined. A write
+    /// on a graph that failed one of these found none of its nodes.
+    pub fn prepareGraphForReplicatedWrite(self: *GraphStore, graph_name: []const u8) !void {
+        self.ensureGraphForReplicatedWrite(graph_name) catch |err| switch (err) {
+            error.GraphAlreadyExists => {},
+            else => return err,
+        };
+        try self.ensureGraphHydratedForReplicatedApply(graph_name);
+        if (self.graphQuarantineError(graph_name)) |err| return err;
+    }
+
+    /// C2: is node `node_id` not in `graph_name`, for a caller that prepared
+    /// the graph? Its IdMap, which maps every durable node, answers; the
+    /// cache of node bodies does not. Without a storage engine the cache is
+    /// the store.
+    pub fn nodeAbsentFromGraph(self: *GraphStore, graph_name: []const u8, node_id: u64) bool {
+        if (global_vtable == null) return !self.nodes.contains(node_id);
+        return self.nodeSlotOf(graph_name, node_id) == null;
+    }
+
     /// Does edge `edge_id` exist (hydrating it)? For the undo (SONNY-6594:
     /// as `nodeExistsForUndo`).
     pub fn edgeExistsForUndo(self: *GraphStore, edge_id: u64) !bool {
@@ -17253,7 +17261,7 @@ var global_vtable: ?AdapterVTable = null;
 /// instead of writing (after letting `after` such calls through): the engine
 /// is not touched, as with a write the engine refused. `.none` (the default)
 /// is a no-op; only tests set it.
-pub const AdapterWriteFault = enum(u8) { none, set_edge_property, remove_edge_property, delete_node, delete_edge };
+pub const AdapterWriteFault = enum(u8) { none, set_edge_property, remove_edge_property, delete_node, delete_edge, create_edge, set_node_property, remove_node_property, add_node_label, remove_node_label };
 var g_adapter_write_fault = std.atomic.Value(u8).init(0);
 var g_adapter_write_fault_after = std.atomic.Value(usize).init(0);
 
@@ -17880,7 +17888,18 @@ pub fn releaseGraphLock(handle: GraphLockHandle) void {
             releaseStoreLock();
         }
     }
+    if (handle.is_write) {
+        if (t_after_write_release) |run| if (!graph_storage_adapter.threadHoldsAnyGraphOrStoreLock()) {
+            t_after_write_release = null;
+            run();
+        };
+    }
 }
+
+/// Runs once on this thread when it has released its last graph lock after a
+/// write: a cluster leader waits there for the apply of what it proposed
+/// (`distributed/write_gate.zig`), which can need the locks the statement held.
+pub threadlocal var t_after_write_release: ?*const fn () void = null;
 
 pub fn initGlobalAdapter(allocator: std.mem.Allocator, data_dir: []const u8) !*graph_storage_adapter.StorageAdapter {
     if (global_adapter) |existing| {
@@ -17939,6 +17958,7 @@ pub fn initGlobalAdapter(allocator: std.mem.Allocator, data_dir: []const u8) !*g
         const raw = std.mem.span(raw_z);
         break :blk !(std.mem.eql(u8, raw, "0") or std.mem.eql(u8, raw, "false") or std.mem.eql(u8, raw, "no"));
     };
+    if (tde_key) |key| try graph_storage_adapter.refusePlaintextStore(allocator, data_dir, key);
     const adapter = try graph_storage_adapter.StorageAdapter.init(allocator, data_dir, gs.GraphConfig{
         .data_dir = data_dir,
         .encryption_key = tde_key,
@@ -17992,6 +18012,7 @@ pub fn initGlobalAdapter(allocator: std.mem.Allocator, data_dir: []const u8) !*g
             return castAdapter(ctx).createNode(graph_name, labels);
         }
         fn createEdge(ctx: *anyopaque, graph_name: []const u8, from_id: u64, to_id: u64, label: []const u8, public_id: u64) anyerror!u64 {
+            if (adapterWriteFault(.create_edge)) return error.InjectedAdapterFault;
             // GAP-ENT-0024: inline public id — the adapter guards public_id != 0.
             return castAdapter(ctx).createEdgeWithPublicId(graph_name, from_id, to_id, label, public_id);
         }
@@ -18004,9 +18025,11 @@ pub fn initGlobalAdapter(allocator: std.mem.Allocator, data_dir: []const u8) !*g
             return castAdapter(ctx).deleteEdge(graph_name, from_id, to_id, edge_id);
         }
         fn setNodeProperty(ctx: *anyopaque, graph_name: []const u8, node_id: u64, key: []const u8, value: PropertyValue) anyerror!void {
+            if (adapterWriteFault(.set_node_property)) return error.InjectedAdapterFault;
             return castAdapter(ctx).setNodeProperty(graph_name, node_id, key, value);
         }
         fn removeNodeProperty(ctx: *anyopaque, graph_name: []const u8, node_id: u64, key: []const u8) anyerror!void {
+            if (adapterWriteFault(.remove_node_property)) return error.InjectedAdapterFault;
             return castAdapter(ctx).removeNodeProperty(graph_name, node_id, key);
         }
         fn setEdgeProperty(ctx: *anyopaque, graph_name: []const u8, from_id: u64, to_id: u64, edge_id: u64, key: []const u8, value: PropertyValue) anyerror!void {
@@ -18018,9 +18041,11 @@ pub fn initGlobalAdapter(allocator: std.mem.Allocator, data_dir: []const u8) !*g
             return castAdapter(ctx).removeEdgeProperty(graph_name, from_id, to_id, edge_id, key);
         }
         fn addNodeLabel(ctx: *anyopaque, graph_name: []const u8, node_id: u64, label: []const u8) anyerror!void {
+            if (adapterWriteFault(.add_node_label)) return error.InjectedAdapterFault;
             return castAdapter(ctx).addNodeLabel(graph_name, node_id, label);
         }
         fn removeNodeLabel(ctx: *anyopaque, graph_name: []const u8, node_id: u64, label: []const u8) anyerror!void {
+            if (adapterWriteFault(.remove_node_label)) return error.InjectedAdapterFault;
             return castAdapter(ctx).removeNodeLabel(graph_name, node_id, label);
         }
         fn deinitAdapter(ctx: *anyopaque) void {
@@ -18058,6 +18083,7 @@ pub fn openDetachedAdapter(allocator: std.mem.Allocator, data_dir: []const u8) !
     const gs = @import("graph_storage");
     const tde = @import("storage/tde_file_encryption.zig");
     const tde_key = try tde.loadKey(allocator);
+    if (tde_key) |key| try graph_storage_adapter.refusePlaintextStore(allocator, data_dir, key);
     return graph_storage_adapter.StorageAdapter.init(allocator, data_dir, gs.GraphConfig{
         .data_dir = data_dir,
         .encryption_key = tde_key,
@@ -18495,13 +18521,14 @@ pub threadlocal var test_idmap_lookup_hook: ?*const fn ([]const u8) void = null;
 fn statementWriteFence() @import("eval.zig").StatementFailure!void {
     // SONNY-3348 (round 18, I1): a replay of a statement's undo record, or a
     // transaction's undo, is never refused.
-    if (statement_undo.suspended()) return;
+    // Nor is a Raft apply, on whatever thread: its entry is committed.
+    if (statement_undo.suspended() or t_replicated_apply_depth > 0) return;
     if (@import("eval.zig").pendingStatementFailure()) |err| return err;
 }
 
 /// SONNY-3348: `statementWriteFence` for the methods that return nothing.
 fn statementWritesFenced() bool {
-    if (statement_undo.suspended()) return false;
+    if (statement_undo.suspended() or t_replicated_apply_depth > 0) return false;
     return @import("eval.zig").pendingStatementFailure() != null;
 }
 

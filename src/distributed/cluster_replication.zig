@@ -84,9 +84,10 @@ pub const FtsApplyOp = enum { create, upsert, delete };
 /// no-ops unless it is the process-global store — only that store has FTS
 /// adapter state). `graph` is the payload's target graph. The wrapper
 /// resolves the node's labels from the store by `node_id`; for `.delete` the
-/// hook fires pre-delete so labels are still resolvable. Must not fail the
-/// apply: the hook returns void and logs internally.
-pub const FtsApplyHook = *const fn (store: *GraphStore, graph: []const u8, node_id: u64, op: FtsApplyOp) void;
+/// hook fires pre-delete so labels are still resolvable. An error fails the
+/// entry, which is applied again: calling the hook again must be harmless.
+/// Any other index an entry maintains must follow the same rule.
+pub const FtsApplyHook = *const fn (store: *GraphStore, graph: []const u8, node_id: u64, op: FtsApplyOp) anyerror!void;
 
 var g_fts_apply_hook: ?FtsApplyHook = null;
 
@@ -97,8 +98,8 @@ pub fn setFtsApplyHook(hook: ?FtsApplyHook) void {
     g_fts_apply_hook = hook;
 }
 
-inline fn fireFtsApplyHook(store: *GraphStore, graph: []const u8, node_id: u64, op: FtsApplyOp) void {
-    if (g_fts_apply_hook) |hook| hook(store, graph, node_id, op);
+inline fn fireFtsApplyHook(store: *GraphStore, graph: []const u8, node_id: u64, op: FtsApplyOp) !void {
+    if (g_fts_apply_hook) |hook| try hook(store, graph, node_id, op);
 }
 
 // CANARY: REQ=REQ-SONNY-6433-FOLLOWER-FTS-REBUILD; FEATURE="DistributedCluster"; ASPECT=ApplyQueuesRemovedText; STATUS=TESTED; TEST=tests/test_sonny6433_follower_fts_rebuild.zig; OWNER=distributed; UPDATED=2026-11-12
@@ -107,14 +108,17 @@ inline fn fireFtsApplyHook(store: *GraphStore, graph: []const u8, node_id: u64, 
 /// full-text index for a rebuild when a SET replaces a non-empty string or a
 /// REMOVE drops one (`fts_index_ops.queueRebuildForRemovedText`) and rebuilds
 /// them at the statement's end. The apply functions below report the same
-/// losses through `FtsApplyTextHooks.removed` (after the write; the
-/// property's key) and end each applied entry with `FtsApplyTextHooks.flush`,
+/// losses through `FtsApplyTextHooks.removed` (before the write, so that
+/// an entry that fails has recorded the loss; the property's key), end their
+/// writes to a graph with `FtsApplyTextHooks.flush`, and the whole entry with
+/// `ended`,
 /// so a follower drops the old words as the leader does (it appended the
 /// new text and kept the old). Both run on the apply thread, a follower's
 /// only writer (every write on a follower is refused).
 pub const FtsApplyTextHooks = struct {
-    removed: *const fn (store: *GraphStore, graph: []const u8, node_id: u64, key: []const u8) void,
-    flush: *const fn (store: *GraphStore) void,
+    removed: *const fn (store: *GraphStore, graph: []const u8, node_id: u64, key: []const u8) anyerror!void,
+    flush: *const fn (store: *GraphStore, graph: []const u8) anyerror!void,
+    ended: *const fn (applied: bool) void,
 };
 
 var g_fts_apply_text_hooks: ?FtsApplyTextHooks = null;
@@ -124,12 +128,17 @@ pub fn setFtsApplyTextHooks(hooks: ?FtsApplyTextHooks) void {
     g_fts_apply_text_hooks = hooks;
 }
 
-inline fn fireFtsRemovedText(store: *GraphStore, graph: []const u8, node_id: u64, key: []const u8) void {
-    if (g_fts_apply_text_hooks) |h| h.removed(store, graph, node_id, key);
+inline fn fireFtsRemovedText(store: *GraphStore, graph: []const u8, node_id: u64, key: []const u8) !void {
+    if (g_fts_apply_text_hooks) |h| try h.removed(store, graph, node_id, key);
 }
 
-inline fn fireFtsFlush(store: *GraphStore) void {
-    if (g_fts_apply_text_hooks) |h| h.flush(store);
+inline fn fireFtsFlush(store: *GraphStore, graph: []const u8) !void {
+    if (g_fts_apply_text_hooks) |h| try h.flush(store, graph);
+}
+
+/// A Raft entry was applied, or failed and will be applied again.
+pub fn ftsEntryEnded(applied: bool) void {
+    if (g_fts_apply_text_hooks) |h| h.ended(applied);
 }
 
 /// Does setting (or, `new` null, removing) `key` take a non-empty string
@@ -141,6 +150,14 @@ fn losesText(store: *GraphStore, node_id: u64, key: []const u8, new: ?PropertyVa
     if (old != .String or old.String.len == 0) return false;
     const n = new orelse return true;
     return n != .String or !std.mem.eql(u8, n.String, old.String);
+}
+
+// CANARY: REQ=REQ-AUDIT-C2-APPLY-NOT-FOUND; FEATURE="DistributedCluster"; ASPECT=SkipOnlyAbsent; STATUS=TESTED; TEST=tests/test_audit_raft_apply_failures.zig; OWNER=distributed; UPDATED=2026-12-22
+/// C2: a write that did not find `node_id` is skipped only when the graph
+/// does not hold the node (a later entry deleted it, this one replayed). A
+/// node the graph maps but could not be read fails the entry.
+fn skipAbsentNode(store: *GraphStore, graph: []const u8, node_id: u64) !void {
+    if (!store.nodeAbsentFromGraph(graph, node_id)) return error.NodeUnreadable;
 }
 
 pub const Prop = struct { key: []const u8, value: PropertyValue };
@@ -278,10 +295,7 @@ pub fn applyNodeCreatePayload(allocator: std.mem.Allocator, store: *GraphStore, 
     defer scratch.deinit();
 
     const graph = try r.graphName();
-    store.ensureGraphForReplicatedWrite(graph) catch |err| switch (err) {
-        error.GraphAlreadyExists => {},
-        else => return err,
-    };
+    try store.prepareGraphForReplicatedWrite(graph);
 
     const nlabels = try r.readU16();
     var labels = std.ArrayList([]const u8).empty;
@@ -289,10 +303,9 @@ pub fn applyNodeCreatePayload(allocator: std.mem.Allocator, store: *GraphStore, 
     var li: usize = 0;
     while (li < nlabels) : (li += 1) try labels.append(allocator, try r.str16());
 
-    var newly_created = true;
     store.createNodeWithId(node_id, labels.items, graph) catch |err| switch (err) {
         // Already created by a prior apply of THIS committed entry — idempotent.
-        error.NodeAlreadyExists => newly_created = false,
+        error.NodeAlreadyExists => {},
         else => return err,
     };
 
@@ -306,11 +319,11 @@ pub fn applyNodeCreatePayload(allocator: std.mem.Allocator, store: *GraphStore, 
     // FTS symmetry: maintain covering fulltext indexes exactly like the
     // executor's CREATE path (crud_operations.zig:1228). Fired after the
     // props land so the wrapper indexes the node's current property values.
-    // Only for NEWLY created nodes: a restart re-apply (NodeAlreadyExists
-    // tolerated above) must NOT re-fire — the engine is append-only with no
-    // doc dedup, so a second upsert would duplicate postings and inflate the
-    // restarted follower's search counts vs non-restarted nodes.
-    if (newly_created) fireFtsApplyHook(store, graph, node_id, .create);
+    // M1: for a node an earlier apply of this entry created too: that apply
+    // may have failed, or the process ended, before the node was indexed.
+    // `.create` indexes a node only if the index does not hold it.
+    try fireFtsApplyHook(store, graph, node_id, .create);
+    try fireFtsFlush(store, graph);
 
     return node_id;
 }
@@ -523,7 +536,7 @@ fn readProp(r: *Reader, scratch: std.mem.Allocator) !Prop {
         3 => .{ .Bool = (try r.byte()) != 0 },
         4 => .{ .String = try r.str32() },
         TAG_DECIMAL => .{ .Decimal = .{ .coeff = try r.readI128(), .scale = try r.byte() } },
-        TAG_ENCODED => property_value_codec.decodePropertyValue(scratch, try r.str32()) catch return CodecError.CorruptPayload,
+        TAG_ENCODED => property_value_codec.decodePropertyValue(scratch, try r.str32()) catch |err| return if (err == error.OutOfMemory) err else CodecError.CorruptPayload,
         else => return CodecError.CorruptPayload,
     };
     return .{ .key = key, .value = val };
@@ -569,10 +582,7 @@ fn applyMultiCreatePayloadAt(
     defer scratch.deinit();
 
     const graph = try r.graphName();
-    store.ensureGraphForReplicatedWrite(graph) catch |err| switch (err) {
-        error.GraphAlreadyExists => {},
-        else => return err,
-    };
+    try store.prepareGraphForReplicatedWrite(graph);
 
     const node_count = try r.readU16();
     if (node_count > MAX_MULTI_NODES) return CodecError.CorruptPayload;
@@ -589,9 +599,8 @@ fn applyMultiCreatePayloadAt(
         var li: usize = 0;
         while (li < nlabels) : (li += 1) try labels.append(allocator, try r.str16());
 
-        var newly_created = true;
         store.createNodeWithId(node_id, labels.items, graph) catch |err| switch (err) {
-            error.NodeAlreadyExists => newly_created = false, // idempotent re-apply
+            error.NodeAlreadyExists => {}, // idempotent re-apply
             else => return err,
         };
 
@@ -604,11 +613,10 @@ fn applyMultiCreatePayloadAt(
 
         // FTS symmetry: per created node, after its props land. Edges below
         // carry no FTS content (executor maintains FTS only on node paths).
-        // Only for NEWLY created nodes: restart re-apply (NodeAlreadyExists
-        // tolerated above) must not re-fire — the engine is append-only with
-        // no doc dedup, so duplicate postings would inflate search counts.
-        if (newly_created) fireFtsApplyHook(store, graph, node_id, .create);
+        // M1: on a re-apply too (see applyNodeCreatePayload).
+        try fireFtsApplyHook(store, graph, node_id, .create);
     }
+    try fireFtsFlush(store, graph);
 
     const edge_count = try r.readU16();
     if (edge_count > MAX_MULTI_EDGES) return CodecError.CorruptPayload;
@@ -631,9 +639,16 @@ fn applyMultiCreatePayloadAt(
         // Every replica applies an entry onto the same state, so all of them
         // skip it or none does.
         var created = true;
-        store.createEdgeWithId(edge_id, from_id, to_id, edge_type, graph) catch |err| switch (err) {
+        // M2: a re-applied entry finds its edge in the store, which after a
+        // restart is not resident: `createEdgeWithId` alone would write it a
+        // second time.
+        const exists = (try store.getEdgePtrHydratedChecked(edge_id)) != null;
+        if (!exists) store.createEdgeWithId(edge_id, from_id, to_id, edge_type, graph) catch |err| switch (err) {
             error.EdgeAlreadyExists => {}, // idempotent re-apply
-            error.NodeSlotMappingMissing, error.NodeNotFound => created = false,
+            error.NodeSlotMappingMissing, error.NodeNotFound => {
+                if (!store.nodeAbsentFromGraph(graph, from_id) and !store.nodeAbsentFromGraph(graph, to_id)) return err;
+                created = false;
+            },
             else => return err,
         };
 
@@ -739,21 +754,15 @@ pub fn applyDeletePayload(allocator: std.mem.Allocator, store: *GraphStore, data
     var r = Reader{ .data = data, .pos = MAGIC_DEL.len };
 
     const graph = try r.graphName();
-    store.ensureGraphForReplicatedWrite(graph) catch |err| switch (err) {
-        error.GraphAlreadyExists => {},
-        else => return err,
-    };
+    try store.prepareGraphForReplicatedWrite(graph);
 
     var removed: usize = 0;
-    // CANARY: REQ=REQ-SONNY-6302-WRITE-ERRORS; FEATURE="DistributedCluster"; ASPECT=ApplyDeleteFailure; STATUS=TESTED; TEST=tests/test_sonny6302_edge_write_and_delete_errors.zig; OWNER=distributed; UPDATED=2026-11-11
-    // SONNY-6302: a delete that fails is logged, the rest of the payload is
-    // still applied (the deletes are independent, and stopping would leave
-    // more of this node behind the leader), and the first error is returned
-    // so the raft apply loop logs the entry as not applied and counts it
-    // (`stats.apply_errors`). Apply stays idempotent, so a re-apply finishes
-    // it. (The void deletes only logged a failure, and the entry counted the
-    // id as removed and reported success.)
-    var first_err: ?anyerror = null;
+    // CANARY: REQ=REQ-SONNY-6302-WRITE-ERRORS; FEATURE="DistributedCluster"; ASPECT=ApplyDeleteFailure; STATUS=TESTED; TEST=tests/test_sonny6302_edge_write_and_delete_errors.zig; OWNER=distributed; UPDATED=2026-12-23
+    // SONNY-6302: a delete that fails fails the entry, at once: the node
+    // pauses at it and applies it again, and what is already gone is skipped.
+    // It went on to the nodes: a node deleted under an edge that stayed left
+    // the edge at its other end, and the second attempt found neither and
+    // reported success.
 
     // Edges FIRST — a node-delete that precedes its incident-edge deletes in the
     // payload must not orphan those edges; deleting edges up front avoids it.
@@ -762,17 +771,15 @@ pub fn applyDeletePayload(allocator: std.mem.Allocator, store: *GraphStore, data
     var ei: usize = 0;
     while (ei < edge_count) : (ei += 1) {
         const edge_id = try r.readU64();
-        if ((try store.getEdgePtrHydratedChecked(edge_id)) != null) {
-            if (store.deleteEdgeChecked(edge_id)) |_| {
-                removed += 1;
-            } else |err| {
-                log.err("replicated delete: edge delete failed; the edge remains", &.{
-                    Attr.uint("edge_id", edge_id),
-                    Attr.string("error", @errorName(err)),
-                });
-                if (first_err == null) first_err = err;
-            }
-        }
+        if ((try store.getEdgePtrHydratedChecked(edge_id)) == null) continue;
+        store.deleteEdgeChecked(edge_id) catch |err| {
+            log.err("replicated delete: edge delete failed; the entry is applied again", &.{
+                Attr.uint("edge_id", edge_id),
+                Attr.string("error", @errorName(err)),
+            });
+            return err;
+        };
+        removed += 1;
     }
 
     const node_count = try r.readU16();
@@ -780,24 +787,27 @@ pub fn applyDeletePayload(allocator: std.mem.Allocator, store: *GraphStore, data
     var ni: usize = 0;
     while (ni < node_count) : (ni += 1) {
         const node_id = try r.readU64();
-        if (store.getNodePtr(node_id) != null) {
-            // FTS symmetry: fired BEFORE the store delete (mirroring
-            // crud_operations.zig:4161) so the wrapper can still resolve the
-            // node's labels to find its covering indexes.
-            fireFtsApplyHook(store, graph, node_id, .delete);
-            if (store.deleteNodeChecked(node_id)) |_| {
-                removed += 1;
-            } else |err| {
-                log.err("replicated delete: node delete failed; the node remains", &.{
-                    Attr.uint("node_id", node_id),
-                    Attr.string("error", @errorName(err)),
-                });
-                if (first_err == null) first_err = err;
-            }
+        // C2: hydrated, so that a node not read back since a restart is
+        // deleted, and its labels name its full-text indexes.
+        if ((try store.getNodePtrHydratedChecked(node_id)) == null) {
+            try skipAbsentNode(store, graph, node_id);
+            continue;
         }
+        // FTS symmetry: fired BEFORE the store delete (mirroring
+        // crud_operations.zig:4161) so the wrapper can still resolve the
+        // node's labels to find its covering indexes.
+        try fireFtsApplyHook(store, graph, node_id, .delete);
+        store.deleteNodeChecked(node_id) catch |err| {
+            log.err("replicated delete: node delete failed; the entry is applied again", &.{
+                Attr.uint("node_id", node_id),
+                Attr.string("error", @errorName(err)),
+            });
+            return err;
+        };
+        removed += 1;
     }
+    try fireFtsFlush(store, graph);
 
-    if (first_err) |err| return err;
     return removed;
 }
 
@@ -863,10 +873,7 @@ pub fn applyMergePayload(allocator: std.mem.Allocator, store: *GraphStore, data:
     defer scratch.deinit();
 
     const graph = try r.graphName();
-    store.ensureGraphForReplicatedWrite(graph) catch |err| switch (err) {
-        error.GraphAlreadyExists => {},
-        else => return err,
-    };
+    try store.prepareGraphForReplicatedWrite(graph);
 
     const node_id = try r.readU64();
 
@@ -874,14 +881,16 @@ pub fn applyMergePayload(allocator: std.mem.Allocator, store: *GraphStore, data:
     var pi: usize = 0;
     while (pi < nprops) : (pi += 1) {
         const p = try readProp(&r, scratch.allocator());
-        const lost = losesText(store, node_id, p.key, p.value); // SONNY-6433
+        if (losesText(store, node_id, p.key, p.value)) try fireFtsRemovedText(store, graph, node_id, p.key); // SONNY-6433
         // Idempotent: overwrites in place. SONNY-6636 (b): a node that is not
         // there (deleted by a later entry, this one replayed) is skipped.
         store.setNodeProperty(node_id, p.key, p.value) catch |err| switch (err) {
-            error.NodeNotFound => continue,
+            error.NodeNotFound => {
+                try skipAbsentNode(store, graph, node_id);
+                continue;
+            },
             else => return err,
         };
-        if (lost) fireFtsRemovedText(store, graph, node_id, p.key);
     }
 
     // FTS symmetry: ON MATCH SET mutates node content — maintain covering
@@ -889,8 +898,8 @@ pub fn applyMergePayload(allocator: std.mem.Allocator, store: *GraphStore, data:
     // The wrapper no-ops if the node is absent.
     // Intentionally unconditional on re-apply: set-overwrite re-firing matches
     // the executor's repeated-SET semantics — symmetric with the leader.
-    fireFtsApplyHook(store, graph, node_id, .upsert);
-    fireFtsFlush(store); // SONNY-6433
+    try fireFtsApplyHook(store, graph, node_id, .upsert);
+    try fireFtsFlush(store, graph); // SONNY-6433
 
     return node_id;
 }
@@ -990,10 +999,7 @@ pub fn applyUpdatePayload(allocator: std.mem.Allocator, store: *GraphStore, data
     defer scratch.deinit();
 
     const graph = try r.graphName();
-    store.ensureGraphForReplicatedWrite(graph) catch |err| switch (err) {
-        error.GraphAlreadyExists => {},
-        else => return err,
-    };
+    try store.prepareGraphForReplicatedWrite(graph);
 
     const update_count = try r.readU16();
     if (update_count > MAX_UPDATE_NODES) return CodecError.CorruptPayload;
@@ -1007,15 +1013,17 @@ pub fn applyUpdatePayload(allocator: std.mem.Allocator, store: *GraphStore, data
         var si: usize = 0;
         while (si < nset) : (si += 1) {
             const p = try readProp(&r, scratch.allocator());
-            const lost = losesText(store, node_id, p.key, p.value); // SONNY-6433
+            if (losesText(store, node_id, p.key, p.value)) try fireFtsRemovedText(store, graph, node_id, p.key); // SONNY-6433
             // Idempotent: overwrites in place. SONNY-6636 (b): a node that is
             // not there (deleted by a later entry, this one replayed) is
             // skipped, and the entry goes on to the next node.
             store.setNodeProperty(node_id, p.key, p.value) catch |err| switch (err) {
-                error.NodeNotFound => continue,
+                error.NodeNotFound => {
+                    try skipAbsentNode(store, graph, node_id);
+                    continue;
+                },
                 else => return err,
             };
-            if (lost) fireFtsRemovedText(store, graph, node_id, p.key);
         }
 
         // remove_props
@@ -1023,10 +1031,14 @@ pub fn applyUpdatePayload(allocator: std.mem.Allocator, store: *GraphStore, data
         var ri: usize = 0;
         while (ri < nrem) : (ri += 1) {
             const key = try r.str16();
-            const lost = losesText(store, node_id, key, null); // SONNY-6433
-            // removeNodeProperty no-ops on an absent node OR an absent key.
-            store.removeNodeProperty(node_id, key);
-            if (lost) fireFtsRemovedText(store, graph, node_id, key);
+            // C1: a failure fails the entry. An absent key is a no-op, an
+            // absent node too.
+            if ((try store.getNodePtrHydratedChecked(node_id)) == null) {
+                try skipAbsentNode(store, graph, node_id);
+                continue;
+            }
+            if (losesText(store, node_id, key, null)) try fireFtsRemovedText(store, graph, node_id, key); // SONNY-6433
+            try store.removeNodePropertyChecked(node_id, key);
         }
 
         // add_labels
@@ -1035,7 +1047,7 @@ pub fn applyUpdatePayload(allocator: std.mem.Allocator, store: *GraphStore, data
         while (ai < nadd) : (ai += 1) {
             const label = try r.str16();
             store.addNodeLabel(node_id, label) catch |err| switch (err) {
-                error.NodeNotFound => {}, // idempotent: absent node is a no-op
+                error.NodeNotFound => try skipAbsentNode(store, graph, node_id), // idempotent
                 else => return err,
             };
         }
@@ -1046,7 +1058,7 @@ pub fn applyUpdatePayload(allocator: std.mem.Allocator, store: *GraphStore, data
         while (di < ndel) : (di += 1) {
             const label = try r.str16();
             store.removeNodeLabel(node_id, label) catch |err| switch (err) {
-                error.NodeNotFound => {}, // idempotent: absent node is a no-op
+                error.NodeNotFound => try skipAbsentNode(store, graph, node_id), // idempotent
                 else => return err,
             };
         }
@@ -1057,11 +1069,11 @@ pub fn applyUpdatePayload(allocator: std.mem.Allocator, store: *GraphStore, data
         // wrapper resolves the node's FINAL label set for this record.
         // Intentionally unconditional on re-apply: set-overwrite re-firing
         // matches the executor's repeated-SET semantics — symmetric.
-        fireFtsApplyHook(store, graph, node_id, .upsert);
+        try fireFtsApplyHook(store, graph, node_id, .upsert);
     }
     // SONNY-6433: rebuild the indexes this entry queued, as the executor
     // does at a statement's end.
-    fireFtsFlush(store);
+    try fireFtsFlush(store, graph);
 
     return update_count;
 }
@@ -1193,8 +1205,11 @@ pub const IdempotencyDedup = struct {
         if (self.map.contains(key)) return; // first index wins; replay is a no-op
         const owned = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(owned);
-        try self.map.put(owned, raft_index);
-        try self.order.append(self.allocator, owned);
+        // I4: room in both first, so that a key freed on failure is in neither.
+        try self.map.ensureUnusedCapacity(1);
+        try self.order.ensureUnusedCapacity(self.allocator, 1);
+        self.map.putAssumeCapacity(owned, raft_index);
+        self.order.appendAssumeCapacity(owned);
         // Evict oldest live entries until back within cap. Deterministic: same
         // log order on every replica ⇒ same eviction sequence.
         while (self.map.count() > IDEMPOTENCY_DEDUP_CAP and self.head < self.order.items.len) {
@@ -1488,8 +1503,9 @@ fn skipProps(r: *Reader) bool {
 // which logs and applies nothing: no junk data, no partial statement. (A new
 // mutation type would have been worse: the older decoder turns the byte into
 // the enum unchecked.) A build that knows GBAT refuses a version it does not
-// know the same way (`error.UnsupportedBatchVersion`, logged and skipped), and
-// checks every entry of a batch before it applies any.
+// know (`error.UnsupportedBatchVersion`: the Raft node pauses at it until it is
+// upgraded, ST-1c), and checks every entry of a batch before it applies any. A
+// new batch version is proposed wrapped (`raft_consensus.versionedCommand`).
 //
 // The client's idempotency key rides the batch, not its entries: a retried
 // statement is one no-op, while the entries of one statement (which share the
@@ -1636,6 +1652,13 @@ pub fn applyBatchPayload(
 ) !usize {
     const parsed = try parseBatch(allocator, data);
     defer allocator.free(parsed.entries);
+    // C2: every graph of the batch is built and sound before anything of the
+    // batch is applied.
+    for (parsed.entries) |e| {
+        const graph = if (e.graph.len > 0) e.graph else "default";
+        try store.ensureGraphHydratedForReplicatedApply(graph);
+        if (store.graphQuarantineError(graph)) |err| return err;
+    }
     if (parsed.key) |key| {
         if (dedup) |d| {
             if (d.lookup(key)) |orig_index| {

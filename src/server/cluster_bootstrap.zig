@@ -50,6 +50,11 @@ pub const Error = error{
     /// distinctly so the operator sees a real "already running / stale lock"
     /// diagnosis instead of a misleading InvalidNodeId.
     RaftStorageDirLocked,
+    /// I2: GEODE_RAFT_SKIP_INDEX is not an index or there is no data
+    /// directory, or the record of skipped entries cannot be read.
+    RaftSkipIndexRefused,
+    RaftStoreNotThisLog,
+    FleCatalogDiffers,
     /// SONNY-6571: GEODE_TDE_KEY is set and `<data_dir>/raft` holds Raft
     /// state written without TDE (plaintext). Refused, not migrated.
     RaftStoragePlaintextUnderTde,
@@ -376,10 +381,30 @@ pub fn maybeStart(
             std.log.err("cluster: raft storage dir '{s}/raft' is locked by another process (FileStorage .lock); refusing to start. Stop the other node or clear a stale lock.", .{data_dir orelse "<unset>"});
             return Error.RaftStorageDirLocked;
         },
+        error.RaftSkipIndexInvalid, error.RaftSkipNeedsDurableStorage, error.RaftSkipRecordDamaged => {
+            std.log.err("cluster: {s}: GEODE_RAFT_SKIP_INDEX must be one Raft index and needs a data directory, and '{s}/raft/skipped_entries' must be readable; refusing to start (src/distributed/README.md, \"A paused node\").", .{ @errorName(err), data_dir orelse "<unset>" });
+            return Error.RaftSkipIndexRefused;
+        },
+        error.FleCatalogDiffers => {
+            std.log.err("cluster: the Raft snapshot in '{s}/raft' has to be restored and its field encryption catalog is not this node's (the error before this one names the field); refusing to start: a field could lose its protection, or a revoked role come back. Find out which is right, then rebuild the node that is wrong (src/distributed/README.md, \"Rebuild one node\").", .{data_dir orelse "<unset>"});
+            return Error.FleCatalogDiffers;
+        },
+        error.RaftStoreNotThisLog => {
+            std.log.err("cluster: the Raft log in '{s}/raft' began on another store than the one in this data directory (raft_store.base is missing or differs from raft/store_base); refusing to start: the log would be applied to data it does not belong to. Restore the data directory whole, or rebuild the node (src/distributed/README.md, \"Rebuild one node\").", .{data_dir orelse "<unset>"});
+            return Error.RaftStoreNotThisLog;
+        },
+        error.RaftSnapshotWithoutCatalog => {
+            std.log.err("cluster: the Raft snapshot in '{s}/raft' cannot be restored into this node (the error before this one says why); refusing to start. Rebuild the node (src/distributed/README.md, \"Rebuild one node\").", .{data_dir orelse "<unset>"});
+            return Error.RaftStoreNotThisLog;
+        },
+        error.RaftStoreBaseDamaged, error.RaftStoreUnreadable => {
+            std.log.err("cluster: {s}: what the store in '{s}' held when its Raft log began cannot be read (raft_store.base, raft/store_base) or determined; refusing to start. Rebuild the node (src/distributed/README.md, \"Rebuild one node\").", .{ @errorName(err), data_dir orelse "<unset>" });
+            return Error.RaftStoreNotThisLog;
+        },
         // SONNY-6571: the Raft storage and GEODE_TDE_KEY disagree. Name the
         // directory and what to do; never print the key.
         error.RaftStoragePlaintextUnderTde => {
-            std.log.err("cluster: GEODE_TDE_KEY is set, but raft storage dir '{s}/raft' holds Raft state (log, hard state or snapshot) written without TDE, in plaintext; refusing to start rather than mix plaintext and encrypted Raft storage (SONNY-6571). Rebuild this node's data from the cluster: stop it, move its data directory aside, start it with GEODE_TDE_KEY set and an empty data directory, then destroy the old one (docs/TDE_FILE_LEVEL_ENCRYPTION.md).", .{data_dir orelse "<unset>"});
+            std.log.err("cluster: GEODE_TDE_KEY is set, but raft storage dir '{s}/raft' holds Raft state (log, hard state or snapshot) written without TDE, in plaintext; refusing to start rather than mix plaintext and encrypted Raft storage (SONNY-6571). Do not start it with an empty data directory. Encrypting a cluster means forming it anew (docs/TDE_FILE_LEVEL_ENCRYPTION.md, \"Enabling TDE on an existing cluster\").", .{data_dir orelse "<unset>"});
             return Error.RaftStoragePlaintextUnderTde;
         },
         error.RaftStorageNeedsTdeKey => {
@@ -397,11 +422,11 @@ pub fn maybeStart(
         // SONNY-6622: the Raft entry log cannot be read in full. Nothing in
         // it is changed or deleted; never repair it by truncating.
         error.RaftStorageLogCorrupted => {
-            std.log.err("cluster: raft storage dir '{s}/raft' has a damaged entry log (entries.wal: a record that does not decode, with valid records after it); refusing to start, and the directory is left as it is (SONNY-6622). Do not truncate it: rebuild this node's data from the cluster (stop it, move its data directory aside, start it with an empty one) and keep the old one for analysis.", .{data_dir orelse "<unset>"});
+            std.log.err("cluster: raft storage dir '{s}/raft' has a damaged entry log (entries.wal: a record that does not decode, with valid records after it); refusing to start, and the directory is left as it is (SONNY-6622). Do not truncate it: rebuild the node (src/distributed/README.md, \"Rebuild one node\") and keep the old directory for analysis.", .{data_dir orelse "<unset>"});
             return Error.RaftStorageLogCorrupted;
         },
         error.RaftStorageLogAuthFailed => {
-            std.log.err("cluster: raft storage dir '{s}/raft' has an entry log whose records do not authenticate; refusing to start, and the directory is left as it is (SONNY-6622). Rebuild this node's data from the cluster.", .{data_dir orelse "<unset>"});
+            std.log.err("cluster: raft storage dir '{s}/raft' has an entry log whose records do not authenticate; refusing to start, and the directory is left as it is (SONNY-6622). Rebuild the node (src/distributed/README.md, \"Rebuild one node\").", .{data_dir orelse "<unset>"});
             return Error.RaftStorageLogAuthFailed;
         },
         error.RaftStorageLogEncryptionMismatch => {

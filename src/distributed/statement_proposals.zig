@@ -39,6 +39,8 @@ const cluster_mod = @import("cluster.zig");
 const raft_consensus = @import("raft_consensus.zig");
 const cluster_replication = @import("cluster_replication.zig");
 const fle_integration = @import("../fle_integration.zig");
+const write_gate = @import("write_gate.zig");
+const txn_undo_log = @import("../txn_undo_log.zig");
 
 pub const Prop = cluster_replication.Prop;
 pub const MutationType = @FieldType(raft_consensus.GraphMutation, "mutation_type");
@@ -51,13 +53,15 @@ const backing: std.mem.Allocator = if (builtin.is_test) std.testing.allocator el
 /// in time (the outcome unknown), out of memory.
 /// SONNY-6541 (1): or the graph whose lock the statement holds is being
 /// dropped by a Raft drop_graph apply (GraphNotFound, nothing proposed).
-pub const Error = error{ ClusterWriteNotReplicable, ClusterNotLeader, ClusterProposeFailed, Timeout, OutOfMemory, GraphNotFound };
+pub const Error = error{ ClusterWriteNotReplicable, ClusterWriteTooLarge, ClusterNotLeader, ClusterProposeFailed, Timeout, OutOfMemory, GraphNotFound };
 
 fn narrow(err: anyerror) Error {
     return switch (err) {
-        error.ClusterNotLeader, error.NotLeader => error.ClusterNotLeader,
+        error.ClusterNotLeader, error.NotLeader, error.ClusterForming => error.ClusterNotLeader,
         // SONNY-6844: deposed before a quorum stored the entry; not applied.
         error.ClusterProposalSuperseded => error.ClusterNotLeader,
+        // I1: a paused leader appended nothing, and another node takes over.
+        error.RaftApplyFailed, error.RaftStoragePersistFailed => error.ClusterNotLeader,
         error.GraphNotFound => error.GraphNotFound,
         error.ClusterWriteNotReplicable => error.ClusterWriteNotReplicable,
         error.Timeout => error.Timeout,
@@ -67,6 +71,10 @@ fn narrow(err: anyerror) Error {
             break :blk error.ClusterProposeFailed;
         },
     };
+}
+
+fn unreadable(err: anyerror) Error {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.ClusterWriteNotReplicable;
 }
 
 const Held = struct {
@@ -183,17 +191,17 @@ pub fn submit(mutation: MutationType, graph: []const u8, data: []const u8, reads
     }
     const b = try batch();
     const a = b.arena.allocator();
-    const effect = cluster_replication.effectOf(a, data) catch return error.ClusterWriteNotReplicable;
+    const effect = cluster_replication.effectOf(a, data) catch |err| return unreadable(err);
     if (reads) |fp| try checkRead(graph, fp, effect);
     // Bounded as the batch is (`serializeBatch` checks the exact size): a
     // statement that writes more than one entry holds is refused, whole.
     const entry_bytes = data.len + graph.len + 7;
     if (b.items.items.len >= cluster_replication.MAX_BATCH_ENTRIES or
         b.bytes + entry_bytes > cluster_replication.MAX_BATCH_BYTES)
-        return error.ClusterWriteNotReplicable;
+        return error.ClusterWriteTooLarge;
     const data_copy = try a.dupe(u8, data);
     // The effect borrows from the payload: decode it again from the copy.
-    const held_effect = cluster_replication.effectOf(a, data_copy) catch return error.ClusterWriteNotReplicable;
+    const held_effect = cluster_replication.effectOf(a, data_copy) catch |err| return unreadable(err);
     try b.items.append(a, .{
         .mutation = mutation,
         .graph = try a.dupe(u8, graph),
@@ -367,9 +375,10 @@ fn proposeNow(cmd_in: raft_consensus.Command) Error!void {
             return;
         }
     }
-    const coord = cluster_mod.getGlobalClusterCoordinator() orelse return error.ClusterWriteNotReplicable;
+    const coord = cluster_mod.getGlobalClusterCoordinator() orelse return error.ClusterNotLeader;
     // Lost leadership between the role check and the propose: fail closed.
-    const proposal = coord.proposeWriteTracked(cmd) catch |err| return narrow(err);
+    const proposal = coord.proposeWriteIn(cmd, write_gate.proposeTerm()) catch |err| return narrow(err);
+    write_gate.noteProposed(proposal);
     // Commit-aware wait (RC-1, 2026-06-12): success on confirmed COMMIT
     // (apply is then guaranteed); error.Timeout only when commit cannot be
     // confirmed in budget. A proposal is never undone.
@@ -377,5 +386,11 @@ fn proposeNow(cmd_in: raft_consensus.Command) Error!void {
     // quorum stored it sees the next leader's entry commit at its index; the
     // write was not applied anywhere, and answers ClusterNotLeader (`narrow`):
     // the client retries on the leader.
-    coord.waitForProposalCommitted(proposal, 5000) catch |err| return narrow(err);
+    coord.waitForProposalCommitted(proposal, 5000) catch |err| {
+        const e = narrow(err);
+        if (e == error.Timeout) txn_undo_log.noteStatementStored(false);
+        return e;
+    };
+    txn_undo_log.noteStatementStored(true);
+    write_gate.noteCommitted(coord, proposal);
 }

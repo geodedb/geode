@@ -292,6 +292,12 @@ pub const ServerState = struct {
     // `error.RollbackIncomplete`). The client's ROLLBACK or COMMIT that ends
     // the transaction reports it (40003), then it is cleared.
     txn_rollback_incomplete: bool = false,
+    /// Audit round 7: the statements of the open transaction a cluster
+    /// stored, between requests (`txn_undo_log.Stored`).
+    txn_stored: txn_undo_log.Stored = .{},
+    /// The same of the transaction the server ended, which the client has not
+    /// ended yet: its ROLLBACK or COMMIT reports them (40003).
+    txn_ended_stored: txn_undo_log.Stored = .{},
     // CANARY: REQ=REQ-SONNY-2776-TXN-ONE-GRAPH; FEATURE="StatementAuthorization"; ASPECT=TxnGraph; STATUS=TESTED; TEST=tests/test_sonny2776_session_graph_uses.zig; OWNER=security; UPDATED=2026-09-26
     // SONNY-2776: the graph the open transaction changes, owned by
     // `allocator`; null until its first change. A transaction changes one
@@ -431,28 +437,38 @@ pub const ServerState = struct {
         self.txn_graph = null;
     }
 
-    /// SONNY-2776: the transaction is over: no transaction id, no graph.
-    /// SONNY-3348 (round 19, m3): was the rollback of the transaction the
-    /// client now ends incomplete? Cleared.
-    pub fn takeRollbackIncomplete(self: *ServerState) bool {
+    /// Why the ROLLBACK or COMMIT with which the client ends a transaction
+    /// that was rolled back already fails; null: every change was undone.
+    /// Once. SONNY-3348 (round 19, m3): the rollback was incomplete. Audit
+    /// round 7: statements of it are stored in the cluster.
+    pub fn takeTxnEndError(self: *ServerState) ?error{ RollbackIncomplete, TransactionWritesStored } {
+        const stored = self.txn_ended_stored;
         const incomplete = self.txn_rollback_incomplete;
+        self.txn_ended_stored = .{};
         self.txn_rollback_incomplete = false;
-        return incomplete;
+        if (stored.any()) {
+            txn_undo_log.setStoredAnswer(.{ .of = stored });
+            return error.TransactionWritesStored;
+        }
+        return if (incomplete) error.RollbackIncomplete else null;
     }
 
+    /// SONNY-2776: the transaction is over: no transaction id, no graph.
     pub fn endTransaction(self: *ServerState) void {
         self.in_txn = false;
         self.txn_id = 0;
+        self.txn_stored = .{};
         self.clearTxnGraph();
     }
 
     /// SONNY-2799, SONNY-2823: what `enterSessionTxn` changed on the thread.
     pub const SessionTxnScope = struct {
         engine: gsa.SessionEngineTxnScope,
-        /// The thread's undo-log transaction before (0 for none; another
+        /// The thread's undo-log transaction before (none, or another
         /// session's when this one's teardown runs inside that session's
         /// request). `leaveSessionTxn` puts it back.
-        prev_undo_txn: u64 = 0,
+        prev_undo_txn: txn_undo_log.ThreadTxnState = .{},
+        prev_request_stored: txn_undo_log.Stored = .{},
         /// SONNY-3191 (N-4): the hold release the thread had installed
         /// before (`graph_store.setThreadTxnHoldRelease`).
         prev_hold_release: ?@import("../graph_store.zig").TxnHoldRelease = null,
@@ -481,11 +497,13 @@ pub const ServerState = struct {
     pub fn enterSessionTxn(self: *ServerState) SessionTxnScope {
         const engine = gsa.enterSessionEngineTxn(&self.session_engine_txn);
         if (engine.nested) return .{ .engine = engine };
-        const prev_undo_txn = txn_undo_log.currentThreadTxnId();
-        txn_undo_log.setThreadTxnId(self.txn_id);
+        const prev_undo_txn = txn_undo_log.threadTxnState();
+        const prev_request_stored = txn_undo_log.requestStored();
+        txn_undo_log.setThreadTxnState(.{ .txn_id = self.txn_id, .active = self.txn_id != 0, .stored = self.txn_stored });
+        txn_undo_log.setRequestStored(.{});
         // SONNY-3191 (N-4): a COMMIT or ROLLBACK statement lets the hold go.
         const prev_hold_release = @import("../graph_store.zig").setThreadTxnHoldRelease(.{ .ctx = self, .release = releaseTxnHoldThunk });
-        return .{ .engine = engine, .prev_undo_txn = prev_undo_txn, .prev_hold_release = prev_hold_release };
+        return .{ .engine = engine, .prev_undo_txn = prev_undo_txn, .prev_request_stored = prev_request_stored, .prev_hold_release = prev_hold_release };
     }
 
     /// After a request, the session's transaction is whatever the undo log's
@@ -494,8 +512,10 @@ pub const ServerState = struct {
     /// the session's transactions, for the next session it serves.
     pub fn leaveSessionTxn(self: *ServerState, scope: SessionTxnScope) void {
         self.txn_id = txn_undo_log.currentThreadTxnId();
+        self.txn_stored = txn_undo_log.threadTxnStored();
         if (!scope.engine.nested) {
-            txn_undo_log.setThreadTxnId(scope.prev_undo_txn);
+            txn_undo_log.setThreadTxnState(scope.prev_undo_txn);
+            txn_undo_log.setRequestStored(scope.prev_request_stored);
             _ = @import("../graph_store.zig").setThreadTxnHoldRelease(scope.prev_hold_release);
             // The handler's transaction and the undo log's agree after every
             // request. A transaction the undo log no longer has is over. One
@@ -507,6 +527,7 @@ pub const ServerState = struct {
             } else if (!self.in_txn and self.txn_id != 0) {
                 txn_undo_log.getGlobalUndoLog(self.allocator).discardTxn(self.txn_id);
                 self.txn_id = 0;
+                self.txn_stored = .{};
             }
         }
         // SONNY-2823: and no engine transaction outlives the request.
@@ -545,13 +566,17 @@ pub const ServerState = struct {
     /// (a teardown after the store's), the transaction is forgotten.
     pub fn rollBackTransaction(self: *ServerState, fallback_graph: []const u8) void {
         const graph_store_mod = @import("../graph_store.zig");
+        self.txn_rollback_incomplete = false;
+        self.txn_ended_stored = .{};
         if (self.txn_id != 0 or self.session_engine_txn.open) {
             if (graph_store_mod.getCurrentGlobalStore() != null) {
                 const lock = graph_store_mod.acquireGraphWriteLock(self.txnLockGraph(fallback_graph));
                 defer graph_store_mod.releaseGraphLock(lock);
                 const scope = self.enterSessionTxn();
                 defer self.leaveSessionTxn(scope);
-                txn_undo_log.getGlobalUndoLog(self.allocator).rollback(graph_store_mod.getWritableGlobalStore(self.allocator)) catch |err| {
+                txn_undo_log.getGlobalUndoLog(self.allocator).rollback(graph_store_mod.getWritableGlobalStore(self.allocator)) catch |err| if (err == error.TransactionWritesStored) {
+                    self.txn_ended_stored = txn_undo_log.storedAnswer().of;
+                } else {
                     // SONNY-3348 (round 19, m3): reported to the client at
                     // its ROLLBACK or COMMIT (`txn_rollback_incomplete`).
                     @import("logging").scoped("server_state").err("transaction rollback could not undo every change", &.{@import("logging").Attr.string("error", @errorName(err))});
@@ -730,9 +755,12 @@ pub const ServerState = struct {
 
         const orphan_txn_id = self.txn_id;
         // SONNY-2776: the graph the transaction changed.
-        std.log.warn("orphan-txn rolled back on stream close (txn_id={d}, graph={s})", .{
+        // Audit round 7: what a cluster stored of it stays; `rollback` says so.
+        std.log.warn("orphan-txn {s} on stream close (txn_id={d}, graph={s}, stored statements={d})", .{
+            if (self.txn_stored.any()) "ended" else "rolled back",
             orphan_txn_id,
             self.txnLockGraph(self.sessionGraph()),
+            self.txn_stored.stored,
         });
 
         if (store == null) {

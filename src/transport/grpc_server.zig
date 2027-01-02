@@ -72,6 +72,7 @@ const diagnostics = geode.diagnostics;
 const execution = geode.execution;
 const graph_store = geode.graph_store;
 const read_budget = geode.read_budget;
+const write_gate = geode.distributed.write_gate;
 const server_state = geode.server_state;
 const query_runner = geode.query_runner;
 const query_traits = geode.query_traits;
@@ -1175,9 +1176,9 @@ fn txnEndError(err: anyerror) schema.Error {
 
 /// SONNY-3348 (round 19, m3): ROLLBACK's answer: success, or 40003 when the
 /// rollback could not undo every change.
-fn rollbackResponse(incomplete: bool) schema.RollbackResponse {
-    if (!incomplete) return .{ .success = true };
-    return .{ .success = false, .@"error" = txnEndError(error.RollbackIncomplete) };
+fn rollbackResponse(end_error: ?anyerror) schema.RollbackResponse {
+    const err = end_error orelse return .{ .success = true };
+    return .{ .success = false, .@"error" = txnEndError(err) };
 }
 
 /// SONNY-3348 (round 19, m2): a streamed statement that fails at a later
@@ -3204,9 +3205,9 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                 if (verdict != .refuse) state.txn_aborted = false;
                 // SONNY-3348 (round 19, m3): the ROLLBACK or COMMIT that ends
                 // it reports a rollback that could not undo every change.
-                const incomplete = verdict != .refuse and state.takeRollbackIncomplete();
-                if (verdict != .rollback or incomplete) {
-                    const info = proto_util.mapError(if (incomplete) error.RollbackIncomplete else if (verdict == .commit) error.TransactionRolledBack else error.TransactionAborted);
+                const end_error: ?anyerror = if (verdict != .refuse) state.takeTxnEndError() else null;
+                if (verdict != .rollback or end_error != null) {
+                    const info = proto_util.mapError(end_error orelse if (verdict == .commit) error.TransactionRolledBack else error.TransactionAborted);
                     var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                     defer resp.deinit(allocator);
                     return encodeMessage(allocator, resp);
@@ -3548,7 +3549,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     // prevent HashMap rehash races (GAP-0001, CWE-362/CWE-416).
                     // SONNY-2749: the graph the program writes; no deadline.
                     // SONNY-2799: or the graph whose transaction it ends.
-                    graph_lock_handle = graph_store.acquireProgramWriteLockCancelable(lock_graph, query_graph_name, std.math.maxInt(u64)) catch |err| blk: {
+                    graph_lock_handle = write_gate.acquire(lock_graph, query_graph_name, std.math.maxInt(u64), is_mutation, parse_result.program.statements.len) catch |err| blk: {
                         // SONNY-3028: CREATE GRAPH of a new graph, or DROP
                         // GRAPH IF EXISTS of a missing one: no lock to take.
                         if (err == error.GraphNotFound and stmt_plan.lock_graph_may_be_missing) break :blk null;
@@ -3808,6 +3809,16 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                                     graph_store.releaseGraphLock(h);
                                     lock_released = true;
                                     rebuildPendingIndexes(allocator, lock_graph, &pending_index_rebuilds, &owned_planned.result);
+                                    if (write_locked) switch (write_gate.takeAnswer()) {
+                                        .applied => {},
+                                        .pending => try appendFlagToResult(allocator, &owned_planned.result, write_gate.pending_flag),
+                                        .interrupted => {
+                                            const info = proto_util.mapError(error.WriteStoredNotApplied);
+                                            var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+                                            defer resp.deinit(allocator);
+                                            return encodeMessage(allocator, resp);
+                                        },
+                                    };
                                 }
                             }
 
@@ -3887,6 +3898,16 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                             graph_store.releaseGraphLock(h);
                             lock_released = true;
                             rebuildPendingIndexes(allocator, lock_graph, &pending_index_rebuilds, &exec_result);
+                            if (write_locked) switch (write_gate.takeAnswer()) {
+                                .applied => {},
+                                .pending => try appendFlagToResult(allocator, &exec_result, write_gate.pending_flag),
+                                .interrupted => {
+                                    const info = proto_util.mapError(error.WriteStoredNotApplied);
+                                    var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+                                    defer resp.deinit(allocator);
+                                    return encodeMessage(allocator, resp);
+                                },
+                            };
                         }
                     }
 
@@ -4051,6 +4072,16 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                             graph_store.releaseGraphLock(h);
                             lock_released = true;
                             rebuildPendingIndexes(allocator, lock_graph, &pending_index_rebuilds, &exec_result);
+                            if (write_locked) switch (write_gate.takeAnswer()) {
+                                .applied => {},
+                                .pending => try appendFlagToResult(allocator, &exec_result, write_gate.pending_flag),
+                                .interrupted => {
+                                    const info = proto_util.mapError(error.WriteStoredNotApplied);
+                                    var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+                                    defer resp.deinit(allocator);
+                                    return encodeMessage(allocator, resp);
+                                },
+                            };
                         }
                     }
 
@@ -4368,7 +4399,7 @@ pub fn handleCommit(request_bytes: []const u8, allocator: std.mem.Allocator) ![]
         state.txn_aborted = false;
         // SONNY-3348 (round 19, m5): with the code a COMMIT statement answers
         // (40000), or 40003 when the rollback could not undo every change.
-        const resp = schema.CommitResponse{ .success = false, .@"error" = txnEndError(if (state.takeRollbackIncomplete()) error.RollbackIncomplete else error.TransactionRolledBack) };
+        const resp = schema.CommitResponse{ .success = false, .@"error" = txnEndError(state.takeTxnEndError() orelse error.TransactionRolledBack) };
         return encodeMessage(allocator, resp);
     }
 
@@ -4385,22 +4416,26 @@ pub fn handleCommit(request_bytes: []const u8, allocator: std.mem.Allocator) ![]
         // record, and were gone after a crash. SONNY-3031: first; if it
         // cannot commit, the transaction is rolled back and COMMIT fails.
         state.commitEngineTxn() catch {
+            var end_error: anyerror = error.SessionCommitFailed;
             txn_undo_log.getGlobalUndoLog(allocator).rollback(graph_store.getWritableGlobalStore(allocator)) catch |err| {
                 log.warn("transaction rollback after a failed commit failed", &.{Attr.string("error", @errorName(err))});
+                if (err == error.TransactionWritesStored) end_error = err;
             };
             state.endTransaction();
-            const resp = schema.CommitResponse{ .success = false, .@"error" = txnEndError(error.SessionCommitFailed) };
+            const resp = schema.CommitResponse{ .success = false, .@"error" = txnEndError(end_error) };
             return encodeMessage(allocator, resp);
         };
         const store_ptr = graph_store.getGlobalStore(allocator);
         // SONNY-2979: the durable undo log's COMMITTED record is the commit
         // point; without it the transaction is rolled back and COMMIT fails.
         txn_undo_log.getGlobalUndoLog(allocator).commit(store_ptr) catch {
+            var end_error: anyerror = error.SessionCommitFailed;
             txn_undo_log.getGlobalUndoLog(allocator).rollback(graph_store.getWritableGlobalStore(allocator)) catch |err| {
                 log.warn("transaction rollback after a failed commit failed", &.{Attr.string("error", @errorName(err))});
+                if (err == error.TransactionWritesStored) end_error = err;
             };
             state.endTransaction();
-            const resp = schema.CommitResponse{ .success = false, .@"error" = txnEndError(error.SessionCommitFailed) };
+            const resp = schema.CommitResponse{ .success = false, .@"error" = txnEndError(end_error) };
             return encodeMessage(allocator, resp);
         };
 
@@ -4463,7 +4498,7 @@ pub fn handleRollback(request_bytes: []const u8, allocator: std.mem.Allocator) !
         state.txn_aborted = false;
         // SONNY-3348 (round 19, m3): a rollback that could not undo every
         // change is reported (40003), not answered as a success.
-        const resp = rollbackResponse(state.takeRollbackIncomplete());
+        const resp = rollbackResponse(state.takeTxnEndError());
         return encodeMessage(allocator, resp);
     }
 
@@ -4473,7 +4508,7 @@ pub fn handleRollback(request_bytes: []const u8, allocator: std.mem.Allocator) !
         // SONNY-2823: `rollBackTransaction` aborts the session's engine
         // transaction first, which gRPC never did.
         state.rollBackTransaction(state.sessionGraph());
-        const resp = rollbackResponse(state.takeRollbackIncomplete());
+        const resp = rollbackResponse(state.takeTxnEndError());
         return encodeMessage(allocator, resp);
     }
 

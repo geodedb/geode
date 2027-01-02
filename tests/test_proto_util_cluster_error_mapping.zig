@@ -45,14 +45,6 @@ const proto_util = geode.proto_util;
 const GENERIC_SYSTEM_ERROR = "58000";
 const SUCCESS_CLASS = "00000";
 
-/// The SQLSTATE class is the first two characters (e.g. "08" for connection
-/// exception, "40" for transaction rollback). Used to assert the cluster-write
-/// outcomes land in a sensible, retryable class rather than the system-error
-/// class — without over-pinning the exact 5-char code the fixer chooses.
-fn sqlstateClass(code: []const u8) []const u8 {
-    return if (code.len >= 2) code[0..2] else code;
-}
-
 // ---------------------------------------------------------------------------
 // (RC-2.1) error.Timeout — retryable-unknown, NOT the generic system error.
 // This is the core RC-2 assertion: a committed-but-unknown outcome must surface
@@ -81,11 +73,13 @@ test "RC-2: error.ClusterNotLeader maps to a distinct safe-to-retry code, not 58
 }
 
 // ---------------------------------------------------------------------------
-// (RC-2.3) error.ClusterWriteNotReplicable — also not-applied / safe-to-retry,
-// NOT 58000. (The leader could not replicate the write shape; nothing applied.)
+// (RC-2.3) error.ClusterWriteNotReplicable — also not applied, NOT 58000. The
+// leader never replicates such a write, so it is 0A000, not a code that
+// clients retry on their own (audit 2026-12-22, round 6; it was 40001).
 // ---------------------------------------------------------------------------
-test "RC-2: error.ClusterWriteNotReplicable maps to a distinct safe-to-retry code, not 58000" {
+test "RC-2: error.ClusterWriteNotReplicable maps to a distinct code no client retries, not 58000" {
     const info = proto_util.mapError(error.ClusterWriteNotReplicable);
+    try std.testing.expectEqualStrings("0A000", info.code);
     try std.testing.expect(!std.mem.eql(u8, info.code, GENERIC_SYSTEM_ERROR));
     try std.testing.expect(!std.mem.eql(u8, info.code, SUCCESS_CLASS));
     try std.testing.expect(info.message.len > 0);
@@ -107,15 +101,18 @@ test "RC-2: committed-unknown (Timeout) and not-applied (NotLeader) are distinct
 }
 
 // ---------------------------------------------------------------------------
-// (RC-2.5) CONSISTENT NOT-APPLIED CLASS: the two "did not apply here" errors
-// (ClusterNotLeader, ClusterWriteNotReplicable) should share the same SQLSTATE
-// CLASS — a client treats both the same way (retry against the leader). Pins
-// internal consistency of the new mapping.
+// (RC-2.5) What a retry cures and what it does not are different classes: the
+// wrong node or a store behind its log is 40001; a write the leader never
+// replicates, whatever the reason, is 0A000.
 // ---------------------------------------------------------------------------
-test "RC-2: the two not-applied cluster errors share one SQLSTATE class" {
-    const not_leader = proto_util.mapError(error.ClusterNotLeader);
-    const not_repl = proto_util.mapError(error.ClusterWriteNotReplicable);
-    try std.testing.expectEqualStrings(sqlstateClass(not_leader.code), sqlstateClass(not_repl.code));
+test "RC-2: a refusal no retry cures is not in the retry class" {
+    for ([_]anyerror{ error.ClusterNotLeader, error.ClusterApplyPending, error.ClusterProposeFailed }) |err|
+        try std.testing.expectEqualStrings("40001", proto_util.mapError(err).code);
+    for ([_]anyerror{ error.ClusterWriteNotReplicable, error.ClusterGraphConstrained, error.ClusterWriteTooLarge }) |err| {
+        const info = proto_util.mapError(err);
+        try std.testing.expectEqualStrings("0A000", info.code);
+        try std.testing.expect(std.mem.startsWith(u8, info.message, "ClusterWriteNotReplicable: "));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -137,4 +134,26 @@ test "RC-2 guard: an arbitrary unknown error still maps to 58000" {
 test "RC-2 guard: a pre-existing mapped error keeps its established code" {
     const info = proto_util.mapError(error.GraphNotFound);
     try std.testing.expectEqualStrings("3F000", info.code);
+}
+
+test "I1: a write a paused leader refused is not applied and safe to retry, as ClusterNotLeader" {
+    const not_leader = proto_util.mapError(error.ClusterNotLeader);
+    for ([_]anyerror{ error.RaftApplyFailed, error.RaftStoragePersistFailed }) |err| {
+        try std.testing.expectEqualStrings(not_leader.code, proto_util.mapError(err).code);
+    }
+}
+
+// Audit round 8: the outcome of the last statement is unknown, that of the
+// ones before it is not.
+test "an unconfirmed statement names the ones of its request that are stored" {
+    const undo = @import("geode").txn_undo_log;
+    defer undo.setRequestStored(.{});
+    undo.setRequestStored(.{ .stored = 2 });
+    const info = proto_util.mapError(error.Timeout);
+    try std.testing.expectEqualStrings("08006", info.code);
+    for ([_][]const u8{ "outcome unknown", "2 earlier statements", "do not send them again" }) |part| {
+        try std.testing.expect(std.mem.indexOf(u8, info.message, part) != null);
+    }
+    undo.setRequestStored(.{});
+    try std.testing.expect(std.mem.indexOf(u8, proto_util.mapError(error.Timeout).message, "earlier") == null);
 }

@@ -149,6 +149,14 @@ pub fn endScope(s: *Scope) void {
     t_active = s.prev;
 }
 
+/// Take the thread's scope away (null: none), for work that is not the
+/// query's; `swapScope(prev)` puts it back.
+pub fn swapScope(s: ?*Scope) ?*Scope {
+    const prev = t_active;
+    t_active = s;
+    return prev;
+}
+
 pub fn activeScope() ?*Scope {
     return t_active;
 }

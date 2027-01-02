@@ -83,7 +83,7 @@ test "SHOW CLUSTER STATUS in standalone mode returns one row with role=standalon
     const catalog = try execution.ensureCatalogInstance(allocator);
     defer execution.cleanupCatalogInstance();
 
-    const ctx = execution.ExecutionContext{ .catalog = catalog };
+    const ctx = execution.ExecutionContext{ .catalog = catalog, .role = .Admin };
     var res = try admin_ddl.executeShowClusterStatus(allocator, ctx);
     defer res.deinit(allocator);
 
@@ -91,13 +91,16 @@ test "SHOW CLUSTER STATUS in standalone mode returns one row with role=standalon
     try std.testing.expectEqual(@as(usize, 1), res.rows.len);
 
     // Column count = 6: node_id, role, term, leader_id, endpoint, last_contact_ms.
-    try std.testing.expectEqual(@as(usize, 6), res.columns.len);
+    try std.testing.expectEqual(@as(usize, 12), res.columns.len);
     try std.testing.expectEqualStrings("node_id", res.columns[0]);
     try std.testing.expectEqualStrings("role", res.columns[1]);
     try std.testing.expectEqualStrings("term", res.columns[2]);
     try std.testing.expectEqualStrings("leader_id", res.columns[3]);
     try std.testing.expectEqualStrings("endpoint", res.columns[4]);
     try std.testing.expectEqualStrings("last_contact_ms", res.columns[5]);
+    for ([_][]const u8{ "paused", "paused_entry_index", "paused_error", "applied_index", "apply_errors", "decode_errors" }, res.columns[6..]) |want, got| {
+        try std.testing.expectEqualStrings(want, got);
+    }
 
     // Row contents.
     const row = res.rows[0];
@@ -107,6 +110,53 @@ test "SHOW CLUSTER STATUS in standalone mode returns one row with role=standalon
     try std.testing.expectEqual(@as(i64, 0), row[3].Int); // leader_id = 0
     try std.testing.expectEqualStrings("0.0.0.0:0", row[4].Str); // endpoint
     try std.testing.expectEqual(@as(i64, 0), row[5].Int); // last_contact_ms = 0
+}
+
+// CANARY: REQ=REQ-AUDIT-R2-CLUSTER-STATUS-ADMIN; FEATURE="SHOW CLUSTER STATUS"; ASPECT=AdminOnly; STATUS=TESTED; TEST=tests/test_show_cluster_status.zig; OWNER=distributed; UPDATED=2026-12-22
+test "SHOW CLUSTER STATUS is refused to anyone but an Admin" {
+    const a = std.testing.allocator;
+    cluster_mod.clearGlobalClusterCoordinator();
+    const catalog = try execution.ensureCatalogInstance(a);
+    defer execution.cleanupCatalogInstance();
+    try std.testing.expectError(error.Unauthenticated, admin_ddl.executeShowClusterStatus(a, .{ .catalog = catalog }));
+    for ([_]@FieldType(execution.ExecutionContext, "role"){ .ReadOnly, .ReadWrite }) |role| {
+        try std.testing.expectError(error.Unauthorized, admin_ddl.executeShowClusterStatus(a, .{ .catalog = catalog, .role = role }));
+    }
+}
+
+test "SHOW CLUSTER STATUS names the node's own endpoint after the caller's configuration is gone" {
+    const a = std.testing.allocator;
+    cluster_mod.clearGlobalClusterCoordinator();
+    defer cluster_mod.clearGlobalClusterCoordinator();
+    var address = "127.0.0.61".*;
+    var name = "a-cluster".*;
+    var token = "test-own-endpoint-token".*;
+    const c = try a.create(ClusterCoordinator);
+    defer a.destroy(c);
+    c.* = try ClusterCoordinator.init(a, 1, .{
+        .peers = &.{.{ .id = 2, .address = "127.0.0.62", .port = 24100 }},
+        .listen_address = &address,
+        .cluster_port = 24101,
+        .cluster_token = &token,
+        .cluster_name = &name,
+        .election_timeout_ms = 250,
+    });
+    defer c.deinit();
+    @memset(&address, 0xAA);
+    @memset(&name, 0xAA);
+    @memset(&token, 0xAA);
+    cluster_mod.setGlobalClusterCoordinator(c);
+    const catalog = try execution.ensureCatalogInstance(a);
+    defer execution.cleanupCatalogInstance();
+    var res = try admin_ddl.executeShowClusterStatus(a, .{ .catalog = catalog, .role = .Admin });
+    defer res.deinit(a);
+    try std.testing.expectEqualStrings("127.0.0.61:24101", res.rows[0][4].Str);
+    try std.testing.expectEqualStrings("a-cluster", c.cluster_name);
+    try std.testing.expectEqualStrings("test-own-endpoint-token", c.cluster_token);
+}
+
+fn applyFailsOnThisNode(_: std.mem.Allocator, _: geode.distributed.raft_consensus.Command, _: u64) anyerror![]u8 {
+    return error.NoSpaceLeft;
 }
 
 // ---------------------------------------------------------------------------
@@ -239,13 +289,13 @@ test "SHOW CLUSTER STATUS in 3-node cluster returns 3 rows with consistent leade
     const catalog = try execution.ensureCatalogInstance(a);
     defer execution.cleanupCatalogInstance();
 
-    const ctx = execution.ExecutionContext{ .catalog = catalog };
+    const ctx = execution.ExecutionContext{ .catalog = catalog, .role = .Admin };
     var res = try admin_ddl.executeShowClusterStatus(a, ctx);
     defer res.deinit(a);
 
     // Row count = peer_count + 1 = 2 + 1 = 3.
     try std.testing.expectEqual(@as(usize, 3), res.rows.len);
-    try std.testing.expectEqual(@as(usize, 6), res.columns.len);
+    try std.testing.expectEqual(@as(usize, 12), res.columns.len);
 
     // Walk the rows and count leaders + collect leader_ids.
     var leader_rows: u8 = 0;
@@ -316,6 +366,38 @@ test "SHOW CLUSTER STATUS in 3-node cluster returns 3 rows with consistent leade
         try std.testing.expect(row[5].Int >= 1500 and row[5].Int < 60_000);
     }
     try std.testing.expect(saw_heard);
+
+    // I1: a leader that cannot apply its entry is paused, says where and why,
+    // and is no longer a leader.
+    leader.?.raft.apply_callback = applyFailsOnThisNode;
+    try std.testing.expect(!res2.rows[0][6].Bool);
+    const failed_index = (leader.?.raft.proposeCommandTracked(.{ .write = "x" }) catch return error.ProposeFailed).index;
+    const pause_deadline = nowMillis() + 10_000;
+    while (leader.?.raft.pausedAt() == null) {
+        if (nowMillis() > pause_deadline) return error.NeverPaused;
+        for (coords) |c| try c.raft.tick();
+        for (1..@as(u64, @intCast(coords.len + 1))) |id| {
+            const msgs = try ipt.drain(@intCast(id), a);
+            defer a.free(msgs);
+            for (msgs) |d| {
+                coords[id - 1].raft.stepInner(d.from, d.msg) catch {};
+                freeMsgPayload(a, d.msg);
+            }
+        }
+        sleepMs(5);
+    }
+    var res3 = try admin_ddl.executeShowClusterStatus(a, ctx);
+    defer res3.deinit(a);
+    const self_row = res3.rows[0];
+    try std.testing.expect(!std.mem.eql(u8, self_row[1].Str, "leader"));
+    try std.testing.expect(self_row[3].Int != self_row[0].Int);
+    try std.testing.expect(self_row[6].Bool);
+    try std.testing.expectEqual(@as(i64, @intCast(failed_index)), self_row[7].Int);
+    try std.testing.expectEqualStrings("NoSpaceLeft", self_row[8].Str);
+    try std.testing.expect(self_row[9].Int < self_row[7].Int);
+    try std.testing.expectEqual(@as(i64, 1), self_row[10].Int);
+    try std.testing.expectEqual(@as(i64, 0), self_row[11].Int);
+    try std.testing.expect(res3.rows[1][6] == .Null);
 
     _ = value_types; // touch the import so unused-import lint is quiet if
     // the file is ever stripped of explicit Value typings.

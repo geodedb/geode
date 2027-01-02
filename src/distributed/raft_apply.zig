@@ -38,6 +38,10 @@ const cluster_replication = @import("cluster_replication.zig");
 const raft_snapshot_manager = @import("raft_snapshot_manager.zig");
 const graph_storage_adapter = @import("../storage/graph_storage_adapter.zig");
 const fle_integration = @import("../fle_integration.zig");
+const statement_undo = @import("../statement_undo.zig");
+const txn_undo_log = @import("../txn_undo_log.zig");
+const execution = @import("../execution.zig");
+const read_budget = @import("../read_budget.zig");
 
 const logging = @import("logging");
 const log = logging.scoped("raft_apply");
@@ -54,27 +58,16 @@ const Attr = logging.Attr;
 
 var g_store: ?*GraphStore = null;
 
-// CANARY: REQ=REQ-SONNY-6567-RAFT-APPLY-HYDRATION; FEATURE="DistributedCluster"; ASPECT=RefusedReplicatedDropHaltsApply; STATUS=TESTED; TEST=tests/test_sonny6547_single_voter_drop.zig; OWNER=distributed; UPDATED=2026-11-15
-/// SONNY-6567 (6a): set when a committed entry could not be applied on this
-/// node in a way that leaves it different from the others (a replicated
-/// DROP GRAPH refused because a session transaction changed the graph). The
-/// Raft node logs an entry it could not apply and goes on with the next one:
-/// the node kept the graph every other node dropped, and applied (or
-/// failed) the later entries on it differently. Instead it stops applying:
-/// every later entry fails (`ReplicatedApplyHalted`), so its store stays the
-/// cluster's state as of the entry before the drop (behind, never
-/// different), and the operator error says to restart it. A restarted node
-/// replays the committed log (cluster.zig: rebuilt by committed-log replay)
-/// with no transaction open, and the drop applies. Hard stop, not a
-/// decision about open transactions: that is for the replicated DDL feature
-/// (nothing proposes a `schema_change` today, SONNY-6547 (6)).
+/// SONNY-6567 (6a): set when this node cannot tell which entries its store
+/// reflects (`raft_store.index` cannot be read). Every entry then fails
+/// (`ReplicatedApplyHalted`), which pauses the Raft node (PR-7), until the
+/// file is repaired and the node restarted.
 var g_apply_halted: std.atomic.Value(bool) = .init(false);
 
-fn haltApply(reason: []const u8, graph: []const u8) void {
+fn haltApply(reason: []const u8) void {
     if (g_apply_halted.swap(true, .acq_rel)) return;
-    log.err("raft apply: HALTED: a committed entry could not be applied on this node; it stops applying so it cannot diverge from the cluster. Restart the node: it replays the committed log", &.{
+    log.err("raft apply: HALTED: this node applies no committed entry, so it cannot diverge from the cluster. Repair the cause and restart the node: it replays the committed log", &.{
         Attr.string("reason", reason),
-        Attr.string("graph", graph),
     });
 }
 
@@ -114,7 +107,7 @@ fn loadStoreRaftIndex(store: *GraphStore) void {
     const point = adapter.storeRaftIndex() catch |err| {
         // Guessing low would apply entries the store already reflects.
         log.err("raft apply: the Raft index the store reflects cannot be read; this node applies nothing until it is fixed", &.{Attr.string("error", @errorName(err))});
-        haltApply("raft_store.index unreadable", "");
+        haltApply("raft_store.index unreadable");
         return;
     };
     g_store_raft_index.store(point.index, .release);
@@ -374,7 +367,7 @@ fn internNamesOf(entry_graph: []const u8, payload: []const u8) void {
 /// `reportSnapshot`. The Raft node runs it on its restore thread, without
 /// `inner_mutex`, while it stays paused (SONNY-6636).
 ///
-/// SONNY-6636: the durable store takes a durable snapshot (GRS3,
+/// SONNY-6636: the durable store takes a durable snapshot (GRS4 or GRS3,
 /// `raft_snapshot_manager.restoreDurableSnapshot`: the leader's engine
 /// files, swapped in crash-safely; the store then reflects Raft `index`).
 /// Anything else is refused (`RaftSnapshotUnknownFormat`; the JSON-lines
@@ -384,7 +377,7 @@ fn internNamesOf(entry_graph: []const u8, payload: []const u8) void {
 pub fn restoreSnapshotCallbackFn(allocator: Allocator, data: []const u8, index: u64, term: u64) anyerror!void {
     const store = g_store orelse return error.StoreNotAvailable;
     if (!raft_snapshot_manager.isDurableSnapshot(data)) {
-        log.err("raft apply: a snapshot that is not a durable (GRS3) one cannot be restored; the node stops", &.{
+        log.err("raft apply: a snapshot that is not a durable (GRS4, GRS3) one cannot be restored; the node stops", &.{
             Attr.uint("snapshot_index", index),
             Attr.uint("snapshot_term", term),
         });
@@ -402,12 +395,16 @@ pub fn restoreSnapshotCallbackFn(allocator: Allocator, data: []const u8, index: 
 
 // CANARY: REQ=REQ-SONNY-6636-SERVER-SNAPSHOT; FEATURE="Raft Snapshot Persistence"; ASPECT=SnapshotDurableStore; STATUS=TESTED; TEST=tests/test_sonny6636_server_snapshot.zig; OWNER=distributed; UPDATED=2026-11-16
 /// SONNY-6636 (b): `RaftNode.snapshot_create_callback`: the durable snapshot
-/// (GRS3, `raft_snapshot_manager.encodeDurableSnapshot`) of the registered
+/// (GRS4, `raft_snapshot_manager.encodeDurableSnapshot`) of the registered
 /// store, which reflects Raft `index` exactly (the node holds its applies).
 /// Runs on the node's snapshot thread, without `inner_mutex`. An in-memory
 /// store cannot be snapshotted (`RaftSnapshotNeedsDurableStore`; the node
 /// then stops trying).
 pub fn createSnapshotCallbackFn(allocator: Allocator, index: u64, term: u64) anyerror![]u8 {
+    // CANARY: REQ=REQ-AUDIT-PR8-HALTED-SNAPSHOT; FEATURE="Raft Snapshot Persistence"; ASPECT=HaltedStoreNotSnapshotted; STATUS=TESTED; TEST=tests/test_audit_raft_cluster.zig; OWNER=distributed; UPDATED=2026-12-22
+    // PR-8: a halted store is behind `index`; a snapshot of it would let the
+    // log be compacted over the entries it still needs.
+    if (applyHalted()) return error.ReplicatedApplyHalted;
     const store = g_store orelse return error.StoreNotAvailable;
     if (graph_store_mod.getCurrentGlobalStore() != store) return error.RaftSnapshotNeedsDurableStore;
     const adapter = graph_store_mod.getGlobalAdapter() orelse return error.RaftSnapshotNeedsDurableStore;
@@ -429,7 +426,7 @@ pub fn createSnapshotCallbackFn(allocator: Allocator, index: u64, term: u64) any
 }
 
 /// SONNY-6665: a snapshot `restoreSnapshotCallbackFn` can restore into the
-/// registered store (a durable one, GRS3, into the durable store).
+/// registered store (a durable one, GRS4 or GRS3, into the durable store).
 pub fn isRestorableSnapshot(data: []const u8) bool {
     const store = g_store orelse return false;
     if (graph_store_mod.getCurrentGlobalStore() != store or graph_store_mod.getGlobalAdapter() == null) return false;
@@ -456,6 +453,51 @@ pub fn seedFromLocalSnapshot(data: []const u8) !void {
 
 // CANARY: REQ=REQ-GQL-RAFT-APPLY; FEATURE="Raft Apply Callback"; ASPECT=CommandRouting; STATUS=TESTED; TEST="applyCommand: noop returns empty slice"; OWNER=distributed; UPDATED=2026-04-10
 
+// CANARY: REQ=REQ-AUDIT-R8-APPLY-ON-PROPOSER; FEATURE="DistributedCluster"; ASPECT=ApplyLeavesRequest; STATUS=TESTED; TEST=tests/test_audit_cluster_stored_statements.zig; OWNER=distributed; UPDATED=2026-12-24
+/// Audit round 8: in a cluster with one voter the thread that proposes an
+/// entry applies it (and any other entry that waits), inside the request's
+/// statement. The request's thread state must not reach the apply: its undo
+/// record and its transaction (a ROLLBACK, a failed statement, or a restart
+/// after a crash undid the stored entry), its tenant (an entry without a
+/// tenant is the default one's) and its cancel flags.
+const RequestState = struct {
+    undo: statement_undo.Left,
+    txn: txn_undo_log.ThreadTxnState,
+    context: ?*const execution.ExecutionContext,
+    tenant: []const u8,
+    reads: ?*read_budget.Scope,
+
+    fn leave() RequestState {
+        const tenant = fle_integration.getCurrentTenantId();
+        setTenant(tenant, "default");
+        const txn = txn_undo_log.threadTxnState();
+        txn_undo_log.setThreadTxnState(.{});
+        const context = execution.getActiveContext();
+        execution.popActiveContext(null);
+        return .{
+            .undo = statement_undo.leaveStatement(),
+            .txn = txn,
+            .context = context,
+            .tenant = tenant,
+            .reads = read_budget.swapScope(null),
+        };
+    }
+
+    fn restore(self: RequestState) void {
+        _ = read_budget.swapScope(self.reads);
+        execution.popActiveContext(self.context);
+        txn_undo_log.setThreadTxnState(self.txn);
+        statement_undo.rejoin(self.undo);
+        setTenant("default", self.tenant);
+    }
+
+    /// The thread's entry is replaced and never removed: putting one back
+    /// could fail for want of memory, and leave the request without a tenant.
+    fn setTenant(from: []const u8, to: []const u8) void {
+        if (!std.mem.eql(u8, from, to)) fle_integration.setCurrentTenantId(to);
+    }
+};
+
 /// Route a committed Raft `Command` to the appropriate graph-store mutation.
 /// `raft_index` is the committed entry's log index — used to derive a
 /// deterministic, restart-idempotent node id for replicated creates.
@@ -480,6 +522,8 @@ pub fn applyCommand(allocator: Allocator, store: ?*GraphStore, command: Command,
     // a graph lock) under the Raft node's `inner_mutex`.
     GraphStore.enterReplicatedApply();
     defer GraphStore.leaveReplicatedApply();
+    const request = RequestState.leave();
+    defer request.restore();
     switch (command) {
         // ---- no-op: nothing to apply ----
         .noop => {
@@ -648,11 +692,19 @@ fn applyTxnDecide(allocator: Allocator, td: TxnDecide) ![]u8 {
 /// set here for the entry and restored after it. An entry without the
 /// envelope applies as before (the default tenant).
 fn applyGraphMutation(allocator: Allocator, store_opt: ?*GraphStore, gm: GraphMutation, raft_index: u64) ![]u8 {
+    var applied = false;
+    defer cluster_replication.ftsEntryEnded(applied);
+    const result = try applyGraphMutationTenant(allocator, store_opt, gm, raft_index);
+    applied = true;
+    return result;
+}
+
+fn applyGraphMutationTenant(allocator: Allocator, store_opt: ?*GraphStore, gm: GraphMutation, raft_index: u64) ![]u8 {
     if (!cluster_replication.isTenantPayload(gm.data)) return applyGraphMutationInner(allocator, store_opt, gm, raft_index);
     const split = try cluster_replication.splitTenant(gm.data);
     const prev = fle_integration.getCurrentTenantId();
     fle_integration.setCurrentTenantId(split.tenant);
-    defer fle_integration.setCurrentTenantId(if (std.mem.eql(u8, prev, "default")) null else prev);
+    defer fle_integration.setCurrentTenantId(prev);
     var inner = gm;
     inner.data = split.inner;
     return applyGraphMutationInner(allocator, store_opt, inner, raft_index);
@@ -670,10 +722,9 @@ fn applyGraphMutationInner(allocator: Allocator, store_opt: ?*GraphStore, gm: Gr
     // creates a graph dropped since the store opened (a replicated DROP
     // GRAPH earlier in the log, or a local drop): GraphNotFound, on every
     // replica alike. Only a replicated CREATE GRAPH (schema_change) does.
-    store.ensureGraphForReplicatedWrite(graph_name) catch |err| switch (err) {
-        error.GraphAlreadyExists => {}, // fine — idempotent
-        else => return err,
-    };
+    // C2: and refuses a quarantined graph, whose nodes would all pass for
+    // deleted.
+    try store.prepareGraphForReplicatedWrite(graph_name);
 
     // CANARY: REQ=REQ-SONNY-6528-APPLY-CHECKPOINT-EXCLUSION; FEATURE="DistributedCluster"; ASPECT=ApplyHoldsReplicatedApplyMutex; STATUS=TESTED; TEST=tests/test_sonny6528_apply_checkpoint_exclusion.zig; OWNER=storage; UPDATED=2026-11-14
     // SONNY-6528 (1): the write holds the graph's `replicated_apply_mutex`,
@@ -692,7 +743,6 @@ fn applyGraphMutationInner(allocator: Allocator, store_opt: ?*GraphStore, gm: Gr
     // here is persisted by the next full checkpoint.
     // SONNY-6605: a build that failed transiently left the graph's products
     // partial: the apply fails rather than write on them.
-    try store.ensureGraphHydratedForReplicatedApply(graph_name);
     const apply_adapter = graph_store_mod.getGlobalAdapter();
     const apply_mg = if (apply_adapter) |a| try a.beginReplicatedApply(graph_name) else null;
     defer if (apply_mg) |mg| apply_adapter.?.endReplicatedApply(mg);
@@ -700,20 +750,10 @@ fn applyGraphMutationInner(allocator: Allocator, store_opt: ?*GraphStore, gm: Gr
     // CANARY: REQ=REQ-SONNY-3348-CLUSTER-BATCH; FEATURE="DistributedCluster"; ASPECT=ApplyStatementBatch; STATUS=TESTED; TEST=tests/test_sonny3348_cluster_batch.zig; OWNER=distributed; UPDATED=2026-09-29
     // SONNY-3348 (round 19): one statement's writes, as one entry (GBAT,
     // proposed as a `.create`). Every entry of the batch is checked before
-    // any is applied. A version this build does not know is logged and
-    // skipped, as a build before round 19 skips the whole batch (its create
-    // arm's unknown-magic branch below).
+    // any is applied. A version this build does not know fails the entry: the
+    // Raft node pauses at it (ST-1c), since the others may know it.
     if (cluster_replication.isBatchPayload(gm.data)) {
-        const applied = cluster_replication.applyBatchPayload(allocator, store, gm.data, raft_index, g_idempotency_dedup) catch |err| switch (err) {
-            error.UnsupportedBatchVersion => {
-                log.err("raft apply: statement batch of an unknown version — skipping (nothing applied)", &.{
-                    Attr.string("graph", graph_name),
-                    Attr.uint("raft_index", raft_index),
-                });
-                return allocator.alloc(u8, 0);
-            },
-            else => return err,
-        };
+        const applied = try cluster_replication.applyBatchPayload(allocator, store, gm.data, raft_index, g_idempotency_dedup);
         log.info("raft apply: replicated statement batch", &.{
             Attr.uint("entries", applied),
             Attr.string("graph", graph_name),
@@ -969,13 +1009,12 @@ fn applySchemaChange(allocator: Allocator, store_opt: ?*GraphStore, sc: SchemaCh
                 // lock. What a replicated drop does to an open transaction is
                 // for the replicated DDL feature to decide: nothing proposes
                 // a `schema_change` today (SONNY-6547 (6)).
-                // SONNY-6567 (6a): and the node then stops applying
-                // (`haltApply`) rather than go on without the drop.
+                // M3: the Raft node pauses at the drop and retries it (PR-7):
+                // it applies when the transaction ends, with no restart.
                 error.ObjectInUse => {
                     log.err("raft apply: drop_graph refused, the graph is in use on this node; the entry is not applied here", &.{
                         Attr.string("graph", sc.graph),
                     });
-                    haltApply("replicated drop_graph refused: the graph is in use on this node", sc.graph);
                     return err;
                 },
                 // SONNY-6433: no room to record the graph lock; nothing was

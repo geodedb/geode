@@ -463,13 +463,16 @@ pub const TxnCoordinator = struct {
     /// An unknown xid is tolerated — a decide(abort) legitimately follows a
     /// prepare that voted abort and never registered.
     pub fn handleDecide(self: *TxnCoordinator, decide: raft_consensus.TxnDecide) !void {
-        const removed = self.prepared_txns.fetchRemove(decide.xid) orelse {
+        const buffered = self.prepared_txns.getPtr(decide.xid) orelse {
             log.warn("Transaction not found in prepared state", &.{
                 Attr.uint("xid", decide.xid),
             });
             return;
         };
-        var prepared = removed.value;
+        // The write set first: an apply that fails is repeated, and the second
+        // attempt must find the transaction still prepared.
+        if (decide.commit) try self.applyWriteSet(buffered.write_set);
+        var prepared = self.prepared_txns.fetchRemove(decide.xid).?.value;
 
         defer {
             // Release locks + free buffered state whether we commit or abort.
@@ -482,8 +485,6 @@ pub const TxnCoordinator = struct {
         }
 
         if (decide.commit) {
-            // Apply the write set
-            try self.applyWriteSet(prepared.write_set);
             log.info("Transaction committed", &.{
                 Attr.uint("xid", decide.xid),
             });
@@ -604,7 +605,7 @@ pub const TxnCoordinator = struct {
                                 else => return err,
                             };
                         } else if (node_op.label.len > 0) {
-                            self.store.addNodeLabel(node_op.node_id, node_op.label) catch {};
+                            try self.store.addNodeLabel(node_op.node_id, node_op.label);
                         }
                         for (node_op.props) |p| {
                             try self.store.setNodeProperty(node_op.node_id, p.key, p.value);

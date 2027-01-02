@@ -73,7 +73,7 @@
 //! run outside any statement scope. In cluster mode a leader's writes are
 //! applied only through the Raft log, after the statement, so a held write
 //! that could break a constraint (anything but a delete, on a graph a row
-//! applies in) is refused with `ClusterWriteNotReplicable` (constraint DDL
+//! applies in) is refused with `ClusterGraphConstrained` (constraint DDL
 //! itself is refused in cluster mode already).
 
 const std = @import("std");
@@ -102,7 +102,7 @@ pub const Error = error{
     /// The store could not be read to check; the statement is not kept.
     UniqueConstraintCheckFailed,
     /// Cluster leader: a held write could break a constraint.
-    ClusterWriteNotReplicable,
+    ClusterGraphConstrained,
     OutOfMemory,
 };
 
@@ -404,7 +404,7 @@ pub fn checkStatementWrites(cat: *catalog_mod.Catalog) Error!void {
             const w = statement_proposals.heldWrite(i);
             if (w.mutation == .delete) continue;
             for (rules) |rule| {
-                if (catalog_mod.rowInGraph(rule.graph, w.graph)) return error.ClusterWriteNotReplicable;
+                if (catalog_mod.rowInGraph(rule.graph, w.graph)) return error.ClusterGraphConstrained;
             }
         }
     }

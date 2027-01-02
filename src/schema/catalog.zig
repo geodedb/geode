@@ -1,6 +1,7 @@
 const std = @import("std");
 const graph_store = @import("../graph_store.zig");
 const tde = @import("../storage/tde_file_encryption.zig");
+const syncDir = @import("../storage/graph_restore_intent.zig").syncDir;
 
 // Zig 0.16 compat: Io.Dir.realpathAlloc removed. Build an absolute path by joining cwd with the relative tmp sub_path.
 fn tmpDirRealpathAlloc(allocator: std.mem.Allocator, tmp_sub_path: []const u8) ![]u8 {
@@ -274,6 +275,17 @@ pub const Catalog = struct {
         return self;
     }
 
+    /// Take the rows of `fresh`, another instance on the same directory (a
+    /// Raft snapshot brought the leader's file). The caller holds `rwlock`
+    /// exclusively and leaves `fresh`, which has the old rows now, allocated:
+    /// a statement that runs may still borrow them.
+    pub fn takeRowsLocked(self: *Catalog, fresh: *Catalog) void {
+        std.mem.swap(std.StringHashMap(void), &self.schemas, &fresh.schemas);
+        std.mem.swap(std.StringHashMap([16]u8), &self.graphs, &fresh.graphs);
+        std.mem.swap(std.StringHashMap(IndexInfo), &self.indexes, &fresh.indexes);
+        std.mem.swap(std.StringHashMap(ConstraintInfo), &self.constraints, &fresh.constraints);
+    }
+
     /// Clean up catalog resources
     /// NOTE: Should only be called when no other threads are accessing the catalog
     pub fn deinit(self: *Catalog) void {
@@ -495,8 +507,11 @@ pub const Catalog = struct {
         try buffer.appendSlice(self.allocator, trailer.items);
         try buffer.appendSlice(self.allocator, dim_trailer.items);
 
-        // Encrypt and write to file
-        try tde.writeEncryptedFile(self.allocator, catalog_path, buffer.items);
+        // CANARY: REQ=REQ-AUDIT-M3-CATALOG-SAVE; FEATURE="SchemaCatalog"; ASPECT=AtomicSave; STATUS=TESTED; TEST=tests/test_audit_catalog_save.zig; OWNER=catalog; UPDATED=2026-12-23
+        // A new file, synced and renamed: a save that fails or is cut short
+        // leaves the old one.
+        try tde.writeEncryptedFilePrivate(self.allocator, catalog_path, buffer.items);
+        try syncDir(self.data_dir);
     }
 
     /// Load catalog from disk
@@ -1008,6 +1023,68 @@ pub const Catalog = struct {
             return;
         }
         return error.GraphNotFound;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-R2-CATALOG-UUIDS; FEATURE="Raft Snapshot Persistence"; ASPECT=CatalogFollowsRegistry; STATUS=TESTED; TEST=tests/test_audit_raft_snapshot_catalogs.zig; OWNER=catalog; UPDATED=2026-12-23
+    /// Make every graph row name the uuid this node's graph registry has: a
+    /// Raft snapshot restore puts the leader's uuids into the registry, and
+    /// maybe its catalog here. A row of a graph the registry does not have
+    /// goes, but for the default graph's (made by its first use). At most one
+    /// save. Call it with no lock held.
+    pub fn followGraphRegistry(self: *Catalog, allocator: std.mem.Allocator) !void {
+        if (!self.isPersisted()) return;
+        const adapter = graph_store.getGlobalAdapter() orelse return;
+        if (!std.mem.eql(u8, adapter.data_dir, self.data_dir)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+
+        // No graph lock may be taken under the catalog's, so the registry is
+        // read in between, and a row that changes meanwhile is left alone:
+        // its graph was made or dropped by a statement.
+        const Row = struct { name: []u8, listed: [16]u8, registered: ?[16]u8 = null };
+        var rows: std.ArrayList(Row) = .empty;
+        defer {
+            for (rows.items) |r| allocator.free(r.name);
+            rows.deinit(allocator);
+        }
+        {
+            self.rwlock.lockSharedUncancelable(io);
+            defer self.rwlock.unlockShared(io);
+            try rows.ensureTotalCapacity(allocator, self.graphs.count());
+            var it = self.graphs.iterator();
+            while (it.next()) |e| {
+                rows.appendAssumeCapacity(.{ .name = try allocator.dupe(u8, e.key_ptr.*), .listed = e.value_ptr.* });
+            }
+        }
+        for (rows.items) |*r| r.registered = adapter.getGraphUuid(r.name);
+
+        self.rwlock.lockUncancelable(io);
+        defer self.rwlock.unlock(io);
+        var changed = false;
+        for (rows.items) |r| {
+            const uuid = self.graphs.getPtr(r.name) orelse continue;
+            if (!std.mem.eql(u8, uuid, &r.listed)) continue;
+            if (r.registered) |registered| {
+                if (std.mem.eql(u8, uuid, &registered)) continue;
+                const was = std.fmt.bytesToHex(uuid.*, .lower);
+                const is = std.fmt.bytesToHex(registered, .lower);
+                log.warn("schema catalog: a graph's row named another uuid than the graph registry; it names the registry's now", &.{
+                    Attr.string("graph", r.name),
+                    Attr.string("old_uuid", &was),
+                    Attr.string("new_uuid", &is),
+                });
+                uuid.* = registered;
+            } else {
+                if (std.mem.eql(u8, r.name, graph_store.DEFAULT_GRAPH_NAME)) continue;
+                const was = std.fmt.bytesToHex(uuid.*, .lower);
+                log.warn("schema catalog: the row of a graph that the graph registry does not have is deleted", &.{
+                    Attr.string("graph", r.name),
+                    Attr.string("uuid", &was),
+                });
+                self.allocator.free(self.graphs.fetchRemove(r.name).?.key);
+            }
+            changed = true;
+        }
+        if (changed) try self.save();
     }
 
     // CANARY: REQ=REQ-GRAPH-META-002; FEATURE="GraphMetadataPersistence"; ASPECT=RemoveGraph; STATUS=EXEMPT; OWNER=catalog; UPDATED=2026-01-09

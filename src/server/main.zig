@@ -2284,6 +2284,14 @@ pub fn main() !void {
     geode.distributed.raft_snapshot_manager.setGraphRestoredHook(&geode.index_manager.rebuildVectorIndexesForRestoredGraph);
 
     if (cluster_token != null) {
+        // CANARY: REQ=REQ-AUDIT-CL2-FOLLOWER-FTS-CATALOG; FEATURE="DistributedCluster"; ASPECT=CatalogBeforeApply; STATUS=TESTED; TEST=tests/test_audit_replay_duplicates.zig; OWNER=distributed; UPDATED=2026-12-22
+        // CL-2: the full-text apply hook finds the indexes in the catalog,
+        // which the first statement created: until a client asked this node
+        // something, applied entries reached no full-text index.
+        _ = geode.execution.ensureCatalogInstance(gpa) catch |err| {
+            log.err("The schema catalog could not be loaded; the cluster node does not start", &.{Attr.string("error", @errorName(err))});
+            return err;
+        };
         // Build a small EnvMap with just the keys cluster_bootstrap needs.
         // std.process.getEnvMap was removed in Zig 0.16; we already have
         // the values via getEnvVarOwned (libc getenv wrapper), so we
@@ -3586,6 +3594,8 @@ pub fn main() !void {
         // and writes refused by the undo record's budget.
         try geode.statement_undo.registerAll(metrics_registry);
         try geode.txn_durable_undo.registerAll(metrics_registry); // SONNY-2979
+        // I1: deinitialized before `cluster_handle`, an outer defer.
+        if (cluster_handle) |h| try geode.distributed.cluster_metrics.registerAll(metrics_registry, h.coordinator.raft);
 
         // Phase C1: bridge the now-fully-populated runtime metrics registry into
         // OTLP as geode.runtime.* observable gauges. MUST run after every

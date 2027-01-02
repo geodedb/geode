@@ -150,7 +150,7 @@ test "SONNY-3348 r19 cluster leader: MATCH ... MERGE with a limit on the last ro
     // before the entry commits, so the statement is refused, whole.
     const on_match = try runCounted(&h, "MATCH (s:Src) MERGE (j:J {k: 1}) ON MATCH SET j.seen = true", null);
     try testing.expect(on_match.run.code != null);
-    try testing.expectEqualStrings("40001", on_match.run.code.?);
+    try testing.expectEqualStrings("0A000", on_match.run.code.?);
     try testing.expectEqual(@as(u64, 0), on_match.entries);
     try testing.expectEqual(@as(usize, 0), try rowsOf(h.ga(), h.s, "MATCH (j:J) RETURN j"));
 }
@@ -165,7 +165,7 @@ test "SONNY-3348 r19 cluster leader: a read an earlier row's held write could ch
     const same_node = try runCounted(&h, "FOR i IN [1, 2] MATCH (n:Src {k: 0}) SET n.v = i", null);
     if (same_node.run.code == null) std.debug.print("SONNY-3348 r19: FOR ... MATCH ... SET of one node twice ran\n", .{});
     try testing.expect(same_node.run.code != null);
-    try testing.expectEqualStrings("40001", same_node.run.code.?);
+    try testing.expectEqualStrings("0A000", same_node.run.code.?);
     try testing.expectEqual(@as(u64, 0), same_node.entries);
     try testing.expectEqual(@as(usize, 0), try rowsOf(h.ga(), h.s, "MATCH (n:Src) WHERE n.v IS NOT NULL RETURN n"));
 
@@ -232,13 +232,13 @@ test "SONNY-3348 r19 GBAT: a batch applies every entry in order, ids of its own,
     a.free(r2);
     try testing.expectEqual(@as(usize, 3), countLabel(&store, "B"));
 
-    // A version this build does not know: logged, skipped, nothing applied.
+    // A version this build does not know: refused, nothing applied, and the
+    // Raft node pauses at it (audit 2026-12-22, ST-1c; it used to skip it).
     const future = try a.dupe(u8, batch);
     defer a.free(future);
     future[4] = repl.BATCH_VERSION + 1;
     try testing.expectError(error.UnsupportedBatchVersion, repl.batchEntryCount(a, future));
-    const r3 = try raft_apply.applyCommand(a, &store, .{ .graph_mutation = .{ .graph = "default", .mutation_type = .create, .data = future, .txn_id = null } }, 9);
-    a.free(r3);
+    try testing.expectError(error.UnsupportedBatchVersion, raft_apply.applyCommand(a, &store, .{ .graph_mutation = .{ .graph = "default", .mutation_type = .create, .data = future, .txn_id = null } }, 9));
     try testing.expectEqual(@as(usize, 3), countLabel(&store, "B"));
     try testing.expect(store.getNodePtr(repl.batchLaneBase(9, 0)) == null);
 

@@ -1097,17 +1097,22 @@ pub const QuicTransport = struct {
     }
 
     pub fn accept(self: *QuicTransport) !*QuicConnection {
+        return self.acceptWithin(50);
+    }
+
+    /// `accept` that waits at most `timeout_ms` for a connection.
+    pub fn acceptWithin(self: *QuicTransport, timeout_ms: u32) !*QuicConnection {
         // Gap 0039: refuse new connections the moment shutdown is signalled.
         if (self.shutting_down.load(.acquire)) return QuicError.Closed;
         if (self.endpoint) |ep| {
             // GAP-0203: Drain deferred connection cleanups.
             self.drainPendingDestroy();
 
-            // CV-based blocking accept: waits up to 50ms for a new
+            // CV-based blocking accept: waits up to timeout_ms for a new
             // connection via the endpoint's accept_cv, using near-zero
             // CPU when idle. Falls back to WouldBlock if no connection
             // arrives within the timeout.
-            const conn = api.waitForAccepted(ep, 50) orelse return QuicError.WouldBlock;
+            const conn = api.waitForAccepted(ep, timeout_ms) orelse return QuicError.WouldBlock;
 
             // Return immediately — handler waits for streams via PollSync.
             const wrapper = try self.allocator.create(QuicConnection);
@@ -2712,6 +2717,13 @@ pub const QuicClientStream = struct {
     connection: *Connection,
     stream_id: u64,
     endpoint: *Endpoint,
+    cancelled: ?*const std.atomic.Value(bool) = null,
+
+    /// Once `flag` is set, `writeAll` gives up instead of waiting for a peer
+    /// that no longer acknowledges anything. `flag` must outlive the stream.
+    pub fn cancelWhen(self: *QuicClientStream, flag: *const std.atomic.Value(bool)) void {
+        self.cancelled = flag;
+    }
 
     pub fn write(self: *QuicClientStream, data: []const u8) !usize {
         return self.connection.writeStream(self.stream_id, data, false);
@@ -2725,6 +2737,7 @@ pub const QuicClientStream = struct {
         const max_blocked_retries: usize = 1_000_000; // safety cap; wall-clock deadline is authoritative
         while (written < data.len) {
             if (monoNsRaw() -| start_ns > max_blocked_ns) return QuicError.WriteError;
+            if (self.cancelled) |flag| if (flag.load(.acquire)) return QuicError.Closed;
             // SONNY-3232: a peer that closed the connection (a server
             // refusing a message over its maximum) frees no more credit; stop
             // now instead of waiting out the writer deadline.

@@ -174,8 +174,9 @@ on every write (SONNY-2846):
   write already past that check when the constraint is created is refused
   with `40001`; retry it.
 - **Cluster mode:** constraint DDL is refused in cluster mode. A leader
-  refuses (`40001`, `ClusterWriteNotReplicable`) a replicated write, other
-  than a delete, on a graph a UNIQUE constraint applies in.
+  refuses (`0A000`, `ClusterWriteNotReplicable`; a retry does not help) a
+  replicated write, other than a delete, on a graph a UNIQUE constraint
+  applies in.
 
 #### NOT NULL, EXISTS and NODE KEY enforcement
 

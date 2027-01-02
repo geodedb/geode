@@ -12282,6 +12282,279 @@ pub fn build(b: *std.Build) void {
         shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
         b.step("test-sonny6844-superseded-proposal", "Run SONNY-6844 regression (a leader deposed before its entry reached a quorum does not answer the write committed when the new leader's entry at that index commits)").dependOn(&run_tests.step);
     }
+    // Audit 2026-12-22 round 1: ST-1, ST-4, PR-7, PR-8 (Raft frames, cluster
+    // connection workers, failed applies).
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_raft_cluster.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("raft_schema", raft_schema_mod);
+        mod.addImport("grpc_impl", sonny1560_shim_mod);
+        mod.addImport("logging", logging_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-raft-cluster", "Run the audit ST-1, ST-4, PR-7 and PR-8 regressions (an undecodable Raft entry is logged alike on every node and never panics; a frame's token is checked before its entries; a connection without the token releases its worker; a node whose apply fails locally pauses at that entry and neither snapshots nor compacts)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22 I2: an operator names one entry to skip.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_raft_skip.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("logging", logging_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-raft-skip", "Run the audit I2 regression (GEODE_RAFT_SKIP_INDEX skips exactly the entry a node is paused at, records it, and skips it again after a restart)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22 CL-1: a node is in an index once, however often its
+    // label write is repeated or replayed.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_replay_duplicates.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-replay-duplicates", "Run the audit CL-1 regression (real geode serve processes: a repeated SET n:L, a Raft log replay after SIGKILL and a snapshot restore leave a node once in every index, so rows, counts and SETs are not doubled)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, second review: a cluster node that comes back.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_raft_rebuild.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-raft-rebuild", "Run the audit second-review regressions on a real three-node cluster (a node restarted after SIGKILL hears the leader at once; a node rebuilt as src/distributed/README.md says holds the data, constraints and indexes of the others)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, round 4, C1 and I2: a node that lost its directory.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_raft_cluster_id.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-raft-cluster-id", "Run the audit round 4 regressions on a real three-node cluster (an emptied node, one with another cluster's directory and one put back to an older copy take no confirmed write away and join again without a manual step; a node that starts late at formation; with GEODE_TEST_OLD_GEODE also the upgrade from an older build)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, round 4: the last index of a log cut by a leader.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_raft_log_end.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("logging", logging_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-raft-log-end", "Run the audit round 4 regression of a Raft log whose end a leader replaced by fewer entries (no vote for a candidate without a committed entry)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, round 5, M3: nodes stopped with SIGKILL.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_raft_restart.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-raft-restart", "Run the audit round 5 regression of killed cluster nodes (a node stopped with SIGKILL reads new rows within 15 s of its restart, also when the leader was killed too)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, round 5: a read after a write on a cluster leader.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_cluster_read_own_write.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-cluster-read-own-write", "Run the audit round 5 regression of reads after writes on a cluster leader (a one-node cluster over QUIC and gRPC: a read sees every write answered before it, on the same connection, on another one, after COMMIT, and while the node snapshots its store)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, round 6: a write on a cluster leader is evaluated on an applied store.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_cluster_write_gate.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-cluster-write-gate", "Run the audit round 6 regression of writes on a cluster leader evaluated before its committed entries were applied (writers side by side on the same keys count exactly, over QUIC and gRPC, in transactions, in requests of two statements, while the store is snapshotted, on one node and on three, and across a leader change)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, round 7: a transaction's end names what the cluster stored.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_cluster_stored_statements.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-cluster-stored-statements", "Run the audit round 7 regression of transactions on a cluster leader (ROLLBACK, the COMMIT of a failed transaction and the log of a lost one say how many of its statements are stored; an evaluation error keeps the code of a single node), over QUIC and gRPC").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, round 6: the answer to a write the leader stored and
+    // has not applied.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_cluster_write_answer.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("grpc_impl", sonny1560_shim_mod);
+        mod.addImport("logging", logging_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-cluster-write-answer", "Run the audit round 6 regression of what a cluster leader answers for a write it stored and has not applied (a success with a note after 10 s, 40003 when the client cancels or the server stops), and for the next write, which is not evaluated meanwhile").dependOn(&run_tests.step);
+    }
+
+    // Audit 2026-12-22, round 5, I1: appends past the end of a whole log.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_raft_log_gap.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("logging", logging_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-raft-log-gap", "Run the audit round 5 regression of a node whose log is whole and that got one append past its end before its leader died (it still elects the node that has everything; only appends past the end that go on mean a lost log)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, round 4, minor 2 and 3: the schema catalog file.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_catalog_save.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-catalog-save", "Run the audit round 4 regressions of the schema catalog file (a save on a full disk leaves the old file; a row changed to follow the graph registry is named in the log)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, round 4, I4: encrypting a store that exists.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_tde_enable.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-tde-enable", "Run the audit round 4 test of the documented way to encrypt an existing store (real geode serve processes: refused under a key, copied through queries into a new store, a cluster formed from copies of that)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, second review: what no node can store is refused before the write.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_write_prechecks.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-write-prechecks", "Run the audit second-review regression (real geode serve processes, standalone and a three-node cluster: a property key no page holds, a reserved key and a wrong vector dimension refuse every replicated write shape whole)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22 ST-1c: the command version gate.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_raft_version_gate.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("raft_schema", raft_schema_mod);
+        mod.addImport("logging", logging_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-raft-version-gate", "Run the audit ST-1c regression (a leader proposes a newer command version only when every configured peer advertised it; a node that finds one it does not know pauses at it)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, second review: a manifest slot that cannot be used.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_manifest_slot.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("logging", logging_mod);
+        mod.addImport("graph_storage", graph_storage_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-manifest-slot", "Run the audit second-review regression (a shard manifest slot that exists and cannot be read, or is damaged, refuses the graph instead of opening it from the older slot; an absent one does not)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, second review: the catalogs a Raft snapshot carries.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_raft_snapshot_catalogs.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true; // setenv/unsetenv
+        mod.addImport("geode", root_mod);
+        mod.addImport("logging", logging_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-raft-snapshot-catalogs", "Run the audit second-review regression (a Raft snapshot gives its field-encryption catalog only to a node with no encrypted field and no data; one that differs in anything, roles included, refuses the snapshot before a graph is installed; sealed under GEODE_TDE_KEY)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, round 4, C1: the cluster id and the join number on disk.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_raft_membership_files.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("logging", logging_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-raft-membership-files", "Run the audit round 4 test of the cluster id and join number on disk (written before a frame says them, through a crash between the files, a full disk, a damaged file and another cluster's store)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, second review: a Raft log belongs to the store it began on.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_raft_store_base.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("logging", logging_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-raft-store-base", "Run the audit second-review regression (a node whose store is not the one the Raft log began on takes no entry and gives no vote, and says why; a snapshot frees it; an older build gets no snapshot it cannot restore; a copied log without its hard state gives no second vote)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22 round 2: a write a Raft apply could not make fails the
+    // entry (C1, C2, I4, I5, M1, M2, M3).
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_raft_apply_failures.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("logging", logging_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-raft-apply-failures", "Run the audit round 2 Raft apply regressions (a committed write that the storage engine refuses, that meets a quarantined or unbuilt graph, or whose node is only not resident, is an error or is made, never skipped)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, round 4, I1: full-text writes of applied Raft entries.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_raft_fts_apply.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("logging", logging_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-raft-fts-apply", "Run the audit round 4 full-text regressions of the Raft apply (an entry whose index write fails for memory, disk, descriptors or a restart is not counted as applied, and applied again leaves the index as if nothing had failed)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22, round 4, C1: model check of cluster id and admission.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_raft_membership_sim.zig"), .target = target, .optimize = .ReleaseSafe });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("raft", raft_ext_mod);
+        mod.addImport("logging", logging_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-raft-membership-sim", "Run the audit round 4 model check of the Raft membership rules (3 and 5 nodes that lose messages, crash, are emptied or rebuilt from a copy: no confirmed write is lost, no term has two leaders; the same runs under the old rules lose writes)").dependOn(&run_tests.step);
+    }
     // SONNY-6617 (1): a failed Raft persist is retried; the node takes no
     // input until it succeeds.
     {
@@ -21102,7 +21375,7 @@ pub fn build(b: *std.Build) void {
         .{ .file = "tests/test_sonny6636_drop_graph_merge_purge.zig", .step = "test-sonny6636-drop-graph-merge-purge", .desc = "Run SONNY-6636 follow-up regression (lean index mode, a small node cache: DROP GRAPH leaves none of the graph's MERGE entries, evicted holders' included, and none of its lean backfill marks; a graph re-created under the name creates a MERGE value once and then matches it)", .weight = 1 },
         .{ .file = "tests/test_sonny6670_tde_staged_snapshot.zig", .step = "test-sonny6670-tde-staged-snapshot", .desc = "Run SONNY-6670 regression (under GEODE_TDE_KEY: a follower installing a 64 MiB snapshot and a leader taking a 64 MiB snapshot of its own seal none of it under inner_mutex and never hold it a quarter of the election timeout, the plaintext bound, past a quarter of the snapshot's own time; a staged snapshot is a sealed staged file with no plaintext; a crash between stage and commit leaves the previous snapshot whole and no staged file; committed, it reads back and the snapshot file holds no plaintext; the one-record format still reads)", .weight = 2 },
         .{ .file = "tests/test_sonny6749_restore_hydration_race.zig", .step = "test-sonny6749-restore-hydration-race", .desc = "Run SONNY-6749 regression (on the real engine-backed global store: a follower restores a durable snapshot of a graph at 30 and then 99 nodes, in turn, through the cluster's restore callback while reader threads hydrate and count the graph as queries do; after every restore it counts exactly the snapshot's nodes: a query hydrating the graph mid-swap no longer writes the old graph's IdMap and hydration snapshots into the restored directory, where the reset adopted them)", .weight = 1 },
-        .{ .file = "tests/test_sonny6667_dedup_restore_race.zig", .step = "test-sonny6667-dedup-restore-race", .desc = "Run SONNY-6667 regression (the Raft idempotency table takes appliers recording and looking up keys while restorers replace and serialize it, one spinning thread per CPU, under std.testing.allocator; three cluster coordinators in one process over real QUIC: node 3, behind the leader's compacted log, is shut down while its snapshot restore thread runs, and nothing it frees is still in use)", .weight = 2 },
+        .{ .file = "tests/test_sonny6667_dedup_restore_race.zig", .step = "test-sonny6667-dedup-restore-race", .desc = "Run SONNY-6667 regression (the Raft idempotency table takes appliers recording and looking up keys while restorers replace and serialize it, one spinning thread per CPU, under std.testing.allocator; three cluster coordinators in one process over real QUIC: node 3, behind the leader's compacted log, is shut down while its snapshot restore thread runs, and nothing it frees is still in use; a stop gives up a running snapshot and returns after its thread ended)", .weight = 2 },
         .{ .file = "tests/test_sonny6665_install_lock_hold.zig", .step = "test-sonny6665-install-lock-hold", .desc = "Run SONNY-6665 regression (raft v0.2.6 staged installs: three Raft nodes on FileStorage exchanging geode Raft frames; a follower installs the leader's 64 MiB snapshot while a probe thread takes its inner_mutex over and over: all 64 MiB are synced by drainReady with inner_mutex released and none written or synced under it by advancePersist, which only renames it, and the follower holds the leader's snapshot byte for byte)", .weight = 1 },
         .{ .file = "tests/test_sonny6665_snapshot_resume.zig", .step = "test-sonny6665-snapshot-resume", .desc = "Run SONNY-6665 regression (three Raft nodes exchanging geode Raft frames as the QUIC path does: a follower behind the leader's compacted log loses one chunk of a 5-chunk snapshot; the leader re-sends from the offset the follower reports (InstallSnapshotResponse last_index / next_offset, raft v0.2.5), never from offset 0, and the follower installs it)", .weight = 1 },
         .{ .file = "tests/test_sonny6633_snapshot_wire.zig", .step = "test-sonny6633-snapshot-wire", .desc = "Run SONNY-6633 item 1 regression (three Raft nodes exchanging geode Raft frames, encodeRaftFrame / decodeRaftFrame / RaftNode.handleMessage as the QUIC path does: a follower behind the leader's compacted log installs the snapshot, chunk data, BLAKE3 digest and configuration carried by the frames, restores its store from it and applies the entries after it; a refused snapshot reaches the leader as a refusal; the new fields round-trip and read as absent from an older peer)", .weight = 1 },

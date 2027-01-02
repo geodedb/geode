@@ -303,6 +303,23 @@ pub fn detach() void {
     t_attached = false;
 }
 
+/// What `leaveStatement` took off the thread.
+pub const Left = struct { record: ?*Record, attached: bool };
+
+/// The thread does work that is not its statement's (a Raft apply on the
+/// thread that proposed): its changes are recorded nowhere until `rejoin`.
+pub fn leaveStatement() Left {
+    const left: Left = .{ .record = t_record, .attached = t_attached };
+    t_record = null;
+    t_attached = false;
+    return left;
+}
+
+pub fn rejoin(left: Left) void {
+    t_record = left.record;
+    t_attached = left.attached;
+}
+
 /// A replay or a transaction undo is running on this thread: nothing is
 /// recorded, and the statement write fence is down.
 pub fn suspended() bool {

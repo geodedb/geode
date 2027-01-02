@@ -5,11 +5,15 @@ const cluster_replication = @import("cluster_replication.zig");
 const graph_storage_adapter = @import("../storage/graph_storage_adapter.zig");
 const StorageAdapter = graph_storage_adapter.StorageAdapter;
 const graph_archive = @import("../storage/graph_archive.zig");
+const snapshot_catalogs = @import("../execution/snapshot_catalogs.zig");
+const raft_store_base = @import("raft_store_base.zig");
+const raft_membership = @import("raft_membership.zig");
+const log = @import("logging").scoped("raft_snapshot");
 
 // CANARY: REQ=REQ-GQL-RAFT-SNAPSHOT; FEATURE="Raft Snapshot Persistence"; ASPECT=SnapshotCreation; STATUS=TESTED; TEST=tests/test_sonny6636_server_snapshot.zig; OWNER=distributed; UPDATED=2026-11-16
 // CANARY: REQ=REQ-GQL-RAFT-SNAPSHOT; FEATURE="Raft Snapshot Persistence"; ASPECT=SnapshotInstallation; STATUS=TESTED; TEST=tests/test_sonny6636_durable_snapshot_restore.zig; OWNER=distributed; UPDATED=2026-11-16
 //
-// The Raft snapshot of the durable store (GRS3): the storage engine's files
+// The Raft snapshot of the durable store (GRS4): the storage engine's files
 // of every user graph, checked with a CRC32. SONNY-6636: the JSON-lines
 // snapshot (GRS2) that converted the store, lossily, was removed.
 
@@ -24,18 +28,31 @@ const Crc32 = std.hash.crc.Crc32;
 /// GRS2, wrote every `ExtValue` as "<ext>" and no empty graph; it was
 /// removed.)
 ///
-///   "GRS3" | u32 CRC32 of the rest (big-endian) | u32 graph count |
+///   "GRS4" | u32 CRC32 of the rest (big-endian) | u32 graph count |
 ///   per graph: u16 name length | name | [16]u8 uuid |
 ///   u64 archive length | archive (each graph's files under "<uuid hex>/") |
+///   u64 store base (`raft_store_base`) | u8 catalog count |
+///   per catalog: u8 kind | u64 length (all ones: none) | file bytes |
+///   cluster id and admissions (`Membership.snapshotSection`) |
 ///   idempotency table (`IdempotencyDedup.serialize`)
 ///
 /// Under at-rest encryption the files stay sealed: the nodes must share the
 /// key (graph-storage derives a graph's keys from it and the graph's uuid,
 /// which a restored graph keeps).
-pub const durable_snapshot_magic = "GRS3";
+///
+/// GRS3 is GRS4 without the store base and the catalogs. It is still
+/// restored, but not into a store that began empty: the index and constraint
+/// definitions would be missing (`RaftSnapshotWithoutCatalog`).
+pub const durable_snapshot_magic = "GRS4";
+const magic_without_catalogs = "GRS3";
+
+/// A durable snapshot of an older build, without the catalogs.
+pub fn lacksCatalogs(payload: []const u8) bool {
+    return payload.len >= 4 and std.mem.eql(u8, payload[0..4], magic_without_catalogs);
+}
 
 pub fn isDurableSnapshot(payload: []const u8) bool {
-    return payload.len >= 4 and std.mem.eql(u8, payload[0..4], durable_snapshot_magic);
+    return payload.len >= 4 and (std.mem.eql(u8, payload[0..4], durable_snapshot_magic) or std.mem.eql(u8, payload[0..4], magic_without_catalogs));
 }
 
 /// Hook run after a durable restore, per restored graph, with no lock held
@@ -48,6 +65,15 @@ pub fn setGraphRestoredHook(hook: ?GraphRestoredHook) void {
     g_graph_restored_hook = hook;
 }
 
+/// Set by a Raft node's snapshot thread for itself: true once the node stops.
+/// A snapshot is then given up between two files (`error.SnapshotCancelled`):
+/// it only saves log space, and the stop waits for the thread.
+pub threadlocal var cancel_flag: ?*const std.atomic.Value(bool) = null;
+
+pub fn cancelled() bool {
+    return if (cancel_flag) |f| f.load(.acquire) else false;
+}
+
 /// The durable snapshot of `adapter`'s store: every graph checkpointed, then
 /// its files archived. The caller keeps the store's replicated writers
 /// paused across the call (the Raft node holds its applies), so the files
@@ -57,27 +83,36 @@ pub fn setGraphRestoredHook(hook: ?GraphRestoredHook) void {
 /// with no writer mid-operation the files are a consistent image of the
 /// engine. Never under the Raft node's `inner_mutex`. The caller frees it.
 pub fn encodeDurableSnapshot(allocator: std.mem.Allocator, adapter: *StorageAdapter, dedup: ?*const cluster_replication.IdempotencyDedup) ![]u8 {
+    if (cancelled()) return error.SnapshotCancelled;
     try adapter.checkpointAll();
     const graphs = try adapter.snapshotGraphs(allocator);
     defer StorageAdapter.freeRestoreSources(allocator, graphs);
     var archive = try graph_archive.Builder.init(allocator);
     errdefer archive.deinit(allocator);
+    archive.cancel = cancel_flag;
     for (graphs) |g| {
+        if (cancelled()) return error.SnapshotCancelled;
         const dir = try adapter.graphDirFor(allocator, g.uuid);
         defer allocator.free(dir);
         const hex = std.fmt.bytesToHex(g.uuid, .lower);
         var hold = try adapter.holdGraphForSnapshot(g.name);
         defer hold.release();
-        _ = try archive.appendTree(allocator, dir, &hex);
+        _ = archive.appendTree(allocator, dir, &hex) catch |err| return if (err == error.ArchiveCancelled) error.SnapshotCancelled else err;
     }
     const bytes = try archive.finish(allocator);
     defer allocator.free(bytes);
-    return assembleDurableSnapshot(allocator, graphs, bytes, dedup);
+    const catalogs = try snapshot_catalogs.readAll(allocator, adapter.data_dir);
+    defer snapshot_catalogs.freeAll(allocator, &catalogs);
+    return assemble(allocator, graphs, bytes, &catalogs, dedup);
 }
 
 /// A durable snapshot of the given parts (`encodeDurableSnapshot`; tests
 /// build damaged ones with it).
 pub fn assembleDurableSnapshot(allocator: std.mem.Allocator, graphs: []const StorageAdapter.RestoreSource, archive: []const u8, dedup: ?*const cluster_replication.IdempotencyDedup) ![]u8 {
+    return assemble(allocator, graphs, archive, &.{}, dedup);
+}
+
+fn assemble(allocator: std.mem.Allocator, graphs: []const StorageAdapter.RestoreSource, archive: []const u8, catalogs: []const snapshot_catalogs.File, dedup: ?*const cluster_replication.IdempotencyDedup) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, durable_snapshot_magic);
@@ -97,6 +132,20 @@ pub fn assembleDurableSnapshot(allocator: std.mem.Allocator, graphs: []const Sto
     std.mem.writeInt(u64, &b8, archive.len, .big);
     try out.appendSlice(allocator, &b8);
     try out.appendSlice(allocator, archive);
+    std.mem.writeInt(u64, &b8, raft_store_base.current(), .big);
+    try out.appendSlice(allocator, &b8);
+    try out.append(allocator, @intCast(catalogs.len));
+    for (catalogs) |c| {
+        try out.append(allocator, @intFromEnum(c.kind));
+        std.mem.writeInt(u64, &b8, if (c.bytes) |b| b.len else no_file, .big);
+        try out.appendSlice(allocator, &b8);
+        try out.appendSlice(allocator, c.bytes orelse "");
+    }
+    if (raft_membership.current()) |m| {
+        try m.snapshotSection(&out, allocator);
+    } else {
+        try out.appendNTimes(allocator, 0, 10);
+    }
     if (dedup) |d| {
         try d.serialize(&out, allocator);
     } else {
@@ -115,13 +164,32 @@ pub fn durableSnapshotDedupTable(allocator: std.mem.Allocator, payload: []const 
     return snap.dedup;
 }
 
+/// The store base a durable snapshot names; `unknown` for one that names none.
+pub fn durableSnapshotStoreBase(allocator: std.mem.Allocator, payload: []const u8) !u64 {
+    var snap = try parseDurableSnapshot(allocator, payload);
+    defer snap.deinit(allocator);
+    return @max(snap.store_base, raft_store_base.unknown);
+}
+
+const no_file = std.math.maxInt(u64);
+
 const DurableSnapshot = struct {
     graphs: []StorageAdapter.RestoreSource,
     archive: []const u8,
+    store_base: u64,
+    catalogs_buf: [2]snapshot_catalogs.File,
+    catalogs_len: usize,
+    without_catalogs: bool,
+    /// Empty in GRS3.
+    membership: []const u8,
     dedup: []const u8,
 
     fn deinit(self: *DurableSnapshot, allocator: std.mem.Allocator) void {
         allocator.free(self.graphs);
+    }
+
+    fn catalogs(self: *const DurableSnapshot) []const snapshot_catalogs.File {
+        return self.catalogs_buf[0..self.catalogs_len];
     }
 
     fn has(self: DurableSnapshot, name: []const u8) bool {
@@ -172,7 +240,46 @@ fn parseDurableSnapshot(allocator: std.mem.Allocator, payload: []const u8) !Dura
         } else false;
         if (!listed) return error.InvalidSnapshot;
     }
-    return .{ .graphs = graphs, .archive = archive, .dedup = payload[pos + archive.len ..] };
+    pos += archive.len;
+    var snap: DurableSnapshot = .{
+        .graphs = graphs,
+        .archive = archive,
+        .store_base = raft_store_base.unsaid,
+        .catalogs_buf = undefined,
+        .catalogs_len = 0,
+        .without_catalogs = std.mem.eql(u8, payload[0..4], magic_without_catalogs),
+        .membership = &.{},
+        .dedup = undefined,
+    };
+    if (!snap.without_catalogs) {
+        if (payload.len - pos < 9) return error.InvalidSnapshot;
+        snap.store_base = std.mem.readInt(u64, payload[pos..][0..8], .big);
+        const n = payload[pos + 8];
+        pos += 9;
+        if (n > snap.catalogs_buf.len) return error.InvalidSnapshot;
+        for (snap.catalogs_buf[0..n], 0..) |*c, i| {
+            if (payload.len - pos < 9) return error.InvalidSnapshot;
+            const kind: snapshot_catalogs.Kind = switch (payload[pos]) {
+                1 => .index,
+                2 => .fle,
+                else => return error.InvalidSnapshot,
+            };
+            for (snap.catalogs_buf[0..i]) |o| if (o.kind == kind) return error.InvalidSnapshot;
+            const len = std.mem.readInt(u64, payload[pos + 1 ..][0..8], .big);
+            pos += 9;
+            c.* = .{ .kind = kind, .bytes = null };
+            if (len == no_file) continue;
+            if (len > payload.len - pos) return error.InvalidSnapshot;
+            c.bytes = payload[pos..][0..@intCast(len)];
+            pos += @intCast(len);
+        }
+        snap.catalogs_len = n;
+        const len = raft_membership.sectionLen(payload[pos..]) orelse return error.InvalidSnapshot;
+        snap.membership = payload[pos..][0..len];
+        pos += len;
+    }
+    snap.dedup = payload[pos..];
+    return snap;
 }
 
 // CANARY: REQ=REQ-SONNY-6636-DURABLE-SNAPSHOT; FEATURE="Raft Snapshot Persistence"; ASPECT=DurableRestore; STATUS=TESTED; TEST=tests/test_sonny6636_durable_snapshot_restore.zig; OWNER=distributed; UPDATED=2026-11-16
@@ -193,7 +300,8 @@ fn parseDurableSnapshot(allocator: std.mem.Allocator, payload: []const u8) !Dura
 ///    reflects), each graph is registered for a build from its new files
 ///    (`resetGraphAfterRestore`), and each graph the snapshot does not
 ///    carry is dropped (never the default graph or `__geode_security`).
-/// 4. The idempotency table is replaced, then the restored-graph hook runs.
+/// 4. The leader's catalog files, written just before the commit point, are
+///    loaded; the idempotency table is replaced, then the restored-graph hook runs.
 ///
 /// A crash before the commit point reopens on the old graphs, after it on
 /// the restored ones (`StorageAdapter.init` settles the intent); a crash
@@ -215,6 +323,15 @@ pub fn restoreDurableSnapshot(
         defer check.deinit();
         try check.replaceFrom(snap.dedup);
     }
+    if (snap.without_catalogs and raft_store_base.current() == raft_store_base.empty) {
+        log.err("raft: the leader's snapshot was taken by an older build and lacks the index and constraint definitions, and this node began empty, so it would miss them: not restored. Rebuild this node from the data directory of another (src/distributed/README.md, \"Rebuild one node\"). To avoid it for further nodes, wait until the leader, upgraded like every other node, has logged a new snapshot", &.{});
+        return error.RaftSnapshotWithoutCatalog;
+    }
+    const fle = try snapshot_catalogs.fleToInstall(allocator, adapter, snap.catalogs());
+    defer if (fle) |b| allocator.free(b);
+    // First: Raft holds the snapshot already, and once the store is swapped
+    // the snapshot is not restored again.
+    if (snap.membership.len > 0) if (raft_membership.current()) |m| try m.takeSnapshotSection(snap.membership);
 
     if (snap.graphs.len > 0) {
         var r = try adapter.beginGraphRestoreAt(snap.graphs, point);
@@ -237,6 +354,7 @@ pub fn restoreDurableSnapshot(
         // Nothing of the old graphs stays resident across the swap (and no
         // checkpoint writes their products into the restored directories).
         for (snap.graphs) |g| try store.forgetGraphBeforeRestore(g.name);
+        try snapshot_catalogs.writeAll(allocator, adapter.data_dir, snap.catalogs(), fle);
         try adapter.commitGraphRestore(&r);
         for (snap.graphs) |g| try store.resetGraphAfterRestore(g.name);
         try dropGraphsNotIn(allocator, store, adapter, snap);
@@ -246,8 +364,11 @@ pub fn restoreDurableSnapshot(
         graph_store.acquireStoreWriteLock();
         defer graph_store.releaseStoreWriteLock();
         try dropGraphsNotIn(allocator, store, adapter, snap);
+        try snapshot_catalogs.writeAll(allocator, adapter.data_dir, snap.catalogs(), fle);
         try adapter.recordStoreRaftIndex(point);
     }
+    try snapshot_catalogs.loadAll(allocator, adapter.data_dir, snap.catalogs());
+    if (snap.store_base != raft_store_base.unsaid) raft_store_base.setCurrent(snap.store_base);
     if (dedup) |d| try d.replaceFrom(snap.dedup);
     if (g_graph_restored_hook) |hook| for (snap.graphs) |g| hook(g.name);
 }

@@ -318,8 +318,8 @@ pub const exact_node_property_index_shard_count: usize = 64;
 const prop_rev_index_file_name = "prop_rev.idx";
 // GENRVIX2 (SONNY-2806): numbers hash by value; a GENRVIX1 file is stale.
 // GENRVIX3 (SONNY-3055): strings hash by their NFC form; a GENRVIX2 file is
-// stale.
-const prop_rev_index_magic = "GENRVIX3";
+// stale. GENRVIX4: as GENPIDX7.
+const prop_rev_index_magic = "GENRVIX4";
 const prop_exact_index_file_name = "prop_exact.idx";
 
 // CANARY: REQ=REQ-SONNY-6590-EXACT-INDEX-SEALED; FEATURE="TDEFileLevelEncryption"; ASPECT=SealedExactIndexFiles; STATUS=TESTED; TEST=tests/test_sonny6590_tde_side_files.zig; OWNER=security; UPDATED=2026-11-15
@@ -514,9 +514,31 @@ fn opensUnder(allocator: Allocator, cipher_in: gs.side_file_crypto.Cipher, kind:
 /// Both layouts: `<data_dir>/<graph uuid>/graphs/<shard uuid>/manifest.{a,b}`
 /// and the single-engine `<data_dir>/graphs/<graph uuid>/manifest.{a,b}`.
 fn sealedStoreEvidence(allocator: Allocator, data_dir: []const u8, key: [32]u8) !bool {
+    return try storeEvidence(allocator, data_dir, key) == .sealed;
+}
+
+// CANARY: REQ=REQ-AUDIT-I4-ENABLE-TDE; FEATURE="TDEFileLevelEncryption"; ASPECT=RefusedStoreUntouched; STATUS=TESTED; TEST=tests/test_audit_tde_enable.zig; OWNER=security; UPDATED=2026-12-23
+/// A store written without a key is `EncryptionKeyMismatch` under one. For the
+/// caller of `init`, which reseals an unsealed registry before a graph is
+/// opened and refused: the store then opened without the key no more either.
+pub fn refusePlaintextStore(allocator: Allocator, data_dir: []const u8, key: [32]u8) !void {
+    const path = try std.fmt.allocPrint(allocator, "{s}/graph_registry.dat", .{data_dir});
+    defer allocator.free(path);
+    const raw = gs.side_file_crypto.readWholeFile(allocator, path) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer allocator.free(raw);
+    if (!gs.side_file_crypto.isSealed(raw) and try storeEvidence(allocator, data_dir, key) == .refused) return error.EncryptionKeyMismatch;
+}
+
+/// `refused`: there are manifests, and none authenticates under `key`.
+fn storeEvidence(allocator: Allocator, data_dir: []const u8, key: [32]u8) !enum { none, sealed, refused } {
+    var authenticated = false;
+    var refused = false;
     const sio = std.Io.Threaded.global_single_threaded.io();
     var root = std.Io.Dir.cwd().openDir(sio, data_dir, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return false,
+        error.FileNotFound => return .none,
         else => return err,
     };
     defer root.close(sio);
@@ -547,14 +569,19 @@ fn sealedStoreEvidence(allocator: Allocator, data_dir: []const u8, key: [32]u8) 
                 // be parsed (a graph written without the key, a torn slot),
                 // shows nothing either way: skipped, as recovery skips it.
                 const m = (gs.manifest.Manifest.readFromFileWithKey(allocator, p, key) catch |err| switch (err) {
-                    error.ManifestAuthFailed, error.ChecksumMismatch, error.InvalidMagic, error.InvalidData, error.UnexpectedEndOfFile => continue,
+                    error.ManifestAuthFailed => {
+                        refused = true;
+                        continue;
+                    },
+                    error.ChecksumMismatch, error.InvalidMagic, error.InvalidData, error.UnexpectedEndOfFile => continue,
                     else => return err,
                 }) orelse continue;
-                if (m.format_version >= gs.manifest.MANIFEST_VERSION_SEALED_SIDE_FILES) return true;
+                if (m.format_version >= gs.manifest.MANIFEST_VERSION_SEALED_SIDE_FILES) return .sealed;
+                authenticated = true;
             }
         }
     }
-    return false;
+    return if (refused and !authenticated) .refused else .none;
 }
 
 /// SONNY-6635: the cipher a data-directory file of `source` is read with.
@@ -1658,7 +1685,9 @@ const ExactIndexLoadOutcome = enum { loaded, stale, absent };
 /// GENPIDX6 (SONNY-3055): a string's value hash is that of its NFC form; a
 /// GENPIDX5 file hashed raw bytes, so a stored 'e' + U+0301 was missed by a
 /// seek for 'é', and is stale (rebuilt on open).
-const exact_index_magic = "GENPIDX6";
+/// GENPIDX7 (audit CL-1): the build before it could save a posting that named
+/// a node twice, or a node that no longer held the value; rebuilt once.
+const exact_index_magic = "GENPIDX7";
 
 /// SONNY-3055 test-only: write the earlier key derivation (strings hashed by
 /// their raw bytes) and format editions (GENPIDX5, GENRVIX2), as a binary
@@ -2037,10 +2066,9 @@ pub const MAX_PROPERTY_KEY_BYTES: usize = std.math.maxInt(u16);
 /// layer would have accepted. Since graph-storage v0.4.0 an entry too large for
 /// an inline property page SPILLS to a VarStore overflow chain instead of being
 /// refused, so the per-page budget is no longer a ceiling and is not checked
-/// here. The one residual it does not model is the dependency's secondary
-/// key check (`2 + key.len + OVERFLOW_STUB_SIZE > entry_budget`, i.e. a key of
-/// roughly page_size bytes), whose inputs are private to the dependency; such a
-/// key still fails at the store, mid-statement.
+/// here. The dependency's secondary key check (a key must fit one property
+/// page beside its overflow stub) depends on the page size:
+/// `StorageAdapter.checkPropertyEntryWritable` adds it (`maxPropertyKeyBytes`).
 ///
 /// CANARY: REQ=REQ-PROPERTY-WRITE-ATOMICITY; FEATURE="PropertyStorage"; ASPECT=EntryFitsPredicate; STATUS=TESTED; TEST=tests/test_property_write_atomicity.zig; OWNER=engine; UPDATED=2026-08-25
 pub fn checkPropertyEntryFits(key: []const u8, value: gs.PropertyValue, max_value_bytes: u32) !void {
@@ -2303,6 +2331,38 @@ pub const Quarantine = enum(u8) {
     }
 };
 
+// CANARY: REQ=REQ-AUDIT-I5-TRANSIENT-OPEN; FEATURE="StorageIntegrity"; ASPECT=TransientOpenNotRemembered; STATUS=TESTED; TEST=tests/test_audit_raft_apply_failures.zig; OWNER=storage; UPDATED=2026-12-22
+/// SONNY-6605: failures that say nothing about a graph's data: the operation
+/// may succeed when it is tried again.
+pub const TransientStorageError = error{
+    OutOfMemory,
+    SystemResources,
+    ProcessFdQuotaExceeded,
+    SystemFdQuotaExceeded,
+    ThreadQuotaExceeded,
+    LockedMemoryLimitExceeded,
+    NoSpaceLeft,
+    DiskQuota,
+    WouldBlock,
+    DeviceBusy,
+};
+
+pub fn transientStorageError(err: anyerror) ?TransientStorageError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.SystemResources => error.SystemResources,
+        error.ProcessFdQuotaExceeded => error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded => error.SystemFdQuotaExceeded,
+        error.ThreadQuotaExceeded => error.ThreadQuotaExceeded,
+        error.LockedMemoryLimitExceeded => error.LockedMemoryLimitExceeded,
+        error.NoSpaceLeft => error.NoSpaceLeft,
+        error.DiskQuota => error.DiskQuota,
+        error.WouldBlock => error.WouldBlock,
+        error.DeviceBusy => error.DeviceBusy,
+        else => null,
+    };
+}
+
 // CANARY: REQ=REQ-SONNY-6529-ABORT-NOT-UNDONE; FEATURE="TransactionManagement"; ASPECT=QuarantineOnFailedAbort; STATUS=TESTED; TEST=tests/test_sonny6529_abort_quarantine.zig; OWNER=storage; UPDATED=2026-11-15
 /// SONNY-6529: an engine transaction of `mg` could not be ended cleanly
 /// (`cause`: `.abort_not_undone` or `.commit_failed`): log it at ERROR with
@@ -2504,6 +2564,11 @@ pub const ManagedGraph = struct {
     exact_node_property_index: NodePropertyExactIndex,
     name: []const u8, // owned
     uuid: [16]u8,
+    /// The last Raft entry proposed for this graph here (0: none), written
+    /// under `rwlock` EXCLUSIVE: the next writer waits for its apply
+    /// (`distributed/write_gate.zig`).
+    raft_proposed_index: std.atomic.Value(u64) = .init(0),
+    raft_proposed_term: std.atomic.Value(u64) = .init(0),
     /// SONNY-6523: why the graph is quarantined (REQ-GQL-028: its first-touch
     /// hydration failed, so the store is known to be damaged), as a
     /// `Quarantine` code; `.none` while it is not. Set once by
@@ -2944,7 +3009,10 @@ pub const ManagedGraph = struct {
         const gop = try self.fts_label_index.getOrPut(allocator, label);
         if (!gop.found_existing) {
             // Own the key; init an empty spec list.
-            gop.key_ptr.* = try allocator.dupe(u8, label);
+            gop.key_ptr.* = allocator.dupe(u8, label) catch |err| {
+                self.fts_label_index.removeByPtr(gop.key_ptr);
+                return err;
+            };
             gop.value_ptr.* = .empty;
         } else {
             // De-dup: skip if this label already lists an index of this name.
@@ -3553,8 +3621,8 @@ fn addIndexedNodeProperty(mg: *ManagedGraph, label_id: gs.LabelId, node_id: u64,
 }
 
 /// `assume_new=true` is passed by first-time-indexing callers (bulk insert, load
-/// rebuild, addNodeLabel) so the exact index skips its O(posting-length) de-dup
-/// scan — see NodePropertyExactIndex.addEx. GAP-0900 O(N^2) bulk-load fix.
+/// rebuild, addNodeLabel of a label the node lacks) so the exact index skips its
+/// O(posting-length) de-dup scan — see NodePropertyExactIndex.addEx. GAP-0900 O(N^2) bulk-load fix.
 fn addIndexedNodePropertyEx(mg: *ManagedGraph, label_id: gs.LabelId, node_id: u64, property_key: []const u8, value: gs.PropertyValue, assume_new: bool) !void {
     // GAP-0900 Layer-3 (Fix 2): in lean mode (GEODE_INDEX_MERGE_KEYS_ONLY=1),
     // only MERGE/declared keys go into the exact property index; other props are
@@ -3640,11 +3708,14 @@ fn removeIndexedNodePropertyFromEncoded(mg: *ManagedGraph, label_id: gs.LabelId,
     mg.exact_node_property_index.remove(label_id, property_key, value_hash, node_id);
 }
 
-/// Indexes a node's properties under the given labels. Always a FIRST-TIME
-/// indexing of `node_id` under `label_ids` (fresh insert, load rebuild, or a
-/// newly-added label → a new (label,key,value) posting), so it passes
+/// Indexes a node's properties under the given labels, for the FIRST time
+/// (load rebuild, tail reconcile after an evict), so it passes
 /// `assume_new=true` to skip the exact-index de-dup scan (GAP-0900 O(N^2) fix).
 fn addNodePropertiesForLabels(mg: *ManagedGraph, node_id: u64, label_ids: []const gs.LabelId, prop_head: u64) !void {
+    return addNodePropertiesForLabelsEx(mg, node_id, label_ids, prop_head, true);
+}
+
+fn addNodePropertiesForLabelsEx(mg: *ManagedGraph, node_id: u64, label_ids: []const gs.LabelId, prop_head: u64, assume_new: bool) !void {
     if (prop_head == 0 or label_ids.len == 0) return;
 
     // Properties live on the same shard as the owning node. Routing via
@@ -3660,7 +3731,7 @@ fn addNodePropertiesForLabels(mg: *ManagedGraph, node_id: u64, label_ids: []cons
         // iterator instead of re-fetching, decoding (which heap-allocates for
         // strings/ext), and re-encoding.
         for (label_ids) |label_id| {
-            try addIndexedNodePropertyFromEncoded(mg, label_id, node_id, entry.key, entry.encoded_value, true);
+            try addIndexedNodePropertyFromEncoded(mg, label_id, node_id, entry.key, entry.encoded_value, assume_new);
         }
     }
 }
@@ -7049,6 +7120,7 @@ pub const StorageAdapter = struct {
         request_tenant: []const u8,
     ) !u64 {
         try graph_store.refuseIfFleConfigured(); // SONNY-6327: before any engine write
+        for (props) |kv| try self.checkPropertyEntryWritable(kv.key, kv.value);
         const mg = try self.getOrCreateGraph(graph_name);
         try refuseQuarantinedWrite(mg); // SONNY-6523
         const store = graph_store.getGlobalStore(graph_store.global_allocator());
@@ -7204,6 +7276,7 @@ pub const StorageAdapter = struct {
         created: ?*bool,
     ) !u64 {
         try graph_store.refuseIfFleConfigured(); // SONNY-6327: before any engine write
+        for (props) |kv| try self.checkPropertyEntryWritable(kv.key, kv.value);
         // SONNY-3121: pinned for the whole op (see `pinOrCreateGraph`).
         const mg = try self.pinOrCreateGraph(graph_name);
         try refuseQuarantinedWrite(mg); // SONNY-6523
@@ -7406,6 +7479,7 @@ pub const StorageAdapter = struct {
         edges: []BatchMergeEdge,
     ) !void {
         try graph_store.refuseIfFleConfigured(); // SONNY-6327: before any engine write
+        for (edges) |e| for (e.props) |kv| try self.checkPropertyEntryWritable(kv.key, kv.value);
         if (edges.len == 0) return;
         const mg = try self.getOrCreateGraph(graph_name);
         try refuseQuarantinedWrite(mg); // SONNY-6523
@@ -7960,6 +8034,7 @@ pub const StorageAdapter = struct {
         txn_id_opt: ?u64,
     ) !u64 {
         try graph_store.refuseIfFleConfigured(); // SONNY-6327: before any engine write
+        for (props) |kv| try self.checkPropertyEntryWritable(kv.key, kv.value);
         _ = txn_id_opt; // thread-local statement-txn slots are source of truth.
 
         const store = graph_store.getGlobalStore(graph_store.global_allocator());
@@ -8182,6 +8257,7 @@ pub const StorageAdapter = struct {
         txn_id_opt: ?u64,
     ) !u64 {
         try graph_store.refuseIfFleConfigured(); // SONNY-6327: before any engine write
+        for (props) |kv| try self.checkPropertyEntryWritable(kv.key, kv.value);
         _ = txn_id_opt; // thread-local statement-txn slots are source of truth.
 
         const store = graph_store.getGlobalStore(graph_store.global_allocator());
@@ -9003,6 +9079,14 @@ pub const StorageAdapter = struct {
         return self.config.max_property_value_bytes;
     }
 
+    /// The longest property key a page holds: graph-storage refuses a key when
+    /// `2 + key + 13 > page_size - 44 - 2 - tail_reserve - 4`. The 16 bytes
+    /// `tail_reserve` takes under TDE always count, so nodes of one cluster
+    /// with and without a TDE key refuse the same keys.
+    pub fn maxPropertyKeyBytes(self: *const StorageAdapter) usize {
+        return @min(MAX_PROPERTY_KEY_BYTES, self.config.page_size - 81);
+    }
+
     /// Statement-atomicity pre-pass over ONE geode-level property entry: refuse
     /// an entry the storage layer would refuse, BEFORE the statement's first
     /// store mutation. See `checkPropertyEntryFits`.
@@ -9013,7 +9097,11 @@ pub const StorageAdapter = struct {
         key: []const u8,
         value: graph_store.PropertyValue,
     ) !void {
-        if (key.len > MAX_PROPERTY_KEY_BYTES) return error.PropertyKeyTooLong;
+        // CANARY: REQ=REQ-AUDIT-R2-WRITE-PRECHECK; FEATURE="PropertyStorage"; ASPECT=ReservedAndOversizedKeys; STATUS=TESTED; TEST=tests/test_audit_write_prechecks.zig; OWNER=engine; UPDATED=2026-12-22
+        // The keys the engine keeps its own state under (the tenant and the
+        // ids) are no client's to write, on any path.
+        if (graph_store.isInternalPersistedPropertyKey(key)) return error.ReservedPropertyKey;
+        if (key.len > self.maxPropertyKeyBytes()) return error.PropertyKeyTooLong;
         const storage_val = try toStorageProperty(self.allocator, value);
         defer freeTemporaryStorageProperty(self.allocator, storage_val);
         try checkPropertyEntryFits(key, storage_val, self.maxPropertyValueBytes());
@@ -13448,40 +13536,61 @@ pub const StorageAdapter = struct {
     /// regardless (the on-disk dir is the source of truth), so it is unused.
     fn initFtsForGraph(allocator: Allocator, data_dir: []const u8, graph_uuid: [16]u8, load_existing: bool) ?FtsInitResult {
         _ = load_existing;
-        const io = std.Io.Threaded.global_single_threaded.io();
-
-        const graph_dir = graphDirPath(allocator, data_dir, graph_uuid) catch |err| {
-            log.warn("failed to build graph dir path for FTS: {}", .{err});
+        return openFts(allocator, data_dir, graph_uuid) catch |err| {
+            log.warn("failed to open the full-text directory of graph {x}: {}", .{ graph_uuid, err });
             return null;
         };
+    }
+
+    fn openFts(allocator: Allocator, data_dir: []const u8, graph_uuid: [16]u8) !FtsInitResult {
+        const io = std.Io.Threaded.global_single_threaded.io();
+
+        const graph_dir = try graphDirPath(allocator, data_dir, graph_uuid);
         defer allocator.free(graph_dir);
 
         // Build the FTS subdirectory path.
-        const fts_dir = std.fmt.allocPrint(allocator, "{s}/fts", .{graph_dir}) catch |err| {
-            log.warn("failed to allocate FTS dir path: {}", .{err});
-            return null;
-        };
+        const fts_dir = try std.fmt.allocPrint(allocator, "{s}/fts", .{graph_dir});
         errdefer allocator.free(fts_dir);
 
         // Create (if needed) and OPEN the FTS subdirectory — the adapter needs an
         // open base_dir to root its per-index child dirs.
-        var base_dir = std.Io.Dir.cwd().createDirPathOpen(io, fts_dir, .{}) catch |err| {
-            log.warn("failed to create/open FTS dir '{s}': {}", .{ fts_dir, err });
-            return null;
-        };
+        var base_dir = try std.Io.Dir.cwd().createDirPathOpen(io, fts_dir, .{});
         errdefer base_dir.close(io);
 
-        const adapter = adapter_mod.FtsStorageAdapter.init(allocator, io, base_dir, fts_dir) catch |err| {
-            log.warn("failed to init FTS storage adapter for '{s}': {}", .{ fts_dir, err });
-            return null;
-        };
-        errdefer adapter.deinit();
+        const adapter = try adapter_mod.FtsStorageAdapter.init(allocator, io, base_dir, fts_dir);
 
         // No eager default index / facade: the fts-storage Engine is created
         // lazily on demand (CREATE INDEX / getFulltextIndexNamed) so graphs that
         // never use full-text search pay nothing and never capture an owning
         // thread that would later assert on cross-thread teardown.
         return .{ .index = null, .adapter = adapter, .base_dir = base_dir, .dir = fts_dir };
+    }
+
+    /// The graph's full-text adapter, set up again when that failed at the
+    /// graph's open (no descriptors, no space). For the Raft apply thread.
+    pub fn ftsAdapterForApply(self: *StorageAdapter, mg: *ManagedGraph) ?*adapter_mod.FtsStorageAdapter {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        if (mg.fts_adapter) |fa| return fa;
+        const r = initFtsForGraph(self.allocator, self.data_dir, mg.uuid, true) orelse return null;
+        mg.fts_base_dir = r.base_dir;
+        mg.fts_dir = r.dir;
+        mg.fts_adapter = r.adapter;
+        return r.adapter;
+    }
+
+    /// The Raft apply thread finished with an entry. `applied` false: an
+    /// index it appended to, or one owed a rebuild, would get the entry's
+    /// text twice by the retry (`FtsStorageAdapter.behind`).
+    pub fn ftsEntryEnded(self: *StorageAdapter, applied: bool) void {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        var it = self.engines.valueIterator();
+        while (it.next()) |mg| {
+            const fa = mg.*.fts_adapter orelse continue;
+            if (!applied and (fa.appended or fa.owed.count() > 0)) fa.setBehind();
+            fa.appended = false;
+        }
     }
 
     fn createGraphLocked(self: *StorageAdapter, name: []const u8) !*ManagedGraph {
@@ -13519,7 +13628,7 @@ pub const StorageAdapter = struct {
             graph_uuid,
             cfg,
         ) catch |err| {
-            log.err("failed to create ShardedGraphEngine for graph '{s}': {}", .{ name, err });
+            slog.err("failed to create the storage engine of a graph", &.{ SAttr.string("graph", name), SAttr.err("error", err) });
             return err;
         };
         // error-policy: A — best-effort close on an already-failing path.
@@ -13619,6 +13728,15 @@ pub const StorageAdapter = struct {
         const label_report = try label_dict_divergence.ReportCtx.create(self.allocator, name);
         errdefer self.allocator.destroy(label_report);
         cfg.label_dict_report = label_report.report();
+
+        self.checkManifestSlots(graph_uuid) catch |err| {
+            if (err == error.ManifestSlotDamaged or transientStorageError(err) != null) return err;
+            switch (err) {
+                error.InputOutput, error.AccessDenied, error.PermissionDenied, error.IsDir => return err,
+                // Whatever else is wrong the engine names itself.
+                else => {},
+            }
+        };
 
         // SONNY-6524: a graph whose shard label dictionaries disagree is
         // refused (LabelDictionaryDiverged) unless the operator asked for the
@@ -13819,8 +13937,9 @@ pub const StorageAdapter = struct {
     /// the shutdown checkpoint. Its failure is remembered (by name and the
     /// uuid tried) and answered from then on; a restart, or a DROP GRAPH and
     /// a new graph under the name (a new uuid), tries again. Reads of it
-    /// still fail closed with the SONNY-6523 quarantine (58000). Running out
-    /// of memory is not remembered. Caller holds `mutex`.
+    /// still fail closed with the SONNY-6523 quarantine (58000). A failure
+    /// that passes (`transientStorageError`: out of memory, descriptors, disk
+    /// space) is not remembered (I5). Caller holds `mutex`.
     fn openGraphRememberingFailureLocked(self: *StorageAdapter, name: []const u8, graph_uuid: [16]u8) !*ManagedGraph {
         // CANARY: REQ=REQ-SONNY-6749-NO-OPEN-DURING-SWAP; FEATURE="Raft Snapshot Persistence"; ASPECT=EngineOpenRefusedMidSwap; STATUS=TESTED; TEST=tests/test_sonny6749_restore_hydration_race.zig; OWNER=storage; UPDATED=2026-11-18
         // SONNY-6749: its files are being swapped; the caller retries.
@@ -13828,10 +13947,63 @@ pub const StorageAdapter = struct {
         if (self.open_failures.get(name)) |f| {
             if (std.mem.eql(u8, &f.uuid, &graph_uuid)) return f.err;
         }
-        return self.openGraphLocked(name, graph_uuid) catch |err| {
-            if (err != error.OutOfMemory) self.rememberOpenFailureLocked(name, graph_uuid, err);
+        return self.openGraphLocked(name, graph_uuid) catch |raw| {
+            const err = if (raw == error.NoManifest) self.unreadManifestCause(graph_uuid) else raw;
+            if (transientStorageError(err) == null) self.rememberOpenFailureLocked(name, graph_uuid, err);
             return err;
         };
+    }
+
+    /// I5: graph-storage answers `NoManifest` for a slot it could not read
+    /// for any reason, a passing one (no descriptor, no memory) included.
+    /// Read the graph's slots again with the call that keeps the reason:
+    /// `NoManifest` only when a shard has no slot that can be used.
+    fn unreadManifestCause(self: *StorageAdapter, graph_uuid: [16]u8) anyerror {
+        self.checkManifestSlots(graph_uuid) catch |err| return transientStorageError(err) orelse error.NoManifest;
+        // Every one of them can be read by now.
+        return error.WouldBlock;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-R2-MANIFEST-SLOT; FEATURE="StorageIntegrity"; ASPECT=OlderManifestRefused; STATUS=TESTED; TEST=tests/test_audit_manifest_slot.zig; OWNER=storage; UPDATED=2026-12-22
+    /// graph-storage (0.4.33, `Manifest.readSelected`) takes a slot it cannot
+    /// read for an absent one and opens the shard from the other, which may be
+    /// a checkpoint older than the log. Fail instead when a slot exists and
+    /// cannot be used while the other can: with the read's error, or
+    /// `ManifestSlotDamaged` (a slot is written aside, synced and renamed, so
+    /// no crash leaves such a one). `NoManifest` for a shard without a usable
+    /// slot. A slot that is gone cannot be told from one never written.
+    fn checkManifestSlots(self: *StorageAdapter, graph_uuid: [16]u8) !void {
+        const uuid_hex = formatUuidHexLocal(graph_uuid);
+        const root = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.data_dir, &uuid_hex });
+        defer self.allocator.free(root);
+        const shards = try gs.shard_manifest.readFromDir(self.allocator, root);
+        for (shards.per_shard_uuids) |shard_uuid| {
+            const shard_hex = formatUuidHexLocal(shard_uuid);
+            var usable = false;
+            var failed: ?anyerror = null;
+            for ([_]u8{ 'a', 'b' }) |slot| {
+                const path = try std.fmt.allocPrint(self.allocator, "{s}/graphs/{s}/manifest.{c}", .{ root, &shard_hex, slot });
+                defer self.allocator.free(path);
+                const read = gs.manifest.Manifest.readFromFileWithKey(self.allocator, path, self.config.encryption_key) catch |err| {
+                    if (transientStorageError(err)) |t| return t;
+                    failed = err;
+                    continue;
+                };
+                usable = usable or read != null;
+            }
+            if (!usable) return error.NoManifest;
+            if (failed) |err| {
+                slog.err("one of a shard's two manifest slots cannot be used, so the other may be a checkpoint older than the store; the graph is not opened. Restore the data directory from a backup or, in a cluster, rebuild the node", &.{
+                    SAttr.string("graph_dir", root),
+                    SAttr.string("shard", &shard_hex),
+                    SAttr.err("error", err),
+                });
+                return switch (err) {
+                    error.InputOutput, error.AccessDenied, error.PermissionDenied, error.IsDir => err,
+                    else => error.ManifestSlotDamaged,
+                };
+            }
+        }
     }
 
     fn rememberOpenFailureLocked(self: *StorageAdapter, name: []const u8, graph_uuid: [16]u8, err: anyerror) void {
@@ -14185,6 +14357,15 @@ pub const StorageAdapter = struct {
         const rec = try mg.engine.getNode(node_id) orelse return error.NodeNotFound;
         const label_id = try resolvePersistedLabelId(mg, label);
         const node_shard = mg.shardEngineForNode(node_id);
+        // CANARY: REQ=REQ-AUDIT-CL1-REPLAY-DUPLICATES; FEATURE="StorageIntegrity"; ASPECT=ExactIndexPosting; STATUS=TESTED; TEST=tests/test_audit_replay_duplicates.zig; OWNER=storage; UPDATED=2026-12-22
+        // CL-1: a label the node already has (a repeated SET, a replayed Raft
+        // entry) finds the node in the postings: look before appending. Only
+        // then, as the look is O(posting).
+        const had_label = blk: {
+            const held = try node_shard.label_store.getLabels(rec.label_head, mg.engine.allocator);
+            defer mg.engine.allocator.free(held);
+            break :blk std.mem.indexOfScalar(gs.LabelId, held, label_id) != null;
+        };
         // R10: join active session/statement engine txn if on the same shard.
         if (try self.statementLocalTxn(graph_name, node_id)) |local| { // SONNY-6658
             try node_shard.addLabelTxn(node_id, label_id, local);
@@ -14194,7 +14375,7 @@ pub const StorageAdapter = struct {
                 return err;
             };
         }
-        try addNodePropertiesForLabels(mg, node_id, &[_]gs.LabelId{label_id}, rec.prop_head);
+        try addNodePropertiesForLabelsEx(mg, node_id, &[_]gs.LabelId{label_id}, rec.prop_head, !had_label);
     }
 
     /// Remove a label from a node. If the label string is not in the

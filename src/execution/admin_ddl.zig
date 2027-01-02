@@ -478,7 +478,9 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
 //
 // SHOW CLUSTER STATUS handler.  Returns one row per cluster member with
 // columns (node_id, role, term, leader_id, endpoint, last_contact_ms;
-// last_contact_ms is NULL for a peer never heard from, SONNY-6463).
+// last_contact_ms is NULL for a peer never heard from, SONNY-6463), and for
+// this node `paused`, `paused_entry_index`, `paused_error`, `applied_index`,
+// `apply_errors` and `decode_errors` (I1; NULL in a peer's row).
 //
 // In standalone mode (no ClusterCoordinator wired via
 // `cluster.setGlobalClusterCoordinator` during boot), returns exactly one
@@ -492,11 +494,15 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
 // special-case "is the coordinator wired?" so we always return at least
 // one row.
 pub fn executeShowClusterStatus(allocator: std.mem.Allocator, ctx: ExecutionContext) !ExecutionResult {
-    _ = ctx; // unused — SHOW CLUSTER STATUS does not gate on principal /
-    // session yet (parity with SHOW VERSION / SHOW CAPABILITIES).
+    // CANARY: REQ=REQ-AUDIT-R2-CLUSTER-STATUS-ADMIN; FEATURE="SHOW CLUSTER STATUS"; ASPECT=AdminOnly; STATUS=TESTED; TEST=tests/test_show_cluster_status.zig; OWNER=distributed; UPDATED=2026-12-22
+    // It names every node's internal endpoint and this node's errors.
+    try @import("fle_admin.zig").requireAdminFor(allocator, "show cluster status", ctx, "cluster administration");
 
     // Column schema is fixed regardless of standalone-vs-cluster.
-    const column_names = [_][]const u8{ "node_id", "role", "term", "leader_id", "endpoint", "last_contact_ms" };
+    // CANARY: REQ=REQ-AUDIT-I1-PAUSE-VISIBLE; FEATURE="SHOW CLUSTER STATUS"; ASPECT=PausedColumns; STATUS=TESTED; TEST=tests/test_show_cluster_status.zig; OWNER=distributed; UPDATED=2026-12-22
+    // I1: from `paused` on, what this node knows of its own Raft state; NULL
+    // in a peer's row.
+    const column_names = [_][]const u8{ "node_id", "role", "term", "leader_id", "endpoint", "last_contact_ms", "paused", "paused_entry_index", "paused_error", "applied_index", "apply_errors", "decode_errors" };
     var columns = try allocator.alloc([]const u8, column_names.len);
     for (column_names, 0..) |c, i| columns[i] = try allocator.dupe(u8, c);
 
@@ -514,6 +520,8 @@ pub fn executeShowClusterStatus(allocator: std.mem.Allocator, ctx: ExecutionCont
         rows[0][3] = Value{ .Int = 0 };
         rows[0][4] = Value{ .Str = try allocator.dupe(u8, "0.0.0.0:0") };
         rows[0][5] = Value{ .Int = 0 };
+        rows[0][6] = Value{ .Bool = false };
+        for (rows[0][7..]) |*v| v.* = Value{ .Null = {} };
         return ExecutionResult{
             .columns = columns,
             .rows = rows,
@@ -541,7 +549,8 @@ pub fn executeShowClusterStatus(allocator: std.mem.Allocator, ctx: ExecutionCont
     const leader_id: u64 = blk: {
         if (my_role_state == .leader) break :blk my_id;
         if (coord.raft.leaderId()) |id| break :blk id;
-        if (coord.cluster_state.leader_node) |id| break :blk id;
+        // I1: this node no longer leads (paused, or deposed).
+        if (coord.cluster_state.leader_node) |id| if (id != my_id) break :blk id;
         break :blk 0;
     };
 
@@ -578,6 +587,13 @@ pub fn executeShowClusterStatus(allocator: std.mem.Allocator, ctx: ExecutionCont
     rows[0][4] = Value{ .Str = self_endpoint };
     // last_contact_ms for self is always 0 — we're talking to ourselves.
     rows[0][5] = Value{ .Int = 0 };
+    const paused = coord.raft.pausedAt();
+    rows[0][6] = Value{ .Bool = paused != null };
+    rows[0][7] = if (paused) |p| (if (p.entry_index) |i| Value{ .Int = @intCast(i) } else Value{ .Null = {} }) else Value{ .Null = {} };
+    rows[0][8] = if (paused) |p| (if (p.error_name) |e| Value{ .Str = try allocator.dupe(u8, e) } else Value{ .Null = {} }) else Value{ .Null = {} };
+    rows[0][9] = Value{ .Int = @intCast(coord.raft.appliedIndex()) };
+    rows[0][10] = Value{ .Int = @intCast(coord.raft.applyErrors()) };
+    rows[0][11] = Value{ .Int = @intCast(coord.raft.decodeErrors()) };
 
     // Rows 1..N: peers as recorded in coord.raft.peers.
     for (coord.raft.peers, 0..) |*peer, i| {
@@ -613,6 +629,7 @@ pub fn executeShowClusterStatus(allocator: std.mem.Allocator, ctx: ExecutionCont
         // node's start time, so "never" read as "heard at startup").
         const last_contact = @atomicLoad(i64, &peer.last_contact, .monotonic);
         row[5] = if (last_contact == 0) Value{ .Null = {} } else Value{ .Int = @max(@as(i64, 0), now_ms - last_contact) };
+        for (row[6..]) |*v| v.* = Value{ .Null = {} };
         rows[i + 1] = row;
     }
 

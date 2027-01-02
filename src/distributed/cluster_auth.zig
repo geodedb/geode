@@ -92,6 +92,56 @@ pub fn validateClusterToken(password: []const u8) bool {
     return validateTokenWithRotation(password, primary, previous);
 }
 
+// CANARY: REQ=REQ-AUDIT-I6-TOKEN-FIRST; FEATURE="ClusterAuth"; ASPECT=TokenBeforeDecode; STATUS=TESTED; TEST=tests/test_audit_raft_cluster.zig; OWNER=security; UPDATED=2026-12-22
+/// I6: find string field `field` of a protobuf message of `total` bytes of
+/// which `bytes` are the first, without decoding or allocating anything.
+/// `more`: it may be in the bytes that are not here yet.
+pub const TokenScan = union(enum) { token: []const u8, absent, more };
+
+pub fn findToken(bytes: []const u8, total: usize, field: u32) TokenScan {
+    const short: TokenScan = if (bytes.len >= total) .absent else .more;
+    var pos: usize = 0;
+    while (pos < total) {
+        const tag = varint(bytes, &pos) catch |err| return if (err == error.Short) short else .absent;
+        const skip: u64 = switch (@as(u3, @truncate(tag))) {
+            0 => {
+                _ = varint(bytes, &pos) catch |err| return if (err == error.Short) short else .absent;
+                continue;
+            },
+            1 => 8,
+            2 => varint(bytes, &pos) catch |err| return if (err == error.Short) short else .absent,
+            5 => 4,
+            else => return .absent,
+        };
+        if (pos > total or skip > total - pos) return .absent;
+        const end = pos + @as(usize, @intCast(skip));
+        if (tag == (@as(u64, field) << 3 | 2)) return if (end > bytes.len) .more else .{ .token = bytes[pos..end] };
+        pos = end;
+    }
+    return .absent;
+}
+
+/// Does protobuf message `payload` carry a valid cluster token in `field`?
+pub fn payloadHasToken(payload: []const u8, field: u32) bool {
+    return switch (findToken(payload, payload.len, field)) {
+        .token => |t| validateClusterToken(t),
+        .absent, .more => false,
+    };
+}
+
+fn varint(bytes: []const u8, pos: *usize) error{ Short, Malformed }!u64 {
+    var value: u64 = 0;
+    for (0..10) |i| {
+        if (pos.* >= bytes.len) return error.Short;
+        const b = bytes[pos.*];
+        pos.* += 1;
+        if (i == 9 and b > 1) return error.Malformed;
+        value |= @as(u64, b & 0x7f) << @intCast(7 * i);
+        if (b & 0x80 == 0) return value;
+    }
+    return error.Malformed;
+}
+
 /// Build a HELLO request for inter-node cluster authentication.
 /// Reads GEODE_CLUSTER_TOKEN from environment and sends as the "geode-cluster" user.
 /// Falls back to empty credentials if the token is not set (with warning).

@@ -11,6 +11,7 @@ const eval_extended = @import("../eval_extended.zig");
 const eval = @import("../eval.zig");
 const property_codec = @import("../property_value_codec.zig");
 const unique_constraints = @import("../execution/unique_constraints.zig");
+const txn_undo_log = @import("../txn_undo_log.zig");
 const storage_dispatch = @import("../execution/storage_dispatch.zig");
 const fle_integration = @import("../fle_integration.zig");
 
@@ -196,7 +197,66 @@ pub fn passwordInterceptApplies(authenticated_user: ?[]const u8, target: []const
 pub const auth_unavailable_message = "Authentication temporarily unavailable";
 pub const auth_credential_invalid_message = "Authentication unavailable: the stored credential of this account cannot be used (server-side error; contact the administrator)";
 
+// CANARY: REQ=REQ-AUDIT-R7-STORED-STATEMENTS; FEATURE="DistributedCluster"; ASPECT=AnswerMapping; STATUS=TESTED; TEST=tests/test_audit_cluster_stored_statements.zig; OWNER=transport; UPDATED=2026-12-24
+/// The answer to a statement that failed with `err`. Audit round 7: 40001
+/// tells a client to send its request, or its transaction, again. Once a
+/// cluster has stored a statement of it (`txn_undo_log.Stored`, on this
+/// thread) that would write it twice: the answer is 40003 instead, and says
+/// how many are stored. A message is valid until the thread maps the next
+/// error.
 pub fn mapError(err: anyerror) ErrorInfo {
+    const txn = txn_undo_log.threadTxnStored();
+    const request = txn_undo_log.requestStored();
+    const earlier = @max(txn.stored, request.stored);
+    switch (err) {
+        error.TransactionWritesStored => return txnWritesStored(txn_undo_log.storedAnswer()),
+        error.EarlierStatementStored => return earlierStored(earlier, "it waited too long, or the request was cancelled"),
+        error.SessionCommitFailed => if (txn.any()) return txnWritesStored(.{ .of = txn, .cause = err }),
+        else => {},
+    }
+    const info = mapErrorAlone(err);
+    if (earlier > 0 and std.mem.eql(u8, info.code, "40001")) return earlierStored(earlier, nameOf(info.message));
+    if (earlier > 0 and err == error.Timeout) {
+        const message = std.fmt.bufPrint(&t_message, "{s}. {d} earlier statement{s} of this request or transaction {s} stored: do not send {s} again", .{ info.message, earlier, if (earlier == 1) "" else "s", if (earlier == 1) "is" else "are", if (earlier == 1) "it" else "them" }) catch return info;
+        return .{ .code = info.code, .message = message };
+    }
+    return info;
+}
+
+threadlocal var t_message: [640]u8 = undefined;
+
+/// `ClusterNotLeader` of "ClusterNotLeader: cluster write ...".
+fn nameOf(message: []const u8) []const u8 {
+    return message[0 .. std.mem.indexOfScalar(u8, message, ':') orelse message.len];
+}
+
+fn earlierStored(n: u32, cause: []const u8) ErrorInfo {
+    const fallback = "EarlierStatementStored: earlier statements are stored (committed by a quorum); this one did not take effect. Do not send the stored ones again";
+    if (n == 0) return .{ .code = "40003", .message = fallback };
+    const message = std.fmt.bufPrint(&t_message, "EarlierStatementStored: {d} earlier statement{s} of this request or transaction {s} stored (committed by a quorum). This one did not take effect ({s}), and the ones after it did not run. Do not send the stored ones again: go on from this one, on the current leader", .{ n, if (n == 1) "" else "s", if (n == 1) "is" else "are", cause }) catch fallback;
+    return .{ .code = "40003", .message = message };
+}
+
+fn txnWritesStored(answer: txn_undo_log.StoredAnswer) ErrorInfo {
+    var w: std.Io.Writer = .fixed(&t_message);
+    writeTxnWritesStored(&w, answer) catch {};
+    return .{ .code = "40003", .message = w.buffered() };
+}
+
+fn writeTxnWritesStored(w: *std.Io.Writer, answer: txn_undo_log.StoredAnswer) !void {
+    const n = answer.of.stored;
+    const unknown = answer.of.unknown;
+    try w.writeAll("TransactionWritesStored: ");
+    if (n > 0) try w.print("{d} statement{s} of this transaction {s} stored and {s} not undone: a cluster commits each statement as it runs. ", .{ n, if (n == 1) "" else "s", if (n == 1) "is" else "are", if (n == 1) "was" else "were" });
+    if (unknown > 0) try w.print("{d} statement{s} may be stored: the commit was not confirmed in time. ", .{ unknown, if (unknown == 1) "" else "s" });
+    try w.writeAll("The transaction is over, and what followed in this request did not run; do not send it again as a whole");
+    if (answer.cause) |cause| {
+        const info = mapErrorAlone(cause);
+        try w.print(". It failed with {s} {s}", .{ info.code, nameOf(info.message) });
+    }
+}
+
+fn mapErrorAlone(err: anyerror) ErrorInfo {
     return switch (err) {
         // SONNY-2675: grouping_error (42803), the class every other grouping
         // refusal uses (a nested aggregate, an ungrouped HAVING reference, an
@@ -214,7 +274,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         error.TransactionAlreadyActive => .{ .code = "25001", .message = "Transaction already active" },
         // GAP-0917: statement failed mid-transaction; everything until
         // ROLLBACK is rejected and COMMIT aborts. 25P02 = in_failed_sql_transaction.
-        error.TransactionAborted => .{ .code = "25P02", .message = "Current transaction is aborted; statements are rejected until ROLLBACK or COMMIT ends it (COMMIT fails with 40000)" },
+        error.TransactionAborted => .{ .code = "25P02", .message = "Current transaction is aborted; statements are rejected until ROLLBACK or COMMIT ends it (COMMIT fails with 40000, or with 40003 when a cluster has stored statements of it)" },
         // SONNY-3348 (round 19, m3): a failed statement's undo could not undo
         // every change it made: the statement is partly applied. 40003 =
         // statement_completion_unknown; do not retry it blindly.
@@ -717,13 +777,11 @@ pub fn mapError(err: anyerror) ErrorInfo {
         //     the message states the outcome is unknown. Distinct from the
         //     not-applied class (40) below, so the client can tell "retry only
         //     with idempotency" from "retry freely against the leader".
-        //   * error.ClusterNotLeader / error.ClusterWriteNotReplicable ->
-        //     TRANSACTION-ROLLBACK class (40). The write definitively did NOT
-        //     apply here (this node is a follower, or the leader could not
-        //     replicate the write shape). Nothing mutated; safe to retry against
-        //     the leader. 40001 = serialization_failure, the canonical
-        //     "rolled back, safe to retry" code; both errors SHARE class 40 so a
-        //     client treats them identically.
+        //   * error.ClusterNotLeader -> TRANSACTION-ROLLBACK class (40). The
+        //     write definitively did NOT apply here (this node is a follower).
+        //     Nothing mutated; safe to retry against the leader. 40001 =
+        //     serialization_failure, the canonical "rolled back, safe to
+        //     retry" code.
         // CANARY: REQ=REQ-DIST-CLUSTER-WRITE-OUTCOME-SQLSTATE; FEATURE="DistributedCluster"; ASPECT=ClusterErrorSqlstateMapping; STATUS=TESTED; TEST=tests/test_proto_util_cluster_error_mapping.zig; OWNER=transport; UPDATED=2026-06-12
         // The error NAME is retained in each message (a stable, wire-discoverable
         // token) so clients and regression suites that key on `ClusterNotLeader` /
@@ -731,8 +789,20 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // outcome — RC-2 only requires distinct, non-58000 codes and a non-empty
         // message, not the removal of the name.
         error.Timeout => .{ .code = "08006", .message = "Timeout: cluster write outcome unknown — the entry may have committed but local apply could not be confirmed in time; retry ONLY with an idempotency key" },
-        error.ClusterNotLeader => .{ .code = "40001", .message = "ClusterNotLeader: cluster write not applied here — this node is not the leader; retry against the current leader" },
-        error.ClusterWriteNotReplicable => .{ .code = "40001", .message = "ClusterWriteNotReplicable: cluster write not applied here — the leader could not replicate this write shape; retry against the current leader" },
+        error.ClusterNotLeader => .{ .code = "40001", .message = "ClusterNotLeader: cluster write not applied here — this node is not the leader, or the cluster is still being formed; retry against the current leader" },
+        // I1: the leader paused before it appended the entry.
+        error.RaftApplyFailed, error.RaftStoragePersistFailed => .{ .code = "40001", .message = "ClusterNotLeader: cluster write not applied — this node is paused (SHOW CLUSTER STATUS names the entry and the error) and leads no more; retry against the current leader" },
+        // No retry cures these: 0A000, which no client retries on its own.
+        // CANARY: REQ=REQ-AUDIT-R6-REFUSAL-CODE; FEATURE="DistributedCluster"; ASPECT=PermanentRefusalMapping; STATUS=TESTED; TEST=tests/test_proto_util_cluster_error_mapping.zig; OWNER=transport; UPDATED=2026-12-24
+        error.ClusterWriteNotReplicable => .{ .code = "0A000", .message = "ClusterWriteNotReplicable: a cluster does not replicate this statement, or this kind of change; the statement wrote nothing and a retry does not help. Write it in a form that is replicated (docs/CLUSTER_WRITES.md), or make the change on a single node" },
+        error.ClusterGraphConstrained => .{ .code = "0A000", .message = "ClusterWriteNotReplicable: the graph has a constraint (UNIQUE, NODE KEY, NOT NULL or EXISTS), which a cluster cannot check; it takes no write but a delete. The statement wrote nothing and a retry does not help. Keep the graph on a single node, or drop its constraints there before the cluster is formed" },
+        error.ClusterWriteTooLarge => .{ .code = "0A000", .message = "ClusterWriteNotReplicable: the statement writes more than one replicated entry holds; it wrote nothing and a retry does not help. Split it into smaller statements (limits: docs/CLUSTER_WRITES.md)" },
+        error.ClusterMatchAmbiguous => .{ .code = "0A000", .message = "ClusterWriteNotReplicable: the MATCH of this MATCH ... CREATE finds several nodes for one variable, and a cluster creates relationships only between single nodes; the statement wrote nothing and a retry does not help. Match each node by a property that only it has, one statement for each relationship" },
+        // N1: committed entries were not applied here in time, so the write
+        // could not be evaluated; it was not.
+        error.ClusterApplyPending => .{ .code = "40001", .message = "ClusterApplyPending: cluster write not applied: this node has committed entries it has not applied yet (a snapshot of a large store is being taken, or a quorum is missing), so the statement was not run; nothing is stored; retry" },
+        // The write is committed; its answer waited for the apply here.
+        error.WriteStoredNotApplied => .{ .code = "40003", .message = "WriteStoredNotApplied: the statement was cancelled, or the server is stopping, after its write was stored (committed by a quorum) and before this node applied it. Do not write it again" },
         // SONNY-3348 (round 19): the leader could not propose a statement's
         // entry (nothing was proposed; nothing applied).
         error.ClusterProposeFailed => .{ .code = "40001", .message = "ClusterProposeFailed: cluster write not applied — the leader could not propose the statement's entry; retry against the current leader" },
@@ -773,7 +843,8 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // storage layer raises `PropertyValueTooLarge` itself.
         // CANARY: REQ=REQ-ENG-3911-PROPERTY-VALUE-SIZE-ERROR; FEATURE="PropertyStorage"; ASPECT=OversizedValueErrorMapping; STATUS=TESTED; TEST=tests/test_eng3911_property_value_size_error.zig; OWNER=transport; UPDATED=2026-08-25
         error.PropertyValueTooLarge => .{ .code = "54000", .message = "PropertyValueTooLarge: the encoded property value exceeds the storage sanity cap on a single value (GraphConfig.max_property_value_bytes, default 1048576 bytes / 1 MiB). Values below the cap are stored in full — larger-than-page values spill to an overflow chain — so a VECTOR<f32> fits up to 262144 dimensions and a string up to ~1 MiB. Shorten the value or raise the cap deliberately" },
-        error.PropertyKeyTooLong => .{ .code = "54000", .message = "PropertyKeyTooLong: the property key exceeds the 65535-byte maximum key length" },
+        error.ReservedPropertyKey => .{ .code = "42939", .message = "ReservedPropertyKey: the engine keeps its own state under this property key; a statement cannot write it" },
+        error.PropertyKeyTooLong => .{ .code = "54000", .message = "PropertyKeyTooLong: the property key does not fit one storage page (at most 8111 bytes with the default 8192-byte page)" },
         // ENG-3922(b): an over-cap vector literal used to be laundered
         // (VectorTooLarge -> InvalidFormat -> TypeMismatch) and land in the
         // `else` arm below as 58000 "internal system error" — a server fault

@@ -28,6 +28,7 @@ const txn_undo_log = @import("../txn_undo_log.zig");
 // Import from parent execution module
 const execution = @import("../execution.zig");
 const merge_refusal_limiter = @import("merge_refusal_limiter.zig");
+const grouped_having = @import("grouped_having.zig");
 const ExecutionResult = execution.ExecutionResult;
 const executeReturnClauseWithEnv = execution.executeReturnClauseWithEnv;
 
@@ -2148,6 +2149,32 @@ pub fn executeReturnClauseWithNodes(
 // local store in cluster mode.
 const ClusterWriteRole = enum { standalone, leader };
 
+/// Refuse what reads a variable the CREATE itself binds: on a leader the
+/// entity exists once the entry is applied, and has no id before.
+fn refuseCreatedReads(allocator: std.mem.Allocator, chains: []const ast.Chain, return_clause: ?ast.ReturnClause) !void {
+    var created: std.ArrayList([]const u8) = .empty;
+    defer created.deinit(allocator);
+    var props: std.ArrayList([]const ast.Property) = .empty;
+    defer props.deinit(allocator);
+    for (chains) |chain| {
+        if (chain.name) |n| try created.append(allocator, n);
+        if (chain.head) |np| {
+            if (np.name) |n| try created.append(allocator, n);
+            if (np.props) |ps| try props.append(allocator, ps);
+        }
+        for (chain.hops) |hop| {
+            for ([_]?[]const u8{ hop.left.name, hop.rel.name, hop.right.name }) |name| if (name) |n| try created.append(allocator, n);
+            for ([_]?[]ast.Property{ hop.left.props, hop.rel.props, hop.right.props }) |ps| if (ps) |x| try props.append(allocator, x);
+        }
+    }
+    if (return_clause) |rc| for (rc.items) |item| {
+        if (grouped_having.mentionsAnyName(item.expr, created.items)) return error.ClusterWriteNotReplicable;
+    };
+    for (props.items) |ps| for (ps) |p| {
+        if (grouped_having.mentionsAnyName(p.value.*, created.items)) return error.ClusterWriteNotReplicable;
+    };
+}
+
 /// Resolve how a graph-data write must be handled. `.standalone` => no cluster
 /// coordinator, take the unchanged single-node local path. `.leader` => this
 /// node is the leader, the write must be replicated via Raft.
@@ -2203,7 +2230,7 @@ fn readFootprint(a: std.mem.Allocator, pattern: ast.GraphPattern, has_where: boo
 /// Map an evaluated GQL Value to a scalar PropertyValue the single-node-create
 /// replication codec supports, or null when the type is outside that slice (so
 /// the caller fails closed rather than writing leader-local).
-fn clusterPropValue(allocator: std.mem.Allocator, v: Value) ?graph_store.PropertyValue {
+fn clusterPropValue(allocator: std.mem.Allocator, v: Value) error{OutOfMemory}!?graph_store.PropertyValue {
     return switch (v) {
         .Null => .Null,
         .Int => |i| .{ .Int = i },
@@ -2222,7 +2249,7 @@ fn clusterPropValue(allocator: std.mem.Allocator, v: Value) ?graph_store.Propert
         // travel in their property-store encoding, exactly what the leader's
         // own store takes (`allocator` is the statement's scratch arena).
         // A value the store cannot hold (a node, a map, ...) is not replicable.
-        else => property_codec.valueToPropertyValue(allocator, v) catch null,
+        else => property_codec.valueToPropertyValue(allocator, v) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null,
     };
 }
 
@@ -2276,7 +2303,7 @@ fn clusterReplicateNodeCreate(
     param_values: []const Value,
     current_graph: ?[]const u8,
 ) !ExecutionResult {
-    const coord = cluster_mod.getGlobalClusterCoordinator() orelse return error.ClusterWriteNotReplicable;
+    const coord = cluster_mod.getGlobalClusterCoordinator() orelse return error.ClusterNotLeader;
 
     if (pattern.chains.len == 0) return error.ClusterWriteNotReplicable;
     // SONNY-6718: `CREATE (a:A), (b:B), (a)-[:R]->(b)`: several chains replicate
@@ -2321,17 +2348,20 @@ fn clusterReplicateNodeCreate(
         .param_values = param_values,
         .allocator = allocator,
     };
+    // CANARY: REQ=REQ-AUDIT-R2-WRITE-PRECHECK; FEATURE="DistributedCluster"; ASPECT=LeaderPrePass; STATUS=TESTED; TEST=tests/test_audit_write_prechecks.zig; OWNER=distributed; UPDATED=2026-12-22
+    // A property no node can store is refused before the entry exists: once
+    // committed, every node applied it without that property.
+    try refuseCreatedReads(allocator, pattern.chains, return_clause);
+    try write_precheck.checkPatternWritable(allocator, pattern, env);
 
-    // Evaluate the RETURN projection BEFORE proposing so a non-replicable RETURN
-    // (one that references the created node variable, which is unbound here)
-    // fails closed without writing anything. Constant/param RETURNs evaluate
-    // fine; the result is held and returned after the write commits.
+    // Evaluate the RETURN projection BEFORE proposing, so one that fails
+    // writes nothing (one that reads the created node was refused above); the
+    // result is held and returned after the write commits.
     var ret_result: ?ExecutionResult = null;
     errdefer if (ret_result) |*r| r.deinit(allocator);
     if (return_clause) |rc| {
         if (rc.items.len > 0) {
-            ret_result = executeReturnClauseWithEnv(allocator, rc, env) catch
-                return error.ClusterWriteNotReplicable;
+            ret_result = try executeReturnClauseWithEnv(allocator, rc, env);
         }
     }
 
@@ -2340,9 +2370,8 @@ fn clusterReplicateNodeCreate(
     defer props.deinit(allocator);
     if (node.props) |plist| {
         for (plist) |p| {
-            const val = eval.evalExpr(allocator, p.value.*, env) catch
-                return error.ClusterWriteNotReplicable;
-            const pv = clusterPropValue(allocator, val) orelse return error.ClusterWriteNotReplicable;
+            const val = try eval.evalExpr(allocator, p.value.*, env);
+            const pv = try clusterPropValue(allocator, val) orelse return error.ClusterWriteNotReplicable;
             try props.append(allocator, .{ .key = p.key, .value = pv });
         }
     }
@@ -2420,8 +2449,8 @@ pub fn buildCreateSpecs(
             const plist = props_opt orelse return &.{};
             var out = try a.alloc(cluster_replication.Prop, plist.len);
             for (plist, 0..) |p, i| {
-                const val = eval.evalExpr(a, p.value.*, e) catch return error.ClusterWriteNotReplicable;
-                const pv = clusterPropValue(a, val) orelse return error.ClusterWriteNotReplicable;
+                const val = try eval.evalExpr(a, p.value.*, e);
+                const pv = try clusterPropValue(a, val) orelse return error.ClusterWriteNotReplicable;
                 out[i] = .{ .key = p.key, .value = pv };
             }
             return out;
@@ -2460,7 +2489,7 @@ pub fn buildCreateSpecs(
             const head = chain.head orelse return error.ClusterWriteNotReplicable;
             _ = try Register.run(allocator, env, head, node_specs, &name_to_pos);
             if (node_specs.items.len > cluster_replication.MAX_MULTI_NODES)
-                return error.ClusterWriteNotReplicable;
+                return error.ClusterWriteTooLarge;
             continue;
         }
         var prev_right_pos: ?u32 = null;
@@ -2474,7 +2503,7 @@ pub fn buildCreateSpecs(
             prev_right_pos = right_pos;
 
             if (node_specs.items.len > cluster_replication.MAX_MULTI_NODES)
-                return error.ClusterWriteNotReplicable;
+                return error.ClusterWriteTooLarge;
 
             // Direction: store edges are directed left->right. `.left` reverses the
             // endpoints; `.undirected` is stored left->right (matching treats it as
@@ -2492,7 +2521,7 @@ pub fn buildCreateSpecs(
                 .props = eprops,
             });
             if (edge_specs.items.len > cluster_replication.MAX_MULTI_EDGES)
-                return error.ClusterWriteNotReplicable;
+                return error.ClusterWriteTooLarge;
         }
     }
 }
@@ -2525,16 +2554,16 @@ fn clusterReplicateEdgeCreate(
         .param_values = param_values,
         .allocator = allocator,
     };
+    try refuseCreatedReads(allocator, chains, return_clause);
+    try write_precheck.checkPatternWritable(allocator, .{ .chains = @constCast(chains) }, env);
 
-    // Evaluate the RETURN projection BEFORE proposing so a non-replicable RETURN
-    // (one that references a created node/edge variable, which is unbound here)
-    // fails closed without writing anything. Constant/param RETURNs evaluate fine.
+    // Evaluate the RETURN projection BEFORE proposing, so one that fails
+    // writes nothing (one that reads a created entity was refused above).
     var ret_result: ?ExecutionResult = null;
     errdefer if (ret_result) |*r| r.deinit(allocator);
     if (return_clause) |rc| {
         if (rc.items.len > 0) {
-            ret_result = executeReturnClauseWithEnv(allocator, rc, env) catch
-                return error.ClusterWriteNotReplicable;
+            ret_result = try executeReturnClauseWithEnv(allocator, rc, env);
         }
     }
 
@@ -3326,8 +3355,7 @@ fn resolveMergeSetProps(
                 .Property => |prop| {
                     if (!std.mem.eql(u8, prop.target.object, target_var))
                         return error.ClusterWriteNotReplicable;
-                    const value = eval.evalExpr(allocator, prop.value, env) catch
-                        return error.ClusterWriteNotReplicable;
+                    const value = try eval.evalExpr(allocator, prop.value, env);
                     try resolved.append(allocator, value);
                 },
                 // SET label / SET = {map} are not in the replicable MERGE slice.
@@ -3341,9 +3369,9 @@ fn resolveMergeSetProps(
             // follower fail half-way through applying it.
             // CANARY: REQ=REQ-PROPERTY-WRITE-ATOMICITY; FEATURE="PropertyStorage"; ASPECT=ClusterMergePrePass; STATUS=IMPL; OWNER=engine; UPDATED=2026-08-25
             try write_precheck.checkPropertyWritable(allocator, &.{}, prop.target.property, value);
-            const pv = clusterPropValue(allocator, value) orelse return error.ClusterWriteNotReplicable;
+            const pv = try clusterPropValue(allocator, value) orelse return error.ClusterWriteNotReplicable;
             try out.append(allocator, .{ .key = prop.target.property, .value = pv });
-            try node.properties.put(prop.target.property, property_codec.valueToPropertyValue(allocator, value) catch return error.ClusterWriteNotReplicable);
+            try node.properties.put(prop.target.property, try property_codec.valueToPropertyValue(allocator, value));
         }
     }
 }
@@ -3365,7 +3393,7 @@ fn clusterMergeOverlay(
         while (it.next()) |entry| try node.properties.put(entry.key_ptr.*, entry.value_ptr.*);
     }
     if (pattern_props) |props| for (props) |prop| {
-        try node.properties.put(prop.key, property_codec.valueToPropertyValue(arena, prop.value) catch return error.ClusterWriteNotReplicable);
+        try node.properties.put(prop.key, try property_codec.valueToPropertyValue(arena, prop.value));
     };
     return node;
 }
@@ -3402,7 +3430,7 @@ fn clusterReplicateMerge(
     current_graph: ?[]const u8,
     context: ExecutionContext,
 ) !ExecutionResult {
-    _ = cluster_mod.getGlobalClusterCoordinator() orelse return error.ClusterWriteNotReplicable;
+    _ = cluster_mod.getGlobalClusterCoordinator() orelse return error.ClusterNotLeader;
 
     // RETURN clause projects the merged node + `created` flag — not determinable
     // pre-commit (the create id is the raft index, unknown until applied). Fail
@@ -3420,6 +3448,7 @@ fn clusterReplicateMerge(
     const read_store = graph_store.getWritableGlobalStore(allocator);
     const target_graph = current_graph orelse "default";
     const filter_tenant = try tenantFilterFromContext(context);
+    try write_precheck.checkPatternWritableWithSet(allocator, m.pattern, envFromContext(allocator, context), &.{ m.on_create, m.on_match });
 
     // Evaluate the MERGE match locally on the leader (same predicate the local
     // path uses) — this is the ONE authoritative match-or-create decision.
@@ -3457,9 +3486,8 @@ fn clusterReplicateMerge(
         if (node_pattern.props) |plist| {
             const env = envFromContext(allocator, context);
             for (plist) |p| {
-                const val = eval.evalExpr(allocator, p.value.*, env) catch
-                    return error.ClusterWriteNotReplicable;
-                const pv = clusterPropValue(allocator, val) orelse return error.ClusterWriteNotReplicable;
+                const val = try eval.evalExpr(allocator, p.value.*, env);
+                const pv = try clusterPropValue(allocator, val) orelse return error.ClusterWriteNotReplicable;
                 try key_props.append(allocator, .{ .key = p.key, .value = pv });
             }
         }
@@ -3514,9 +3542,8 @@ fn clusterReplicateMerge(
     if (node_pattern.props) |plist| {
         const env = envFromContext(allocator, context);
         for (plist) |p| {
-            const val = eval.evalExpr(allocator, p.value.*, env) catch
-                return error.ClusterWriteNotReplicable;
-            const pv = clusterPropValue(allocator, val) orelse return error.ClusterWriteNotReplicable;
+            const val = try eval.evalExpr(allocator, p.value.*, env);
+            const pv = try clusterPropValue(allocator, val) orelse return error.ClusterWriteNotReplicable;
             try props.append(prop_arena.allocator(), .{ .key = p.key, .value = pv });
         }
     }
@@ -4251,7 +4278,7 @@ fn clusterReplicateDelete(
     current_graph: ?[]const u8,
     context: ExecutionContext,
 ) !ExecutionResult {
-    _ = cluster_mod.getGlobalClusterCoordinator() orelse return error.ClusterWriteNotReplicable;
+    _ = cluster_mod.getGlobalClusterCoordinator() orelse return error.ClusterNotLeader;
 
     // Only a MATCH-clause delete is replicable in this slice. An item-only delete
     // (`DELETE n` resolved from a preceding statement's bindings) cannot be
@@ -4321,10 +4348,13 @@ fn clusterReplicateDelete(
         try checkDeleteEligible(allocator, node_ids.items, edge_ids.items, false);
     }
 
+    // Nothing matched: nothing to store.
+    if (node_ids.items.len == 0 and edge_ids.items.len == 0) return returned orelse try emptyExecutionResult(allocator);
+
     // Bounds: refuse to propose a payload larger than the GDEL cap (fail-closed).
     if (node_ids.items.len > cluster_replication.MAX_DELETE_IDS or
         edge_ids.items.len > cluster_replication.MAX_DELETE_IDS)
-        return error.ClusterWriteNotReplicable;
+        return error.ClusterWriteTooLarge;
 
     const payload = cluster_replication.serializeDelete(
         allocator,
@@ -4380,7 +4410,7 @@ fn clusterReplicateMatchSet(
     current_graph: ?[]const u8,
     context: ExecutionContext,
 ) !ExecutionResult {
-    _ = cluster_mod.getGlobalClusterCoordinator() orelse return error.ClusterWriteNotReplicable;
+    _ = cluster_mod.getGlobalClusterCoordinator() orelse return error.ClusterNotLeader;
 
     // A RETURN that projects matched data is not resolvable pre-commit (the read
     // races the not-yet-applied write); fail closed for this slice.
@@ -4435,8 +4465,7 @@ fn clusterReplicateMatchSet(
     // Resolve the MATCH set to stable candidate ids (tenant-honored, GAP-0840).
     var match_prop_arena = std.heap.ArenaAllocator.init(allocator);
     defer match_prop_arena.deinit();
-    const evaluated_match_props = evaluatePatternProps(match_prop_arena.allocator(), node_pattern.props, context) catch
-        return error.ClusterWriteNotReplicable;
+    const evaluated_match_props = try evaluatePatternProps(match_prop_arena.allocator(), node_pattern.props, context);
 
     const candidate_ids = try collectCandidateNodeIds(
         allocator,
@@ -4505,6 +4534,19 @@ fn clusterReplicateMatchSet(
             if (!keep) continue;
         }
 
+        // The labels the node has once the statement is applied: a vector is
+        // held to the dimension each of them has pinned.
+        var labels_after: std.ArrayList([]const u8) = .empty;
+        defer labels_after.deinit(allocator);
+        try labels_after.appendSlice(allocator, node.labels);
+        for (q.set_clauses) |sc| if (sc == .Labels) for (sc.Labels.labels) |label| {
+            const have = for (labels_after.items) |l| {
+                if (std.mem.eql(u8, l, label)) break true;
+            } else false;
+            if (!have) try labels_after.append(allocator, label);
+        };
+        try write_precheck.checkLabelSetVectors(allocator, node, labels_after.items, q.set_clauses, match_var);
+
         var set_props = std.ArrayList(cluster_replication.Prop).empty;
         errdefer set_props.deinit(allocator);
         var remove_props = std.ArrayList([]const u8).empty;
@@ -4545,10 +4587,10 @@ fn clusterReplicateMatchSet(
                     .Property => |prop| {
                         // Statement-atomicity pre-pass: refuse before PROPOSING.
                         // CANARY: REQ=REQ-PROPERTY-WRITE-ATOMICITY; FEATURE="PropertyStorage"; ASPECT=ClusterSetPrePass; STATUS=IMPL; OWNER=engine; UPDATED=2026-08-25
-                        try write_precheck.checkPropertyWritable(allocator, &.{}, prop.target.property, val);
-                        const pv = clusterPropValue(allocator, val) orelse return error.ClusterWriteNotReplicable;
+                        try write_precheck.checkPropertyWritableScoped(allocator, labels_after.items, prop.target.property, val, null, node_id);
+                        const pv = try clusterPropValue(allocator, val) orelse return error.ClusterWriteNotReplicable;
                         try set_props.append(allocator, .{ .key = prop.target.property, .value = pv });
-                        try overlay.properties.put(prop.target.property, property_codec.valueToPropertyValue(match_prop_arena.allocator(), val) catch return error.ClusterWriteNotReplicable);
+                        try overlay.properties.put(prop.target.property, try property_codec.valueToPropertyValue(match_prop_arena.allocator(), val));
                     },
                     .Labels => |ls| {
                         for (ls.labels) |label| try add_labels.append(allocator, label);
@@ -4589,7 +4631,7 @@ fn clusterReplicateMatchSet(
 
     // Bounds: refuse to propose a payload larger than the GUPD cap (fail-closed).
     if (updates.items.len > cluster_replication.MAX_UPDATE_NODES)
-        return error.ClusterWriteNotReplicable;
+        return error.ClusterWriteTooLarge;
 
     const empty_result = ExecutionResult{
         .columns = try allocator.alloc([]const u8, 0),
@@ -4673,7 +4715,7 @@ fn clusterReplicateMatchCreate(
     current_graph: ?[]const u8,
     context: ExecutionContext,
 ) !ExecutionResult {
-    _ = cluster_mod.getGlobalClusterCoordinator() orelse return error.ClusterWriteNotReplicable;
+    _ = cluster_mod.getGlobalClusterCoordinator() orelse return error.ClusterNotLeader;
 
     // Attached clauses whose semantics this slice does not model → fail closed.
     if (q.ret.items.len > 0) return error.ClusterWriteNotReplicable;
@@ -4713,8 +4755,7 @@ fn clusterReplicateMatchCreate(
 
         var prop_arena = std.heap.ArenaAllocator.init(allocator);
         defer prop_arena.deinit();
-        const evaluated_props = evaluatePatternProps(prop_arena.allocator(), node_pattern.props, context) catch
-            return error.ClusterWriteNotReplicable;
+        const evaluated_props = try evaluatePatternProps(prop_arena.allocator(), node_pattern.props, context);
 
         const candidate_ids = try collectCandidateNodeIds(
             allocator,
@@ -4732,7 +4773,7 @@ fn clusterReplicateMatchCreate(
             if (!nodeMatchesPattern(node, filter_graph, filter_tenant, node_pattern.labels, evaluated_props)) continue;
             // Ambiguous (>1 match) → a Cartesian-product CREATE is out of this
             // slice; fail closed BEFORE touching Raft.
-            if (resolved != null) return error.ClusterWriteNotReplicable;
+            if (resolved != null) return error.ClusterMatchAmbiguous;
             resolved = node_id;
         }
         const rid = resolved orelse {
@@ -4759,8 +4800,7 @@ fn clusterReplicateMatchCreate(
     };
 
     if (q.where_clause) |where_expr| {
-        const where_result = eval.evalExpr(allocator, where_expr, env) catch
-            return error.ClusterWriteNotReplicable;
+        const where_result = try eval.evalExpr(allocator, where_expr, env);
         const keep = switch (where_result) {
             .Bool => |b| b,
             else => false,
@@ -4811,7 +4851,7 @@ fn clusterReplicateMatchCreate(
             // check would double-free: the function-level defer frees the
             // appended es.props while the loop-body errdefer was still live).
             if (edge_specs.items.len == cluster_replication.MAX_MULTI_EDGES)
-                return error.ClusterWriteNotReplicable;
+                return error.ClusterWriteTooLarge;
 
             // Scalar edge props, evaluated on the leader (matched vars bound).
             var eprops: []cluster_replication.Prop = &.{};
@@ -4819,9 +4859,9 @@ fn clusterReplicateMatchCreate(
                 const out = try allocator.alloc(cluster_replication.Prop, plist.len);
                 errdefer allocator.free(out);
                 for (plist, 0..) |p, i| {
-                    const val = eval.evalExpr(allocator, p.value.*, env) catch
-                        return error.ClusterWriteNotReplicable;
-                    const pv = clusterPropValue(allocator, val) orelse return error.ClusterWriteNotReplicable;
+                    const val = try eval.evalExpr(allocator, p.value.*, env);
+                    try write_precheck.checkPropertyWritable(allocator, &.{}, p.key, val);
+                    const pv = try clusterPropValue(allocator, val) orelse return error.ClusterWriteNotReplicable;
                     out[i] = .{ .key = p.key, .value = pv };
                 }
                 eprops = out;

@@ -750,6 +750,91 @@ fn warnIfLegacyTmpCatalog() void {
     } else |_| {}
 }
 
+/// Read the catalog file again into the global catalog, when that is loaded:
+/// a Raft snapshot brought the leader's file.
+pub fn reloadGlobalCatalog() !void {
+    global_catalog_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    defer global_catalog_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+    const catalog = global_catalog orelse return;
+    if (!global_loaded) return;
+    try loadCatalog(catalog);
+    if (catalog.count() > 0) global_has_fields.store(true, .release);
+}
+
+/// The first field, as "Label.field", on which two decrypted catalog files
+/// differ in anything, the roles that may read it included (their order does
+/// not count); null when they protect the same fields alike. An empty slice
+/// is no catalog. The caller frees the name.
+pub fn differingField(allocator: std.mem.Allocator, a: []const u8, b: []const u8) !?[]u8 {
+    var maps: [2]std.StringHashMap(*annotations.TypeMetadata) = undefined;
+    for (&maps) |*m| m.* = .init(allocator);
+    defer for (&maps) |*m| freeSchemaMap(allocator, m);
+    for (&maps, [_][]const u8{ a, b }) |*m, data| if (data.len > 0) try parseCatalog(allocator, data, m);
+    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |way| {
+        var types = maps[way[0]].iterator();
+        while (types.next()) |t| {
+            const other = maps[way[1]].get(t.key_ptr.*);
+            var fields = t.value_ptr.*.fields.iterator();
+            while (fields.next()) |field| {
+                const same = if (other) |o| if (o.fields.get(field.key_ptr.*)) |g| sameProtection(field.value_ptr.*, g) else false else false;
+                if (!same) return try std.fmt.allocPrint(allocator, "{s}.{s}", .{ t.key_ptr.*, field.key_ptr.* });
+            }
+        }
+    }
+    return null;
+}
+
+/// Equal for decrypted catalog files in which `differingField` finds nothing;
+/// 0 for one that protects no field.
+pub fn fingerprint(allocator: std.mem.Allocator, data: []const u8) !u64 {
+    var map: std.StringHashMap(*annotations.TypeMetadata) = .init(allocator);
+    defer freeSchemaMap(allocator, &map);
+    if (data.len > 0) try parseCatalog(allocator, data, &map);
+    var sum: u64 = 0;
+    var types = map.iterator();
+    while (types.next()) |t| {
+        var fields = t.value_ptr.*.fields.iterator();
+        while (fields.next()) |f| {
+            const m = f.value_ptr.*;
+            const text = try std.fmt.allocPrint(allocator, "{s}\x1f{s}\x1f{any}\x1f{any}", .{ t.key_ptr.*, f.key_ptr.*, m.encryption, m.search });
+            defer allocator.free(text);
+            const field = std.hash.Wyhash.hash(0, text);
+            sum +%= field;
+            for (m.visibility.to_roles, 0..) |role, i| {
+                const again = for (m.visibility.to_roles[0..i]) |r| {
+                    if (std.mem.eql(u8, r, role)) break true;
+                } else false;
+                if (!again) sum +%= std.hash.Wyhash.hash(field, role);
+            }
+        }
+    }
+    return sum;
+}
+
+fn sameProtection(a: annotations.FieldMetadata, b: annotations.FieldMetadata) bool {
+    return std.meta.eql(a.encryption, b.encryption) and std.meta.eql(a.search, b.search) and
+        rolesWithin(a.visibility.to_roles, b.visibility.to_roles) and rolesWithin(b.visibility.to_roles, a.visibility.to_roles);
+}
+
+fn rolesWithin(a: []const []const u8, b: []const []const u8) bool {
+    for (a) |role| {
+        for (b) |other| {
+            if (std.mem.eql(u8, role, other)) break;
+        } else return false;
+    }
+    return true;
+}
+
+/// Whether memory holds a revoke that the file lacks (`unsaved`).
+pub fn globalHasUnsavedRevoke() bool {
+    global_catalog_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    defer global_catalog_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+    const catalog = global_catalog orelse return false;
+    catalog.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    defer catalog.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+    return catalog.unsaved;
+}
+
 /// Reset global catalog (for testing)
 pub fn resetGlobalCatalog(allocator: std.mem.Allocator) void {
     _ = allocator; // Unused, kept for API compatibility

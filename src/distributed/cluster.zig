@@ -64,6 +64,7 @@ fn getEnvVarOwned(allocator: std.mem.Allocator, name: []const u8) error{ Environ
 
 const Allocator = std.mem.Allocator;
 const raft_consensus = @import("raft_consensus.zig");
+const write_gate = @import("write_gate.zig");
 const RaftNode = raft_consensus.RaftNode;
 const graph_store = @import("../graph_store.zig");
 const graph_storage_adapter = @import("../storage/graph_storage_adapter.zig");
@@ -79,6 +80,11 @@ const NonceTracker = nonce_tracker_mod.NonceTracker;
 
 const cluster_auth = @import("cluster_auth.zig");
 const raft_apply = @import("raft_apply.zig");
+const raft_skip = @import("raft_skip.zig");
+const raft_snapshot_manager = @import("raft_snapshot_manager.zig");
+const raft_store_base = @import("raft_store_base.zig");
+const raft_membership = @import("raft_membership.zig");
+const inbound_gate = @import("inbound_gate.zig");
 const cluster_replication = @import("cluster_replication.zig");
 
 const logging = @import("logging");
@@ -180,12 +186,13 @@ pub fn shouldReapIdleInboundConnection(now_ms: i64, last_activity_ms: i64, deadl
 /// so it is testable without touching the real env.
 // CANARY: REQ=REQ-DIST-CLUSTER-INBOUND-REAP; FEATURE="DistributedCluster"; ASPECT=ResolveInboundIdleDeadline; STATUS=TESTED; TEST=tests/test_raft_receiver_reap.zig; OWNER=distributed; UPDATED=2026-06-12
 pub fn resolveInboundIdleDeadlineMs(env_value: ?[]const u8) i64 {
-    const raw = env_value orelse return inbound_connection_idle_deadline_ms;
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0) return inbound_connection_idle_deadline_ms;
-    const parsed = std.fmt.parseInt(i64, trimmed, 10) catch return inbound_connection_idle_deadline_ms;
-    if (parsed <= 0) return inbound_connection_idle_deadline_ms;
-    return parsed;
+    return positiveMsOr(env_value, inbound_connection_idle_deadline_ms);
+}
+
+fn positiveMsOr(env_value: ?[]const u8, default_ms: i64) i64 {
+    const raw = env_value orelse return default_ms;
+    const parsed = std.fmt.parseInt(i64, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return default_ms;
+    return if (parsed > 0) parsed else default_ms;
 }
 
 // ===========================================================================
@@ -420,7 +427,7 @@ const Message = struct {
         .key = fd(2, .{ .scalar = .string }),
         .client_id = fd(3, .{ .scalar = .string }),
         .data = fd(4, .{ .scalar = .bytes }),
-        .auth_token = fd(5, .{ .scalar = .string }),
+        .auth_token = fd(inbound_gate.rpc_token_field, .{ .scalar = .string }),
     };
 
     pub fn deinit(self: *Message, allocator: std.mem.Allocator) void {
@@ -473,7 +480,7 @@ const Response = struct {
 // before the stream is FIN'd.  This keeps the protocol lightweight
 // (no request-id correlation needed) and matches the existing
 // "one-frame-per-stream" idiom used by the raft transport.
-const CLUSTER_RPC_MAGIC: u8 = 0xC1;
+const CLUSTER_RPC_MAGIC: u8 = inbound_gate.rpc_magic;
 const CLUSTER_RPC_MAX_FRAME: u32 = 16 * 1024 * 1024; // 16 MiB, same as raft
 
 /// Encode `msg` (request) or `resp` (response) into an on-wire cluster
@@ -498,10 +505,24 @@ fn encodeClusterRpcFrame(allocator: Allocator, value: anytype) ![]u8 {
 /// mid-frame, and `error.Timeout` if the per-call max retry budget
 /// expires.
 fn readExactCluster(stream: anytype, buf: []u8) !void {
+    return readExactGuarded(stream, buf, NoGuard{});
+}
+
+const NoGuard = struct {
+    fn abandoned(_: NoGuard) bool {
+        return false;
+    }
+    fn forLength(_: NoGuard, _: u32) NoGuard {
+        return .{};
+    }
+};
+
+fn readExactGuarded(stream: anytype, buf: []u8, guard: anytype) !void {
     var read_len: usize = 0;
     var retry_count: usize = 0;
     const max_retries: usize = 1000; // ~5s at 5ms sleep
     while (read_len < buf.len) {
+        if (guard.abandoned()) return error.InboundStreamAbandoned;
         const n = stream.read(buf[read_len..]) catch |err| {
             if (err == error.WouldBlock) {
                 retry_count += 1;
@@ -528,15 +549,15 @@ fn readExactCluster(stream: anytype, buf: []u8) !void {
 /// caller (the receiver's frame-type peek); only the 4-byte length
 /// and payload remain on the wire.  Returns an allocator-owned
 /// payload buffer; the caller owns it and MUST free.
-fn readClusterRpcBodyAfterMagic(allocator: Allocator, stream: anytype) ![]u8 {
+fn readClusterRpcBodyAfterMagic(allocator: Allocator, stream: anytype, guard: anytype) ![]u8 {
     var len_buf: [4]u8 = undefined;
-    try readExactCluster(stream, len_buf[0..]);
+    try readExactGuarded(stream, len_buf[0..], guard);
     const msg_len = std.mem.readInt(u32, &len_buf, .big);
     if (msg_len == 0) return error.InvalidFrame;
     if (msg_len > CLUSTER_RPC_MAX_FRAME) return error.FrameTooLarge;
     const payload = try allocator.alloc(u8, msg_len);
     errdefer allocator.free(payload);
-    try readExactCluster(stream, payload);
+    try readExactGuarded(stream, payload, guard.forLength(msg_len));
     return payload;
 }
 
@@ -548,28 +569,24 @@ fn readClusterRpcFrame(allocator: Allocator, stream: anytype) ![]u8 {
     var magic_buf: [1]u8 = undefined;
     try readExactCluster(stream, magic_buf[0..]);
     if (magic_buf[0] != CLUSTER_RPC_MAGIC) return error.InvalidFrame;
-    return readClusterRpcBodyAfterMagic(allocator, stream);
+    return readClusterRpcBodyAfterMagic(allocator, stream, NoGuard{});
 }
 
-/// Adapter that prepends a single already-consumed byte to an
-/// underlying stream.  Used by the inbound dispatcher to feed the
-/// raft frame reader after peeking the first byte of the wire stream.
-/// `Inner` must be a pointer to a type that exposes a
-/// `read([]u8) !usize` method (matches both `*quic.QuicStream` and
-/// `*quic.QuicClientStream`).
+/// A stream whose first bytes have been read already: `prefix` is given out
+/// first. `Inner` exposes `read([]u8) !usize` (`*quic.QuicStream`).
 fn PrefixedStream(comptime Inner: type) type {
     return struct {
         inner: Inner,
-        prefix: u8,
-        have_prefix: bool,
+        prefix: []const u8,
 
         const Self = @This();
 
         pub fn read(self: *Self, buf: []u8) !usize {
-            if (self.have_prefix and buf.len > 0) {
-                buf[0] = self.prefix;
-                self.have_prefix = false;
-                return 1;
+            if (self.prefix.len > 0 and buf.len > 0) {
+                const n = @min(self.prefix.len, buf.len);
+                @memcpy(buf[0..n], self.prefix[0..n]);
+                self.prefix = self.prefix[n..];
+                return n;
             }
             return self.inner.read(buf);
         }
@@ -641,6 +658,9 @@ pub const ClusterCoordinator = struct {
     message_callback: ?*const fn (*ClusterCoordinator, *const Message) void = null,
     // PERF-D006: Connection semaphore to limit concurrent cluster threads
     active_connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// I3: inbound connections that have not presented the token yet
+    /// (`inbound_gate`); none of them holds a connection worker.
+    unauthenticated_connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// Maximum simultaneous inbound peer connections (sourced from
     /// Config.max_connections at init time).  PERF-D006.
     max_connections: u32 = 100,
@@ -739,6 +759,9 @@ pub const ClusterCoordinator = struct {
     // CLAUDE.md tier table the same way the timeseries store lock does.
     inbound_conns: std.ArrayList(*InboundConnRecord) = .empty,
     inbound_conns_mutex: std.Io.Mutex = std.Io.Mutex.init,
+    /// Each configured peer's process as its frames name it, and the one
+    /// before it, whose late frames change nothing. Under `inbound_conns_mutex`.
+    peer_processes: std.AutoHashMapUnmanaged(u64, struct { current: u64, previous: u64 }) = .empty,
 
     /// SONNY-6456: guards `cluster_state.nodes` and `cluster_state.shards`,
     /// which the health loop, the inbound raft workers (liveness stamps) and
@@ -767,6 +790,10 @@ pub const ClusterCoordinator = struct {
         /// Set by the sweeper to ask the owning worker to unwind and free its
         /// slot. The worker checks this on every WouldBlock poll cycle.
         reap_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        /// The peer (and its process) whose authenticated frames arrive here;
+        /// 0 until the first. Under `inbound_conns_mutex`.
+        peer_id: u64 = 0,
+        incarnation: u64 = 0,
 
         fn snapshot(self: *const InboundConnRecord) InboundConnSnapshot {
             return .{
@@ -940,13 +967,26 @@ pub const ClusterCoordinator = struct {
         if (raft_dir == null) {
             std.log.warn("cluster: no data_dir configured — raft hard-state/log is NON-DURABLE (in-memory); a restarted node forgets its term/vote (election-safety risk)", .{});
         }
-        const raft = try RaftNode.initWithStorageDir(
+        const membership: ?*raft_membership.Membership = if (raft_dir) |rd| blk: {
+            const m = try allocator.create(raft_membership.Membership);
+            errdefer allocator.destroy(m);
+            m.* = try raft_membership.Membership.load(allocator, node_id, .{ .raft = rd, .data = config.data_dir.? });
+            break :blk m;
+        } else null;
+        errdefer if (membership) |m| {
+            m.deinit();
+            allocator.destroy(m);
+        };
+        const raft = try RaftNode.initMember(
             allocator,
             node_id,
             peers,
             config.election_timeout_ms,
             raft_dir,
+            membership,
         );
+        raft_membership.setCurrent(membership);
+        errdefer raft_membership.setCurrent(null);
         // raft.deinit() does not touch raft.peers (see deinit above, which
         // frees peers separately), so this unwind composes with the peers
         // errdefer without double-freeing. Fires only on an error return from
@@ -955,6 +995,15 @@ pub const ClusterCoordinator = struct {
             raft.deinit();
             allocator.destroy(raft);
         }
+
+        // The configuration's strings are the caller's, and gone once it
+        // returns; the node reports its endpoint for as long as it runs.
+        const listen_address = try allocator.dupe(u8, config.listen_address);
+        errdefer allocator.free(listen_address);
+        const cluster_name = try allocator.dupe(u8, config.cluster_name);
+        errdefer allocator.free(cluster_name);
+        const cluster_token = try allocator.dupe(u8, config.cluster_token);
+        errdefer allocator.free(cluster_token);
 
         const store = graph_store.getGlobalStore(allocator);
 
@@ -977,6 +1026,10 @@ pub const ClusterCoordinator = struct {
         // compacts its Raft log there.
         raft.snapshot_create_callback = &raft_apply.createSnapshotCallbackFn;
         raft.snapshot_policy = raft_consensus.SnapshotPolicy.fromEnv(allocator);
+        // I2: one entry this node is to skip once it is paused at it.
+        if (std.c.getenv(raft_skip.env_name)) |raw| {
+            if (try raft_skip.parseIndex(std.mem.span(raw))) |index| try raft.requestSkip(index);
+        }
 
         // GAP-0870: register the applied-membership view and the 2PC
         // coordinator so committed config_change / txn_prepare / txn_decide
@@ -1014,8 +1067,13 @@ pub const ClusterCoordinator = struct {
         // in between has a Raft log compacted past what its store reflects
         // (raft_store.index, which a restore and this node's own snapshots
         // record), and restores it now, before any entry after it replays.
+        // What a snapshot restored here may leave out depends on the store.
+        raft_store_base.setCurrent(if (raft_dir != null) (try raft_store_base.read(allocator, config.data_dir.?, raft_store_base.data_file)) orelse raft_store_base.unsaid else raft_store_base.unsaid);
+        var snapshot_base: ?u64 = null;
         if (try raft.localSnapshotData(allocator)) |snap_data| {
             defer allocator.free(snap_data);
+            if (raft_snapshot_manager.isDurableSnapshot(snap_data)) snapshot_base = try raft_snapshot_manager.durableSnapshotStoreBase(allocator, snap_data);
+            raft.snapshot_outdated.store(raft_snapshot_manager.lacksCatalogs(snap_data), .release);
             const point = raft.snapshotPoint();
             if (point.index > raft_apply.storeRaftIndex() and raft_apply.isRestorableSnapshot(snap_data)) {
                 log.warn("raft: the store is behind this node's Raft snapshot (stopped before restoring it); restoring it now", &.{
@@ -1027,6 +1085,15 @@ pub const ClusterCoordinator = struct {
                 try raft_apply.seedFromLocalSnapshot(snap_data);
             }
         }
+
+        // A node says from its first frame on what its store held when its
+        // log began.
+        raft_store_base.setCurrent(raft_store_base.unsaid);
+        if (raft_dir) |rd| if (graph_store.getGlobalAdapter()) |adapter| {
+            const last = @max(raft.inner.log.lastIndex(), raft.snapshotPoint().index);
+            raft.store_base = try raft_store_base.settle(allocator, config.data_dir.?, rd, adapter, last, snapshot_base);
+            raft_store_base.setCurrent(raft.store_base);
+        };
 
         var cluster_state = try initClusterState(allocator);
         // Task A5 (2026-05-25 plan): seed cluster_state.nodes from PeerConfig
@@ -1088,10 +1155,10 @@ pub const ClusterCoordinator = struct {
             // so networkLoop and the auth path can read them without
             // re-touching the Config struct.
             .max_connections = config.max_connections,
-            .listen_address = config.listen_address,
+            .listen_address = listen_address,
             .cluster_port = config.cluster_port,
-            .cluster_token = config.cluster_token,
-            .cluster_name = config.cluster_name,
+            .cluster_token = cluster_token,
+            .cluster_name = cluster_name,
             .cert_path = config.cert_path,
             .key_path = config.key_path,
             // Task A6 (2026-05-25 plan): outbound raft RPC transport.  We
@@ -1117,6 +1184,7 @@ pub const ClusterCoordinator = struct {
         // list's backing memory.
         for (self.inbound_conns.items) |rec| self.allocator.destroy(rec);
         self.inbound_conns.deinit(self.allocator);
+        self.peer_processes.deinit(self.allocator);
         self.raft_nonce_tracker.deinit();
         self.replay_guard.deinit();
         // GAP-0870: unregister + free the applied-config / 2PC apply targets.
@@ -1146,8 +1214,14 @@ pub const ClusterCoordinator = struct {
             if (peer.endpoint.len > 0) self.allocator.free(peer.endpoint);
         }
         self.allocator.free(self.raft.peers);
+        const membership = self.raft.membership;
         self.raft.deinit();
         self.allocator.destroy(self.raft);
+        if (membership) |m| {
+            if (raft_membership.current() == m) raft_membership.setCurrent(null);
+            m.deinit();
+            self.allocator.destroy(m);
+        }
         for (self.cluster_state.nodes.items) |*node| {
             if (node.endpoint.len > 0) {
                 self.allocator.free(node.endpoint);
@@ -1195,6 +1269,18 @@ pub const ClusterCoordinator = struct {
         self.raft_transport.deinit();
 
         self.health_monitor.health_checks.deinit(self.allocator);
+        self.allocator.free(self.listen_address);
+        self.allocator.free(self.cluster_name);
+        std.crypto.secureZero(u8, @constCast(self.cluster_token));
+        self.allocator.free(self.cluster_token);
+    }
+
+    // CANARY: REQ=REQ-AUDIT-R2-LISTENER-WORKERS; FEATURE="DistributedCluster"; ASPECT=WorkerPerPeer; STATUS=TESTED; TEST=tests/test_audit_raft_cluster.zig; OWNER=distributed; UPDATED=2026-12-22
+    /// A peer's connection keeps its worker while it lives; two more serve a
+    /// cluster RPC and the new connection of a peer whose old one is not
+    /// given up yet.
+    fn listenerWorkers(peers: usize) usize {
+        return @max(4, peers + 2);
     }
 
     // QUAL-D004: start() spawns background threads and returns immediately.
@@ -1262,7 +1348,7 @@ pub const ClusterCoordinator = struct {
         }
 
         self.connection_pool = try pooled.ThreadPool.init(self.allocator, .{
-            .num_threads = 4,
+            .num_threads = listenerWorkers(self.raft.peers.len),
             .queue_capacity = 128,
         });
         errdefer {
@@ -1354,6 +1440,12 @@ pub const ClusterCoordinator = struct {
             self.connection_pool = null;
         }
 
+        // CANARY: REQ=REQ-AUDIT-RAFT-STOP-QUIESCE; FEATURE="DistributedCluster"; ASPECT=RestoreAndSnapshotJoinedInStop; STATUS=TESTED; TEST=tests/test_sonny6667_dedup_restore_race.zig; OWNER=distributed; UPDATED=2026-12-24
+        // Nothing ticks or steps the node now. Its restore and snapshot
+        // threads use the store, which `geode serve` flushes and frees after
+        // this returns, long before `deinit`.
+        self.raft.quiesce();
+
         // Task A6e (2026-05-26): stop the outbox + client-poll threads
         // after the raft loops are joined so no producer can enqueue a
         // new message after the dispatch thread exits.  Stopping the
@@ -1427,8 +1519,25 @@ pub const ClusterCoordinator = struct {
         // condition.
         std.debug.assert(self.network_transport.quic_server != null);
 
+        const server = &self.network_transport.quic_server.?;
+        var gate: inbound_gate.InboundGate = .{
+            .allocator = self.allocator,
+            .auth_ms = blk: {
+                const raw = getEnvVarOwned(self.allocator, "GEODE_CLUSTER_INBOUND_AUTH_MS") catch break :blk inbound_gate.default_auth_ms;
+                defer self.allocator.free(raw);
+                break :blk positiveMsOr(raw, inbound_gate.default_auth_ms);
+            },
+            .rpc_without_token = self.cluster_token.len == 0,
+            .count = &self.unauthenticated_connections,
+        };
+        defer gate.deinit();
+        defer while (gate.pop()) |p| self.closeUngated(p, null);
+
         while (!self.shutdown.load(.acquire)) {
-            const conn = self.network_transport.quic_server.?.accept() catch |err| switch (err) {
+            var cursor: usize = 0;
+            while (gate.next(&cursor)) |r| self.leaveGate(r);
+
+            const conn = server.acceptWithin(if (gate.pending.items.len > 0) 2 else 50) catch |err| switch (err) {
                 error.WouldBlock => continue,
                 else => {
                     if (self.shutdown.load(.acquire)) break;
@@ -1436,49 +1545,64 @@ pub const ClusterCoordinator = struct {
                     continue;
                 },
             };
+            const evicted = gate.add(conn) catch {
+                log.err("Out of memory for an inbound cluster connection; closing it", &.{});
+                server.destroyConnection(conn);
+                continue;
+            };
+            if (evicted) |p| self.closeUngated(p, "too many unauthenticated connections");
+        }
+    }
 
-            // PERF-D006: Connection semaphore - reject if at capacity
-            if (self.active_connections.load(.acquire) >= self.max_connections) {
-                log.warn("Connection limit reached, rejecting new connection", &.{
+    /// A connection leaves the gate: to a worker when it presented the token,
+    /// and closed otherwise. Never logs the token.
+    fn leaveGate(self: *ClusterCoordinator, ready: inbound_gate.InboundGate.Ready) void {
+        switch (ready.step) {
+            .wait => unreachable,
+            .gone => self.closeUngated(ready.pending, null),
+            .expired => self.closeUngated(ready.pending, "InboundUnauthenticated"),
+            .refuse, .refuse_rpc => {
+                if (ready.step == .refuse_rpc) refuseClusterRpc(ready.pending.stream.?);
+                self.closeUngated(ready.pending, "InvalidClusterToken");
+            },
+            .accept => self.startConnectionTask(ready.pending) catch |err| {
+                log.warn("Cluster connection dropped before a worker took it", &.{
+                    Attr.string("error", @errorName(err)),
                     Attr.uint("active", self.active_connections.load(.acquire)),
                     Attr.uint("max", self.max_connections),
                 });
-                // SONNY-6456: close and untrack it (it used to stay tracked).
-                self.network_transport.quic_server.?.destroyConnection(conn);
-                continue;
-            }
-
-            // SONNY-6459: an accepted connection nobody will handle is closed
-            // and untracked here; it used to stay tracked by the listener
-            // (with no pool), or end this loop and stay tracked (when the
-            // task context could not be allocated).
-            const pool = self.connection_pool orelse {
-                log.warn("Cluster connection accepted with no connection pool; closing it", &.{});
-                self.network_transport.quic_server.?.destroyConnection(conn);
-                continue;
-            };
-            const ctx = self.allocator.create(ConnectionTaskCtx) catch {
-                log.err("Out of memory for a cluster connection task; closing the connection", &.{});
-                self.network_transport.quic_server.?.destroyConnection(conn);
-                continue;
-            };
-            ctx.* = .{
-                .allocator = self.allocator,
-                .coordinator = self,
-                .conn = conn,
-                // RC-A: stamp the idle clock at ACCEPT, not at worker
-                // acquisition — a queued conn (no free worker yet) still ages.
-                .accepted_ms = compat_milliTimestamp(),
-            };
-            if (!pool.submit(.{
-                .context = @ptrCast(ctx),
-                .callback = runConnectionTask,
-            })) {
-                self.allocator.destroy(ctx);
-                log.warn("Connection pool saturated, dropping cluster connection", &.{});
-                self.network_transport.quic_server.?.destroyConnection(conn);
-            }
+                self.closeUngated(ready.pending, null);
+            },
         }
+    }
+
+    fn closeUngated(self: *ClusterCoordinator, pending: inbound_gate.Pending, refused: ?[]const u8) void {
+        var p = pending;
+        if (p.stream) |stream| p.conn.destroyStream(stream);
+        if (refused) |reason| {
+            log.warn("Inbound cluster connection closed: invalid or missing cluster token", &.{Attr.string("reason", reason)});
+            p.conn.requestShutdown(quic.app_error.server_teardown);
+        }
+        self.network_transport.quic_server.?.destroyConnection(p.conn);
+        p.deinit(self.allocator);
+    }
+
+    /// On error the connection remains the caller's.
+    fn startConnectionTask(self: *ClusterCoordinator, pending: inbound_gate.Pending) !void {
+        // PERF-D006: Connection semaphore - reject if at capacity
+        if (self.active_connections.load(.acquire) >= self.max_connections) return error.ConnectionLimitReached;
+        const pool = self.connection_pool orelse return error.NoConnectionPool;
+        const ctx = try self.allocator.create(ConnectionTaskCtx);
+        errdefer self.allocator.destroy(ctx);
+        ctx.* = .{
+            .allocator = self.allocator,
+            .coordinator = self,
+            .first = pending,
+            // RC-A: stamp the idle clock now, not at worker acquisition: a
+            // queued conn (no free worker yet) still ages.
+            .accepted_ms = compat_milliTimestamp(),
+        };
+        if (!pool.submit(.{ .context = @ptrCast(ctx), .callback = runConnectionTask })) return error.ConnectionPoolSaturated;
     }
 
     fn healthLoop(self: *ClusterCoordinator) !void {
@@ -1586,8 +1710,9 @@ pub const ClusterCoordinator = struct {
     const ConnectionTaskCtx = struct {
         allocator: Allocator,
         coordinator: *ClusterCoordinator,
-        conn: *quic.QuicConnection,
-        /// RC-A: wall-clock ms stamped at ACCEPT time in the network loop, BEFORE
+        /// The connection, its first stream and what the gate read of it.
+        first: inbound_gate.Pending,
+        /// RC-A: wall-clock ms stamped in the network loop, BEFORE
         /// the worker runs. The worker seeds its `InboundConnRecord.accepted_ms`
         /// from this so a connection that sits QUEUED (never acquires a worker)
         /// still has a running idle clock — the core RC-A accept-time-clock fix.
@@ -1647,7 +1772,8 @@ pub const ClusterCoordinator = struct {
         const task_ctx: *ConnectionTaskCtx = @ptrCast(@alignCast(ctx));
         const accepted_ms = task_ctx.accepted_ms;
         defer task_ctx.allocator.destroy(task_ctx);
-        task_ctx.coordinator.handleQuicConnection(task_ctx.conn, accepted_ms) catch |err| {
+        defer task_ctx.first.deinit(task_ctx.allocator);
+        task_ctx.coordinator.handleQuicConnection(&task_ctx.first, accepted_ms) catch |err| {
             log.err("Cluster connection handler failed", &.{Attr.string("error", @errorName(err))});
         };
         // SONNY-6456: give the connection back to the listener. Without this
@@ -1656,7 +1782,7 @@ pub const ClusterCoordinator = struct {
         // CONNECTION_CLOSE ever reached the peer (a reaped or abandoned
         // connection was never closed by this side). `stop()` joins this pool
         // before it frees the server, so the server is live here.
-        task_ctx.coordinator.network_transport.quic_server.?.destroyConnection(task_ctx.conn);
+        task_ctx.coordinator.network_transport.quic_server.?.destroyConnection(task_ctx.first.conn);
     }
 
     /// RC-A: register an inbound connection in the live occupancy registry,
@@ -1678,6 +1804,52 @@ pub const ClusterCoordinator = struct {
             return null;
         };
         return rec;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-R2-PEER-RESTARTED; FEATURE="DistributedCluster"; ASPECT=NewProcessReplacesOld; STATUS=TESTED; TEST=tests/test_audit_raft_cluster.zig; OWNER=distributed; UPDATED=2026-12-22
+    /// An authenticated frame of `peer`'s process `incarnation` arrived on
+    /// `rec`'s connection. The first one of a new process ends what is left
+    /// of the old one: its inbound connection gives its worker back, and this
+    /// node's connection to it is built anew with the next frame. So it is
+    /// when no process of the peer was heard before, unless the frame answers
+    /// one of ours (`answers`): the connection may be older than the process,
+    /// and answers written to a dead one are lost for up to a minute.
+    fn notePeerProcess(self: *ClusterCoordinator, peer: u64, incarnation: u64, answers: bool, rec: ?*InboundConnRecord) void {
+        if (incarnation == 0) return;
+        const configured = for (self.raft.peers) |*p| {
+            if (p.id == peer) break true;
+        } else false;
+        if (!configured) return;
+        {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.inbound_conns_mutex.lockUncancelable(io);
+            defer self.inbound_conns_mutex.unlock(io);
+            if (rec) |r| {
+                // A node sends to a peer on one connection, and gives an
+                // earlier one up without a word: it would keep its worker
+                // until the idle deadline.
+                if (r.peer_id == 0) for (self.inbound_conns.items) |o| {
+                    if (o != r and o.peer_id == peer and o.incarnation == incarnation) o.reap_requested.store(true, .release);
+                };
+                r.peer_id = peer;
+                r.incarnation = incarnation;
+            }
+            const gop = self.peer_processes.getOrPut(self.allocator, peer) catch return;
+            const known = gop.value_ptr;
+            if (!gop.found_existing) {
+                known.* = .{ .current = incarnation, .previous = 0 };
+                if (answers) return;
+            } else {
+                if (known.current == incarnation or known.previous == incarnation) return;
+                known.previous = known.current;
+                known.current = incarnation;
+                log.info("cluster peer restarted; dropping the connection to its old process", &.{Attr.uint("peer", peer)});
+            }
+            for (self.inbound_conns.items) |r| {
+                if (r.peer_id == peer and r.incarnation != incarnation) r.reap_requested.store(true, .release);
+            }
+        }
+        self.raft_transport.evictPeerConnection(peer);
     }
 
     /// RC-A: remove and free an inbound connection record on worker exit.
@@ -1734,7 +1906,8 @@ pub const ClusterCoordinator = struct {
         }
     }
 
-    fn handleQuicConnection(self: *ClusterCoordinator, conn: *quic.QuicConnection, accepted_ms: i64) !void {
+    fn handleQuicConnection(self: *ClusterCoordinator, first: *const inbound_gate.Pending, accepted_ms: i64) !void {
+        const conn = first.conn;
         // PERF-D006: Track active connections
         _ = self.active_connections.fetchAdd(1, .release);
         defer _ = self.active_connections.fetchSub(1, .release);
@@ -1777,9 +1950,14 @@ pub const ClusterCoordinator = struct {
             break :blk resolveInboundIdleDeadlineMs(raw);
         };
         var last_activity_ms: i64 = compat_milliTimestamp();
+        // I3: the stream whose first bytes the gate has read.
+        var gated = first.stream;
 
         while (!self.shutdown.load(.acquire)) {
-            const stream = conn.acceptStream() catch |err| switch (err) {
+            const initial: []const u8 = if (gated != null) first.bytes.items else "";
+            const accepted: anyerror!*quic.QuicStream = if (gated) |stream| stream else conn.acceptStream();
+            gated = null;
+            const stream = accepted catch |err| switch (err) {
                 error.WouldBlock => {
                     // RC-A: the independent occupancy sweeper may have flagged this
                     // connection for reap (its accept-time idle clock fired) WITHOUT
@@ -1851,12 +2029,21 @@ pub const ClusterCoordinator = struct {
             // the existing raft frame reader.  We peek by reading
             // exactly one byte first, then dispatch.
             const watch: InboundStreamWatch = .{ .conn = conn, .rec = rec, .idle_deadline_ms = idle_deadline_ms };
-            self.dispatchInboundStream(stream, &watch) catch |err| {
+            self.dispatchInboundStream(stream, initial, &watch) catch |err| {
                 if (err == error.InboundStreamAbandoned) {
                     // SONNY-6451: release the worker. Close the connection
                     // too, so a sender that is still alive (a quiet peer,
                     // not a dead one) sees it end and reconnects instead of
                     // writing into a connection nobody reads any more.
+                    conn.destroyStream(stream);
+                    conn.requestShutdown(quic.app_error.server_teardown);
+                    return;
+                }
+                if (err == error.InvalidClusterToken) {
+                    // ST-4: no later frame goes without the token either.
+                    log.warn("Inbound cluster connection closed: invalid or missing cluster token", &.{
+                        Attr.string("reason", @errorName(err)),
+                    });
                     conn.destroyStream(stream);
                     conn.requestShutdown(quic.app_error.server_teardown);
                     return;
@@ -1885,6 +2072,33 @@ pub const ClusterCoordinator = struct {
         idle_deadline_ms: i64,
     };
 
+    /// What a handler asks while it reads one frame, or one cluster RPC, that
+    /// began at `begun_ms`: it has as long as a quiet stream may stay quiet.
+    const InboundFrameGuard = struct {
+        coord: *ClusterCoordinator,
+        watch: *const InboundStreamWatch,
+
+        /// The sweeper has the same deadline: it read the last complete
+        /// frame's time alone, and cut a long frame its worker still read.
+        pub fn abandoned(self: InboundFrameGuard, begun_ms: i64) bool {
+            if (self.watch.rec) |r| _ = r.last_activity_ms.fetchMax(begun_ms, .acq_rel);
+            return self.coord.inboundStreamAbandoned(self.watch, begun_ms);
+        }
+    };
+
+    const InboundRpcGuard = struct {
+        frame: InboundFrameGuard,
+        begun_ms: i64,
+
+        fn abandoned(self: InboundRpcGuard) bool {
+            return self.frame.abandoned(self.begun_ms);
+        }
+
+        fn forLength(self: InboundRpcGuard, len: u32) InboundRpcGuard {
+            return .{ .frame = self.frame, .begun_ms = self.begun_ms + raft_consensus.frameAllowanceMs(len) };
+        }
+    };
+
     /// SONNY-6451: true when a handler parked on a quiet inbound raft stream
     /// must give it up: the coordinator is stopping, the connection is gone,
     /// the RC-A sweeper asked for the worker back, or no frame has arrived for
@@ -1906,9 +2120,11 @@ pub const ClusterCoordinator = struct {
     /// raft frame reader (existing behaviour) or the cluster RPC
     /// handler (A3e, this commit).  See the `CLUSTER_RPC_MAGIC`
     /// comment for the wire format and rationale.
-    fn dispatchInboundStream(self: *ClusterCoordinator, stream: *quic.QuicStream, watch: *const InboundStreamWatch) !void {
+    /// `initial`: what has been read of the stream already.
+    fn dispatchInboundStream(self: *ClusterCoordinator, stream: *quic.QuicStream, initial: []const u8, watch: *const InboundStreamWatch) !void {
+        var prefixed: PrefixedStream(*quic.QuicStream) = .{ .inner = stream, .prefix = initial };
         var first: [1]u8 = undefined;
-        readExactCluster(stream, first[0..]) catch |err| {
+        readExactCluster(&prefixed, first[0..]) catch |err| {
             // EndOfStream means the peer FIN'd before sending any
             // payload — common during connection teardown.  Bubble up
             // silently so the caller's debug log doesn't fire on a
@@ -1918,25 +2134,32 @@ pub const ClusterCoordinator = struct {
         };
 
         if (first[0] == CLUSTER_RPC_MAGIC) {
-            try self.handleClusterRpcOnStream(stream);
+            try self.handleClusterRpcOnStream(stream, &prefixed, watch);
             return;
         }
 
-        // Non-magic byte: treat as the high byte of a raft frame's
-        // 4-byte big-endian length prefix.  Wrap the stream with a
-        // small adapter that prepends the byte we already consumed
-        // and feed it into the existing raft frame reader.
-        var prefix = PrefixedStream(*quic.QuicStream){ .inner = stream, .prefix = first[0], .have_prefix = true };
-        try self.dispatchRaftFrameFromAdaptedStream(&prefix, watch);
+        // Non-magic byte: the high byte of a raft frame's 4-byte big-endian
+        // length prefix, given back to the raft frame reader.
+        var framed: PrefixedStream(*PrefixedStream(*quic.QuicStream)) = .{ .inner = &prefixed, .prefix = first[0..] };
+        try self.dispatchRaftFrameFromAdaptedStream(&framed, watch);
     }
 
     /// Run the cluster RPC request/response cycle on `stream`.  The
     /// magic byte has already been consumed by the caller.  Reads the
     /// request payload, dispatches via `handleClusterRpcLocal`, then
     /// writes a length-prefixed Response back on the same stream.
-    fn handleClusterRpcOnStream(self: *ClusterCoordinator, stream: *quic.QuicStream) !void {
-        const payload = try readClusterRpcBodyAfterMagic(self.allocator, stream);
+    fn handleClusterRpcOnStream(self: *ClusterCoordinator, stream: *quic.QuicStream, prefixed: *PrefixedStream(*quic.QuicStream), watch: *const InboundStreamWatch) !void {
+        const payload = try readClusterRpcBodyAfterMagic(self.allocator, prefixed, InboundRpcGuard{ .frame = .{ .coord = self, .watch = watch }, .begun_ms = compat_milliTimestamp() });
         defer self.allocator.free(payload);
+
+        // SEC-D001: the token, checked before the payload is decoded (I6).
+        // Matches the raft frame check above.  When the local
+        // `cluster_token` is empty (single-node dev mode) we accept anything.
+        const need_token = self.cluster_token.len > 0;
+        if (need_token and !cluster_auth.payloadHasToken(payload, inbound_gate.rpc_token_field)) {
+            refuseClusterRpc(stream);
+            return error.InvalidClusterToken;
+        }
 
         var reader: std.Io.Reader = .fixed(payload);
         var msg = protobuf.decode(Message, &reader, self.allocator) catch |err| {
@@ -1945,16 +2168,9 @@ pub const ClusterCoordinator = struct {
             return;
         };
         defer msg.deinit(self.allocator);
-
-        // SEC-D001: validate auth token on inbound cluster RPC
-        // frames.  Matches the raft frame check above.  When the
-        // local `cluster_token` is empty (single-node dev mode) we
-        // accept anything; otherwise the token in the Message must
-        // match GEODE_CLUSTER_TOKEN.
-        if (self.cluster_token.len > 0 and !cluster_auth.validateClusterToken(msg.auth_token)) {
-            log.warn("Cluster RPC rejected: invalid or missing cluster token", &.{});
-            try self.writeClusterRpcResponse(stream, Response{ .status = .ERR });
-            return;
+        if (need_token and !cluster_auth.validateClusterToken(msg.auth_token)) {
+            refuseClusterRpc(stream);
+            return error.InvalidClusterToken;
         }
 
         // Dispatch.  Inbound cluster RPCs always execute LOCALLY on
@@ -2016,6 +2232,17 @@ pub const ClusterCoordinator = struct {
         return Response{ .status = .OK, .data = data };
     }
 
+    /// ST-4: refuse an RPC whose sender did not present the token; the caller
+    /// closes the connection. The ERR reply is written once and not retried:
+    /// `writeAll` waits up to 60 s for a sender that grants no credit.
+    fn refuseClusterRpc(stream: *quic.QuicStream) void {
+        const allocator = std.heap.smp_allocator;
+        if (encodeClusterRpcFrame(allocator, Response{ .status = .ERR })) |framed| {
+            defer allocator.free(framed);
+            _ = stream.connection.writeStream(stream.stream_id, framed, true) catch 0;
+        } else |_| {}
+    }
+
     fn writeClusterRpcResponse(self: *ClusterCoordinator, stream: *quic.QuicStream, resp: Response) !void {
         const framed = try encodeClusterRpcFrame(self.allocator, resp);
         defer self.allocator.free(framed);
@@ -2049,7 +2276,7 @@ pub const ClusterCoordinator = struct {
         // restamps the RC-A record so the sweeper never flags a live stream.
         var last_frame_ms = compat_milliTimestamp();
         while (true) {
-            const frame_res = raft_consensus.readRaftFrame(self.allocator, prefix) catch |err| switch (err) {
+            const frame_res = raft_consensus.readRaftFrame(self.allocator, prefix, InboundFrameGuard{ .coord = self, .watch = watch }) catch |err| switch (err) {
                 error.EndOfStream => return, // peer closed/reopened the stream — normal
                 error.WouldBlock => {
                     // Stream still open, just momentarily idle. Re-park.
@@ -2062,7 +2289,8 @@ pub const ClusterCoordinator = struct {
             defer frame_res.deinit(self.allocator);
             last_frame_ms = compat_milliTimestamp();
             if (watch.rec) |r| r.last_activity_ms.store(last_frame_ms, .release);
-            self.applyDecodedRaftFrame(frame_res) catch |err| {
+            self.applyDecodedRaftFrame(frame_res, watch.rec) catch |err| {
+                if (err == error.InvalidClusterToken) return err;
                 // A single bad/late frame must not tear the whole stream down;
                 // log and keep reading (raft re-sends on its own cadence).
                 log.warn("raft frame apply failed; continuing stream", &.{Attr.string("error", @errorName(err))});
@@ -2073,7 +2301,7 @@ pub const ClusterCoordinator = struct {
     /// Apply security checks + dispatch a decoded raft frame.  Pulled
     /// out of `readOneRaftFrameAndDispatch` so the new prefix-aware
     /// path (above) can reuse the same logic without duplication.
-    fn applyDecodedRaftFrame(self: *ClusterCoordinator, frame_res: raft_consensus.DecodedRaftFrame) !void {
+    fn applyDecodedRaftFrame(self: *ClusterCoordinator, frame_res: raft_consensus.DecodedRaftFrame, rec: ?*InboundConnRecord) !void {
 
         // SEC-D001: Always validate cluster token on incoming Raft frames.
         // Reject frames without valid token regardless of whether env var is set.
@@ -2081,7 +2309,7 @@ pub const ClusterCoordinator = struct {
             log.warn("Raft frame rejected: invalid or missing cluster token", &.{
                 Attr.uint("from", frame_res.from),
             });
-            return;
+            return error.InvalidClusterToken;
         }
 
         // SEC-D009: Validate nonce to prevent replay attacks.  Each
@@ -2150,6 +2378,9 @@ pub const ClusterCoordinator = struct {
         // `notePeerProgress` is a no-op if we have no outbound connection to
         // that peer yet (built lazily on first send) — it can never cause a
         // false eviction of a healthy peer.
+        self.raft.notePeerCommandVersion(frame_res.from, frame_res.command_version);
+        self.raft.notePeerStoreBase(frame_res.from, frame_res.store_base);
+        self.notePeerProcess(frame_res.from, frame_res.incarnation, raft_consensus.frameProvesOurOutboundDelivered(frame_res.body), rec);
         const now_inbound_ms = compat_milliTimestamp();
         // SONNY-6456: any authenticated frame (request or response) proves its
         // sender is alive now — the health monitor's liveness signal.
@@ -2189,7 +2420,7 @@ pub const ClusterCoordinator = struct {
         // SONNY-6567 (6b), SONNY-6631: `handleMessage` hydrates the graphs
         // of the entries an AppendEntries carries before it takes
         // `inner_mutex` (`RaftNode.prehydrate_callback`).
-        self.raft.handleMessage(frame_res.from, frame_res.body) catch |e| {
+        self.raft.handleFrame(frame_res.from, frame_res.says, frame_res.body) catch |e| {
             log.err("Raft handleMessage error", &.{
                 Attr.string("error", @errorName(e)),
             });
@@ -2528,11 +2759,17 @@ pub const ClusterCoordinator = struct {
     /// SONNY-6844: `proposeWrite`, returning the entry's term with its
     /// index, for `waitForProposalCommitted`.
     pub fn proposeWriteTracked(self: *ClusterCoordinator, command: raft_consensus.Command) !raft_consensus.Proposal {
+        return self.proposeWriteIn(command, null);
+    }
+
+    /// `proposeWriteTracked`, only while this node leads in `term` (null:
+    /// in any).
+    pub fn proposeWriteIn(self: *ClusterCoordinator, command: raft_consensus.Command, term: ?u64) !raft_consensus.Proposal {
         // SONNY-6547 (4): the graph the entry's apply writes is hydrated
         // here, on the proposing thread, before `inner_mutex` is taken: the
         // apply would otherwise hydrate it under `inner_mutex`.
         raft_apply.prehydrateForApply(command);
-        return self.raft.proposeCommandTracked(command);
+        return self.raft.proposeCommandIn(command, term);
     }
 
     // CANARY: REQ=REQ-DIST-CLUSTER-WAIT-APPLIED; FEATURE="ClusterCoordinator Public Propose"; ASPECT=WaitForApplied; STATUS=TESTED; TEST=tests/test_cluster_propose_write.zig; OWNER=distributed; UPDATED=2026-05-26
@@ -2551,6 +2788,28 @@ pub const ClusterCoordinator = struct {
             if (compat_milliTimestamp() >= deadline) return error.Timeout;
             compat_sleepNs(2 * std.time.ns_per_ms);
         }
+    }
+
+    /// Until the committed entry `index` is applied here, this node pauses
+    /// (it applies nothing then), `budget_ms` ends, or `interrupted`.
+    pub fn waitForOwnApply(self: *ClusterCoordinator, index: u64, budget_ms: i64, interrupted: *const fn (*ClusterCoordinator) bool) write_gate.Answer {
+        const begin = compat_milliTimestamp();
+        while (self.raft.appliedIndex() < index) {
+            const waited = compat_milliTimestamp() - begin;
+            const answer: write_gate.Answer = if (interrupted(self)) .interrupted else .pending;
+            if (answer == .interrupted or self.raft.persistStalled() or waited >= budget_ms) {
+                log.warn("cluster: a committed write is answered before it is applied here; a read on this node can miss it for now", &.{
+                    Attr.uint("index", index),
+                    Attr.uint("applied_index", self.raft.appliedIndex()),
+                    Attr.uint("waited_ms", @intCast(@max(0, waited))),
+                    Attr.string("answer", @tagName(answer)),
+                });
+                return answer;
+            }
+            // Nearly always the apply is under way already.
+            compat_sleepNs(if (waited < 5) 100 * std.time.ns_per_us else 2 * std.time.ns_per_ms);
+        }
+        return .applied;
     }
 
     // CANARY: REQ=REQ-DIST-CLUSTER-COMMIT-AWARE-WAIT; FEATURE="DistributedCluster"; ASPECT=CommittedIndexAccessor; STATUS=TESTED; TEST=tests/test_cluster_commit_aware_wait.zig; OWNER=distributed; UPDATED=2026-06-12

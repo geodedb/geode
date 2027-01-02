@@ -159,6 +159,7 @@ pub const planned_read_runtime = @import("execution/planned_read_runtime.zig");
 pub const restore_service = @import("server/restore_service.zig");
 pub const restore_jobs = @import("server/restore_jobs.zig");
 pub const graph_storage_adapter = @import("storage/graph_storage_adapter.zig");
+pub const snapshot_catalogs = @import("execution/snapshot_catalogs.zig");
 /// SONNY-6636: the GEODBAK1 file archive (backups, durable Raft snapshots).
 pub const graph_archive = @import("storage/graph_archive.zig");
 // SONNY-6524: opening a graph whose shard label dictionaries disagree.
@@ -361,11 +362,18 @@ pub const distributed = struct {
     pub const raft_consensus = @import("distributed/raft_consensus.zig");
     pub const raft_snapshot_manager = @import("distributed/raft_snapshot_manager.zig");
     pub const raft_apply = @import("distributed/raft_apply.zig");
+    pub const raft_skip = @import("distributed/raft_skip.zig");
+    pub const raft_store_base = @import("distributed/raft_store_base.zig");
+    pub const raft_membership = @import("distributed/raft_membership.zig");
+    pub const raft_log_check = @import("distributed/raft_log_check.zig");
+    pub const inbound_gate = @import("distributed/inbound_gate.zig");
     pub const cluster_replication = @import("distributed/cluster_replication.zig");
     /// SONNY-3348 (round 19): a statement's replicated writes, one entry.
     pub const statement_proposals = @import("distributed/statement_proposals.zig");
+    pub const write_gate = @import("distributed/write_gate.zig");
     pub const txn_coordinator = @import("distributed/txn_coordinator.zig");
     pub const cluster = @import("distributed/cluster.zig");
+    pub const cluster_metrics = @import("distributed/cluster_metrics.zig");
     /// SEC-INFRA-03: shared cluster bearer-token validator (dual-token
     /// rotation). Exported so transport-layer federation auth (QUIC + gRPC
     /// handlers, which live in the exe module) can delegate without a

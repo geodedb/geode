@@ -189,6 +189,30 @@ pub const FtsStorageAdapter = struct {
     /// starts over from the store. Guarded by `mu`; keys owned.
     rebuild_again: std.StringHashMapUnmanaged(void) = .{},
 
+    // CANARY: REQ=REQ-AUDIT-I1-FTS-APPLY-ERRORS; FEATURE="DistributedCluster"; ASPECT=IndexesOwedToTheStore; STATUS=TESTED; TEST=tests/test_audit_raft_fts_apply.zig; OWNER=distributed; UPDATED=2026-12-23
+    /// An index of the catalog has no files here (any thread).
+    index_missing: std.atomic.Value(bool) = .init(false),
+
+    /// What applied Raft entries owe the graph's indexes
+    /// (`fts_index_ops`, "Raft apply"). Used by the apply thread only.
+    ///
+    /// Set: an index may differ from the store in a way that repeating the
+    /// entry does not repair (an index write failed, or the entry failed
+    /// after one): every index of the graph is rebuilt before an entry counts
+    /// as applied.
+    behind: bool = false,
+    /// An entry in progress appended to an index.
+    appended: bool = false,
+    /// The indexes whose text an entry in progress takes away (keys owned).
+    owed: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// `OWED_FILE` exists.
+    owed_on_disk: bool = false,
+
+    /// In `base_dir` from before an applied entry takes indexed text away
+    /// until the index was rebuilt. A process that ends in between finds it
+    /// at the next open: the entry, replayed, no longer sees the old text.
+    const OWED_FILE = ".rebuild-owed";
+
     pub const IndexEngine = struct {
         engine: *fts.Engine,
         /// `{base_dir}/<name>`. Opened by the adapter; closed in `deinit`.
@@ -259,7 +283,56 @@ pub const FtsStorageAdapter = struct {
             .mu = .init,
             .drained = .init,
         };
+        if (base_dir.access(io, OWED_FILE, .{})) |_| {
+            self.owed_on_disk = true;
+            self.behind = true;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
         return self;
+    }
+
+    /// `name` loses text in the entry being applied. Call before the store
+    /// is written: on an error nothing may be written.
+    pub fn oweRebuild(self: *FtsStorageAdapter, name: []const u8) !void {
+        try self.oweOnDisk();
+        if (self.owed.contains(name)) return;
+        try self.owed.ensureUnusedCapacity(self.allocator, 1);
+        self.owed.putAssumeCapacity(try self.allocator.dupe(u8, name), {});
+    }
+
+    fn oweOnDisk(self: *FtsStorageAdapter) !void {
+        if (self.owed_on_disk) return;
+        const f = try self.base_dir.createFile(self.io, OWED_FILE, .{});
+        self.owed_on_disk = true;
+        defer f.close(self.io);
+        errdefer self.owed_on_disk = false;
+        try f.sync(self.io);
+        // A real descriptor: the default O_PATH one cannot be synced.
+        var dir = try self.base_dir.openDir(self.io, ".", .{ .iterate = true });
+        defer dir.close(self.io);
+        const dir_file = std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+        try dir_file.sync(self.io);
+    }
+
+    /// Every index of the graph must be rebuilt.
+    pub fn setBehind(self: *FtsStorageAdapter) void {
+        self.behind = true;
+        // error-policy: A — `behind` holds for this process; the file only
+        // carries it over a restart, which replays the entry.
+        self.oweOnDisk() catch {};
+    }
+
+    /// Every index owed was rebuilt.
+    pub fn owesNothing(self: *FtsStorageAdapter) void {
+        for (self.owed.keys()) |k| self.allocator.free(k);
+        self.owed.clearRetainingCapacity();
+        self.behind = false;
+        if (!self.owed_on_disk) return;
+        // error-policy: A — a file that stays costs one rebuild after a restart.
+        self.base_dir.deleteFile(self.io, OWED_FILE) catch return;
+        self.owed_on_disk = false;
     }
 
     /// Flush + tear down every engine, close each index dir, free names and the
@@ -296,6 +369,8 @@ pub const FtsStorageAdapter = struct {
         var ait = self.rebuild_again.keyIterator();
         while (ait.next()) |k| self.allocator.free(k.*);
         self.rebuild_again.deinit(self.allocator);
+        for (self.owed.keys()) |k| self.allocator.free(k);
+        self.owed.deinit(self.allocator);
 
         self.allocator.free(self.base_path);
         self.allocator.destroy(self);
@@ -320,6 +395,15 @@ pub const FtsStorageAdapter = struct {
     /// already registered in-memory OR already present on disk. Creates
     /// `{base_dir}/<name>/` and initializes a fresh engine over it.
     pub fn createIndex(self: *FtsStorageAdapter, name: []const u8) !void {
+        try self.openOrCreate(name, .create);
+    }
+
+    /// For a rebuild: `createIndex` over whatever an earlier drop or a failed
+    /// create left on disk. A rebuild that failed once found its own directory
+    /// and answered IndexExists until a restart.
+    pub fn recreateIndex(self: *FtsStorageAdapter, name: []const u8) !void {
+        if (self.getIndex(name) != null) return Error.IndexExists;
+        try self.base_dir.deleteTree(self.io, name);
         try self.openOrCreate(name, .create);
     }
 

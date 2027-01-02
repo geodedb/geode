@@ -488,7 +488,7 @@ test "SONNY-6302: a tenant drop whose delete fails part way fails, leaves a cons
     try testing.expectEqual([2]usize{ 0, 0 }, try countTenantRows(srv.store, "acme6302"));
 }
 
-test "SONNY-6302: a replicated delete whose engine delete fails reports it and applies the rest" {
+test "SONNY-6302: a replicated delete stops at the engine delete that fails and reports it, and its re-apply completes it" {
     var engine = try Engine.open();
     defer engine.close();
     const G = "g6302_repl";
@@ -512,11 +512,11 @@ test "SONNY-6302: a replicated delete whose engine delete fails reports it and a
         std.debug.print("applyDeletePayload reported success ({d} removed) with the engine delete failing\n", .{n});
         return error.FailureNotReported;
     } else |_| {}
-    // Neither edge was deleted (each delete failed).
+    // Neither edge was deleted: the first delete failed, and it stopped there.
     try testing.expect((try store.getEdgeHydratedChecked(e1)) != null);
     try testing.expect((try store.getEdgeHydratedChecked(e2)) != null);
 
-    // Only the first delete fails: the second edge is still deleted.
+    // The second delete fails: the first edge is gone, the second stays.
     graph_store.setAdapterWriteFaultForTesting(.delete_edge, 1);
     const second = cluster_replication.applyDeletePayload(testing.allocator, &store, payload);
     graph_store.setAdapterWriteFaultForTesting(.none, 0);

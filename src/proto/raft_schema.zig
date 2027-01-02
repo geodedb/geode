@@ -528,13 +528,35 @@ pub const RaftEnvelope = struct {
     /// Each frame carries a random nonce; receivers reject frames with previously-seen nonces.
     nonce: u64 = 0,
     auth_token: []const u8 = "",
+    /// ST-1c: the highest command version the sender understands; 0 from a
+    /// node older than the field. Such a node skips the field.
+    command_version: u32 = 0,
+    /// Random per process: a peer whose value changed has restarted. 0 from a
+    /// node older than the field.
+    incarnation: u64 = 0,
+    /// What the sender's store held when its log began
+    /// (`raft_store_base.zig`). 0 from a node older than the field, which
+    /// also knows no snapshot that carries catalogs.
+    store_base: u64 = 0,
+    /// The id of the cluster the sender belongs to, and the number it waits
+    /// to be admitted with (`raft_membership.zig`). 0: none, or a node older
+    /// than the fields, which skips them.
+    cluster_id: u64 = 0,
+    join_number: u64 = 0,
     message: ?RaftMessage = null,
+
+    pub const auth_token_field = 11;
 
     pub const _desc_table = .{
         .term = fd(12, .{ .scalar = .uint64 }),
         .from = fd(13, .{ .scalar = .uint64 }),
         .nonce = fd(10, .{ .scalar = .uint64 }),
-        .auth_token = fd(11, .{ .scalar = .string }),
+        .auth_token = fd(auth_token_field, .{ .scalar = .string }),
+        .command_version = fd(14, .{ .scalar = .uint32 }),
+        .incarnation = fd(15, .{ .scalar = .uint64 }),
+        .store_base = fd(16, .{ .scalar = .uint64 }),
+        .cluster_id = fd(17, .{ .scalar = .uint64 }),
+        .join_number = fd(18, .{ .scalar = .uint64 }),
         .message = fd(null, .{ .oneof = RaftMessage }),
     };
 

@@ -116,6 +116,7 @@ const proto_reader_registry = @import("proto_reader_registry.zig");
 // per-reader watchdog flag) before dispatching queries; the executor's scan/
 // aggregate loops poll them at row/batch boundaries.
 const read_budget = geode.read_budget;
+const write_gate = geode.distributed.write_gate;
 
 // CANARY: REQ=REQ-SERVER-REFACTOR-012; FEATURE="ServerRefactoring"; ASPECT=QUIC_HANDLERS; STATUS=EXEMPT; OWNER=refactor; UPDATED=2025-11-14
 // Phase 3 M3.3 - QUIC Connection Handlers Module (Eighth Increment)
@@ -7712,9 +7713,9 @@ fn handleClientMessage(
                 if (verdict != .refuse) state.txn_aborted = false;
                 // SONNY-3348 (round 19, m3): the ROLLBACK or COMMIT that ends
                 // it reports a rollback that could not undo every change.
-                const incomplete = verdict != .refuse and state.takeRollbackIncomplete();
-                if (verdict != .rollback or incomplete) {
-                    const info = proto_util.mapError(if (incomplete) error.RollbackIncomplete else if (verdict == .commit) error.TransactionRolledBack else error.TransactionAborted);
+                const end_error: ?anyerror = if (verdict != .refuse) state.takeTxnEndError() else null;
+                if (verdict != .rollback or end_error != null) {
+                    const info = proto_util.mapError(end_error orelse if (verdict == .commit) error.TransactionRolledBack else error.TransactionAborted);
                     try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                     return;
                 }
@@ -8549,7 +8550,7 @@ fn handleClientMessage(
                     const write_lock_timeout_ns = mutationWriteLockTimeoutNs(state);
                     const deadline = monoNanosNow() + write_lock_timeout_ns;
                     // SONNY-2749: the graph the program writes, not the session's.
-                    if (graph_store.acquireProgramWriteLockCancelable(lock_graph, query_graph_name, deadline)) |h| {
+                    if (write_gate.acquire(lock_graph, query_graph_name, deadline, is_mutation, parse_result.program.statements.len)) |h| {
                         graph_lock_handle = h;
                         if (mut_sample) |*s| s.markLockAcquired();
                     } else |err| {
@@ -8570,7 +8571,11 @@ fn handleClientMessage(
                                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                                 return;
                             }
-                        } else return err;
+                        } else {
+                            const info = proto_util.mapError(err);
+                            try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
+                            return;
+                        }
                     }
                 } else if (stmt_plan.reads_several_graphs) {
                     // CANARY: REQ=REQ-SONNY-3312-MULTI-GRAPH-READ; FEATURE="MultiGraphIsolation"; ASPECT=QuicHandler; STATUS=TESTED; TEST=tests/test_sonny3312_multi_graph_read.zig; OWNER=storage; UPDATED=2026-09-28
@@ -8849,6 +8854,15 @@ fn handleClientMessage(
                                     // GAP-0511: Release lock before index rebuild
                                     graph_store.releaseGraphLock(h);
                                     rebuildPendingIndexes(gpa, lock_graph, &pending_index_rebuilds, null);
+                                    if (write_locked) switch (write_gate.takeAnswer()) {
+                                        .applied => {},
+                                        .pending => try appendFlagToResult(gpa, &owned_planned.result, write_gate.pending_flag),
+                                        .interrupted => {
+                                            const info = proto_util.mapError(error.WriteStoredNotApplied);
+                                            lock_released = true;
+                                            return sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
+                                        },
+                                    };
                                 }
                                 lock_released = true;
                             }
@@ -8938,6 +8952,15 @@ fn handleClientMessage(
                             // GAP-0511: Release lock before index rebuild
                             graph_store.releaseGraphLock(h);
                             rebuildPendingIndexes(gpa, lock_graph, &pending_index_rebuilds, &exec_result);
+                            if (write_locked) switch (write_gate.takeAnswer()) {
+                                .applied => {},
+                                .pending => try appendFlagToResult(gpa, &exec_result, write_gate.pending_flag),
+                                .interrupted => {
+                                    const info = proto_util.mapError(error.WriteStoredNotApplied);
+                                    lock_released = true;
+                                    return sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
+                                },
+                            };
                         }
                         lock_released = true;
                     }
@@ -9203,6 +9226,15 @@ fn handleClientMessage(
                             // GAP-0511: Release lock before index rebuild
                             graph_store.releaseGraphLock(h);
                             rebuildPendingIndexes(gpa, lock_graph, &pending_index_rebuilds, &exec_result);
+                            if (write_locked) switch (write_gate.takeAnswer()) {
+                                .applied => {},
+                                .pending => try appendFlagToResult(gpa, &exec_result, write_gate.pending_flag),
+                                .interrupted => {
+                                    const info = proto_util.mapError(error.WriteStoredNotApplied);
+                                    lock_released = true;
+                                    return sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
+                                },
+                            };
                         }
                         lock_released = true;
                     }
@@ -9529,7 +9561,7 @@ fn handleClientMessage(
                 state.txn_aborted = false;
                 // SONNY-3348 (round 19, m5): with the code a COMMIT statement
                 // answers (40000), or 40003 for an incomplete rollback.
-                try sendQuicMessage(gpa, stream, .{ .commit = .{ .success = false, .@"error" = try txnEndErrorOwned(gpa, if (state.takeRollbackIncomplete()) error.RollbackIncomplete else error.TransactionRolledBack) } });
+                try sendQuicMessage(gpa, stream, .{ .commit = .{ .success = false, .@"error" = try txnEndErrorOwned(gpa, state.takeTxnEndError() orelse error.TransactionRolledBack) } });
                 return;
             }
             if (state.in_txn) {
@@ -9554,21 +9586,25 @@ fn handleClientMessage(
                     // back and fails the COMMIT (it was logged, and the
                     // COMMIT reported success).
                     geode.graph_storage_adapter.settleThreadSessionTxn() catch {
+                        var end_error: anyerror = error.SessionCommitFailed;
                         undo.rollback(graph_store.getWritableGlobalStore(gpa)) catch |err| {
                             log.warn("transaction rollback after a failed commit failed", &.{Attr.string("error", @errorName(err))});
+                            if (err == error.TransactionWritesStored) end_error = err;
                         };
                         state.endTransaction();
-                        try sendQuicMessage(gpa, stream, .{ .commit = .{ .success = false, .@"error" = try txnEndErrorOwned(gpa, error.SessionCommitFailed) } });
+                        try sendQuicMessage(gpa, stream, .{ .commit = .{ .success = false, .@"error" = try txnEndErrorOwned(gpa, end_error) } });
                         return;
                     };
                     // SONNY-2979: the durable undo log's COMMITTED record
                     // is the commit point; without it, as above.
                     undo.commitDeferRebuilds() catch {
+                        var end_error: anyerror = error.SessionCommitFailed;
                         undo.rollback(graph_store.getWritableGlobalStore(gpa)) catch |err| {
                             log.warn("transaction rollback after a failed commit failed", &.{Attr.string("error", @errorName(err))});
+                            if (err == error.TransactionWritesStored) end_error = err;
                         };
                         state.endTransaction();
-                        try sendQuicMessage(gpa, stream, .{ .commit = .{ .success = false, .@"error" = try txnEndErrorOwned(gpa, error.SessionCommitFailed) } });
+                        try sendQuicMessage(gpa, stream, .{ .commit = .{ .success = false, .@"error" = try txnEndErrorOwned(gpa, end_error) } });
                         return;
                     };
                 }
@@ -9597,8 +9633,8 @@ fn handleClientMessage(
                 state.txn_aborted = false;
                 // SONNY-3348 (round 19, m3): an incomplete rollback is
                 // reported (40003).
-                if (state.takeRollbackIncomplete()) {
-                    try sendQuicMessage(gpa, stream, .{ .rollback = .{ .success = false, .@"error" = try txnEndErrorOwned(gpa, error.RollbackIncomplete) } });
+                if (state.takeTxnEndError()) |end_error| {
+                    try sendQuicMessage(gpa, stream, .{ .rollback = .{ .success = false, .@"error" = try txnEndErrorOwned(gpa, end_error) } });
                     return;
                 }
                 try sendQuicMessage(gpa, stream, .{ .rollback = .{ .success = true } });
@@ -9612,10 +9648,10 @@ fn handleClientMessage(
                 defer graph_store.releaseGraphLock(rb_lock);
 
                 const store = graph_store.getGlobalStore(gpa);
-                var rollback_complete = true;
+                var end_error: ?anyerror = null;
                 txn_undo_log.getGlobalUndoLog(gpa).rollback(store) catch |err| {
                     log.err("Rollback failed", &.{Attr.string("error", @errorName(err))});
-                    rollback_complete = false;
+                    end_error = if (err == error.TransactionWritesStored) err else error.RollbackIncomplete;
                 };
                 // SONNY-2823: no session engine txn spans messages (the
                 // program that opened it committed it); a backstop.
@@ -9628,8 +9664,8 @@ fn handleClientMessage(
                 }
                 state.endTransaction();
                 // SONNY-3348 (round 19, m3): reported, not answered as a success.
-                if (!rollback_complete) {
-                    try sendQuicMessage(gpa, stream, .{ .rollback = .{ .success = false, .@"error" = try txnEndErrorOwned(gpa, error.RollbackIncomplete) } });
+                if (end_error) |err| {
+                    try sendQuicMessage(gpa, stream, .{ .rollback = .{ .success = false, .@"error" = try txnEndErrorOwned(gpa, err) } });
                     return;
                 }
                 try sendQuicMessage(gpa, stream, .{ .rollback = .{ .success = true } });

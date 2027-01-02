@@ -4,6 +4,219 @@
 
 ### Fixed
 
+- **In a cluster with one voter, ROLLBACK and a failed transaction no longer
+  damage what is stored (audit 2026-12-22; 0.8.27 too).** The thread that
+  runs the statement also applies its entry there, and the transaction undid a
+  part of the apply: a created node stayed without its properties, and a SET
+  or DELETE was taken back on the node while the Raft log kept it. An entry is
+  now applied apart from the request's transaction, statement, tenant and
+  cancellation. Clusters of three were not affected.
+- **`MATCH ... DELETE` that matches nothing no longer counts as stored in a
+  cluster (audit 2026-12-22).** It put an empty entry in the log, and ROLLBACK
+  answered 40003 for it.
+- **A cluster node that stops waits for its Raft snapshot and restore threads
+  before it frees the store (audit 2026-12-22).** `geode serve` freed the store
+  while such a thread could still read it. A snapshot in progress is now given
+  up; a restore runs to its end, within
+  `GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS`.
+  `zig build test-sonny6667-dedup-restore-race`.
+- **A long Raft frame on a slow link is no longer cut at the idle limit by the
+  connection sweeper (audit 2026-12-22).**
+- **08006 (outcome unknown) in a cluster names the earlier statements of the
+  request that are stored (audit 2026-12-22)**, and the 40003 of a ROLLBACK or
+  COMMIT says that the rest of the request did not run.
+- **BREAKING: in a cluster, ROLLBACK no longer reports success when writes of
+  the transaction stay (audit 2026-12-22).** A leader commits each statement
+  as it runs, so ROLLBACK never undid one; it reported success all the same,
+  and COMMIT after a failed statement said "was rolled back" (0.8.27 and
+  earlier do too). Both now answer 40003 (`TransactionWritesStored`) with the
+  number of statements that are stored, over QUIC and gRPC, as a statement and
+  as a message. A transaction that stored nothing, and every transaction on a
+  single node, answers as before. When the server ends such a transaction
+  itself, it logs the number. Undoing them is not implemented.
+- **In a cluster, 40001 after a stored statement no longer invites a duplicate
+  (audit 2026-12-22).** `CREATE ...; CREATE ...` with a change of leader
+  between the two answered 40001, "retry", though the first was stored. It now
+  answers 40003 (`EarlierStatementStored`) with the number of stored
+  statements; the same in a transaction of several requests. See "Several
+  statements, and transactions" in `docs/CLUSTER_WRITES.md`.
+- **A cluster leader answers an error of the statement itself with its own
+  code (audit 2026-12-22).** `CREATE (:A {v: 1/0})` answered that the shape is
+  not replicated; it now answers 22012, as on a single node. A failed read of
+  the store keeps its code too.
+- **A cluster write that queued long for the graph's lock is no longer refused
+  as if it had waited for the applies (audit 2026-12-22).** A long Raft frame
+  on a slow link also has the time its length needs before the receiver gives
+  it up.
+- **BREAKING: a write a cluster leader never replicates is refused with 0A000,
+  not 40001 (audit 2026-12-22).** 40001 tells a client to try again, and these
+  refusals never succeed: a write to a graph with a constraint, a statement
+  shape or a kind of change that is not replicated, a statement over the entry
+  limits. The message still starts with `ClusterWriteNotReplicable` and says
+  what to do. Clients that looked for 40001 there must look for 0A000. A
+  write sent to a follower, or during a change of leader, stays 40001. A
+  cancelled statement and one out of memory are no longer reported as not
+  replicable. See `docs/CLUSTER_WRITES.md`.
+- **Concurrent writes to a cluster leader no longer duplicate a MERGE or lose
+  an update (audit 2026-12-22).** The leader evaluated a write on a store that
+  could lack committed entries: for a moment after each commit, and while a
+  snapshot was taken. Eight writers that MERGEd the same 60 keys left 81
+  nodes, and 480 acknowledged `v = v + 1` counted to 359. A write is now
+  evaluated only once those entries are applied, also right after a change of
+  leader. While a snapshot copies the store, later writes to a graph wait for
+  it, 30 s at most; then they answer 40001 (`ClusterApplyPending`), with
+  nothing stored. An answer that did not wait for its own apply says so: a
+  success carries the note `ClusterApplyPending`, a cancelled one is 40003
+  (`WriteStoredNotApplied`). See "What a write is evaluated on" in
+  `docs/CLUSTER_WRITES.md`.
+- **A cluster node no longer drops a committed write it could not make (audit
+  2026-12-22).** A committed Raft entry whose apply failed counted as applied,
+  so the node differed from the others for good. Only a failure that every
+  node shares is skipped now; any other pauses the node at the entry until the
+  write succeeds. A paused node still answers reads, which are stale, and
+  gives up leadership. An error outside the known list that hits every node
+  pauses the whole cluster; `GEODE_RAFT_SKIP_INDEX` is the way past it.
+  `SHOW CLUSTER STATUS` has six more columns after `last_contact_ms`:
+  `paused`, `paused_entry_index`, `paused_error`, `applied_index`,
+  `apply_errors`, `decode_errors` (**BREAKING** for a client that counts
+  columns or reads them by position); new metrics `cluster_raft_*`. See "A
+  paused node" in `src/distributed/README.md`.
+- **BREAKING: `SHOW CLUSTER STATUS` requires Admin (audit 2026-12-22).** Any
+  user who could log in saw every node's internal endpoint and the node's
+  errors; anyone but an Admin is refused with 42501 now. The statement also
+  read freed memory for the node's own endpoint, which is fixed.
+- **Cluster connections after a restart, and clusters of more than five nodes
+  (audit 2026-12-22).** Every frame names the sender's process, so a node
+  drops its connection to a peer's old process at once; a node restarted right
+  after SIGKILL could hear no leader for up to 40 s. The listener has a worker
+  for every peer and two more; it had four, whatever the size. A node keeps
+  the command version each peer last advertised (`<data dir>/raft/peer_versions`).
+- **A cluster node without the cluster's data no longer looks healthy (audit
+  2026-12-22).** The documented way to rebuild a node, an empty data
+  directory, gave one that followed the leader and lacked the data from before
+  the cluster was formed, the constraints and the index definitions; as
+  leader it accepted duplicates. Such a node now takes no entries, has no part
+  in elections and shows `RaftStoreNotThisLog` in `SHOW CLUSTER STATUS`. The
+  new procedure copies a stopped node's directory: "Rebuild one node" in
+  `src/distributed/README.md`. **Nodes rebuilt the old way should be rebuilt.**
+  Nodes of a new cluster whose stores differ are found the same way. A Raft
+  snapshot carries the index and field-encryption catalogs (format GRS4); it
+  replaces a node's index definitions but never its field-encryption catalog: a
+  node whose own differs from the leader's pauses (`FleCatalogDiffers`). It
+  is not sent to an older build, so upgrade every node before one of them
+  falls behind. The first start with an empty Raft log reads every node's id
+  once.
+- **A cluster no longer loses a confirmed write after a leader replaced the end
+  of a node's Raft log (audit 2026-12-22).** Such a node kept the old last
+  index, where no entry was any more, and so voted for a candidate that lacked
+  a confirmed write. The cause is in the raft library; geode corrects the
+  index after every write of its log.
+- **A cluster node that lost its data no longer helps to elect a leader without
+  confirmed writes (audit 2026-12-22).** In a cluster formed from empty nodes, a
+  node whose data directory was emptied, or replaced by a copy, voted at once
+  and counted for commits; with one more node down, writes that clients had
+  been told were stored were lost. A cluster has an id now, and such a node
+  gives no vote until the others have admitted it again, which happens by
+  itself while they are a majority. New statuses `RaftNotAdmitted`,
+  `RaftNodeWithoutLog` and `RaftOtherCluster`; `RaftLogLost` repairs itself.
+  While a new cluster is formed, writes are refused with 40001 for a moment. An
+  existing cluster gets its id once every node is upgraded and up; **replace no
+  node before that**. Never put back an older copy of a node's own directory:
+  see "Rebuild one node" and "Cluster id" in `src/distributed/README.md`.
+- **A cluster node with a whole Raft log no longer takes it for lost (audit
+  2026-12-22).** A node that got one append past the end of its log from a new
+  leader, and then nothing for 30 s, waited to be admitted again and refused
+  its vote to a node that had everything. If that leader was gone for good, two
+  healthy nodes of three elected nobody. Only such appends that go on for 30 s
+  count now (`RaftLogLost`).
+- **A cluster node is back within seconds after its leader restarted too
+  (audit 2026-12-22).** A node that had connected to a peer just before that
+  peer restarted, and had heard nothing from it yet, went on writing its
+  answers to the dead connection: it took part again only after about 70 s. The
+  first frame of a process it has not heard before makes it connect anew.
+- **A killed cluster node no longer waits up to 60 s for the leader (audit
+  2026-12-22).** A frame being written when the peer was killed went on waiting
+  for the dead connection, also after the peer's new process was noticed, and
+  nothing else reached the peer; the leader did not look after its connections
+  to the other nodes in that time either. The write ends with its connection.
+- **A cluster node that connects anew is served at once (audit 2026-12-22).** A
+  node gives up a connection without telling its peer, which kept a listener
+  worker for it for 30 s; two peers that had each connected twice held all
+  workers of a three-node cluster, and a node restarted then was not heard until
+  one was free. The newest connection of a node replaces its earlier ones.
+- **A read on a cluster leader sees every write it answered (audit
+  2026-12-22).** A write was answered once committed, before the leader had
+  applied it, so a read right after it missed the row most of the time. The
+  answer now comes after the apply (`docs/CLUSTER_WRITES.md`, "What a read
+  sees"); reads on a follower can still lag.
+- **`geode storage verify --check raft-log` says whether a log holds any write
+  (audit 2026-12-22).** `only_cluster_entries` is part of the proof that a
+  cluster whose first leader stopped at once may be formed again:
+  `src/distributed/README.md`, "Cluster id". The step given there before could
+  have emptied a cluster formed by an older build.
+- **A Raft entry that failed half way is finished by its retry (audit
+  2026-12-22).** A replicated delete went on to the nodes after a relationship
+  could not be deleted, and the retry then reported success; a decided
+  two-phase transaction was forgotten before it was written. A full-text index
+  write that failed was only logged, so the index lacked the text for good. The
+  entry fails now, and the retry, also after a restart, leaves store and index
+  complete; an index that may be incomplete is rebuilt from the store.
+- **A failed save of the schema catalog keeps the old one (audit 2026-12-22).**
+  `geode_catalog.dat` was truncated before it was written, so a full disk took
+  every index and constraint definition. It is written beside and renamed.
+- **The documented way to encrypt an existing store works (audit
+  2026-12-22).** `docs/TDE_FILE_LEVEL_ENCRYPTION.md` said to restart with
+  `GEODE_TDE_KEY` set, which the server refuses. The data is copied with
+  queries into a new store. The refused start also sealed `graph_registry.dat`,
+  after which the store did not open without the key either
+  (`SideFileEncrypted`); it is refused now before anything is written.
+- **After a Raft snapshot restore the schema catalog names the node's own
+  graph uuids (audit 2026-12-22).** The restore put the leader's uuids into
+  the graph registry and left the catalog's. They are brought in line after a
+  restore and at every start, so a node restored by an earlier build is put
+  right by its next start.
+- **A graph is not opened from an older checkpoint because its newer manifest
+  cannot be read (audit 2026-12-22).** Each shard keeps two manifest slots;
+  the storage library took one it could not read for one that is not there and
+  opened the shard from the other. The graph is refused now (58000) when one
+  slot exists and cannot be used, and tried again after a passing read error.
+  A slot file that is missing altogether is still not noticed.
+- **Unauthenticated cluster connections hold no worker (audit 2026-12-22).**
+  The cluster token is checked before a frame is decoded and before the
+  connection gets a worker. `GEODE_CLUSTER_INBOUND_AUTH_MS` (default 5000)
+  bounds how long a connection may take to present it; at most 128 wait, 8 per
+  address.
+- **Raft entries keep their bytes, and new formats are version-gated (audit
+  2026-12-22).** An older build rewrote an entry it could not decode. `geode
+  storage verify --check raft-log` finds such entries on a stopped node;
+  rebuild it from a healthy quorum, one node at a time. A leader proposes a
+  newer command format only once every peer advertises it, and a node that
+  meets one it does not know pauses instead of skipping it.
+- **A repeated `SET n:L` no longer doubles results (audit 2026-12-22, CL-1).**
+  Setting a label the node already had put the node into the property index
+  again, so `MATCH (n:L {k: 1})` returned and counted it once per SET, on any
+  server; a cluster node did the same with every such entry it replayed after
+  a restart. **First start after the upgrade:** an index saved by an older
+  build may hold such entries, so the exact property index of every graph
+  (`prop_exact.idx` and `prop_rev.idx`) is rebuilt once from a full scan of
+  the graph's nodes when the graph is first opened. The scan takes as long as
+  after a crash without index files; until it ends, equality lookups scan the
+  label. Later starts load the files again. A downgrade rebuilds them again.
+- **BREAKING: a property key that cannot be stored is refused, whole (audit
+  2026-12-22).** A cluster leader answered 00000 to a write with a property
+  key longer than a page holds, or with a key the engine keeps for itself
+  (`__geode_tenant_id` and the internal ids), and every node stored only the
+  properties before it. Bulk CREATE, MERGE and the edge fast paths of a
+  standalone server also let a client write those keys, and
+  `__geode_tenant_id` decides which tenant sees a node. Every write path now
+  refuses the statement before its first change: `PropertyKeyTooLong` (54000)
+  above 8,111 bytes with the default page size, `ReservedPropertyKey` (42939).
+- **A cluster node keeps its full-text indexes from the first entry on (audit
+  2026-12-22, CL-2).** Until a client had sent a node its first statement,
+  the entries it applied reached no full-text index, so a search on a
+  follower missed them. What an older build missed stays missing: `CALL
+  geode.fts.rebuild` is refused in cluster mode. Rebuild the node from one
+  whose index is complete ("Rebuild one node" in `src/distributed/README.md`).
 - **Document imports with combining marks (SONNY-3055).** Hash canonical
   strings directly after normalization. Repeating normalization on an
   already normalized combining sequence could exhaust the stack.

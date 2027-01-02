@@ -57,6 +57,9 @@ What stays in clear:
   scrubbed, so freed disk blocks, file-system snapshots and backups taken
   before the upgrade still hold what they held (see
   [Upgrading stores written before graph_storage 0.4.17](#upgrading-stores-written-before-graph_storage-0417)).
+- The words of full-text indexes (`<graph>/fts/<index>/`): the segments hold
+  every indexed word in plaintext. Do not create a full-text index on text
+  that must be encrypted at rest.
 - With the `GEODE_TS_TDE=0` opt-out, time-series data (see
   [Time-series](#time-series)).
 
@@ -319,23 +322,30 @@ On start, a cluster node with a data directory:
 
 **Enabling TDE on an existing cluster** (or upgrading a cluster that already
 set `GEODE_TDE_KEY` from a build before SONNY-6571, whose Raft logs are
-plaintext): a plaintext Raft directory is refused, not migrated; rewriting a
-live log in place is not crash-safe, and the plaintext would remain in freed
-disk blocks. Rebuild one node at a time while the others keep a leader: stop
-the node, move its whole data directory aside, start it with
-`GEODE_TDE_KEY` set and an empty data directory so it catches up from the
-leader, check that it has (`SHOW CLUSTER STATUS`, a read of recent data),
-then destroy the old directory and repeat on the next node. Moving only
-`<data_dir>/raft` aside would replay the log onto the graph that is already
-there.
+plaintext) cannot be done one node at a time. A plaintext Raft directory is
+refused, not migrated: rewriting a live log in place is not crash-safe, and
+the plaintext would remain in freed disk blocks. An encrypted node cannot be
+made from the others either: a node with an empty data directory takes no
+entries of a log that began on another store, and a snapshot holds the
+leader's files as they are, in plaintext. (An earlier version of this page
+advised exactly that; the node looked healthy without the older data.)
+
+The cluster has to be formed anew, with downtime: stop all writes, wait until
+every node shows the same `applied_index`, and stop every node. Start one of
+them as a single server (without `GEODE_CLUSTER_TOKEN`) and copy its data into
+a new encrypted server, as in "Upgrading Existing Installations". Stop both
+cleanly, give every node a copy of the new directory (without `.geode.lock`,
+`server.key` and `server.crt`), and start them all as a cluster with the same
+`GEODE_TDE_KEY`. Keep the plaintext directories until the new cluster has been
+checked, then destroy them. `zig build test-audit-tde-enable` does this with
+real servers and a small graph; rehearse it with yours.
 
 **Changing `GEODE_TDE_KEY`** on a cluster node is refused by the Raft
-directory as above; rebuild the node the same way.
+directory as above, and no command re-encrypts a store under another key.
 
 **Downgrading** below SONNY-6571: an older build does not know
 `tde.marker` and would hand the sealed entries to the apply path as if they
-were commands. Do not start one on an encrypted Raft directory; rebuild the
-node with an empty data directory instead.
+were commands. Do not start one on an encrypted Raft directory.
 
 ## Technical Implementation
 
@@ -472,11 +482,12 @@ When TDE is not configured (`GEODE_TDE_KEY` not set, or set to the empty
 string; a malformed value refuses startup, see Key Requirements):
 
 - Files are written **unencrypted** (plaintext)
-- Files can be read regardless of encryption state
-- Mixed environments supported (encrypted + unencrypted files), except the
-  cluster's Raft directory, which is either encrypted or not and refuses to
-  start under the other setting (see Distributed Consensus (Raft))
-- Warning logged when loading unencrypted files with TDE enabled
+- A graph store, the schema catalogs' data directory and the cluster's Raft
+  directory are either encrypted or not, and refuse to start under the other
+  setting (see "Upgrading Existing Installations" and Distributed Consensus
+  (Raft))
+- An index file written without TDE is still read with a key set, with a
+  warning, and written encrypted the next time
 
 ## CANARY Governance
 
@@ -527,18 +538,41 @@ zig build test
 
 ### Upgrading Existing Installations
 
-1. **Stop the server**
-2. **Generate TDE key**: `export GEODE_TDE_KEY=$(openssl rand -hex 32)`
-3. **Backup the key securely** (required for data recovery)
-4. **Start the server** - existing unencrypted files will be read normally
-5. **Trigger re-persistence** - indexes will be encrypted on next checkpoint
+A store is encrypted from its first write on or not at all. A server with
+`GEODE_TDE_KEY` set refuses a data directory written without it
+(`EncryptionKeyMismatch`, before it changes the store; a build from before
+2026-12-23 had by then sealed `graph_registry.dat`, and the store needs that
+file from a backup to open again without a key), no command encrypts one in
+place, and restoring a
+backup does not either: it holds the files as they were. The data has to be
+written again into a new store:
+
+1. **Generate a key** and keep a copy where the server is not:
+   `openssl rand -hex 32`. Without it the data is lost.
+2. **Stop all writes** to the old server and take a backup. Leave the server
+   running without the key.
+3. **Start a second server** with `GEODE_TDE_KEY` set on an empty `--data-dir`
+   and another port.
+4. **Create in it**, with your own scripts, the users, roles, grants and
+   policies, the graphs, and the indexes and constraints. Nothing copies them.
+5. **Copy the data with queries**, graph by graph: read the nodes from the old
+   server and `CREATE` them in the new one, then the relationships, each found
+   by a property that identifies its two nodes (`MATCH (a:Person {k: 1}),
+   (b:Person {k: 2}) CREATE (a)-[:KNOWS]->(b)`). Nodes that have none need one
+   first: internal ids are not the same in the new store. Time-series data is
+   read with `CALL geode.ts.range` and written with `geode.ts.insert_many`.
+6. **Compare** the number of nodes per label and of relationships per type,
+   and a sample of the values.
+7. **Move the clients** to the new server and stop the old one. Destroy the
+   old directory and its unencrypted backups once you no longer need them.
+
+`zig build test-audit-tde-enable` does this with real servers.
 
 ### Downgrading (Removing TDE)
 
-1. **Stop the server**
-2. **Unset the key**: `unset GEODE_TDE_KEY`
-3. **Delete encrypted files** (they cannot be read without key)
-4. **Restart and rebuild** indexes from source data
+The same with the roles exchanged: copy the data with queries from the
+encrypted server into a new one started without `GEODE_TDE_KEY`. Do not delete
+encrypted files to get rid of the key: they are the data.
 
 ### Upgrading stores written before graph_storage 0.4.17
 
@@ -723,12 +757,8 @@ head -c 8 path/to/file.gdrt
 
 ### Key Rotation
 
-Key rotation requires:
-
-1. Decrypt all files with old key
-2. Re-encrypt with new key
-3. Atomic swap of key in all cluster nodes
-
+A new key needs a new store: copy the data with queries from the old server
+into one started with the new key, as in "Upgrading Existing Installations".
 There is no automated key rotation: no command or KMS provider rotates
 `GEODE_TDE_KEY` or re-encrypts the files under a new key (corrected
 2026-11-12, SONNY-6435; [KMS Provider System](KMS_PROVIDER_SYSTEM.md),

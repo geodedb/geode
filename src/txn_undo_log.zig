@@ -168,6 +168,8 @@ pub const Savepoint = struct {
     name: []const u8,
     txn_id: u64,
     own_count: usize,
+    /// The transaction's stored statements before it (`Stored`).
+    stored: Stored = .{},
 };
 
 // ---------------------------------------------------------------------------
@@ -196,12 +198,77 @@ pub const Savepoint = struct {
 // contract.
 // ---------------------------------------------------------------------------
 
-const ThreadTxnState = struct {
+pub const ThreadTxnState = struct {
     txn_id: u64 = 0,
     active: bool = false,
+    stored: Stored = .{},
 };
 
 threadlocal var t_txn_state: ThreadTxnState = .{};
+
+// CANARY: REQ=REQ-AUDIT-R7-STORED-STATEMENTS; FEATURE="DistributedCluster"; ASPECT=CountPerTransaction; STATUS=TESTED; TEST=tests/test_audit_cluster_stored_statements.zig; OWNER=distributed; UPDATED=2026-12-24
+/// Audit round 7: how many statements of a transaction, or of a request, a
+/// cluster stored. It commits each one through Raft as it runs, and this log
+/// holds nothing to undo it with.
+pub const Stored = struct {
+    stored: u32 = 0,
+    /// Proposed, and the commit not confirmed in time: may be stored.
+    unknown: u32 = 0,
+
+    pub fn any(self: Stored) bool {
+        return self.stored > 0 or self.unknown > 0;
+    }
+};
+
+/// Of the request the thread serves (`ServerState.enterSessionTxn`).
+threadlocal var t_request_stored: Stored = .{};
+/// What an answer of `error.TransactionWritesStored` tells
+/// (`proto_util.mapError`).
+threadlocal var t_stored_answer: StoredAnswer = .{};
+
+pub const StoredAnswer = struct {
+    of: Stored = .{},
+    /// The error that made the transaction fail, if the answer replaces it.
+    cause: ?anyerror = null,
+};
+
+/// The calling thread's statement was committed by a quorum, or (not
+/// `confirmed`) may have been.
+pub fn noteStatementStored(confirmed: bool) void {
+    for ([_]?*Stored{ &t_request_stored, if (t_txn_state.active) &t_txn_state.stored else null }) |s| {
+        const of = s orelse continue;
+        if (confirmed) of.stored +|= 1 else of.unknown +|= 1;
+    }
+}
+
+/// Of the calling thread's transaction so far.
+pub fn threadTxnStored() Stored {
+    return t_txn_state.stored;
+}
+
+pub fn requestStored() Stored {
+    return t_request_stored;
+}
+
+pub fn setRequestStored(s: Stored) void {
+    t_request_stored = s;
+}
+
+pub fn storedAnswer() StoredAnswer {
+    return t_stored_answer;
+}
+
+pub fn setStoredAnswer(answer: StoredAnswer) void {
+    t_stored_answer = answer;
+}
+
+/// What the end of the calling thread's transaction, which failed with
+/// `err`, answers: `err`, or that its stored statements stay.
+pub fn failedTxnEnd(err: anyerror) anyerror {
+    if (!t_txn_state.stored.any()) return err;
+    t_stored_answer = .{ .of = t_txn_state.stored, .cause = err };
+    return error.TransactionWritesStored;
+}
 
 var g_next_txn_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
 
@@ -212,8 +279,15 @@ fn allocTxnId() u64 {
 /// Public accessor so `ServerState.tearDownForStreamClose` (R3) can stamp a
 /// known txn_id onto the current thread before driving `rollback()`.
 pub fn setThreadTxnId(txn_id: u64) void {
-    t_txn_state.txn_id = txn_id;
-    t_txn_state.active = txn_id != 0;
+    t_txn_state = .{ .txn_id = txn_id, .active = txn_id != 0 };
+}
+
+pub fn threadTxnState() ThreadTxnState {
+    return t_txn_state;
+}
+
+pub fn setThreadTxnState(state: ThreadTxnState) void {
+    t_txn_state = state;
 }
 
 /// Peek at the current thread's undo-log txn_id (0 = none).
@@ -229,6 +303,10 @@ pub fn currentThreadTxnId() u64 {
 /// is no transaction 0: a thread with none records nothing and undoes nothing.
 fn threadTxn() u64 {
     return if (t_txn_state.active) t_txn_state.txn_id else 0;
+}
+
+fn warnStored(comptime what: []const u8, of: Stored) void {
+    undo_log.warn(what, &.{ logging.Attr.uint("stored", of.stored), logging.Attr.uint("outcome_unknown", of.unknown) });
 }
 
 /// Transaction undo log that persists across CLI invocations
@@ -368,8 +446,7 @@ pub const UndoLog = struct {
         // that for this thread's own state only.
         self.discardTxn(threadTxn());
 
-        t_txn_state.txn_id = allocTxnId();
-        t_txn_state.active = true;
+        t_txn_state = .{ .txn_id = allocTxnId(), .active = true };
 
         self.list_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -558,6 +635,7 @@ pub const UndoLog = struct {
         for (self.savepoints.items) |*sp| {
             if (sp.txn_id == txn_id and std.mem.eql(u8, sp.name, name)) {
                 sp.own_count = own;
+                sp.stored = t_txn_state.stored;
                 return;
             }
         }
@@ -568,6 +646,7 @@ pub const UndoLog = struct {
             .name = name_copy,
             .txn_id = txn_id,
             .own_count = own,
+            .stored = t_txn_state.stored,
         });
     }
 
@@ -600,6 +679,7 @@ pub const UndoLog = struct {
             return error.SavepointNotFound;
         };
         const keep = self.savepoints.items[idx].own_count;
+        const stored_before = self.savepoints.items[idx].stored;
         const later = self.countOwnLocked(txn_id) -| keep;
         var undo_now = self.takeNewestOwnLocked(txn_id, later) catch |err| {
             self.list_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -611,6 +691,15 @@ pub const UndoLog = struct {
 
         notifyCdcTxnTruncated(txn_id, keep); // SONNY-7111
         try self.undoAndFree(store, undo_now.items);
+        const after: Stored = .{
+            .stored = t_txn_state.stored.stored - stored_before.stored,
+            .unknown = t_txn_state.stored.unknown - stored_before.unknown,
+        };
+        if (after.any()) {
+            warnStored("rolled back to a savepoint; the statements stored after it were not undone", after);
+            t_stored_answer = .{ .of = after };
+            return error.TransactionWritesStored;
+        }
     }
 
     /// Append an already-constructed undo entry under the list mutex and
@@ -758,6 +847,9 @@ pub const UndoLog = struct {
     /// whose transaction the executor had already ended (GAP-0917) undid
     /// another session's uncommitted changes with its ROLLBACK (review probe
     /// R8-C).
+    ///
+    /// Audit round 7: `error.TransactionWritesStored` (`storedAnswer`): the
+    /// transaction is over, and statements of it a cluster stored stay.
     pub fn rollback(self: *UndoLog, store: *graph_store.GraphStore) !void {
         const txn_id = threadTxn();
         if (txn_id == 0) return;
@@ -786,7 +878,13 @@ pub const UndoLog = struct {
         // SONNY-2979: then its undo is committed in the engine and the
         // durable undo log records the rollback (before the line above).
         defer txn_durable_undo.markThreadRolledBack();
-        try self.undoAndFree(store, owned_entries.items);
+        const stored = t_txn_state.stored;
+        self.undoAndFree(store, owned_entries.items) catch |err| if (!stored.any()) return err;
+        if (stored.any()) {
+            warnStored("the transaction ended; its stored statements were not undone", stored);
+            t_stored_answer = .{ .of = stored };
+            return error.TransactionWritesStored;
+        }
     }
 
     // CANARY: REQ=REQ-TXN-UNDO-SERVER-015; FEATURE="TransactionUndoLog"; ASPECT=RollbackGraphStore; STATUS=TESTED; TEST=geodetestlab/specs/transaction_state_basic.yml; OWNER=engine; UPDATED=2025-12-23

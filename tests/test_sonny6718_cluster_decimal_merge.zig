@@ -43,7 +43,7 @@ fn expectRefused(h: *Harness, q: []const u8) !void {
     const r = try runOn(h.ga(), h.s, q, null);
     _ = try h.cl.settle();
     try testing.expect(r.err != null or r.code != null);
-    if (r.code) |c| try testing.expectEqualStrings("40001", c);
+    if (r.code) |c| try testing.expectEqualStrings("0A000", c);
 }
 
 /// The single node of `label` in the default graph.
@@ -133,7 +133,7 @@ test "SONNY-6718 INSERT, several chains in one CREATE, list and date properties 
     try testing.expect((try prop(&h, e, "dt")) == .ExtValue);
 }
 
-test "SONNY-6718 the shapes the cluster still refuses fail closed with 40001 and write nothing" {
+test "SONNY-6718 the shapes the cluster still refuses fail closed with 0A000 and write nothing" {
     var h: Harness = .{};
     try h.init(&.{"CREATE (:Anchor {id: 1})"});
     defer h.deinit();

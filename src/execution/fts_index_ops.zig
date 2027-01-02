@@ -114,7 +114,7 @@ pub fn createFulltextIndex(
     // many nodes it actually indexed. `createFulltextIndex` still returns
     // `!void` and has no result surface for the count, so discard it —
     // behavior here is unchanged from before Task 4.
-    _ = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa, null);
+    _ = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa, null, false);
 
     // A4b: record (label → this index) so the node write-maintenance hook can
     // find covering indexes on CREATE/SET/DELETE. Done AFTER backfill so the
@@ -176,6 +176,18 @@ pub fn rebuildFulltextIndex(
     catalog: *catalog_mod.Catalog,
     graph_name: []const u8,
     index_name: []const u8,
+) !u64 {
+    return rebuildFulltextIndexImpl(allocator, catalog, graph_name, index_name, false);
+}
+
+/// `strict`: a node that cannot be indexed now fails the rebuild (the Raft
+/// apply repeats it), where it is logged and left out otherwise.
+fn rebuildFulltextIndexImpl(
+    allocator: std.mem.Allocator,
+    catalog: *catalog_mod.Catalog,
+    graph_name: []const u8,
+    index_name: []const u8,
+    strict: bool,
 ) !u64 {
     const adapter = graph_store.getGlobalAdapter() orelse return Error.FulltextUnavailable;
     const mg = adapter.getOrCreateGraph(graph_name) catch return Error.FulltextUnavailable;
@@ -277,7 +289,7 @@ pub fn rebuildFulltextIndex(
             else => return err,
         };
         created = false;
-        try fa.createIndex(index_name);
+        try fa.recreateIndex(index_name);
         created = true;
 
         // Snapshot the label's node ids EXACTLY ONCE per pass: this is both
@@ -289,7 +301,7 @@ pub fn rebuildFulltextIndex(
         const raw_snapshot = store.getNodesByLabel(graph_name, label) orelse &[_]u64{};
         snapshot = try allocator.dupe(u64, raw_snapshot);
 
-        const count = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa, snapshot);
+        const count = try backfillExistingNodes(allocator, graph_name, index_name, label, properties, fa, snapshot, strict);
         if (rebuild_backfilled_hook) |hook| hook(index_name);
 
         // Clearing the rebuild flag (on the last pass) allows live writes to
@@ -342,7 +354,8 @@ pub fn rebuildFulltextIndex(
     var drain_count: usize = 0;
     for (pending) |nid| {
         if (snapshot_set.contains(nid)) continue; // backfill already indexed current state
-        const indexed = indexNodeDocument(allocator, store, fa, index_name, nid, properties, true) catch |err| blk: {
+        const indexed = indexNodeDocument(allocator, store, fa, index_name, nid, properties, true, strict) catch |err| blk: {
+            if (strict) return err;
             log.warn("rebuild drain reindex failed for node {}: {}", .{ nid, err });
             break :blk false;
         };
@@ -351,6 +364,9 @@ pub fn rebuildFulltextIndex(
 
     try mg.addFtsLabelIndex(adapter.allocator, label, index_name, properties); // idempotent re-arm
     fa.flush(index_name) catch |err| {
+        // A flush that failed half way can leave a text in the segment and in
+        // the memtable, so found twice.
+        if (strict) return err;
         log.warn("fulltext rebuild flush failed for '{s}': {}", .{ index_name, err });
     };
 
@@ -565,6 +581,7 @@ fn backfillExistingNodes(
     properties: []const []const u8,
     fa: *adapter_mod.FtsStorageAdapter,
     node_ids_override: ?[]const u64,
+    strict: bool,
 ) !usize {
     const store = graph_store.getGlobalStore(graph_store.global_allocator());
 
@@ -614,6 +631,7 @@ fn backfillExistingNodes(
             // Tokenize with the property name as the field tag so multi-property
             // indexes can be searched per-field later.
             const postings = tokenizer.tokenize(allocator, text, prop) catch |err| {
+                if (strict) return err;
                 log.warn("fulltext backfill tokenize failed (node {d}, prop '{s}'): {}", .{ node_id, prop, err });
                 continue;
             };
@@ -635,11 +653,21 @@ fn backfillExistingNodes(
         if (fa.indexNodeIfAbsent(index_name, node_id, doc_terms.items)) |indexed| {
             if (indexed) indexed_count += 1;
         } else |err| {
+            if (strict and !unindexableText(err)) return err;
             log.warn("fulltext backfill indexNode failed (node {d}): {}", .{ node_id, err });
         }
     }
 
     return indexed_count;
+}
+
+/// The engine refuses this text on every cluster node alike, whenever it is
+/// asked: it stays out of the index, and the write is not held up for it.
+fn unindexableText(err: anyerror) bool {
+    return switch (err) {
+        error.EmptyTerm, error.TermTooLong, error.PositionCountTooLarge, error.PositionsNotMonotonic => true,
+        else => false,
+    };
 }
 
 /// Drop the NAMED fulltext index `index_name` on `graph_name`: tear down the
@@ -712,9 +740,22 @@ fn armLabelRegistry(
     fa: *adapter_mod.FtsStorageAdapter,
     graph_name: []const u8,
 ) void {
-    if (mg.fts_registry_armed.load(.acquire)) return;
+    if (armLabelRegistryChecked(adapter, mg, fa, graph_name)) |_| {} else |err| {
+        log.warn("the fulltext indexes of graph '{s}' could not be listed for write maintenance: {}", .{ graph_name, err });
+    }
+}
+
+/// An index the catalog has for the graph and that is not there is noted in
+/// `fa.index_missing`. Returns whether the others are open and registered.
+fn armLabelRegistryChecked(
+    adapter: *graph_storage_adapter.StorageAdapter,
+    mg: *graph_storage_adapter.ManagedGraph,
+    fa: *adapter_mod.FtsStorageAdapter,
+    graph_name: []const u8,
+) !bool {
+    if (mg.fts_registry_armed.load(.acquire)) return true;
     const execution = @import("../execution.zig");
-    const catalog = if (execution.getActiveContext()) |ctx| ctx.catalog else (execution.getCatalogInstanceIfPresent() orelse return);
+    const catalog = if (execution.getActiveContext()) |ctx| ctx.catalog else (execution.getCatalogInstanceIfPresent() orelse return true);
 
     var arena = std.heap.ArenaAllocator.init(adapter.allocator);
     defer arena.deinit();
@@ -730,9 +771,9 @@ fn armLabelRegistry(
             if (!std.mem.startsWith(u8, info.index_type, "fulltext")) continue;
             if (!fulltextRowInGraph(info.graph, graph_name)) continue; // SONNY-7103
             var row: Row = .{ .name = undefined, .label = undefined, .properties = undefined };
-            dupeSpec(a, info.table_name, info.columns, &row.label, &row.properties) catch return;
-            row.name = a.dupe(u8, info.name) catch return;
-            rows.append(a, row) catch return;
+            try dupeSpec(a, info.table_name, info.columns, &row.label, &row.properties);
+            row.name = try a.dupe(u8, info.name);
+            try rows.append(a, row);
         }
     }
 
@@ -740,7 +781,10 @@ fn armLabelRegistry(
     for (rows.items) |row| {
         if (fa.getIndex(row.name) == null) {
             fa.openIndex(row.name) catch |err| switch (err) {
-                adapter_mod.Error.IndexNotFound => continue,
+                adapter_mod.Error.IndexNotFound => {
+                    fa.index_missing.store(true, .release);
+                    continue;
+                },
                 adapter_mod.Error.IndexExists => {}, // opened by a concurrent search
                 else => {
                     log.warn("fulltext index '{s}' could not be opened for write maintenance: {}; writes do not reach it until it opens", .{ row.name, err });
@@ -755,6 +799,7 @@ fn armLabelRegistry(
         };
     }
     if (complete) mg.fts_registry_armed.store(true, .release);
+    return complete;
 }
 
 /// A4b: keep fulltext indexes current after a single-node write. CHEAP-EXITS
@@ -792,6 +837,19 @@ pub fn maintainFulltextOnWrite(
     labels: []const []const u8,
     op: FtsWriteOp,
 ) !void {
+    return maintainFulltext(scratch, graph_name, node_id, labels, op, false);
+}
+
+/// `strict`: an index that is not there, and text that could not be read or
+/// tokenized now, fail the call (the Raft apply).
+fn maintainFulltext(
+    scratch: std.mem.Allocator,
+    graph_name: ?[]const u8,
+    node_id: u64,
+    labels: []const []const u8,
+    op: FtsWriteOp,
+    strict: bool,
+) !void {
     // Fast cheap-exit: no adapter at all (FTS subsystem absent) → nothing to do.
     const adapter = graph_store.getGlobalAdapter() orelse return;
     const store = graph_store.getGlobalStore(graph_store.global_allocator());
@@ -808,7 +866,7 @@ pub fn maintainFulltextOnWrite(
 
     const mg = adapter.lookupManagedGraph(gname) catch return;
     const fa = mg.fts_adapter orelse return; // no FTS on this graph → free exit
-    armLabelRegistry(adapter, mg, fa, gname); // SONNY-6591: one atomic load once armed
+    if (!strict) armLabelRegistry(adapter, mg, fa, gname); // SONNY-6591: one atomic load once armed
 
     // De-dup index names across labels so a node carrying two labels both
     // covered by the same index is maintained exactly once (otherwise `.create`
@@ -846,7 +904,10 @@ pub fn maintainFulltextOnWrite(
             // leg below.
             if (op == .delete or op == .update) {
                 fa.deleteNode(spec.name, node_id) catch |err| switch (err) {
-                    adapter_mod.Error.IndexNotFound => log.debug("fulltext maintain delete: index '{s}' not found for node {d} (rebuild race or never-indexed) — skipping", .{ spec.name, node_id }),
+                    adapter_mod.Error.IndexNotFound => {
+                        if (strict) return err;
+                        log.debug("fulltext maintain delete: index '{s}' not found for node {d} (rebuild race or never-indexed) — skipping", .{ spec.name, node_id });
+                    },
                     else => return err,
                 };
             }
@@ -865,8 +926,9 @@ pub fn maintainFulltextOnWrite(
                 // other error still propagates. The returned bool (whether it
                 // actually indexed) is not needed here — this is a per-write
                 // maintenance hook, not a bulk count — so discard it.
-                _ = indexNodeDocument(scratch, store, fa, spec.name, node_id, spec.properties, op == .create) catch |err| switch (err) {
+                _ = indexNodeDocument(scratch, store, fa, spec.name, node_id, spec.properties, op == .create, strict) catch |err| switch (err) {
                     adapter_mod.Error.IndexNotFound => blk: {
+                        if (strict) return err;
                         log.debug("fulltext maintain create/update: index '{s}' not found for node {d} (rebuild race) — skipping, drain will reindex", .{ spec.name, node_id });
                         break :blk false;
                     },
@@ -875,6 +937,13 @@ pub fn maintainFulltextOnWrite(
             }
         }
     }
+}
+
+/// `unindexableText` is skipped; any other error is the caller's.
+fn skipText(err: anyerror, strict: bool, node_id: u64) !bool {
+    if (!strict or !unindexableText(err)) return err;
+    log.warn("the text of node {d} cannot be indexed: {}", .{ node_id, err });
+    return false;
 }
 
 /// A4b: rebuild ONE fulltext document for `node_id` from `properties` and index
@@ -946,6 +1015,7 @@ fn indexNodeDocument(
     node_id: u64,
     properties: []const []const u8,
     if_absent: bool,
+    strict: bool,
 ) !bool {
     var doc_terms: std.ArrayListUnmanaged(tokenizer.TermPosting) = .empty;
     defer {
@@ -1016,6 +1086,7 @@ fn indexNodeDocument(
     // exactly the "release before fa.indexNode" contract.
     for (raw_props.items) |rp| {
         const postings = tokenizer.tokenize(allocator, rp.text, rp.key) catch |err| {
+            if (strict) return err;
             log.warn("fulltext maintain tokenize failed (node {d}, prop '{s}'): {}", .{ node_id, rp.key, err });
             continue;
         };
@@ -1029,8 +1100,8 @@ fn indexNodeDocument(
 
     if (doc_terms.items.len == 0) return false; // nothing indexable on this node
 
-    if (if_absent) return fa.indexNodeIfAbsent(index_name, node_id, doc_terms.items);
-    try fa.indexNode(index_name, node_id, doc_terms.items);
+    if (if_absent) return fa.indexNodeIfAbsent(index_name, node_id, doc_terms.items) catch |err| skipText(err, strict, node_id);
+    fa.indexNode(index_name, node_id, doc_terms.items) catch |err| return skipText(err, strict, node_id);
     return true;
 }
 
@@ -1055,70 +1126,174 @@ fn indexNodeDocument(
 // owning-thread note on `maintainFulltextOnWrite` above describes the
 // historical assert that this config disables.
 
+// CANARY: REQ=REQ-AUDIT-I1-FTS-APPLY-ERRORS; FEATURE="FullText"; ASPECT=ApplyFailsOrRepairs; STATUS=TESTED; TEST=tests/test_audit_raft_fts_apply.zig; OWNER=distributed; UPDATED=2026-12-23
+// An index write that fails fails the entry: the Raft node pauses at it and
+// tries again (geode.fts.rebuild is refused in a cluster, so an entry counted
+// as applied without its text left the index different for good). Trying
+// again must not index a text twice, nor miss one whose old value the first
+// attempt already replaced:
+//   * `.create` indexes a node only if the index does not hold it, and
+//     `.delete` marks it deleted again.
+//   * an entry that failed after an append, or whose index write failed,
+//     leaves the graph `behind`: the hooks then write nothing, and `flush`
+//     rebuilds every index of the graph from the store.
+//   * text an entry takes away is owed a rebuild before the store is written
+//     (`FtsStorageAdapter.oweRebuild`), on disk too.
+// The arena is the adapter's allocator.
+
 /// Register the FTS maintenance wrappers on the raft apply seam. Idempotent (re-registering installs the same function pointers).
 /// Called once at server startup (src/server/main.zig) and from in-process
 /// apply tests that exercise FTS.
 pub fn registerFtsApplyHook() void {
     cluster_replication.setFtsApplyHook(&ftsApplyMaintenanceHook);
-    cluster_replication.setFtsApplyTextHooks(.{ .removed = &ftsApplyRemovedTextHook, .flush = &ftsApplyFlushHook });
+    cluster_replication.setFtsApplyTextHooks(.{
+        .removed = &ftsApplyRemovedTextHook,
+        .flush = &ftsApplyFlushHook,
+        .ended = &ftsApplyEndedHook,
+    });
 }
 
-// CANARY: REQ=REQ-SONNY-6433-FOLLOWER-FTS-REBUILD; FEATURE="FullText"; ASPECT=ApplyRemovedTextRebuild; STATUS=TESTED; TEST=tests/test_sonny6433_follower_fts_rebuild.zig; OWNER=fts; UPDATED=2026-11-12
-/// SONNY-6433: an applied entry took the text in `key` away from a node
-/// (see `cluster_replication.FtsApplyTextHooks`): queue the covering indexes
-/// for a rebuild, as the executor's SET and REMOVE do.
+const ApplyFts = struct {
+    adapter: *graph_storage_adapter.StorageAdapter,
+    mg: *graph_storage_adapter.ManagedGraph,
+    fa: *adapter_mod.FtsStorageAdapter,
+};
+
+/// Has the entry in progress reached a full-text index? (Apply thread.)
+var g_entry_reached_fts = false;
+
+/// The full-text state of an applied entry's graph, its registry filled, or
+/// null when nothing is to be maintained: only the process-global store has
+/// full-text indexes, and without a catalog there is none.
+fn applyFts(store: *graph_store.GraphStore, graph_name: []const u8) !?ApplyFts {
+    const global = graph_store.getCurrentGlobalStore() orelse return null;
+    if (store != global) return null;
+    const adapter = graph_store.getGlobalAdapter() orelse return null;
+    const mg = adapter.lookupManagedGraph(graph_name) catch return null; // GraphNotFound
+    const fa = adapter.ftsAdapterForApply(mg) orelse {
+        if (!catalogHasFulltext(graph_name)) return null;
+        return Error.FulltextUnavailable;
+    };
+    // An index that is recorded and does not open, or has no files, is made
+    // again from the store.
+    const armed = try armLabelRegistryChecked(adapter, mg, fa, graph_name);
+    if (fa.index_missing.swap(false, .acq_rel) or !armed) fa.setBehind();
+    return .{ .adapter = adapter, .mg = mg, .fa = fa };
+}
+
+fn catalogHasFulltext(graph_name: []const u8) bool {
+    const catalog = @import("../execution.zig").getCatalogInstanceIfPresent() orelse return false;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    catalog.rwlock.lockSharedUncancelable(io);
+    defer catalog.rwlock.unlockShared(io);
+    var it = catalog.indexes.valueIterator();
+    while (it.next()) |info| {
+        if (std.mem.startsWith(u8, info.index_type, "fulltext") and fulltextRowInGraph(info.graph, graph_name)) return true;
+    }
+    return false;
+}
+
+// CANARY: REQ=REQ-SONNY-6433-FOLLOWER-FTS-REBUILD; FEATURE="FullText"; ASPECT=ApplyRemovedTextRebuild; STATUS=TESTED; TEST=tests/test_sonny6433_follower_fts_rebuild.zig; OWNER=fts; UPDATED=2026-12-23
+/// SONNY-6433: the entry is about to take the text in `key` away from a node
+/// (see `cluster_replication.FtsApplyTextHooks`): the covering indexes are
+/// rebuilt at its end, as after the executor's SET and REMOVE.
 fn ftsApplyRemovedTextHook(
     store: *graph_store.GraphStore,
     graph_name: []const u8,
     node_id: u64,
     key: []const u8,
-) void {
-    const global = graph_store.getCurrentGlobalStore() orelse return;
-    if (store != global) return;
-    const node = store.getNodePtr(node_id) orelse return;
-    queueRebuildForRemovedText(graph_name, node.labels, key);
+) !void {
+    const f = (try applyFts(store, graph_name)) orelse return;
+    const node = (try store.getNodePtrHydratedChecked(node_id)) orelse return;
+    for (node.labels) |label| {
+        const specs = f.mg.coveringFtsIndexes(label) orelse continue;
+        for (specs) |spec| {
+            for (spec.properties) |p| {
+                if (!std.mem.eql(u8, p, key)) continue;
+                g_entry_reached_fts = true;
+                try f.fa.oweRebuild(spec.name);
+                break;
+            }
+        }
+    }
 }
 
-/// SONNY-6433: the end of an applied entry: rebuild what it queued
-/// (`flushQueuedRebuilds`), on the apply thread, as the executor does at a
-/// statement's end. Needs the catalog (the indexes' definitions); without
-/// one there is no index to rebuild.
-fn ftsApplyFlushHook(store: *graph_store.GraphStore) void {
-    const global = graph_store.getCurrentGlobalStore() orelse return;
-    if (store != global) return;
+/// SONNY-6433: the end of an entry's writes to a graph: rebuild what they
+/// owe, on the apply thread, as the executor does at a statement's end.
+fn ftsApplyFlushHook(store: *graph_store.GraphStore, graph_name: []const u8) !void {
+    const f = (try applyFts(store, graph_name)) orelse return;
+    const fa = f.fa;
+    if (!fa.behind and fa.owed.count() == 0) return;
+    g_entry_reached_fts = true;
     const catalog = @import("../execution.zig").getCatalogInstanceIfPresent() orelse return;
-    flushQueuedRebuilds(catalog);
+    errdefer fa.setBehind();
+
+    var arena = std.heap.ArenaAllocator.init(f.adapter.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    if (fa.behind) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        catalog.rwlock.lockSharedUncancelable(io);
+        defer catalog.rwlock.unlockShared(io);
+        var it = catalog.indexes.valueIterator();
+        while (it.next()) |info| {
+            if (!std.mem.startsWith(u8, info.index_type, "fulltext")) continue;
+            if (fulltextRowInGraph(info.graph, graph_name)) try names.append(a, try a.dupe(u8, info.name));
+        }
+    } else for (fa.owed.keys()) |name| try names.append(a, name);
+    for (names.items) |name| {
+        _ = rebuildFulltextIndexImpl(a, catalog, graph_name, name, true) catch |err| switch (err) {
+            Error.IndexNotFound => continue, // dropped meanwhile
+            else => {
+                log.warn("fulltext index '{s}' could not be rebuilt by a Raft entry, which is tried again: {}", .{ name, err });
+                return err;
+            },
+        };
+    }
+    fa.owesNothing();
+}
+
+/// The Raft entry is over (every graph it wrote).
+fn ftsApplyEndedHook(applied: bool) void {
+    if (!g_entry_reached_fts) return;
+    g_entry_reached_fts = false;
+    const adapter = graph_store.getGlobalAdapter() orelse return;
+    adapter.ftsEntryEnded(applied);
 }
 
 /// Apply-path wrapper: resolve the node's labels from the store and run the
 /// SAME maintenance the executor runs (`.create` / `.upsert` map directly,
 /// `.delete` ↔ executor `.delete` — see the op-semantics note in
-/// cluster_replication.zig). Never fails the apply: errors are logged.
+/// cluster_replication.zig).
 fn ftsApplyMaintenanceHook(
     store: *graph_store.GraphStore,
     graph_name: []const u8,
     node_id: u64,
     op: cluster_replication.FtsApplyOp,
-) void {
-    // Only the process-global store has FTS adapter state; a foreign store
-    // (bare codec unit tests applying onto a local GraphStore) has nothing to
-    // maintain — and maintainFulltextOnWrite reads properties through the
-    // global store, so acting on a foreign store would index the wrong data.
-    const global = graph_store.getCurrentGlobalStore() orelse return;
-    if (store != global) return;
+) !void {
+    const f = (try applyFts(store, graph_name)) orelse return;
+    if (f.fa.behind) return; // `flush` rebuilds
+    // Labels still resolvable for `.delete`: the hook fires pre-delete. C2:
+    // read back when the node is not resident.
+    const node_ptr = (try store.getNodePtrHydratedChecked(node_id)) orelse return;
+    const covered = for (node_ptr.labels) |label| {
+        if (f.mg.coveringFtsIndexes(label) != null) break true;
+    } else false;
+    if (!covered) return;
 
-    // Labels still resolvable for `.delete`: the hook fires pre-delete.
-    const node_ptr = store.getNodePtr(node_id) orelse return;
-
-    var arena = std.heap.ArenaAllocator.init(graph_store.global_allocator());
+    g_entry_reached_fts = true;
+    errdefer f.fa.setBehind();
+    if (op == .upsert) f.fa.appended = true;
+    var arena = std.heap.ArenaAllocator.init(f.adapter.allocator);
     defer arena.deinit();
-
     const write_op: FtsWriteOp = switch (op) {
         .create => .create,
         .upsert => .upsert,
         .delete => .delete,
     };
-    maintainFulltextOnWrite(arena.allocator(), graph_name, node_id, node_ptr.labels, write_op) catch |err| {
-        log.warn("fts maintain (raft apply, {s}) failed for node {d}: {}", .{ @tagName(op), node_id, err });
+    maintainFulltext(arena.allocator(), graph_name, node_id, node_ptr.labels, write_op, true) catch |err| {
+        log.warn("fulltext maintenance of node {d} by a Raft entry ({s}) failed, and the entry is tried again: {}", .{ node_id, @tagName(op), err });
+        return err;
     };
 }
