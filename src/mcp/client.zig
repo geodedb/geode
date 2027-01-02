@@ -164,6 +164,45 @@ pub const GeodeClient = struct {
         };
     }
 
+    // The pinned client's HELLO lacks fields 11/12. Use the same QUIC
+    // framing as query() only when the operator supplied a backend proof.
+    fn backendHello(self: *Self) !void {
+        const totp = std.c.getenv("GEODE_MCP_TOTP_CODE");
+        const recovery = std.c.getenv("GEODE_MCP_RECOVERY_CODE");
+        if (totp == null and recovery == null) return self.client.sendHello();
+        if (totp != null and recovery != null) return error.AuthenticationFailed;
+        const c = &self.client;
+        if (c.transport != .quic) return error.UnsupportedTransport;
+        var adapter = ProtocolAdapter{ .client = c };
+        var protocol = query_runner.ProtocolClient{
+            .context = &adapter,
+            .sendClientMessageFn = ProtocolAdapter.send,
+            .readServerMessageFn = ProtocolAdapter.read,
+        };
+        try ProtocolAdapter.send(&protocol, self.allocator, .{ .hello = .{
+            .username = c.username,
+            .password = c.password,
+            .tenant_id = c.tenant,
+            .graph = c.graph,
+            .role = c.role,
+            .client_name = c.hello_name orelse hello_name,
+            .client_version = c.hello_ver orelse build_options.version,
+            .wanted_conformance = c.conformance orelse "",
+            .totp_code = if (totp) |p| std.mem.span(p) else null,
+            .recovery_code = if (recovery) |p| std.mem.span(p) else null,
+        } });
+        var response = try c.receiveProto(c.timeout_ms);
+        defer response.deinit(self.allocator);
+        const hello = response.hello orelse return error.InvalidResponse;
+        if (!hello.success or hello.session_id.len == 0) return error.AuthenticationFailed;
+        const id = try self.allocator.dupe(u8, hello.session_id);
+        if (c.session_id.len != 0) {
+            std.crypto.secureZero(u8, @constCast(c.session_id));
+            self.allocator.free(c.session_id);
+        }
+        c.session_id = id;
+    }
+
     fn ensureConnected(self: *Self) !void {
         if (self.connected) return;
 
@@ -171,7 +210,7 @@ pub const GeodeClient = struct {
             self.resetClient() catch {};
             return mapTransportError(err);
         };
-        self.client.sendHello() catch |err| {
+        self.backendHello() catch |err| {
             self.resetClient() catch {};
             return mapTransportError(err);
         };
@@ -227,10 +266,12 @@ pub const GeodeClient = struct {
             const self: *@This() = @ptrCast(@alignCast(proto.context));
             var aw: std.Io.Writer.Allocating = try std.Io.Writer.Allocating.initCapacity(allocator, 4096);
             defer aw.deinit();
+            defer if (msg == .hello) std.crypto.secureZero(u8, aw.writer.buffer[0..aw.writer.end]);
             try protobuf.encode(&aw.writer, allocator, schema.ClientPacket{ .quic = msg });
             const body = aw.writer.buffer[0..aw.writer.end];
             const framed = try allocator.alloc(u8, body.len + 4);
             defer allocator.free(framed);
+            defer if (msg == .hello) std.crypto.secureZero(u8, framed);
             std.mem.writeInt(u32, framed[0..4], @intCast(body.len), .big);
             @memcpy(framed[4..], body);
             try self.client.sendRawFramed(framed);

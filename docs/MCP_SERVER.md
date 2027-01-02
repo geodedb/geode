@@ -275,6 +275,13 @@ stderr whenever it is accepted.
 
 ### Backend endpoint DSN errors
 
+For an MFA-enabled QUIC backend, set `GEODE_MCP_TOTP_CODE` or
+`GEODE_MCP_RECOVERY_CODE` in the MCP process environment, never in the DSN.
+This authenticates the backend connection, not callers of the MCP service.
+The proof is consumed on login. Restart with a fresh proof when a new
+connection or renewed elevation is required. Do not reuse the same process
+environment for other endpoints.
+
 `geode mcp --endpoint <dsn>` checks the DSN at startup and refuses a
 malformed one (exit 2, `Error: --endpoint: <message>`; the DSN is not
 echoed). A tool call or resource read on a server whose endpoint is

@@ -64,14 +64,25 @@ fn runWithRecovery(aa: std.mem.Allocator, args: []const []const u8, recovery: ?[
     if (getenv("HOME")) |p| try env.put("HOME", p);
     try env.put("GEODE_DATA_DIR_LOCK_TIMEOUT_MS", "0");
     try env.put("GEODE_ENABLE_MFA", "1");
-    if (recovery) |proof| try env.put("GEODE_RECOVERY_CODE", proof);
-    const child = try std.process.spawn(io, .{
+    const is_mcp = std.mem.eql(u8, args[1], "mcp");
+    if (recovery) |proof| try env.put(if (is_mcp) "GEODE_MCP_RECOVERY_CODE" else "GEODE_RECOVERY_CODE", proof);
+    var child = try std.process.spawn(io, .{
         .argv = args,
         .environ_map = &env,
-        .stdin = .ignore,
+        .stdin = if (is_mcp) .pipe else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
     });
+    if (child.stdin) |input| {
+        defer input.close(io);
+        try input.writeStreamingAll(io,
+            \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"mfa-test","version":"1"}}}
+            \\{"jsonrpc":"2.0","method":"notifications/initialized"}
+            \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query","arguments":{"query":"RETURN 59281 AS result"}}}
+            \\
+        );
+        child.stdin = null;
+    }
     var output: std.ArrayList(u8) = .empty;
     const pid = child.id orelse return error.NoPid;
     const t0 = monoMillis();
@@ -221,6 +232,7 @@ test "SONNY-6609 (1)(4): no file of the data directory holds the TOTP secret; ge
     const dir = try freshDir(aa, "scan");
     defer removeDir(dir);
 
+    var mcp_recovery: []const u8 = "";
     var recovery: []const u8 = "";
     var secret: []const u8 = "";
     {
@@ -231,6 +243,7 @@ test "SONNY-6609 (1)(4): no file of the data directory holds the TOTP secret; ge
         secret = row[0]["MFA secret: ".len..];
         var codes = std.mem.tokenizeScalar(u8, row[1]["Recovery codes: ".len..], ' ');
         recovery = codes.next() orelse return error.NoRecoveryCode;
+        mcp_recovery = codes.next() orelse return error.NoRecoveryCode;
         // Some data in another graph, so a checkpoint has work.
         _ = try adminRow(aa, s.addr, "CREATE (:Doc6609 {v: 1})");
         try s.stopGracefully(testing.allocator);
@@ -276,6 +289,15 @@ test "SONNY-6609 (1)(4): no file of the data directory holds the TOTP secret; ge
         const replay = try runWithRecovery(aa, args, recovery);
         try testing.expect(replay.code != 0);
         try testing.expect(std.mem.indexOf(u8, replay.output, recovery) == null);
+        const escaped = try std.mem.replaceOwned(u8, aa, user_pw, " ", "%20");
+        const endpoint = try std.fmt.allocPrint(aa, "quic://{s}?insecure=true&user=sc6609&pass={s}", .{ s.addr, escaped });
+        const mcp_args = &[_][]const u8{ binary_path, "mcp", "--stdio", "--no-auth", "--endpoint", endpoint };
+        const backend = try runWithRecovery(aa, mcp_args, mcp_recovery);
+        try testing.expect(std.mem.indexOf(u8, backend.output, mcp_recovery) == null);
+        try testing.expect(std.mem.indexOf(u8, backend.output, "59281") != null);
+        const replay_backend = try runWithRecovery(aa, mcp_args, mcp_recovery);
+        try testing.expect(std.mem.indexOf(u8, replay_backend.output, "59281") == null);
+        try testing.expect(std.mem.indexOf(u8, replay_backend.output, mcp_recovery) == null);
     }
 
     // Still nothing in plaintext after the offline change.

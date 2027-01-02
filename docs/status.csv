@@ -776,7 +776,7 @@ REQ-DIST-SHOW-CLUSTER-STATUS,SHOW CLUSTER STATUS,ShowTypeClusterStatus,TESTED,,,
 REQ-DOC-AUTH-LOCKOUT-CONFIG,AuthRateLimiting,Documentation,EXEMPT,,,security,2026-08-29,docs/USER_AUTH.md,946
 REQ-DOC-MCP-LSP-BRIDGE,MCPLSPBridgeDoc,Documentation,EXEMPT,,,mcp,2026-05-06,docs/MCP_LSP_BRIDGE.md,193
 REQ-DOC-MCP-LSP-BRIDGE,MCPLSPBridgeDoc,Documentation,EXEMPT,,,mcp,2026-05-06,docs/USER_AUTH.md,860
-REQ-DOC-MCP-SERVER-SUBSET,MCPServerSubsetDoc,Documentation,EXEMPT,,,mcp,2026-06-10,docs/MCP_SERVER.md,320
+REQ-DOC-MCP-SERVER-SUBSET,MCPServerSubsetDoc,Documentation,EXEMPT,,,mcp,2026-06-10,docs/MCP_SERVER.md,327
 REQ-DOC-SONNY-6598-AUTH-ERRORS,AuthOutcomeClassification,Documentation,EXEMPT,,,security,2026-11-15,docs/USER_AUTH.md,1128
 REQ-DOCS-001,Docs,Documentation,IMPL,,,docs,2026-11-14,tests/test_gap_0193_final_batch.zig,545
 REQ-DOCUMENTATION-STRUCTURE-001,DocStructure,StructureTests,IMPL,,,claude,2026-11-12,tests/test_gap_0193_batch2_testing.zig,126
@@ -5311,7 +5311,7 @@ REQ-SONNY-6559-CLI-EXIT-PATHS,CliExitPaths,ReturnThroughMain,TESTED,,,cli,2026-1
 REQ-SONNY-6559-COMPLETION-STDOUT,CliExitPaths,CompletionOnStdout,TESTED,,,cli,2026-11-14,src/cli/cli_dispatcher.zig,911
 REQ-SONNY-6559-MCP-BACKEND,MCPBackendTools,EveryToolAndResourceSucceeds,TESTED,,,mcp,2026-11-14,tests/test_sonny6559_mcp_backend.zig,1
 REQ-SONNY-6559-MCP-RESOURCE-URIS,MCPBackendTools,StrictUrisAndTemplates,TESTED,,,mcp,2026-11-14,src/mcp/resources.zig,69
-REQ-SONNY-6559-MCP-WIRE-DECODE,MCPBackendTools,FullResultDecode,TESTED,,,mcp,2026-11-14,src/mcp/client.zig,216
+REQ-SONNY-6559-MCP-WIRE-DECODE,MCPBackendTools,FullResultDecode,TESTED,,,mcp,2026-11-14,src/mcp/client.zig,255
 REQ-SONNY-6559-RETURN-THROUGH-MAIN,CliExitPaths,ReturnThroughMain,TESTED,,,cli,2026-11-14,src/cli/cli_dispatcher.zig,475
 REQ-SONNY-6560-CLI-UNSUPPORTED-OPTIONS,CliOptions,RefuseWhatIsNotSupported,TESTED,,,cli,2026-11-14,tests/test_sonny6560_cli_unsupported_options.zig,1
 REQ-SONNY-6560-GLOBAL-UNREAD-OPTIONS,CliOptions,DocumentedUnreadRefused,TESTED,,,cli,2026-11-14,src/cli/cli_dispatcher.zig,303
@@ -5365,7 +5365,7 @@ REQ-SONNY-6585-MCP-ERROR-DETAIL,MCPResultShapes,ErrorMessageAndData,TESTED,,,mcp
 REQ-SONNY-6586-CLI-MISSING-DATA-DIR,OfflineAuthStoreSafety,MissingDataDirNamed,TESTED,,,cli,2026-11-15,src/cli/cli_auth_helpers.zig,378
 REQ-SONNY-6586-CLI-TRUTH,CliOptions,NoFalseClaims,TESTED,,,cli,2026-11-15,tests/test_sonny6586_cli_truth.zig,1
 REQ-SONNY-6586-GRANT-RULES-SHARED,GQL Auth DDL,OneGrantRule,TESTED,,,security,2026-11-15,src/security/graph_grant_rules.zig,15
-REQ-SONNY-6586-MCP-LIST-MAP-PARAMS,MCPBackendTools,ListAndMapParameters,TESTED,,,mcp,2026-11-15,src/mcp/client.zig,202
+REQ-SONNY-6586-MCP-LIST-MAP-PARAMS,MCPBackendTools,ListAndMapParameters,TESTED,,,mcp,2026-11-15,src/mcp/client.zig,241
 REQ-SONNY-6586-MCP-OFFLINE-RESOURCES,MCPBackendTools,NoOfflineData,TESTED,,,mcp,2026-11-15,src/mcp/resources.zig,152
 REQ-SONNY-6586-OFFLINE-GRANT-RULE,OfflineAuthStoreSafety,GrantMatchesOnlineGrant,TESTED,,,security,2026-11-15,src/cli/auth_cli.zig,176
 REQ-SONNY-6586-OFFLINE-GRANT-RULE,OfflineAuthStoreSafety,GrantMatchesOnlineGrant,TESTED,,,security,2026-11-15,tests/test_sonny6586_offline_grant_rule.zig,1
