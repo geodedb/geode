@@ -39,7 +39,7 @@ pub fn provideFormattingWithOptions(allocator: Allocator, doc: *const Document, 
 
     // Second pass: fold property maps if enabled
     const folded = if (options.fold_property_maps)
-        try foldPropertyMaps(allocator, basic_formatted, options)
+        try foldPropertyMaps(allocator, basic_formatted, options) orelse return null
     else
         try allocator.dupe(u8, basic_formatted);
     defer allocator.free(folded);
@@ -48,8 +48,19 @@ pub fn provideFormattingWithOptions(allocator: Allocator, doc: *const Document, 
     return try applyIndentation(allocator, folded, options.indent_size);
 }
 
-/// Fold property maps onto multiple lines for better readability.
-fn foldPropertyMaps(allocator: Allocator, text: []const u8, options: FormattingOptions) ![]const u8 {
+// CANARY: REQ=REQ-AUDIT-LSP-FORMAT-BOUND; FEATURE="LspFormatting"; ASPECT=BoundedOutput; STATUS=TESTED; TEST=src/cli/lsp/one_pass_test.zig; OWNER=lsp; UPDATED=2026-12-24
+/// The longest result for a text. Each line inside n braces gets n indents, so
+/// 40 KB of nothing but `{` lines gave 800 MB; a text whose result would be
+/// longer than this is left as it is.
+fn maxFormatted(text_len: usize) usize {
+    return 8 * text_len + 1024 * 1024;
+}
+
+/// Fold property maps onto multiple lines for better readability. Null when
+/// the result would be longer than `maxFormatted`.
+fn foldPropertyMaps(allocator: Allocator, text: []const u8, options: FormattingOptions) !?[]const u8 {
+    var maps = try propertyMaps(allocator, text);
+    defer maps.deinit(allocator);
     var result = try std.ArrayList(u8).initCapacity(allocator, text.len * 2);
     errdefer result.deinit(allocator);
 
@@ -90,18 +101,22 @@ fn foldPropertyMaps(allocator: Allocator, text: []const u8, options: FormattingO
 
         // Handle property maps
         if (c == '{') {
-            // Find matching closing brace
-            const brace_end = findMatchingBrace(text, i);
-            if (brace_end) |end| {
+            if (maps.get(i)) |map| {
+                const end = map.end;
                 const property_map = text[i .. end + 1];
-                const property_count = countProperties(property_map);
+                const property_count = map.properties;
 
                 // Check if we should fold this property map
-                const should_fold = property_count >= options.min_properties_to_fold or
-                    (result.items.len > 0 and getLineLength(result.items) + property_map.len > options.max_line_length);
+                const should_fold = property_count > 0 and (property_count >= options.min_properties_to_fold or
+                    (result.items.len > 0 and getLineLength(result.items) + property_map.len > options.max_line_length));
 
-                if (should_fold and property_count > 0) {
+                if (should_fold) {
                     // Fold the property map
+                    const longest = property_map.len + (property_count + 1) * (current_indent + options.indent_size + 2);
+                    if (result.items.len + longest > maxFormatted(text.len)) {
+                        result.deinit(allocator);
+                        return null;
+                    }
                     try foldPropertyMap(allocator, &result, property_map, current_indent, options);
                     i = end + 1;
                     continue;
@@ -116,70 +131,63 @@ fn foldPropertyMaps(allocator: Allocator, text: []const u8, options: FormattingO
     return try result.toOwnedSlice(allocator);
 }
 
-/// Find the matching closing brace for an opening brace.
-fn findMatchingBrace(text: []const u8, start: usize) ?usize {
-    if (start >= text.len or text[start] != '{') return null;
+const PropertyMap = struct {
+    /// Where the closing brace is.
+    end: usize,
+    properties: usize,
+};
 
-    var depth: usize = 0;
-    var i = start;
-    var in_string = false;
-    var string_char: u8 = 0;
+/// The pairs of braces outside strings, by where they open, with the number of
+/// properties in each. One pass: a search from each brace to its partner cost
+/// the square of the depth.
+fn propertyMaps(allocator: Allocator, text: []const u8) !std.AutoHashMapUnmanaged(usize, PropertyMap) {
+    const Open = struct { start: usize, commas: usize = 0, has_content: bool = false, brackets: usize = 0, unpaired: bool = false };
+    var maps: std.AutoHashMapUnmanaged(usize, PropertyMap) = .empty;
+    errdefer maps.deinit(allocator);
+    var open: std.ArrayList(Open) = .empty;
+    defer open.deinit(allocator);
+    var string_char: ?u8 = null;
 
-    while (i < text.len) {
-        const c = text[i];
-
-        if (!in_string and (c == '\'' or c == '"')) {
-            in_string = true;
-            string_char = c;
-        } else if (in_string and c == string_char and (i == 0 or text[i - 1] != '\\')) {
-            in_string = false;
-        } else if (!in_string) {
-            if (c == '{') depth += 1;
-            if (c == '}') {
-                depth -= 1;
-                if (depth == 0) return i;
-            }
+    for (text, 0..) |c, i| {
+        if (string_char) |quote| {
+            if (c == quote and text[i - 1] != '\\') string_char = null;
+            continue;
         }
-        i += 1;
-    }
-    return null;
-}
-
-/// Count the number of properties in a property map.
-fn countProperties(property_map: []const u8) usize {
-    if (property_map.len < 2) return 0;
-
-    var count: usize = 0;
-    var in_string = false;
-    var string_char: u8 = 0;
-    var depth: usize = 0;
-    var has_content = false;
-
-    for (property_map, 0..) |c, i| {
-        if (!in_string and (c == '\'' or c == '"')) {
-            in_string = true;
-            string_char = c;
-            has_content = true;
-        } else if (in_string and c == string_char and (i == 0 or property_map[i - 1] != '\\')) {
-            in_string = false;
-        } else if (!in_string) {
-            if (c == '{' or c == '[' or c == '(') depth += 1;
-            if (c == '}' or c == ']' or c == ')') {
-                if (depth > 0) depth -= 1;
-            }
-            if (c == ',' and depth == 1) {
-                count += 1;
-            }
-            if (c == ':' and depth == 1) {
-                has_content = true;
-            }
+        if (c == '{') {
+            try open.append(allocator, .{ .start = i });
+            continue;
+        }
+        if (c == '\'' or c == '"') string_char = c;
+        if (open.items.len == 0) continue;
+        const map = &open.items[open.items.len - 1];
+        switch (c) {
+            '\'', '"' => map.has_content = true,
+            '[', '(' => map.brackets += 1,
+            ']', ')' => if (map.brackets == 0) {
+                map.unpaired = true;
+            } else {
+                map.brackets -= 1;
+            },
+            ',' => if (map.brackets == 0) {
+                map.commas += 1;
+            },
+            ':' => if (map.brackets == 0) {
+                map.has_content = true;
+            },
+            '}' => {
+                const done = open.pop().?;
+                // Folding one with an unpaired bracket lost what follows it.
+                if (done.unpaired or done.brackets > 0) {
+                    if (open.items.len > 0) open.items[open.items.len - 1].unpaired = true;
+                    continue;
+                }
+                const properties = if (done.commas > 0) done.commas + 1 else @intFromBool(done.has_content);
+                try maps.put(allocator, done.start, .{ .end = i, .properties = properties });
+            },
+            else => {},
         }
     }
-
-    // If we have content but no commas, that's one property
-    if (has_content and count == 0) return 1;
-    // Otherwise, count + 1 for the last property
-    return if (count > 0) count + 1 else 0;
+    return maps;
 }
 
 /// Get the length of the current line (from the last newline to end).
@@ -270,8 +278,9 @@ fn foldPropertyMap(allocator: Allocator, result: *std.ArrayList(u8), property_ma
 }
 
 /// Apply proper indentation to formatted GQL code.
-/// Handles CASE/WHEN/ELSE/END, multi-line RETURN items, and subqueries.
-fn applyIndentation(allocator: Allocator, text: []const u8, indent_size: u32) ![]const u8 {
+/// Handles CASE/WHEN/ELSE/END, multi-line RETURN items, and subqueries. Null
+/// when the result would be longer than `maxFormatted`.
+fn applyIndentation(allocator: Allocator, text: []const u8, indent_size: u32) !?[]const u8 {
     var result = try std.ArrayList(u8).initCapacity(allocator, text.len * 2);
     errdefer result.deinit(allocator);
 
@@ -337,6 +346,11 @@ fn applyIndentation(allocator: Allocator, text: []const u8, indent_size: u32) ![
             // Lines inside braces (subqueries)
             if (brace_depth > 0 and trimmed[0] != '}') {
                 this_line_indent = base_indent + brace_depth;
+            }
+
+            if (result.items.len + this_line_indent * indent_str.len + trimmed.len + 1 > maxFormatted(text.len)) {
+                result.deinit(allocator);
+                return null;
             }
 
             // Write indentation

@@ -25,6 +25,8 @@ const std = @import("std");
 const testing = std.testing;
 const geode = @import("geode");
 const fx = @import("sonny738_r12_grpc_fixture.zig");
+const schema = @import("schema");
+const grpc = @import("grpc_impl").impl;
 
 const graph_store = geode.graph_store;
 const gsa = geode.graph_storage_adapter;
@@ -112,4 +114,79 @@ test "SONNY-3031: over gRPC a COMMIT statement whose engine commit fails fails (
     try testing.expectEqual(@as(usize, 0), fx.engineActive("g2"));
     try testing.expect(!entry.state.in_txn);
     try expectQuarantined(ga, s, "g2");
+}
+
+/// Whether an error answer says that a change of its request is stored.
+fn saysStored(message: []const u8) bool {
+    return std.mem.endsWith(u8, message, "A change of this request is stored: do not repeat it");
+}
+
+// CANARY: REQ=REQ-AUDIT-STORED-NOTE-EVERY-PATH; FEATURE="WireProtocol"; ASPECT=CommitFailureAndProfile; STATUS=TESTED; TEST=tests/test_sonny3031_session_commit_failure.zig; OWNER=transport; UPDATED=2026-12-24
+test "audit: a failed session commit says what the program's earlier statements stored" {
+    var f: fx.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    defer gsa.session_commit_fault_injections.store(0, .monotonic);
+    const ga = f.ga();
+    const s = try f.session("stored");
+
+    try fx.expectRuns(ga, s, "USE GRAPH g1");
+    gsa.session_commit_fault_injections.store(1, .monotonic);
+    const stored = try fx.expectRefused(ga, s, "CREATE (:Stored); START TRANSACTION; CREATE (:Lost)", "40000");
+    try testing.expectEqual(@as(usize, 1), fx.countLabel(f.st, "g1", "Stored"));
+    // The program began the transaction and did not end it.
+    try testing.expect(try fx.rollback(ga, s));
+    try expectQuarantined(ga, s, "g1"); // as above: its memory still holds `Lost`
+    std.debug.print("after a stored statement: {s}\n", .{stored.message});
+
+    try fx.expectRuns(ga, s, "USE GRAPH g2");
+    gsa.session_commit_fault_injections.store(1, .monotonic);
+    const nothing = try fx.expectRefused(ga, s, "START TRANSACTION; CREATE (:Lost)", "40000");
+    try testing.expect(saysStored(stored.message));
+    try testing.expect(!saysStored(nothing.message));
+}
+
+test "audit: a PROFILE that fails after its statement says whether the change is stored" {
+    var f: fx.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    defer gsa.session_commit_fault_injections.store(0, .monotonic);
+    const ga = f.ga();
+    const s = try f.session("profile");
+    try fx.expectRuns(ga, s, "USE GRAPH g1");
+    const profile = "PROFILE CREATE (p:P {v: 1}) RETURN p.v";
+    try fx.expectRuns(ga, s, profile);
+
+    // Memory ends at each of the request's last allocations in turn.
+    const req = try fx.encodeProto(ga, schema.ExecuteRequest{ .session_id = s, .query = profile, .params = .empty });
+    var counting = std.testing.FailingAllocator.init(ga, .{});
+    _ = try grpc.handleExecute(req, counting.allocator(), null);
+    const total = counting.alloc_index;
+    var told: usize = 0;
+    var wrong: usize = 0;
+    for (0..@min(total, 120)) |back| {
+        const before = fx.countLabel(f.st, "g1", "P");
+        var failing = std.testing.FailingAllocator.init(ga, .{ .fail_index = total - 1 - back });
+        // No memory for an answer: nothing is told here.
+        const bytes = grpc.handleExecute(req, failing.allocator(), null) catch continue;
+        const answer = try fx.decodeProto(schema.ExecutionResponse, ga, bytes);
+        const e = switch (answer.payload orelse return error.MissingPayload) {
+            .@"error" => |e| e,
+            else => continue,
+        };
+        const stored = fx.countLabel(f.st, "g1", "P") > before;
+        told += @intFromBool(stored);
+        if (saysStored(e.message) != stored) {
+            wrong += 1;
+            std.debug.print("allocation {d} of {d}: stored {}, {s} {s}\n", .{ total - 1 - back, total, stored, e.code, e.message });
+        }
+    }
+    std.debug.print("PROFILE: {d} error answers after a stored change\n", .{told});
+    try testing.expectEqual(@as(usize, 0), wrong);
+
+    // In a transaction nothing is stored yet.
+    try fx.begin(ga, s);
+    gsa.session_commit_fault_injections.store(1, .monotonic);
+    const open = try fx.expectRefused(ga, s, "PROFILE CREATE (:Lost)", "40000");
+    try testing.expect(!saysStored(open.message));
 }

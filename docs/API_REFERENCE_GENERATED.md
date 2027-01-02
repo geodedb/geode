@@ -208,7 +208,7 @@ RETURN floor(3.8)
 
 #### `round(x: FLOAT)` -> `INTEGER`
 
-Round to nearest integer
+Round to the nearest integer, or to a multiple of 10^-digits; half away from zero
 
 ```gql
 RETURN round(3.5)

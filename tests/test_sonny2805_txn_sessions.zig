@@ -691,5 +691,7 @@ test "SONNY-2799: the QUIC handler serves each message in its session's transact
     // The audit logger was picked by `state.current_graph`, the copy synced
     // after a request: the graph of the request before.
     try testing.expectEqual(@as(usize, 0), std.mem.count(u8, src, "auditQueryExecution(state,"));
+    // One record per statement now, on the graph the program runs on.
+    try testing.expect(std.mem.indexOf(u8, src, "audited.parsed(&parse_result.program, &stmt_plan, lock_graph, query_graph_name, homeGraphName(state));") != null);
     try testing.expect(std.mem.indexOf(u8, src, "const graph_name = state.current_graph orelse graph_store.DEFAULT_GRAPH_NAME;\n    const adapter = graph_store.getGlobalAdapter() orelse return null;") == null);
 }

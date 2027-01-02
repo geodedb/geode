@@ -2,7 +2,17 @@
 // Document state management for LSP server
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+
+// CANARY: REQ=REQ-AUDIT-LSP-ONE-PASS; FEATURE="LspDiagnostics"; ASPECT=LinearInTextSize; STATUS=TESTED; TEST=src/cli/lsp/one_pass_test.zig; OWNER=lsp; UPDATED=2026-12-23
+/// Characters and entries the providers have looked at, for the tests that
+/// hold their work to a multiple of the text's length.
+pub threadlocal var scan_steps: u64 = 0;
+
+pub fn countSteps(n: usize) void {
+    if (builtin.is_test) scan_steps += n;
+}
 
 /// GAP-0817: LSP position encoding (LSP 3.17 `PositionEncodingKind`). An LSP
 /// `Position.character` is an offset into a line measured in CODE UNITS of the
@@ -117,11 +127,79 @@ pub fn byteColumnToCodeUnits(line_text: []const u8, byte_col: u32, encoding: Pos
     return units;
 }
 
+/// Where the lines of a text begin and how many code units precede a byte,
+/// made in one pass so that a position costs no scan from the start.
+const TextIndex = struct {
+    line_starts: []const u32,
+    /// Code units before every `mark_bytes`-th byte; empty for ASCII and for
+    /// text that is not valid UTF-8.
+    marks: []const Units,
+    kind: enum { ascii, utf8, invalid },
+
+    const mark_bytes = 256;
+    const Units = struct { utf16: u32 = 0, utf32: u32 = 0 };
+
+    fn init(allocator: Allocator, text: []const u8) !TextIndex {
+        if (text.len > std.math.maxInt(u32)) return error.DocumentTooLarge;
+        countSteps(text.len);
+        var starts: std.ArrayList(u32) = .empty;
+        errdefer starts.deinit(allocator);
+        try starts.append(allocator, 0);
+        var ascii = true;
+        for (text, 0..) |c, i| {
+            if (c == '\n') try starts.append(allocator, @intCast(i + 1));
+            if (c >= 0x80) ascii = false;
+        }
+        var marks: std.ArrayList(Units) = .empty;
+        errdefer marks.deinit(allocator);
+        const valid = ascii or std.unicode.utf8ValidateSlice(text);
+        if (!ascii and valid) {
+            var units: Units = .{};
+            for (text, 0..) |c, i| {
+                if (i % mark_bytes == 0) try marks.append(allocator, units);
+                add(&units, c);
+            }
+        }
+        const line_starts = try starts.toOwnedSlice(allocator);
+        errdefer allocator.free(line_starts);
+        return .{
+            .line_starts = line_starts,
+            .marks = try marks.toOwnedSlice(allocator),
+            .kind = if (ascii) .ascii else if (valid) .utf8 else .invalid,
+        };
+    }
+
+    fn deinit(self: TextIndex, allocator: Allocator) void {
+        allocator.free(self.line_starts);
+        allocator.free(self.marks);
+    }
+
+    /// A code point counts where it begins.
+    fn add(units: *Units, c: u8) void {
+        if (c & 0xC0 == 0x80) return;
+        units.utf32 += 1;
+        units.utf16 += if (c >= 0xF0) 2 else 1;
+    }
+
+    fn unitsBefore(self: TextIndex, text: []const u8, offset: usize) Units {
+        // `offset` can be the end of the text, on a mark that was not made.
+        const mark = @min(offset / mark_bytes, self.marks.len -| 1);
+        var units: Units = if (self.marks.len == 0) .{} else self.marks[mark];
+        countSteps(offset - mark * mark_bytes);
+        for (text[mark * mark_bytes .. offset]) |c| add(&units, c);
+        return units;
+    }
+};
+
+/// A byte position: line, and byte column in it.
+pub const TextPosition = struct { line: u32, character: u32 };
+
 pub const Document = struct {
     uri: []const u8,
     text: []const u8,
     version: i32,
     allocator: Allocator,
+    index: TextIndex,
 
     pub fn init(allocator: Allocator, uri: []const u8, text: []const u8, version: i32) !*Document {
         // SONNY-6511: nothing leaks when an allocation fails.
@@ -129,11 +207,14 @@ pub const Document = struct {
         errdefer allocator.destroy(doc);
         const owned_uri = try allocator.dupe(u8, uri);
         errdefer allocator.free(owned_uri);
+        const copy = try allocator.dupe(u8, text);
+        errdefer allocator.free(copy);
         doc.* = .{
             .uri = owned_uri,
-            .text = try allocator.dupe(u8, text),
+            .text = copy,
             .version = version,
             .allocator = allocator,
+            .index = try TextIndex.init(allocator, copy),
         };
         return doc;
     }
@@ -141,6 +222,7 @@ pub const Document = struct {
     pub fn deinit(self: *Document) void {
         self.allocator.free(self.uri);
         self.allocator.free(self.text);
+        self.index.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -148,59 +230,67 @@ pub const Document = struct {
         // SONNY-6511: copy first, so a failed copy keeps the old text instead
         // of leaving `text` pointing at freed memory.
         const copy = try self.allocator.dupe(u8, new_text);
+        errdefer self.allocator.free(copy);
+        const index = try TextIndex.init(self.allocator, copy);
         self.allocator.free(self.text);
+        self.index.deinit(self.allocator);
         self.text = copy;
+        self.index = index;
         self.version = new_version;
     }
 
+    /// The line's text, without its newline.
     pub fn getLineContent(self: *const Document, line: u32) ?[]const u8 {
-        var current_line: u32 = 0;
-        var line_start: usize = 0;
-
-        for (self.text, 0..) |c, i| {
-            if (current_line == line) {
-                if (c == '\n') {
-                    return self.text[line_start..i];
-                }
-            } else if (c == '\n') {
-                current_line += 1;
-                line_start = i + 1;
-            }
-        }
-
-        if (current_line == line) {
-            return self.text[line_start..];
-        }
-
-        return null;
+        countSteps(1);
+        const starts = self.index.line_starts;
+        if (line >= starts.len) return null;
+        const end = if (line + 1 < starts.len) starts[line + 1] - 1 else self.text.len;
+        return self.text[starts[line]..end];
     }
 
     pub fn getOffset(self: *const Document, line: u32, character: u32) ?usize {
-        var current_line: u32 = 0;
-        var line_start: usize = 0;
+        const content = self.getLineContent(line) orelse return null;
+        if (character > content.len) return null;
+        return @as(usize, self.index.line_starts[line]) + character;
+    }
 
-        for (self.text, 0..) |c, i| {
-            if (c == '\n') {
-                if (current_line == line) {
-                    const line_length = i - line_start;
-                    if (character <= line_length) {
-                        return line_start + character;
-                    }
-                    return null;
+    /// The line and byte column of a byte offset.
+    pub fn positionAt(self: *const Document, offset: usize) TextPosition {
+        const starts = self.index.line_starts;
+        const at: u32 = @intCast(@min(offset, self.text.len));
+        // The last line that begins at or before it.
+        var low: usize = 0;
+        var high: usize = starts.len;
+        while (high - low > 1) {
+            countSteps(1);
+            const middle = low + (high - low) / 2;
+            if (starts[middle] <= at) low = middle else high = middle;
+        }
+        return .{ .line = @intCast(low), .character = at - starts[low] };
+    }
+
+    /// As `byteColumnToCodeUnits` for one of the document's lines, but without
+    /// a walk over the line. Null when there is no such line.
+    pub fn codeUnitColumn(self: *const Document, line: u32, byte_col: u32, encoding: PositionEncoding) ?u32 {
+        const content = self.getLineContent(line) orelse return null;
+        const col: u32 = @intCast(@min(byte_col, content.len));
+        switch (self.index.kind) {
+            .ascii => return col,
+            // Not reachable from a client: JSON strings are valid UTF-8.
+            .invalid => return byteColumnToCodeUnits(content, byte_col, encoding),
+            .utf8 => {
+                if (encoding == .utf8) {
+                    // A column inside a code point counts all of it.
+                    var end = col;
+                    while (end < content.len and content[end] & 0xC0 == 0x80) end += 1;
+                    return end;
                 }
-                current_line += 1;
-                line_start = i + 1;
-            }
+                const start: usize = self.index.line_starts[line];
+                const from = self.index.unitsBefore(self.text, start);
+                const to = self.index.unitsBefore(self.text, start + col);
+                return if (encoding == .utf16) to.utf16 - from.utf16 else to.utf32 - from.utf32;
+            },
         }
-
-        if (current_line == line) {
-            const line_length = self.text.len - line_start;
-            if (character <= line_length) {
-                return line_start + character;
-            }
-        }
-
-        return null;
     }
 
     pub fn getWordAt(self: *const Document, offset: usize) ?[]const u8 {
@@ -239,6 +329,7 @@ pub const Document = struct {
         var i: usize = 0;
         var in_multiline_comment = false;
 
+        defer countSteps(i);
         while (i < self.text.len) {
             // Check for newline
             if (self.text[i] == '\n') {
@@ -292,6 +383,10 @@ pub const Document = struct {
                         i += 1;
                     } else if (self.text[i] == '\\' and i + 1 < self.text.len) {
                         // Skip escaped character
+                        if (self.text[i + 1] == '\n') {
+                            line += 1;
+                            line_start = i + 2;
+                        }
                         i += 2;
                     } else if (self.text[i] == quote_char) {
                         i += 1;
@@ -344,6 +439,64 @@ pub const Document = struct {
         }
 
         return null;
+    }
+};
+
+/// Where each identifier of a document occurs first, for a caller that has
+/// many names to place: `Document.findIdentifierPosition` scans once for each.
+pub const IdentifierIndex = struct {
+    arena: std.heap.ArenaAllocator,
+    doc: *const Document,
+    /// By the name in lower case.
+    first: std.StringHashMapUnmanaged(TextPosition) = .empty,
+    /// Searches left for names that are not plain identifiers.
+    scans_left: u8 = 16,
+
+    pub fn init(allocator: Allocator, doc: *const Document) !IdentifierIndex {
+        var self: IdentifierIndex = .{ .arena = std.heap.ArenaAllocator.init(allocator), .doc = doc };
+        errdefer self.arena.deinit();
+        const a = self.arena.allocator();
+        const text = doc.text;
+        countSteps(text.len);
+        var i: usize = 0;
+        while (i < text.len) {
+            const c = text[i];
+            const next: u8 = if (i + 1 < text.len) text[i + 1] else 0;
+            if (c == '/' and next == '*') {
+                i = if (std.mem.indexOfPos(u8, text, i + 2, "*/")) |end| end + 2 else text.len;
+            } else if ((c == '-' and next == '-') or (c == '/' and next == '/')) {
+                i = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+            } else if (c == '\'' or c == '"') {
+                i += 1;
+                while (i < text.len and text[i] != c) i += if (text[i] == '\\') 2 else 1;
+                i += 1;
+            } else if (Document.isIdentifierChar(c)) {
+                const start = i;
+                while (i < text.len and Document.isIdentifierChar(text[i])) i += 1;
+                const name = try std.ascii.allocLowerString(a, text[start..i]);
+                const entry = try self.first.getOrPut(a, name);
+                if (!entry.found_existing) entry.value_ptr.* = doc.positionAt(start) else a.free(name);
+            } else i += 1;
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *IdentifierIndex) void {
+        self.arena.deinit();
+    }
+
+    pub fn find(self: *IdentifierIndex, name: []const u8) !?TextPosition {
+        for (name) |c| {
+            if (Document.isIdentifierChar(c)) continue;
+            if (self.scans_left == 0) return null;
+            self.scans_left -= 1;
+            const pos = self.doc.findIdentifierPosition(name) orelse return null;
+            return .{ .line = pos.line, .character = pos.character };
+        }
+        const a = self.arena.allocator();
+        const key = try std.ascii.allocLowerString(a, name);
+        defer a.free(key);
+        return self.first.get(key);
     }
 };
 

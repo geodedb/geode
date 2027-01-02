@@ -68,6 +68,7 @@ fn posixGetenv(name: [*:0]const u8) ?[:0]const u8 {
 const Allocator = std.mem.Allocator;
 const txn_coordinator = @import("txn_coordinator.zig");
 const graph_storage_adapter = @import("../storage/graph_storage_adapter.zig");
+const fle_log_fence = @import("fle_log_fence.zig");
 const protobuf = @import("protobuf");
 const raft_schema = @import("raft_schema");
 const raft_lib = @import("raft");
@@ -3228,6 +3229,9 @@ pub const RaftNode = struct {
     /// without `inner_mutex` (`appliedIndex`).
     applied_index: u64 = 0,
 
+    /// Audit GD-2: the log's entries that touch protected fields.
+    fle_fence: fle_log_fence.Fence = .{},
+
     // CANARY: REQ=REQ-SONNY-6617-RAFT-PERSIST-RETRY; FEATURE="Raft Consensus Persistence"; ASPECT=PersistFailureRetried; STATUS=TESTED; TEST=tests/test_sonny6617_raft_persist_failure.zig; OWNER=distributed; UPDATED=2026-11-15
     /// SONNY-6617: the Ready whose `advancePersist()` failed, kept (with
     /// the inner node untouched) until a retry writes it; null otherwise.
@@ -3549,6 +3553,7 @@ pub const RaftNode = struct {
         if (self.snapshot_job_point) |*p| p.deinit();
         self.snapshot_job_point = null;
         self.snapshot_sends.deinit(self.allocator);
+        self.fle_fence.deinit(self.allocator);
         for (self.held_entries.items[self.held_start..]) |h| self.allocator.free(h.data);
         self.held_entries.deinit(self.allocator);
         self.inner.deinit();
@@ -3765,6 +3770,20 @@ pub const RaftNode = struct {
     /// entry, which commits. The entry is this one only while the log holds
     /// `term` at `index` (`entryTerm`).
     pub fn proposeCommandTracked(self: *RaftNode, cmd: Command) !Proposal {
+        return self.proposeCommandFenced(cmd, null);
+    }
+
+    /// Audit GD-2: the point a write to a protected field or label waits for
+    /// before it reads (`fle_log_fence`), or null when this request must not
+    /// wait for `inner_mutex`.
+    pub fn fleBasis(self: *RaftNode) ?fle_log_fence.Basis {
+        if (!self.lockInnerForRequest()) return null;
+        defer self.inner_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        return self.fle_fence.begin(self.inner.current_term, self.inner.log.lastIndex());
+    }
+
+    /// `proposeCommandTracked`, refused when `claim` no longer holds.
+    pub fn proposeCommandFenced(self: *RaftNode, cmd: Command, claim: ?fle_log_fence.Claim) !Proposal {
         // Serialize Command to bytes for the external raft library's propose().
         // Format: 1-byte tag | payload
         // Tags: 0=noop, 1=write, 2=graph_mutation, 3=schema_change,
@@ -3797,7 +3816,9 @@ pub const RaftNode = struct {
         // SONNY-6617: a node whose Raft storage write failed takes no write.
         if (self.stalled_ready != null) return error.RaftStoragePersistFailed;
         if (self.inner.role != .leader) return error.NotLeader;
+        if (claim) |c| try self.fle_fence.check(self.inner.current_term, self.inner.log.lastIndex(), c);
         try self.inner.propose(cmd_bytes);
+        if (claim) |c| self.fle_fence.note(self.allocator, c, self.inner.log.lastIndex());
         const proposal = Proposal{ .index = self.inner.log.lastIndex(), .term = self.inner.log.lastTerm() };
         self.drainReady();
         return proposal;

@@ -12,7 +12,7 @@ test "GraphStore.nodes is a BoundedNodeCache backed by a ShardedStore" {
     // revert to a bare AutoHashMap (or loss of the bounded layer) is caught.
     const FieldType = @TypeOf(@as(graph_store.GraphStore, undefined).nodes);
     try testing.expectEqual(graph_store.NodeCache, FieldType);
-    try testing.expectEqual(sharded.ShardedStore(u64, graph_store.Node), FieldType.Store);
+    try testing.expectEqual(sharded.ShardedStore(u64, *graph_store.Node), FieldType.Store);
 }
 
 test "GraphStore.edges is a BoundedNodeCache backed by a ShardedStore" {
@@ -24,7 +24,7 @@ test "GraphStore.edges is a BoundedNodeCache backed by a ShardedStore" {
     // caught.
     const FieldType = @TypeOf(@as(graph_store.GraphStore, undefined).edges);
     try testing.expectEqual(graph_store.EdgeCache, FieldType);
-    try testing.expectEqual(sharded.ShardedStore(u64, graph_store.Edge), FieldType.Store);
+    try testing.expectEqual(sharded.ShardedStore(u64, *graph_store.Edge), FieldType.Store);
 }
 
 test "GraphStore.outgoing_edges is a BoundedNodeCache backed by a ShardedStore" {
@@ -35,13 +35,13 @@ test "GraphStore.outgoing_edges is a BoundedNodeCache backed by a ShardedStore" 
     // revert to a bare ShardedStore (loss of the bounded layer) is caught.
     const FieldType = @TypeOf(@as(graph_store.GraphStore, undefined).outgoing_edges);
     try testing.expectEqual(graph_store.AdjCache, FieldType);
-    try testing.expectEqual(sharded.ShardedStore(u64, graph_store.AdjList), FieldType.Store);
+    try testing.expectEqual(sharded.ShardedStore(u64, *graph_store.AdjList), FieldType.Store);
 }
 
 test "GraphStore.incoming_edges is a BoundedNodeCache backed by a ShardedStore" {
     const FieldType = @TypeOf(@as(graph_store.GraphStore, undefined).incoming_edges);
     try testing.expectEqual(graph_store.AdjCache, FieldType);
-    try testing.expectEqual(sharded.ShardedStore(u64, graph_store.AdjList), FieldType.Store);
+    try testing.expectEqual(sharded.ShardedStore(u64, *graph_store.AdjList), FieldType.Store);
 }
 
 test "createEdgeWithGraph populates outgoing + incoming shards" {

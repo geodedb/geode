@@ -249,6 +249,15 @@ Without a notifier the TTL alone bounds staleness to ≤5 seconds.
 
 ## Limitations
 
+- **A message is worked on to its end.** The session reads the next message
+  only after it has answered the last, so `$/cancelRequest` ends no work that has
+  begun, and the statement timeout does not cover it. The work for a text grows
+  with its length (at most 16 MiB a message), not with its square
+  (`zig build test-lsp-one-pass`).
+- **Hints are bounded, warnings are not.** Each unknown name is compared with
+  every known one, and each label used once with every label used more often, up to
+  1,000,000 comparisons a text for each of the two. After that the warning comes
+  without "Did you mean", and no more "possible typo" is reported.
 - **Tokens are refused.** The embedded listener still checks an
   `authToken` against its own `AuthProvider` (`verifierFromAuthProvider`),
   which holds no API keys or session tokens: log in with a user name and

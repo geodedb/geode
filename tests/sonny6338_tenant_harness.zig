@@ -184,7 +184,7 @@ pub const Harness = struct {
     pub fn tagOf(self: *Harness, id: u64) ![]const u8 {
         _ = self;
         const store = graph_store.getGlobalStore(testing.allocator);
-        const tag = store.dupeNodeTenantForRead(testing.allocator, id) orelse return error.NodeNotFound;
+        const tag = (try store.dupeNodeTenantForRead(testing.allocator, id)) orelse return error.NodeNotFound;
         defer testing.allocator.free(tag);
         return testing.allocator.dupe(u8, tag);
     }

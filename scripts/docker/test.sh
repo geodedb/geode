@@ -41,6 +41,13 @@ log_fail() {
 # server against its CA (a path inside the container).
 CA_CERT="${GEODE_CA_CERT:-/certs/ca.crt}"
 
+# This writes into the containers, so the caller says they are disposable.
+if [[ "${GEODE_DISPOSABLE_STACK:-}" != "1" ]]; then
+    echo "scripts/docker/test.sh writes data into the running geode containers." >&2
+    echo "Set GEODE_DISPOSABLE_STACK=1 if they may be written to." >&2
+    exit 2
+fi
+
 # Function to run a query
 run_query() {
     local server=$1

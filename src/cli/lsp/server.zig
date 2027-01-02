@@ -834,6 +834,8 @@ pub const Server = struct {
 
     pub fn deinit(self: *Server) void {
         if (self.debounce_state_initialized) {
+            var keys = self.debounce_state.keyIterator();
+            while (keys.next()) |key| self.allocator.free(key.*);
             self.debounce_state.deinit();
         }
         // LSP-F-02: clear the thread's active-cache pointer if it still
@@ -874,10 +876,19 @@ pub const Server = struct {
     /// when to actually send.
     pub fn markDocumentDirty(self: *Server, uri: []const u8) void {
         const now = lspMonoNanos();
-        // Use the document's own URI slice as the key — it's stable
-        // for the document's lifetime.
-        const key = if (self.documents.get(uri)) |doc| doc.uri else uri;
-        self.debounce_state.put(key, .{ .last_change_at_ns = now, .pending = true }) catch {};
+        const state = DebounceState{ .last_change_at_ns = now, .pending = true };
+        if (self.debounce_state.getPtr(uri)) |existing| {
+            existing.* = state;
+            return;
+        }
+        // The map owns its keys: the document's URI is freed by didClose.
+        const key = self.allocator.dupe(u8, uri) catch return;
+        self.debounce_state.put(key, state) catch self.allocator.free(key);
+    }
+
+    fn forgetDebounce(self: *Server, uri: []const u8) void {
+        const removed = self.debounce_state.fetchRemove(uri) orelse return;
+        self.allocator.free(removed.key);
     }
 
     /// F-01: returns true if `uri` has unflushed diagnostics pending.
@@ -898,15 +909,19 @@ pub const Server = struct {
     /// didChange. `now_ns` is supplied by callers (tests, run-loop) to
     /// keep the function deterministic.
     pub fn flushPendingDiagnostics(self: *Server, now_ns: i128) !void {
+        // A removal ends the iteration, so each flush starts a new one.
+        while (self.nextDueDebounce(now_ns)) |uri| {
+            self.sendDiagnostics(uri) catch {};
+            self.forgetDebounce(uri);
+        }
+    }
+
+    fn nextDueDebounce(self: *Server, now_ns: i128) ?[]const u8 {
         var it = self.debounce_state.iterator();
         while (it.next()) |entry| {
-            const st = entry.value_ptr.*;
-            if (!st.pending) continue;
-            if (now_ns - st.last_change_at_ns < DEBOUNCE_NS) continue;
-            // Window elapsed — flush.
-            self.sendDiagnostics(entry.key_ptr.*) catch {};
-            entry.value_ptr.pending = false;
+            if (now_ns - entry.value_ptr.last_change_at_ns >= DEBOUNCE_NS) return entry.key_ptr.*;
         }
+        return null;
     }
 
     pub fn run(self: *Server) !void {
@@ -1009,8 +1024,7 @@ pub const Server = struct {
         const doc = self.documents.get(uri) orelse return byte_char;
         const line_u32 = std.math.cast(u32, line) orelse return byte_char;
         const byte_u32 = std.math.cast(u32, byte_char) orelse return byte_char;
-        const line_text = doc.getLineContent(line_u32) orelse return byte_char;
-        return document.byteColumnToCodeUnits(line_text, byte_u32, self.position_encoding);
+        return doc.codeUnitColumn(line_u32, byte_u32, self.position_encoding) orelse byte_char;
     }
 
     /// LSP-SEC-004: shared safe extractor for textDocument-only requests.
@@ -1804,13 +1818,14 @@ pub const Server = struct {
         }
     }
 
-    fn handleDidClose(self: *Server, params: ?std.json.Value) !void {
+    pub fn handleDidClose(self: *Server, params: ?std.json.Value) !void {
         const p = params orelse return;
         // LSP-SEC-004: structured access, returns InvalidParams on bad shape.
         const text_document = try json_helpers.getObject(p, "textDocument");
         const uri = try json_helpers.getString(text_document, "uri");
 
         self.documents.close(uri);
+        self.forgetDebounce(uri);
         // LSP-F-02: free the closed document's cached AST.
         self.ast_cache.invalidate(uri);
     }

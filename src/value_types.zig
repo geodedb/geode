@@ -173,6 +173,13 @@ pub const EvalError = error{
     // statement succeeded without the write. The cause is logged where it is
     // raised.
     StorageWriteFailed,
+    // A write met another open transaction's claim, or is past its own's
+    // limit, where the write method cannot return an error
+    // (`undo_conflicts.claim`).
+    TransactionConflict,
+    TransactionTooLarge,
+    UserTransactionsTooLarge,
+    OpenTransactionsTooLarge,
     OutOfMemory,
 };
 

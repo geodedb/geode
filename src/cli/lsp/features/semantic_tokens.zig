@@ -47,6 +47,10 @@ pub fn provideSemanticTokensFull(allocator: Allocator, doc: *const Document) !pr
     var line_start: usize = 0;
     var i: usize = 0;
 
+    // The colon of the last label search, and whether it was in a pattern.
+    var pattern_from: usize = std.math.maxInt(usize);
+    var in_pattern = false;
+
     // Track defined variables for definition modifier
     var defined_vars = std.StringHashMap(void).init(allocator);
     defer defined_vars.deinit();
@@ -98,27 +102,22 @@ pub fn provideSemanticTokensFull(allocator: Allocator, doc: *const Document) !pr
         // Handle strings
         if (doc.text[i] == '\'' or doc.text[i] == '"') {
             const quote = doc.text[i];
-            const start_char: u32 = @intCast(i - line_start);
-            const string_start = i;
+            // A token is on one line, so a string gets one for each of its
+            // lines. The start of the first was used for all: the next token
+            // of the last line could lie left of it, and its delta underflowed.
+            var part_start = i;
+            var escaped = false;
             i += 1;
-            while (i < doc.text.len and doc.text[i] != quote) {
-                if (doc.text[i] == '\\' and i + 1 < doc.text.len) {
-                    i += 2;
-                } else if (doc.text[i] == '\n') {
-                    // Multi-line string - emit token for current line only
-                    const string_len: u32 = @intCast(i - string_start);
-                    try addToken(allocator, &tokens, current_line, start_char, string_len, .string, 0, &prev_line, &prev_char);
-                    current_line += 1;
-                    line_start = i + 1;
-                    i += 1;
-                    continue;
-                } else {
-                    i += 1;
-                }
+            while (i < doc.text.len and (escaped or doc.text[i] != quote)) : (i += 1) {
+                escaped = !escaped and doc.text[i] == '\\';
+                if (doc.text[i] != '\n') continue;
+                if (i > part_start) try addToken(allocator, &tokens, current_line, @intCast(part_start - line_start), @intCast(i - part_start), .string, 0, &prev_line, &prev_char);
+                current_line += 1;
+                line_start = i + 1;
+                part_start = i + 1;
             }
             if (i < doc.text.len) i += 1;
-            const string_len: u32 = @intCast(i - string_start);
-            try addToken(allocator, &tokens, current_line, start_char, string_len, .string, 0, &prev_line, &prev_char);
+            if (i > part_start) try addToken(allocator, &tokens, current_line, @intCast(part_start - line_start), @intCast(i - part_start), .string, 0, &prev_line, &prev_char);
             continue;
         }
 
@@ -166,9 +165,18 @@ pub fn provideSemanticTokensFull(allocator: Allocator, doc: *const Document) !pr
                 var j = id_start - 1;
                 while (j > 0 and (doc.text[j] == ' ' or doc.text[j] == '\t')) j -= 1;
                 if (doc.text[j] == ':') {
-                    // Check if we're in a node or relationship pattern
+                    // Check if we're in a node or relationship pattern. What the
+                    // last search left of this place is known.
                     var k = j;
+                    defer {
+                        pattern_from = j;
+                        in_pattern = is_label;
+                    }
                     while (k > 0) {
+                        if (k == pattern_from) {
+                            is_label = in_pattern;
+                            break;
+                        }
                         k -= 1;
                         if (doc.text[k] == '(' or doc.text[k] == '[') {
                             is_label = true;

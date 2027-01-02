@@ -25,22 +25,26 @@ pub fn provideSignatureHelp(allocator: Allocator, doc: *const Document, line: u3
     var i: usize = offset;
     var in_string = false;
     var string_char: u8 = 0;
+    // The run of quotes the scan is in, and the byte before it: counted once,
+    // not again from each of its quotes.
+    var quotes_from: ?u8 = null;
+    var quotes_start: usize = 0;
 
     // Scan backwards to find the opening paren
     while (i > 0) {
         i -= 1;
         const c = doc.text[i];
+        if (quotes_from != null and i <= quotes_start) quotes_from = null;
 
         // Handle strings (scanning backwards)
         if (!in_string and (c == '\'' or c == '"')) {
             // Check if this is the end of a string
-            var quote_count: usize = 0;
-            var j = i;
-            while (j > 0 and doc.text[j] == c) {
-                quote_count += 1;
-                j -= 1;
+            if (quotes_from != c) {
+                quotes_from = c;
+                quotes_start = i;
+                while (quotes_start > 0 and doc.text[quotes_start] == c) quotes_start -= 1;
             }
-            if (quote_count % 2 == 1) {
+            if ((i -| quotes_start) % 2 == 1) {
                 in_string = true;
                 string_char = c;
             }

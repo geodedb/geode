@@ -48,6 +48,7 @@ const return_and_sorting = @import("return_and_sorting.zig");
 const tenancy = @import("tenancy.zig");
 // SONNY-3040: whether a chained part writes.
 const query_traits = @import("../query/query_traits.zig");
+const scope_check = @import("scope_check.zig");
 // SONNY-3139: the executor each part goes to, which the write-shape validator
 // checked before the statement ran.
 const write_shape = @import("write_shape.zig");
@@ -570,6 +571,7 @@ fn chainStageRows(allocator: std.mem.Allocator, current_result_in: ExecutionResu
     }
     last.with_clause = null;
     last.is_initial_with = false;
+    last.let_definitions = false;
     last.ret = .{ .items = items, .distinct = false };
     last.where_clause = if (split) stage_part.pre_with_where else null;
     last.pre_with_where = null;
@@ -586,6 +588,7 @@ fn chainStageRows(allocator: std.mem.Allocator, current_result_in: ExecutionResu
     defer rows_result.deinit(allocator);
     // The stage's rows outlive these: they copy what they keep.
     try value_utilities.ownResultValues(allocator, &rows_result);
+    if (stage_part.let_definitions) return letStageRows(allocator, stage_part.*, &rows_result, context);
     return match_operations.applyWithStage(allocator, expanded, stage, &rows_result, context.query_param_names, context.query_param_values);
 }
 
@@ -991,8 +994,147 @@ fn combineBindingParams(
     return .{ .names = combined_names, .values = combined_values, .owns = true };
 }
 
+const LetInput = struct { names: []const []const u8, values: []const Value };
+
+// CANARY: REQ=REQ-AUDIT-PARSE-COST; FEATURE="LetStatement"; ASPECT=DefinitionsInOrder; STATUS=TESTED; TEST=tests/test_audit_parse_cost.zig; OWNER=engine; UPDATED=2026-12-24
+/// The definitions of a LET that read each other (`ast.Query.let_definitions`),
+/// one after another: the first over the incoming row (`in`, null at the
+/// start of a statement), each later one over the ones before it. One row,
+/// a column per definition.
+fn executeLetPart(allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext, in: ?LetInput) anyerror!ExecutionResult {
+    return executeLetFrom(allocator, q, context, in, &.{});
+}
+
+/// `executeLetPart` when the values of the first definitions are `known`.
+fn executeLetFrom(allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext, in: ?LetInput, known: []const Value) anyerror!ExecutionResult {
+    const items = q.ret.items;
+    const names = try allocator.alloc([]const u8, items.len);
+    defer allocator.free(names);
+    for (items, names) |item, *name| name.* = item.alias.?;
+    const values = try allocator.alloc(Value, items.len);
+    defer allocator.free(values);
+    @memcpy(values[0..known.len], known);
+    // Whole until the last one is evaluated: a later one reads its value.
+    var parts: std.ArrayList(ExecutionResult) = try .initCapacity(allocator, items.len);
+    defer parts.deinit(allocator);
+    errdefer for (parts.items) |*part| part.deinit(allocator);
+
+    for (items[known.len..], values[known.len..], known.len..) |item, *value, i| {
+        var one = [_]ast.ReturnItem{item};
+        var definition = q;
+        definition.let_definitions = false;
+        definition.ret.items = &one;
+        const row: ?LetInput = if (i > 0) .{ .names = names[0..i], .values = values[0..i] } else in;
+        var part = if (row) |before|
+            if (return_and_sorting.isAggregationExpr(item.expr))
+                try aggregateOverRow(allocator, definition, context, before)
+            else
+                try executeQueryWithBindingsImpl(allocator, definition, context, before.names, before.values)
+        else
+            try executeQueryWithContext(allocator, definition, context);
+        // The rows after this read the value in place.
+        const lent = if (part.owns_value_memory) lendStageValues(allocator, &part) else {};
+        parts.appendAssumeCapacity(part);
+        try lent;
+        if (part.rows.len != 1 or part.rows[0].len == 0) return error.MismatchedRowColumnLength;
+        value.* = part.rows[0][0];
+    }
+
+    var out: ChainRows = .{ .allocator = allocator };
+    errdefer out.deinit();
+    out.columns = try dupeColumns(allocator, names);
+    try out.rows.ensureTotalCapacity(allocator, 1);
+    out.rows.appendAssumeCapacity(try allocator.dupe(Value, values));
+    for (parts.items) |*part| {
+        try out.flags.appendSlice(allocator, part.flags.items);
+        try adoptEntities(&out.entities, part.owned_graph_entities);
+        part.owned_graph_entities = null;
+    }
+    const result = try out.finish();
+    for (parts.items) |*part| releasePart(allocator, part);
+    return result;
+}
+
+/// The LET `q`, one of whose definitions aggregates, over all of `rows`: the
+/// definitions before the first such one are evaluated for each row, that
+/// one over the rows alike in them, and the rest for each row this leaves
+/// (no two of those are alike, so an aggregate has the one row).
+fn letStageRows(allocator: std.mem.Allocator, q: ast.Query, rows: *ExecutionResult, context: ExecutionContext) anyerror!ExecutionResult {
+    const items = q.ret.items;
+    const first = for (items, 0..) |item, i| {
+        if (return_and_sorting.isAggregationExpr(item.expr)) break i;
+    } else unreachable;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const stage_items = try arena.allocator().alloc(ast.ReturnItem, first + 1);
+    for (items[0..first], stage_items[0..first]) |item, *out| {
+        const name = item.alias.?;
+        out.* = .{ .expr = .{ .Ident = .{ .orig = name, .cnf = name } }, .alias = name };
+    }
+    stage_items[first] = items[first];
+
+    var before: ChainRows = .{ .allocator = allocator };
+    defer before.deinit();
+    if (first > 0) {
+        var part = q;
+        part.ret.items = items[0..first];
+        for (rows.rows) |row| try before.take(try executeLetPart(allocator, part, context, .{ .names = rows.columns, .values = row }));
+        try adoptEntities(&before.entities, rows.owned_graph_entities);
+        rows.owned_graph_entities = null;
+    }
+    var table: ?ExecutionResult = if (first > 0) try before.finish() else null;
+    defer if (table) |*t| t.deinit(allocator);
+
+    var stage = q;
+    stage.let_definitions = false;
+    var grouped = try match_operations.applyWithStage(allocator, stage, .{ .items = stage_items, .distinct = false }, if (table) |*t| t else rows, context.query_param_names, context.query_param_values);
+    var grouped_live = true;
+    errdefer if (grouped_live) grouped.deinit(allocator);
+    // The rows after this read the values in place.
+    try lendStageValues(allocator, &grouped);
+
+    var out: ChainRows = .{ .allocator = allocator };
+    defer out.deinit();
+    for (grouped.rows) |row| try out.take(try executeLetFrom(allocator, q, context, null, row));
+    try adoptEntities(&out.entities, grouped.owned_graph_entities);
+    grouped.owned_graph_entities = null;
+    grouped_live = false;
+    releasePart(allocator, &grouped);
+    return out.finish();
+}
+
+/// `q`'s one RETURN item, which aggregates, over the one row `row`; what it
+/// reads outside its aggregates is what the row is grouped by.
+fn aggregateOverRow(allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext, row: LetInput) anyerror!ExecutionResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var items: std.ArrayList(ast.ReturnItem) = .empty;
+    try items.append(arena.allocator(), q.ret.items[0]);
+    const read = try scope_check.namesRead(arena.allocator(), &q.ret.items[0].expr, row.names);
+    const names = try arena.allocator().alloc([]const u8, read.len);
+    for (read, names) |at, *name| {
+        name.* = row.names[at];
+        try items.append(arena.allocator(), .{ .expr = .{ .Ident = .{ .orig = name.*, .cnf = name.* } }, .alias = null });
+    }
+    var grouped = q;
+    grouped.ret.items = items.items;
+
+    // Only the columns it reads: the LET may have thousands.
+    var rows: ChainRows = .{ .allocator = allocator };
+    errdefer rows.deinit();
+    rows.columns = try dupeColumns(allocator, names);
+    try rows.rows.ensureTotalCapacity(allocator, 1);
+    const cells = try allocator.alloc(Value, read.len);
+    for (read, cells) |at, *cell| cell.* = row.values[at];
+    rows.rows.appendAssumeCapacity(cells);
+    var one = try rows.finish();
+    defer one.deinit(allocator);
+    return match_operations.projectReturnOverRows(allocator, grouped, &one, context.query_param_names, context.query_param_values);
+}
+
 // Execute a query with pre-existing bindings available as parameters
 pub fn executeQueryWithBindingsImpl(allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext, binding_names: []const []const u8, binding_values: []const Value) anyerror!ExecutionResult {
+    if (q.let_definitions and q.next_query == null) return executeLetPart(allocator, q, context, .{ .names = binding_names, .values = binding_values });
     const exec_ctx: *ExecutionContext = @constCast(&context);
     // For simple MATCH patterns with bound variables, we can shortcut the matching
     // and just use the bound values directly in the RETURN clause
@@ -1414,6 +1556,7 @@ pub fn bindLetParams(allocator: std.mem.Allocator, lets: []const ast.LetBinding,
 }
 
 pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, context: ExecutionContext) !ExecutionResult {
+    if (q_in.let_definitions and q_in.next_query == null) return executeLetPart(allocator, q_in, context, null);
     const exec_ctx: *ExecutionContext = @constCast(&context);
     // SONNY-6496: a `WITH *` followed by the part's RETURN passes on every
     // variable, as in a chain (`executeQueryChain`, SONNY-3388); it passed
@@ -1488,7 +1631,8 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
     // A FOR's RETURN (`ret` here is a copy of it) is validated with the FOR's
     // own GROUP BY when it runs (`executeForReturn`).
     const is_for_return = q.for_statement != null and q.match.chains.len == 0;
-    if (!is_chaining_return and !is_for_return) {
+    // Each definition of a LET is checked when it runs (`executeLetPart`).
+    if (!is_chaining_return and !is_for_return and !q.let_definitions) {
         // SONNY-6383 item 3: the RETURN's own GROUP BY, not a WITH's
         // (`returnStageGroupBy`): `WITH g, count(*) AS c GROUP BY g RETURN
         // g, sum(c)` mixed an aggregate and a plain item with no GROUP BY of
@@ -1563,7 +1707,8 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
     var read_scope = read_budget.Scope.init();
     const read_scope_active = !write_carrying and !read_budget.inWriteWindow() and
         (read_scope.budget_bytes != read_budget.unlimited or
-            read_scope.cancel != null or read_scope.watchdog_cancel != null);
+            read_scope.cancel != null or read_scope.watchdog_cancel != null or
+            read_scope.statement_cancel != null);
     if (read_scope_active) read_budget.beginScope(&read_scope);
     defer if (read_scope_active) read_budget.endScope(&read_scope);
 
@@ -1695,7 +1840,8 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
         // when the budget is finite; a cancel-only scope runs on the caller's
         // allocator (no MeteredAllocator wrapper, so no repoint is needed).
         const scope_active = meter or
-            budget_scope.cancel != null or budget_scope.watchdog_cancel != null;
+            budget_scope.cancel != null or budget_scope.watchdog_cancel != null or
+            budget_scope.statement_cancel != null;
         if (scope_active) {
             write_budget.beginScope(&budget_scope);
             defer write_budget.endScope(&budget_scope);
@@ -1755,7 +1901,7 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
 /// through a dead vtable pointer (the 2 crashes the gap0044 regression
 /// caught). Audited capture sites: ExecutionResult.owned_graph_entities and
 /// ExecutionResult.variable_bindings; every other field is unmanaged.
-fn repointResultAllocators(result: *ExecutionResult, allocator: std.mem.Allocator) void {
+pub fn repointResultAllocators(result: *ExecutionResult, allocator: std.mem.Allocator) void {
     if (result.owned_graph_entities) |entities| entities.setAllocator(allocator);
     if (result.variable_bindings) |bindings| bindings.allocator = allocator;
     // A `Value.Map` in a result row is a managed std.StringHashMap that stored

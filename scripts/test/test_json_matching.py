@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 """Test JSON matching in extended_test_runner.py"""
 
+import os
 import subprocess
 import sys
+
+# Queries go to a server of this script's own, through `gq`.
+if "TS_PORT" not in os.environ:
+    _wrapper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib", "with_throwaway_server.sh")
+    os.chdir(os.path.join(os.path.dirname(_wrapper), "..", ".."))
+    os.execvp("bash", ["bash", _wrapper, sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
 
 
 def test_batch_update_properties():
@@ -12,16 +19,14 @@ def test_batch_update_properties():
 
     # Clean database
     subprocess.run(
-        ["./zig-out/bin/geode", "query", "--server 127.0.0.1:3141 --insecure", "MATCH (n) DELETE n"],
+        ["gq", "MATCH (n) DELETE n"],
         capture_output=True,
     )
 
     # Setup: Create users
     subprocess.run(
         [
-            "./zig-out/bin/geode",
-            "query",
-            "--server 127.0.0.1:3141 --insecure",
+            "gq",
             "--format",
             "json",
             "CREATE (:User {name: 'Alice'}), (:User {name: 'Bob', age: 25})",
@@ -32,9 +37,7 @@ def test_batch_update_properties():
     # Execute the batch update query
     result = subprocess.run(
         [
-            "./zig-out/bin/geode",
-            "query",
-            "--server 127.0.0.1:3141 --insecure",
+            "gq",
             "--format",
             "json",
             "MATCH (u:User) WHERE u.age IS NULL SET u.age = 0 RETURN count(u)",

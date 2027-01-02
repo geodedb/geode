@@ -520,7 +520,7 @@ pub const HopScope = struct {
         return .{ .ctx = self, .allowFn = stepAllowedErased };
     }
 
-    fn stepAllowedErased(ctx: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) bool {
+    fn stepAllowedErased(ctx: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool {
         const self: *HopScope = @ptrCast(@alignCast(ctx));
         return self.stepAllowed(store, edge, next_node_id);
     }
@@ -915,6 +915,8 @@ fn fastPathClause(comptime field: []const u8) FastPathClause {
         "detach_delete",
         // SONNY-2698: which stage `group_by` and `having` belong to.
         "return_grouping",
+        // A LET's own part, with no MATCH.
+            "let_definitions",
     };
     inline for (declines) |name| {
         if (comptime std.mem.eql(u8, name, field)) return .declines;
@@ -1185,7 +1187,7 @@ pub fn countNodesFastPath(
         break :blk fallback_read_view.getReadStore();
     };
     const n: usize = if (plan.label) |label|
-        store.countNodesByLabel(filter_graph, label, filter_tenant)
+        try store.countNodesByLabelForTenant(filter_graph, label, filter_tenant)
     else
         try store.countNodesForGraph(filter_graph, filter_tenant);
 
@@ -1195,16 +1197,16 @@ pub fn countNodesFastPath(
     return try buildCountFastPathResult(allocator, plan.column_name, n);
 }
 
-// CANARY: REQ=REQ-QUIC-HC-146; FEATURE="QUIC High-Concurrency Reads"; ASPECT=GraphLockFreeLabelCount; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=execution; UPDATED=2026-05-28
+// CANARY: REQ=REQ-QUIC-HC-146; FEATURE="QUIC High-Concurrency Reads"; ASPECT=LabelRefcountCount; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=execution; UPDATED=2026-05-28
 /// Narrow count-only fast path for the QUIC handler's hot read shape.
 ///
 /// The general `countNodesFastPath` must be prepared to scan unlabeled nodes or
 /// tenant-filtered label postings, so the transport handler historically took a
 /// graph SHARED lock before calling it. The common high-concurrency query,
 /// `MATCH (n:<Label>) RETURN count(n)`, can be answered from GraphStore's
-/// maintained graph+label refcount under its own short mutex. That avoids
-/// thousands of graph-rwlock acquisitions during mixed read/write fan-out while
-/// preserving the locked fallback for every broader shape.
+/// maintained graph+label refcount under its own short mutex. The counter moves
+/// while a statement runs, so the caller holds the graph (GAP-0959,
+/// `server/read_regime.zig`).
 pub fn countNodesLabelRefcountFastPath(
     allocator: std.mem.Allocator,
     q: ast.Query,
@@ -2345,7 +2347,7 @@ pub fn pointWriteFastPath(
     }
     for (q.remove_clauses) |rc| {
         const pa = rc.Property; // gated above
-        property_mutation.removeNodeProperty(store, node_ptr, pa.property);
+        try property_mutation.removeNodeProperty(store, node_ptr, pa.property);
     }
 
     // --- Build the result exactly like the legacy loop ---
@@ -7032,7 +7034,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
             switch (remove_clause) {
                 .Property => |prop| {
                     if (binding.vars.get(prop.object)) |target_node| {
-                        property_mutation.removeNodeProperty(store, target_node, prop.property);
+                        try property_mutation.removeNodeProperty(store, target_node, prop.property);
                     } else if (binding.edge_vars.get(prop.object)) |target_edge| {
                         property_mutation.removeEdgeProperty(store, target_edge, prop.property);
                     }
@@ -7728,7 +7730,7 @@ fn applyPathEndWrites(
     for (remove_clauses) |rc| {
         switch (rc) {
             .Property => |prop| if (pathEnd(prop.object, left, right, left_var, right_var)) |node| {
-                property_mutation.removeNodeProperty(store, node, prop.property);
+                try property_mutation.removeNodeProperty(store, node, prop.property);
             },
             .Labels => |lr| if (pathEnd(lr.node, left, right, left_var, right_var)) |node| {
                 for (lr.labels) |label| try property_mutation.removeNodeLabel(store, node.id, label);
@@ -8071,11 +8073,11 @@ fn executeSingleHopEdgeTraversal(
                             property_mutation.removeEdgeProperty(store, edge_ptr, prop.property);
                         } else if (left_node_var != null and std.mem.eql(u8, prop.object, left_node_var.?)) {
                             if (try store.nodes.getOrHydratePtr(left_node.id)) |node_ptr| {
-                                property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                             }
                         } else if (right_node_var != null and std.mem.eql(u8, prop.object, right_node_var.?)) {
                             if (try store.nodes.getOrHydratePtr(right_node_ptr.id)) |node_ptr| {
-                                property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                             }
                         }
                     },
@@ -8842,7 +8844,7 @@ pub fn applySetRemoveOverRows(
                 .Node => |node| switch (rc) {
                     .Property => |prop| {
                         const node_ptr = (try store.nodes.getOrHydratePtr(node.id)) orelse return error.NodeNotFound;
-                        property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                        try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                     },
                     .Labels => |lr| for (lr.labels) |label| try property_mutation.removeNodeLabel(store, node.id, label),
                 },
@@ -10370,7 +10372,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                         .Property => |prop| {
                             if (std.mem.eql(u8, prop.object, match_variable orelse "")) {
                                 if (try store.nodes.getOrHydratePtr(node.id)) |node_ptr| {
-                                    property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                    try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                                 }
                             }
                         },
@@ -10890,7 +10892,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                                 // (post-warm-reopen) nodes. Safe: REMOVE runs on the
                                 // write path (per-graph EXCLUSIVE lock).
                                 if (try store.nodes.getOrHydratePtr(node.id)) |node_ptr| {
-                                    property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                    try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                                 }
                             }
                         },

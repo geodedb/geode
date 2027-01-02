@@ -691,3 +691,22 @@ test "SONNY-6442 (7) no geode service waits for Vault, MinIO or Redis, and the d
     }
     try testing.expectEqual(@as(usize, 0), bad);
 }
+
+// CANARY: REQ=REQ-AUDIT-SYSTEMD-STOP-TIME; FEATURE="Deployment"; ASPECT=StopGracePeriod; STATUS=TESTED; TEST=tests/test_sonny6430_deploy_docs_truth.zig; OWNER=deployment; UPDATED=2026-12-24
+// The server units had no stop time, so systemd killed a server that still
+// wrote its data 90 seconds after the stop.
+test "audit: the systemd server units give the stop the time the documentation names" {
+    const allocator = testing.allocator;
+    const doc = try readRepoFile(allocator, "docs/SERVER_FEATURES.md");
+    defer allocator.free(doc);
+    const setting = "TimeoutStopSec=300";
+    try testing.expect(std.mem.indexOf(u8, doc, "`" ++ setting ++ "`") != null);
+    for ([_][]const u8{ "deployment/systemd/geode.service", "deployment/systemd/geode@.service" }) |file| {
+        const unit = try readRepoFile(allocator, file);
+        defer allocator.free(unit);
+        errdefer std.debug.print("{s} does not set {s}\n", .{ file, setting });
+        const service = std.mem.indexOf(u8, unit, "[Service]") orelse return error.NoServiceSection;
+        const end = std.mem.indexOfPos(u8, unit, service + 1, "\n[") orelse unit.len;
+        try testing.expect(std.mem.indexOf(u8, unit[service..end], "\n" ++ setting ++ "\n") != null);
+    }
+}

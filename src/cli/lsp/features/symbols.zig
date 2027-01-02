@@ -6,6 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const protocol = @import("../protocol.zig");
 const Document = @import("../document.zig").Document;
+const countSteps = @import("../document.zig").countSteps;
 const geode = @import("geode");
 const ast_cache = @import("../ast_cache.zig");
 
@@ -16,7 +17,8 @@ const ast_cache = @import("../ast_cache.zig");
 
 /// Provide document symbols for outline view
 pub fn provideDocumentSymbols(allocator: Allocator, doc: *const Document) ![]protocol.DocumentSymbol {
-    var symbols = std.ArrayList(protocol.DocumentSymbol).initCapacity(allocator, 16) catch return error.OutOfMemory;
+    // Empty until the text has parsed: the fallback makes a list of its own.
+    var symbols: std.ArrayList(protocol.DocumentSymbol) = .empty;
     errdefer symbols.deinit(allocator);
 
     // Try to parse the document.
@@ -31,8 +33,10 @@ pub fn provideDocumentSymbols(allocator: Allocator, doc: *const Document) ![]pro
     switch (dp.outcome().*) {
         .Ok => |result| {
             // Extract symbols from the AST
+            var places = try SymbolIndex.init(allocator, doc.text);
+            defer places.deinit();
             for (result.program.statements) |stmt| {
-                try extractSymbolsFromStatement(allocator, &symbols, doc, stmt);
+                try extractSymbolsFromStatement(allocator, &symbols, &places, stmt);
             }
         },
         .Err => {
@@ -44,25 +48,25 @@ pub fn provideDocumentSymbols(allocator: Allocator, doc: *const Document) ![]pro
     return symbols.toOwnedSlice(allocator);
 }
 
-fn extractSymbolsFromStatement(allocator: Allocator, symbols: *std.ArrayList(protocol.DocumentSymbol), doc: *const Document, stmt: anytype) !void {
+fn extractSymbolsFromStatement(allocator: Allocator, symbols: *std.ArrayList(protocol.DocumentSymbol), places: *const SymbolIndex, stmt: anytype) !void {
     switch (stmt) {
         .Query => |query| {
-            try extractSymbolsFromQuery(allocator, symbols, doc, query);
+            try extractSymbolsFromQuery(allocator, symbols, places, query);
         },
         .Union => |union_q| {
-            try extractSymbolsFromQuery(allocator, symbols, doc, union_q.first);
+            try extractSymbolsFromQuery(allocator, symbols, places, union_q.first);
             for (union_q.tails) |part| {
-                try extractSymbolsFromQuery(allocator, symbols, doc, part.query);
+                try extractSymbolsFromQuery(allocator, symbols, places, part.query);
             }
         },
         else => {},
     }
 }
 
-fn extractSymbolsFromQuery(allocator: Allocator, symbols: *std.ArrayList(protocol.DocumentSymbol), doc: *const Document, query: anytype) !void {
+fn extractSymbolsFromQuery(allocator: Allocator, symbols: *std.ArrayList(protocol.DocumentSymbol), places: *const SymbolIndex, query: anytype) !void {
     // Extract from LET bindings
     for (query.let_bindings) |binding| {
-        if (findSymbolPosition(doc.text, binding.variable, .let_binding)) |pos| {
+        if (places.find(binding.variable, .let_binding)) |pos| {
             try symbols.append(allocator, .{
                 .name = binding.variable,
                 .detail = "LET binding",
@@ -74,7 +78,7 @@ fn extractSymbolsFromQuery(allocator: Allocator, symbols: *std.ArrayList(protoco
     }
 
     for (query.inline_let_bindings) |binding| {
-        if (findSymbolPosition(doc.text, binding.variable, .let_binding)) |pos| {
+        if (places.find(binding.variable, .let_binding)) |pos| {
             try symbols.append(allocator, .{
                 .name = binding.variable,
                 .detail = "LET binding",
@@ -89,7 +93,7 @@ fn extractSymbolsFromQuery(allocator: Allocator, symbols: *std.ArrayList(protoco
     for (query.match.chains) |chain| {
         // Path variable
         if (chain.name) |name| {
-            if (findSymbolPosition(doc.text, name, .path_pattern)) |pos| {
+            if (places.find(name, .path_pattern)) |pos| {
                 try symbols.append(allocator, .{
                     .name = name,
                     .detail = "Path variable",
@@ -107,7 +111,7 @@ fn extractSymbolsFromQuery(allocator: Allocator, symbols: *std.ArrayList(protoco
                     head.labels[0]
                 else
                     "Node";
-                if (findSymbolPosition(doc.text, name, .node_pattern)) |pos| {
+                if (places.find(name, .node_pattern)) |pos| {
                     try symbols.append(allocator, .{
                         .name = name,
                         .detail = label_detail,
@@ -127,7 +131,7 @@ fn extractSymbolsFromQuery(allocator: Allocator, symbols: *std.ArrayList(protoco
                     hop.left.labels[0]
                 else
                     "Node";
-                if (findSymbolPosition(doc.text, name, .node_pattern)) |pos| {
+                if (places.find(name, .node_pattern)) |pos| {
                     try symbols.append(allocator, .{
                         .name = name,
                         .detail = label_detail,
@@ -144,7 +148,7 @@ fn extractSymbolsFromQuery(allocator: Allocator, symbols: *std.ArrayList(protoco
                     hop.rel.types[0]
                 else
                     "Relationship";
-                if (findSymbolPosition(doc.text, name, .rel_pattern)) |pos| {
+                if (places.find(name, .rel_pattern)) |pos| {
                     try symbols.append(allocator, .{
                         .name = name,
                         .detail = type_detail,
@@ -161,7 +165,7 @@ fn extractSymbolsFromQuery(allocator: Allocator, symbols: *std.ArrayList(protoco
                     hop.right.labels[0]
                 else
                     "Node";
-                if (findSymbolPosition(doc.text, name, .node_pattern)) |pos| {
+                if (places.find(name, .node_pattern)) |pos| {
                     try symbols.append(allocator, .{
                         .name = name,
                         .detail = label_detail,
@@ -178,7 +182,7 @@ fn extractSymbolsFromQuery(allocator: Allocator, symbols: *std.ArrayList(protoco
     if (query.with_clause) |with| {
         for (with.items) |item| {
             if (item.alias) |alias| {
-                if (findSymbolPosition(doc.text, alias, .with_alias)) |pos| {
+                if (places.find(alias, .with_alias)) |pos| {
                     try symbols.append(allocator, .{
                         .name = alias,
                         .detail = "WITH alias",
@@ -194,7 +198,7 @@ fn extractSymbolsFromQuery(allocator: Allocator, symbols: *std.ArrayList(protoco
     // Extract from RETURN aliases
     for (query.ret.items) |item| {
         if (item.alias) |alias| {
-            if (findSymbolPosition(doc.text, alias, .return_alias)) |pos| {
+            if (places.find(alias, .return_alias)) |pos| {
                 try symbols.append(allocator, .{
                     .name = alias,
                     .detail = "RETURN alias",
@@ -208,7 +212,7 @@ fn extractSymbolsFromQuery(allocator: Allocator, symbols: *std.ArrayList(protoco
 
     // Recurse into next query
     if (query.next_query) |next| {
-        try extractSymbolsFromQuery(allocator, symbols, doc, next.*);
+        try extractSymbolsFromQuery(allocator, symbols, places, next.*);
     }
 }
 
@@ -226,134 +230,109 @@ const SymbolPositionResult = struct {
     selectionRange: protocol.Range,
 };
 
-fn findSymbolPosition(text: []const u8, name: []const u8, search_type: SymbolSearchType) ?SymbolPositionResult {
-    var line: u32 = 0;
-    var line_start: usize = 0;
-    var i: usize = 0;
-    var in_string = false;
-    var string_char: u8 = 0;
+fn isNameChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
+}
 
-    while (i < text.len) {
-        // Track newlines
-        if (text[i] == '\n') {
-            line += 1;
-            line_start = i + 1;
-            i += 1;
-            continue;
+fn skipBlanks(text: []const u8, from: usize) usize {
+    var i = from;
+    while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
+    return i;
+}
+
+/// Where each name stands first in each role, found in one pass: a search for
+/// every symbol costs the text's length each time.
+const SymbolIndex = struct {
+    map: std.HashMapUnmanaged(Key, SymbolPositionResult, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
+    allocator: Allocator,
+
+    const Key = struct { role: SymbolSearchType, name: []const u8 };
+    const KeyContext = struct {
+        pub fn hash(_: KeyContext, key: Key) u64 {
+            return std.hash.Wyhash.hash(@intFromEnum(key.role), key.name);
         }
-
-        // Skip strings
-        if (!in_string and (text[i] == '\'' or text[i] == '"')) {
-            in_string = true;
-            string_char = text[i];
-            i += 1;
-            continue;
+        pub fn eql(_: KeyContext, a: Key, b: Key) bool {
+            return a.role == b.role and std.mem.eql(u8, a.name, b.name);
         }
-        if (in_string) {
-            if (text[i] == string_char and (i == 0 or text[i - 1] != '\\')) {
-                in_string = false;
-            }
-            i += 1;
-            continue;
+    };
+
+    fn init(allocator: Allocator, text: []const u8) !SymbolIndex {
+        var self: SymbolIndex = .{ .allocator = allocator };
+        errdefer self.deinit();
+        var line: u32 = 0;
+        var line_start: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            const c = text[i];
+            if (c == '\n') {
+                line += 1;
+                i += 1;
+                line_start = i;
+            } else if (c == '\'' or c == '"') {
+                i += 1;
+                while (i < text.len and !(text[i] == c and text[i - 1] != '\\')) : (i += 1) {
+                    if (text[i] == '\n') {
+                        line += 1;
+                        line_start = i + 1;
+                    }
+                }
+                i += 1;
+            } else if (c == '(' or c == '[') {
+                const start = skipBlanks(text, i + 1);
+                const end = nameEnd(text, start);
+                const after: u8 = if (end < text.len) text[end] else 0;
+                if (end > start and std.mem.indexOfScalar(u8, if (c == '(') "): \t{" else "]: \t{*", after) != null) {
+                    try self.put(if (c == '(') .node_pattern else .rel_pattern, text, start, end, line, line_start);
+                }
+                i += 1;
+            } else if (isNameChar(c)) {
+                const end = nameEnd(text, i);
+                const word = text[i..end];
+                const equals = skipBlanks(text, end);
+                if (equals < text.len and text[equals] == '=') {
+                    const open = skipBlanks(text, equals + 1);
+                    if (open < text.len and text[open] == '(') try self.put(.path_pattern, text, i, end, line, line_start);
+                }
+                const is_as = std.ascii.eqlIgnoreCase(word, "AS");
+                if (is_as or std.ascii.eqlIgnoreCase(word, "LET")) {
+                    var start = skipBlanks(text, end);
+                    if (!is_as and start < text.len and text[start] == '$') start += 1;
+                    const name_end = nameEnd(text, start);
+                    if (name_end > start) for (if (is_as) &[_]SymbolSearchType{ .with_alias, .return_alias } else &[_]SymbolSearchType{.let_binding}) |role| {
+                        try self.put(role, text, start, name_end, line, line_start);
+                    };
+                }
+                i = end;
+            } else i += 1;
         }
-
-        // Check for pattern based on type
-        const found_pos: ?usize = switch (search_type) {
-            .node_pattern => findNodePatternForSymbol(text, i, name),
-            .rel_pattern => findRelPatternForSymbol(text, i, name),
-            .path_pattern => findPathPatternForSymbol(text, i, name),
-            .with_alias, .return_alias => findAliasPatternForSymbol(text, i, name),
-            .let_binding => findLetPatternForSymbol(text, i, name),
-        };
-
-        if (found_pos) |pos| {
-            const char_start: u32 = @intCast(pos - line_start);
-            const char_end: u32 = char_start + @as(u32, @intCast(name.len));
-            return SymbolPositionResult{
-                .range = .{
-                    .start = .{ .line = line, .character = char_start },
-                    .end = .{ .line = line, .character = char_end },
-                },
-                .selectionRange = .{
-                    .start = .{ .line = line, .character = char_start },
-                    .end = .{ .line = line, .character = char_end },
-                },
-            };
-        }
-
-        i += 1;
+        countSteps(text.len);
+        return self;
     }
 
-    return null;
-}
+    fn nameEnd(text: []const u8, start: usize) usize {
+        var i = start;
+        while (i < text.len and isNameChar(text[i])) i += 1;
+        return i;
+    }
 
-fn findNodePatternForSymbol(text: []const u8, pos: usize, name: []const u8) ?usize {
-    if (pos >= text.len or text[pos] != '(') return null;
-    var i = pos + 1;
-    while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
-    if (i + name.len > text.len) return null;
-    if (!std.mem.eql(u8, text[i .. i + name.len], name)) return null;
-    const end = i + name.len;
-    if (end >= text.len) return null;
-    const next = text[end];
-    if (next == ')' or next == ':' or next == ' ' or next == '\t' or next == '{') return i;
-    return null;
-}
+    fn put(self: *SymbolIndex, role: SymbolSearchType, text: []const u8, start: usize, end: usize, line: u32, line_start: usize) !void {
+        const entry = try self.map.getOrPut(self.allocator, .{ .role = role, .name = text[start..end] });
+        if (entry.found_existing) return;
+        const range: protocol.Range = .{
+            .start = .{ .line = line, .character = @intCast(start - line_start) },
+            .end = .{ .line = line, .character = @intCast(end - line_start) },
+        };
+        entry.value_ptr.* = .{ .range = range, .selectionRange = range };
+    }
 
-fn findRelPatternForSymbol(text: []const u8, pos: usize, name: []const u8) ?usize {
-    if (pos >= text.len or text[pos] != '[') return null;
-    var i = pos + 1;
-    while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
-    if (i + name.len > text.len) return null;
-    if (!std.mem.eql(u8, text[i .. i + name.len], name)) return null;
-    const end = i + name.len;
-    if (end >= text.len) return null;
-    const next = text[end];
-    if (next == ']' or next == ':' or next == ' ' or next == '\t' or next == '{' or next == '*') return i;
-    return null;
-}
+    fn find(self: *const SymbolIndex, name: []const u8, role: SymbolSearchType) ?SymbolPositionResult {
+        return self.map.get(.{ .role = role, .name = name });
+    }
 
-fn findPathPatternForSymbol(text: []const u8, pos: usize, name: []const u8) ?usize {
-    // Look for "name = (" pattern
-    if (pos + name.len + 3 > text.len) return null;
-    if (!std.mem.eql(u8, text[pos .. pos + name.len], name)) return null;
-    var i = pos + name.len;
-    while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
-    if (i >= text.len or text[i] != '=') return null;
-    i += 1;
-    while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
-    if (i >= text.len or text[i] != '(') return null;
-    // Check word boundary before name
-    if (pos > 0 and std.ascii.isAlphanumeric(text[pos - 1])) return null;
-    return pos;
-}
-
-fn findAliasPatternForSymbol(text: []const u8, pos: usize, name: []const u8) ?usize {
-    // Look for "AS name" pattern
-    if (pos + 2 > text.len) return null;
-    if (!std.ascii.eqlIgnoreCase(text[pos .. pos + 2], "AS")) return null;
-    var i = pos + 2;
-    while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
-    if (i + name.len > text.len) return null;
-    if (!std.mem.eql(u8, text[i .. i + name.len], name)) return null;
-    const end = i + name.len;
-    if (end < text.len and std.ascii.isAlphanumeric(text[end])) return null;
-    return i;
-}
-
-fn findLetPatternForSymbol(text: []const u8, pos: usize, name: []const u8) ?usize {
-    if (pos + 3 > text.len) return null;
-    if (!std.ascii.eqlIgnoreCase(text[pos .. pos + 3], "LET")) return null;
-    var i = pos + 3;
-    while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
-    // Skip $ if present
-    if (i < text.len and text[i] == '$') i += 1;
-    if (i + name.len > text.len) return null;
-    if (!std.mem.eql(u8, text[i .. i + name.len], name)) return null;
-    const end = i + name.len;
-    if (end < text.len and std.ascii.isAlphanumeric(text[end])) return null;
-    return i;
-}
+    fn deinit(self: *SymbolIndex) void {
+        self.map.deinit(self.allocator);
+    }
+};
 
 /// Fallback text-based symbol extraction when parsing fails
 fn extractSymbolsFromText(allocator: Allocator, doc: *const Document) ![]protocol.DocumentSymbol {

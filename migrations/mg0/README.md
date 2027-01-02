@@ -84,31 +84,33 @@ The migration files create a rich social network graph with:
 
 ### Loading the Dataset
 
-1. **Start Geode server:**
+These files do not load as they stand: the server refuses their `--` comment
+lines (42000), and with those removed files 002 to 004 are still refused (wrong
+number of arguments, or an unsupported write shape).
+
+The commands below write to the server `GEODE_DSN` names. Use a server and data
+directory of your own, never one that holds data you keep.
+
+1. **Start a Geode server** (set `GEODE_ADMIN_PASSWORD` for its first start):
 
 ```bash
-./zig-out/bin/geode serve --data_dir ./data
+./zig-out/bin/geode serve --listen 127.0.0.1:<port> --data-dir <new directory>
 ```
 
-1. **Run migrations in order:**
+1. **Run the migrations in order,** from the repository root:
 
 ```bash
-# Using the Geode client
-./zig-out/bin/geode query --migrate migrations/
-
-# Or run individually
-./zig-out/bin/geode query < migrations/001_social_network_schema.gql
-./zig-out/bin/geode query < migrations/002_social_network_data.gql
-./zig-out/bin/geode query < migrations/003_social_network_relationships.gql
-./zig-out/bin/geode query < migrations/004_social_network_events_products.gql
+for file in migrations/mg0/00[1-4]_*.gql; do
+    ./zig-out/bin/geode query - --dsn "$GEODE_DSN" < "$file"
+done
 ```
 
 1. **Verify the data:**
 
 ```bash
 # Count nodes and edges
-./zig-out/bin/geode query "MATCH (n) RETURN count(n) AS node_count"
-./zig-out/bin/geode query "MATCH ()-[r]->() RETURN count(r) AS edge_count"
+./zig-out/bin/geode query "MATCH (n) RETURN count(n) AS node_count" --dsn "$GEODE_DSN"
+./zig-out/bin/geode query "MATCH ()-[r]->() RETURN count(r) AS edge_count" --dsn "$GEODE_DSN"
 ```
 
 ## Example Queries

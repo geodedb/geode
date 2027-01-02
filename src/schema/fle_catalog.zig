@@ -34,6 +34,17 @@ pub const SchemaCatalog = struct {
     /// field encrypted at all" answer the read and write paths check first.
     is_global: bool = false,
 
+    /// SEC-011: counts every change to a catalog
+    /// (`security/authorization_epoch.zig`).
+    pub var changes: std.atomic.Value(u64) = .init(0);
+    /// How many of them this thread made (`authorization_epoch.ofRequest`).
+    pub threadlocal var own_changes: u64 = 0;
+
+    fn changed() void {
+        own_changes +%= 1;
+        _ = changes.fetchAdd(1, .acq_rel);
+    }
+
     /// Initialize a new schema catalog
     pub fn init(allocator: std.mem.Allocator) SchemaCatalog {
         return .{
@@ -55,6 +66,7 @@ pub const SchemaCatalog = struct {
     pub fn reset(self: *SchemaCatalog) void {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         self.clearSchemasLocked();
         self.schemas = std.StringHashMap(*annotations.TypeMetadata).init(self.allocator);
@@ -62,6 +74,7 @@ pub const SchemaCatalog = struct {
     }
 
     fn clearSchemasLocked(self: *SchemaCatalog) void {
+        noteChanged();
         // Each key is its type's own name copy (`type_name`).
         freeSchemaMap(self.allocator, &self.schemas);
     }
@@ -78,6 +91,7 @@ pub const SchemaCatalog = struct {
     ) !void {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         // Check if type already exists
         if (self.schemas.contains(type_name)) {
@@ -105,6 +119,7 @@ pub const SchemaCatalog = struct {
     /// SONNY-6327: the global catalog now holds a field (caller holds the
     /// mutex). Never lowered except by `resetGlobalCatalog`.
     fn noteFieldsLocked(self: *SchemaCatalog) void {
+        noteChanged();
         if (self.is_global and self.schemas.count() > 0) global_has_fields.store(true, .release);
     }
 
@@ -172,6 +187,18 @@ pub const SchemaCatalog = struct {
             if (std.mem.eql(u8, r, allowed)) return true;
         }
         return false;
+    }
+
+    /// Is `role` on the visibility list of every field the type encrypts?
+    /// True for a type that encrypts none.
+    pub fn roleListedForType(self: *SchemaCatalog, type_name: []const u8, role: ?[]const u8) bool {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+
+        const type_meta = self.schemas.get(type_name) orelse return true;
+        var it = type_meta.fields.valueIterator();
+        while (it.next()) |f| if (f.isEncrypted() and !canReadLocked(f, role)) return false;
+        return true;
     }
 
     /// Everything a read of the field needs, in one lock acquisition.
@@ -291,6 +318,39 @@ pub const SchemaCatalog = struct {
         return false;
     }
 
+    /// Does the type `type_name` encrypt a field?
+    pub fn typeEncryptsAnyField(self: *SchemaCatalog, type_name: []const u8) bool {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+
+        const type_meta = self.schemas.get(type_name) orelse return false;
+        var it = type_meta.fields.valueIterator();
+        while (it.next()) |f| if (f.isEncrypted()) return true;
+        return false;
+    }
+
+    /// Copies of the names of the types that encrypt `field_name`.
+    pub fn typesEncryptingField(self: *SchemaCatalog, allocator: std.mem.Allocator, field_name: []const u8) error{OutOfMemory}![][]u8 {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+
+        var out: std.ArrayListUnmanaged([]u8) = .empty;
+        errdefer {
+            for (out.items) |t| allocator.free(t);
+            out.deinit(allocator);
+        }
+        var it = self.schemas.iterator();
+        while (it.next()) |entry| {
+            if (!entry.value_ptr.*.isFieldEncrypted(field_name)) continue;
+            const name = try allocator.dupe(u8, entry.key_ptr.*);
+            out.append(allocator, name) catch |err| {
+                allocator.free(name);
+                return err;
+            };
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
     /// Check if a field in a type is searchable (has blind index)
     /// Thread-safe operation
     pub fn isFieldSearchable(
@@ -312,8 +372,10 @@ pub const SchemaCatalog = struct {
     pub fn removeType(self: *SchemaCatalog, type_name: []const u8) !void {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         if (self.schemas.fetchRemove(type_name)) |kv| {
+            noteChanged();
             destroyTypeMeta(self.allocator, kv.value);
             self.allocator.free(kv.key);
         } else {
@@ -362,6 +424,7 @@ pub const SchemaCatalog = struct {
     ) !void {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         // Deep-copy the field metadata so the catalog owns all strings.
         // The caller's strings (e.g. AST nodes) may be freed after this call.
@@ -440,6 +503,7 @@ pub const SchemaCatalog = struct {
     ) !void {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         // Get the type metadata (mutable)
         const type_meta = self.schemas.get(type_name) orelse return error.TypeNotFound;
@@ -493,6 +557,7 @@ pub const SchemaCatalog = struct {
     ) !void {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         // Get the type metadata (mutable)
         const type_meta = self.schemas.get(type_name) orelse return error.TypeNotFound;
@@ -632,8 +697,20 @@ var global_load_failure: ?anyerror = null;
 var global_loaded: bool = false;
 /// SONNY-6327: the global catalog holds at least one field. Read without a
 /// lock (`globalHasFields`), so a deployment with no FLE field configured
-/// pays no lock on its string reads and writes.
+/// pays no lock on its property reads and writes.
 var global_has_fields: std.atomic.Value(bool) = .init(false);
+
+/// Moves whenever a type or field of a catalog changes: what was read before
+/// (`fle_values.Types`) is read again.
+var generation: std.atomic.Value(u64) = .init(1);
+
+fn noteChanged() void {
+    _ = generation.fetchAdd(1, .acq_rel);
+}
+
+pub fn currentGeneration() u64 {
+    return generation.load(.acquire);
+}
 
 /// SONNY-6327: does the global catalog hold any field? Lock-free.
 pub fn globalHasFields() bool {

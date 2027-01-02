@@ -280,6 +280,7 @@ systemd.services.geode = {
     MemoryMax = "20GB";       # Hard memory limit
     CPUQuota = "800%";        # 8 CPU cores max
     IOWeight = 500;           # I/O priority
+    TimeoutStopSec = 300;     # Time for the final flush (SERVER_FEATURES.md 1.5)
   };
 
   # Restart policy
@@ -660,7 +661,7 @@ spec:
           name: geode-config
       - name: geode-logs
         emptyDir: {}
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 300
 
 ---
 # geode-service.yml

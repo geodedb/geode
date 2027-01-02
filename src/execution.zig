@@ -346,6 +346,8 @@ pub const executeLegacyQueryWithResolvedParams = query_execution.executeLegacyQu
 // Re-export value utilities for backward compatibility (M1 Phase 12 extraction)
 pub const duplicateResult = value_utilities.duplicateResult;
 pub const ownGraphEntities = value_utilities.ownGraphEntities;
+pub const ownResultValues = value_utilities.ownResultValues;
+pub const ownResult = value_utilities.ownResult;
 pub const duplicateValue = value_utilities.duplicateValue;
 pub const freeValue = value_utilities.freeValue;
 pub const writeValue = value_utilities.writeValue;
@@ -648,10 +650,6 @@ pub fn cleanupCatalogInstance() void {
     }
 }
 
-// Re-export FLE hooks for backward compatibility (made public for CRUD module)
-pub const encryptPropertyIfNeeded = fle_hooks_mod.encryptPropertyIfNeeded;
-pub const encryptEdgePropertyIfNeeded = fle_hooks_mod.encryptEdgePropertyIfNeeded;
-
 // CANARY: REQ=REQ-M10-CONSTANTS-001; FEATURE="CodeQuality"; ASPECT=MAGIC_NUMBERS; STATUS=EXEMPT; OWNER=core; UPDATED=2025-10-17
 // Execution limits and validation thresholds
 const MAX_COLUMNS_PER_RESULT = 1_000_000; // Maximum columns in ExecutionResult (memory safety validation)
@@ -796,6 +794,10 @@ pub const ExecutionContext = struct {
     strict_offset_validation: bool = false, // If true, reject OFFSET without ORDER BY
     // Match guard overrides (when null, env-based defaults apply)
     match_max_results: ?usize = null,
+    /// The rows the transport can send: a statement that changes something
+    /// and answers more is undone (error.ResultTooLarge) instead of
+    /// committed with an answer that cannot be sent.
+    max_result_rows: ?usize = null,
     match_max_frontier: ?usize = null,
     // Node/edge bindings from MATCH clauses (variable name -> node/edge ID)
     bindings: ?*std.StringHashMap(Binding) = null,
@@ -949,6 +951,10 @@ pub const OwnedGraphEntities = struct {
     /// result's rows keep (`adoptPath`), allocated on `allocator`. The nodes
     /// and relationships they point at are not the arrays' to free.
     path_nodes: std.ArrayList([]const *const graph_store.Node) = .empty,
+    // CANARY: REQ=REQ-RD-5-READ-CHECKPOINT; FEATURE="ExecutionResultOwnership"; ASPECT=ExtendedValues; STATUS=TESTED; TEST=tests/test_audit_read_escape.zig; OWNER=execution; UPDATED=2026-12-23
+    /// RD-5: the memory of the rows' extended values (a stored list, a Text, a
+    /// Url, a vector), which `freeValue` does not free: an arena on `allocator`.
+    values: std.heap.ArenaAllocator.State = .init,
     path_edges: std.ArrayList([]const *const graph_store.Edge) = .empty,
     /// SONNY-6613: the trackers `link` keeps alive with this one.
     next: ?*OwnedGraphEntities = null,
@@ -1010,7 +1016,8 @@ pub const OwnedGraphEntities = struct {
             other.next = null;
             self.link(rest);
         }
-        other.deinit();
+        // An arena stays with its tracker, which has nothing else left.
+        if (other.values.used_list != null) self.link(other) else other.deinit();
     }
 
     /// SONNY-6613: keep `other` (and the trackers linked to it) alive until
@@ -1116,6 +1123,7 @@ pub const OwnedGraphEntities = struct {
         self.path_nodes.deinit(allocator);
         for (self.path_edges.items) |edges| allocator.free(edges);
         self.path_edges.deinit(allocator);
+        self.values.promote(allocator).deinit();
         allocator.destroy(self);
     }
 };
@@ -1798,14 +1806,55 @@ pub fn validateProgramShapes(program: *const ast.Program, context: ExecutionCont
 /// SONNY-6449: an executor entry point runs its statements with a scratch
 /// arena (`query_arena.StatementScratch`): the transport's, or one it opens
 /// for an embedded caller. A result that may borrow from an arena it opened
-/// is copied out of it first: its values (`ownResultValues`) and its nodes
-/// and relationships (`ownGraphEntities`), as the gRPC server keeps a result
+/// is copied out of it first (`value_utilities.ownResult`), as the gRPC server keeps a result
 /// past its request.
 pub fn detachFromStatementScratch(allocator: std.mem.Allocator, scratch: *const query_arena.StatementScratch, result: *ExecutionResult) !void {
     if (!scratch.used()) return;
     errdefer result.deinit(allocator);
-    try value_utilities.ownResultValues(allocator, result);
-    try value_utilities.ownGraphEntities(allocator, result);
+    try value_utilities.ownResult(allocator, result);
+}
+
+// CANARY: REQ=REQ-AUDIT-R4-M1-STORED-BY-EARLIER; FEATURE="WireProtocol"; ASPECT=ProgramStored; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=execution; UPDATED=2026-12-23
+/// What this thread's last program (`executeProgramWithContext`) has stored,
+/// whether it then succeeded or failed.
+pub const ProgramStored = struct {
+    /// It committed changes of its own: outside a transaction, or by COMMIT.
+    own: bool = false,
+    /// It committed the transaction that was open when it began.
+    earlier_txn: bool = false,
+    /// Its open transaction changed something.
+    pending: bool = false,
+
+    fn note(self: *ProgramStored, stmt: *const ast.Statement, changed: bool, in_txn: bool, txn_was_open: bool) void {
+        switch (stmt.*) {
+            .Commit => {
+                self.own = self.own or self.pending;
+                self.earlier_txn = self.earlier_txn or txn_was_open;
+                self.pending = false;
+            },
+            .Rollback => self.pending = false,
+            else => if (changed) {
+                if (in_txn and !writesTimeSeries(stmt)) self.pending = true else self.own = true;
+            },
+        }
+    }
+
+    /// The time-series store has no transactions: a ROLLBACK leaves the points.
+    fn writesTimeSeries(stmt: *const ast.Statement) bool {
+        if (stmt.* != .Call or stmt.Call != .Procedure or stmt.Call.Procedure.procedure != .Call) return false;
+        var buf: [64]u8 = undefined;
+        const name = @import("eval/function_arity.zig").calleeName(stmt.Call.Procedure.procedure.Call.callee, &buf) orelse return false;
+        return std.ascii.startsWithIgnoreCase(name, "geode.ts.");
+    }
+};
+pub threadlocal var program_stored: ProgramStored = .{};
+
+/// `program_stored` for a statement a transport ran by itself, without
+/// `executeProgramWithContext`: the one a PROFILE wraps.
+pub fn noteStatementRan(stmt: *const ast.Statement, in_txn: bool) void {
+    const actions = write_walk.statementActions(stmt, .{});
+    program_stored = .{};
+    program_stored.note(stmt, actions.schema or actions.write or actions.security, in_txn, in_txn);
 }
 
 pub fn executeProgramWithContext(allocator: std.mem.Allocator, program: *const ast.Program, context: ExecutionContext) !ExecutionResult {
@@ -1822,6 +1871,7 @@ pub fn executeProgramWithContext(allocator: std.mem.Allocator, program: *const a
     defer if (counts_open) {
         _ = update_counts.endProgram(outer_counts);
     };
+    if (t_entry_depth == 0) program_stored = .{};
     var result = try executeProgramInScratch(allocator, program, context);
     try detachFromStatementScratch(allocator, &scratch, &result);
     counts_open = false;
@@ -1945,6 +1995,21 @@ fn executeProgramInScratch(allocator: std.mem.Allocator, program: *const ast.Pro
     // transaction open before the program: none of its counts), so a
     // ROLLBACK takes back what its body counted.
     var txn_counts_mark: UpdateCounts = .{};
+    // The open transaction is one this program began.
+    var began_txn = false;
+
+    // The statement whose rows are the program's answer.
+    const answering = blk: {
+        var i = program.statements.len;
+        while (i > 0) {
+            i -= 1;
+            switch (program.statements[i]) {
+                .StartTransaction, .Commit, .Rollback => {},
+                else => break :blk i,
+            }
+        }
+        break :blk program.statements.len;
+    };
 
     for (program.statements, 0..) |stmt, stmt_idx| {
         // Determine if this statement is transaction control
@@ -1990,10 +2055,14 @@ fn executeProgramInScratch(allocator: std.mem.Allocator, program: *const ast.Pro
         // SONNY-6659: an auto-commit statement refused by a concurrent
         // writer (WriteConflict) was undone; it runs again, a bounded number
         // of times (`retryAfterWriteConflict`).
+        const counts_before = update_counts.committed();
+        var stmt_context = current_context;
+        // A read has nothing to undo: the transport sends what it can.
+        if (reads_only or stmt_idx != answering) stmt_context.max_result_rows = null;
         const stmt_result = retry: {
             var attempt: u32 = 0;
             while (true) : (attempt += 1) {
-                const r = executeStatementWithContext(allocator, stmt, current_context);
+                const r = executeStatementWithContext(allocator, stmt, stmt_context);
                 if (r) |_| {} else |err| {
                     if (retryAfterWriteConflict(err, current_context.transaction_state, attempt)) continue;
                 }
@@ -2016,6 +2085,13 @@ fn executeProgramInScratch(allocator: std.mem.Allocator, program: *const ast.Pro
             }
             return err;
         };
+        if (t_entry_depth == 1) {
+            const actions = write_walk.statementActions(&program.statements[stmt_idx], .{});
+            const changed = actions.schema or actions.write or actions.security or !std.meta.eql(counts_before, update_counts.committed());
+            const in_txn = current_context.transaction_state == .Active;
+            program_stored.note(&program.statements[stmt_idx], changed, in_txn, in_txn and !began_txn);
+            if (is_transaction_control) began_txn = stmt == .StartTransaction;
+        }
 
         // Track last data-bearing result (not transaction control) only for multi-statement programs.
         // Optimization: instead of duplicating every intermediate result, only duplicate
@@ -2188,6 +2264,10 @@ fn executeStatementInScratch(allocator: std.mem.Allocator, stmt: ast.Statement, 
     // SONNY-3348 (round 19): on a cluster leader, its replicated writes
     // are held and proposed as one entry once it succeeded, or dropped.
     beginStatementScope(owns_in_predicate_scope);
+    if (owns_in_predicate_scope) statement_proposals.prepareFleWrite(&stmt) catch |err| {
+        _ = eval.exitInPredicateScope(true);
+        return endStatementFailed(true, err);
+    };
     var result = executeStatementWithContextInner(allocator, stmt, context) catch |err| {
         _ = eval.exitInPredicateScope(owns_in_predicate_scope);
         _ = eval.takeDeferredLimitError(owns_in_predicate_scope);
@@ -2216,6 +2296,10 @@ fn executeStatementInScratch(allocator: std.mem.Allocator, stmt: ast.Statement, 
         result.deinit(allocator);
         return endStatementFailed(owns_in_predicate_scope, err);
     }
+    if (owns_in_predicate_scope) if (context.max_result_rows) |max| if (result.rows.len > max) {
+        result.deinit(allocator);
+        return endStatementFailed(owns_in_predicate_scope, error.ResultTooLarge);
+    };
     endStatementSucceeded(owns_in_predicate_scope, context.catalog) catch |err| {
         result.deinit(allocator);
         return err;
@@ -2241,7 +2325,7 @@ pub var session_txn_replay_joined_total: std.atomic.Value(u64) = .init(0);
 /// The errors a failed statement's scope can answer instead of its own.
 /// SONNY-6658: or the auto-commit statement's undo could not be put on disk,
 /// or its engine transaction did not commit (its changes are undone).
-pub const StatementScopeError = error{ WriteQueryBudgetExceeded, StatementUndoIncomplete, StatementUndoNotDurable, StatementCommitFailed };
+pub const StatementScopeError = error{ WriteQueryBudgetExceeded, StatementUndoIncomplete, StatementUndoNotDurable, StatementCommitFailed, RollbackNotRecorded };
 
 // CANARY: REQ=REQ-SONNY-3348-LIMIT-ATOMICITY; FEATURE="Execution"; ASPECT=StatementScopeFailed; STATUS=TESTED; TEST=tests/test_sonny3348_statement_undo.zig; OWNER=execution; UPDATED=2026-09-29
 /// SONNY-3348: the statement that opened the scope `owns` failed with
@@ -2268,10 +2352,12 @@ pub fn endStatementFailed(owns: bool, err: anytype) (@TypeOf(err) || StatementSc
     if (owns and statement_undo.pendingCount() > 0 and txn_undo_log.threadInTxn() and storage_adapter.hasThreadSessionTxn())
         _ = session_txn_replay_joined_total.fetchAdd(1, .monotonic);
     const over_budget = owns and statement_undo.budgetExceeded();
-    const durable_id = if (owns) statement_undo.takeDurableId() else 0; // SONNY-6658
+    const graphs: txn_durable_undo.Graphs = if (owns) statement_undo.changedGraphs() else .{};
     const undone = statement_undo.finishFailed(owns);
+    const durable_id = if (owns) statement_undo.takeDurableId() else 0; // SONNY-6658
+    if (owns and !undone) txn_durable_undo.keepThreadTxnForRestart(graphs, error.StatementUndoIncomplete);
     if (owns) storage_adapter.settleFailedStatementTxn();
-    if (owns) endFailedAutoCommitStatement(durable_id, undone);
+    if (owns) endFailedAutoCommitStatement(durable_id, undone, graphs);
     flushFulltextRebuilds(owns, null); // SONNY-6368
     if (!undone) return error.StatementUndoIncomplete;
     if (over_budget) return error.WriteQueryBudgetExceeded;
@@ -2316,7 +2402,8 @@ pub fn endStatementSucceeded(owns: bool, catalog: *catalog_mod.Catalog) (stateme
 /// changes on that shard); then a COMMITTED record seals it, its commit
 /// point. An error fails the statement, which undoes its changes
 /// (`endStatementFailed`). No-op in an explicit transaction.
-fn commitAutoCommitStatement() (statement_undo.DurableError || error{StatementCommitFailed})!void {
+fn commitAutoCommitStatement() (statement_undo.DurableError || error{ StatementCommitFailed, RollbackNotRecorded })!void {
+    if (statement_undo.pendingCount() > 0 and !txn_undo_log.threadInTxn()) try txn_durable_undo.ensureSealed();
     try statement_undo.flushBeforeStatementCommit(storage_adapter.autoStatementSpansShards());
     storage_adapter.commitAutoStatementTxn() catch |err| {
         log.warn("an auto-commit statement's engine transaction did not commit", &.{Attr.string("error", @errorName(err))});
@@ -2335,16 +2422,18 @@ fn commitAutoCommitStatement() (statement_undo.DurableError || error{StatementCo
 /// undo replayed: its engine transaction, which the replay's compensations
 /// joined, commits; then, when it went durable (`durable_id`) and every
 /// change was undone, a ROLLED_BACK record says a restart has nothing to
-/// undo. Otherwise the restart undoes it again (each entry checks what is
-/// there).
-fn endFailedAutoCommitStatement(durable_id: u64, undone: bool) void {
+/// undo. When a change could not be undone, the restart undoes the statement
+/// again, so its graphs are quarantined until then: a later commit would be
+/// undone with it.
+fn endFailedAutoCommitStatement(durable_id: u64, undone: bool, graphs: txn_durable_undo.Graphs) void {
     const committed = if (storage_adapter.commitAutoStatementTxn()) |_| true else |err| blk: {
         log.warn("a failed auto-commit statement's engine transaction did not commit after its undo", &.{Attr.string("error", @errorName(err))});
         break :blk false;
     };
-    if (durable_id == 0 or !undone or !committed) return;
+    if (durable_id == 0 or !committed) return;
+    if (!undone) return txn_durable_undo.keepForRestart(durable_id, graphs, error.StatementUndoIncomplete);
     txn_durable_undo.markStatementEnded(durable_id, .rolled_back) catch |err| {
-        log.err("could not record a failed auto-commit statement's rollback; the next start undoes it again", &.{Attr.string("error", @errorName(err))});
+        log.err("could not record a failed auto-commit statement's rollback; writes are refused until it is recorded", &.{Attr.string("error", @errorName(err))});
     };
 }
 
@@ -2639,7 +2728,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                 // SONNY-3191 (N-4): the transaction is over; its session lets
                 // the graph hold (SONNY-3134) go now, not after the program,
                 // so `COMMIT; DROP GRAPH g` runs.
-                graph_store.releaseThreadTxnHold();
+                graph_store.releaseThreadTxnHold(.committed);
 
                 break :blk "transaction committed";
             } else "no transaction active";
@@ -2695,7 +2784,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                     rollback_complete = false;
                 };
                 // SONNY-3191 (N-4): as at COMMIT.
-                graph_store.releaseThreadTxnHold();
+                graph_store.releaseThreadTxnHold(.rolled_back);
                 if (!rollback_complete) return error.RollbackIncomplete;
 
                 break :blk "transaction rolled back";
@@ -3112,18 +3201,19 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             }
             try graph_store.addUniqueFence(constraint_graph);
             fenced = true;
+            try unique_constraints.refuseWhileUndoTouches(constraint_graph, cc.label, cc.properties);
             if (catalog_mod.enforcesExistence(probe_row)) {
                 const missing = try unique_constraints.countNodesMissing(graph_store.getGlobalStore(allocator), constraint_graph, cc.label, cc.properties);
                 if (missing > 0) {
                     unique_constraints.setMissingMessage(cc.name, cc.label, cc.properties, missing);
-                    return error.NotNullConstraintViolation;
+                    return unique_constraints.violationOrConflict(constraint_graph, error.NotNullConstraintViolation);
                 }
             }
             if (catalog_mod.enforcesUnique(probe_row)) {
                 const groups = try unique_constraints.countDuplicateGroups(graph_store.getGlobalStore(allocator), constraint_graph, cc.label, cc.properties);
                 if (groups > 0) {
                     unique_constraints.setDuplicatesMessage(cc.name, cc.label, cc.properties, groups);
-                    return error.UniqueConstraintViolation;
+                    return unique_constraints.violationOrConflict(constraint_graph, error.UniqueConstraintViolation);
                 }
             }
 
@@ -3493,7 +3583,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                 store.dropGraph(graph_name) catch |err| switch (err) {
                     // SONNY-6433: OutOfMemory: no room to record the graph
                     // lock, nothing dropped.
-                    error.ObjectInUse, error.CannotDropDefaultGraph, error.OutOfMemory => return err,
+                    error.ObjectInUse, error.CannotDropDefaultGraph, error.OutOfMemory, error.AuditLogNotKept => return err,
                     else => {},
                 };
                 cat.removeGraph(graph_name) catch |err| {
@@ -3548,8 +3638,10 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             };
         },
         .CreateGraphType => |cgt| {
-            // CREATE GRAPH TYPE implementation
-            _ = cgt;
+            // CANARY: REQ=REQ-AUDIT-FLE-ANNOTATION-REFUSED; FEATURE="FieldLevelEncryption"; ASPECT=GraphTypeAnnotation; STATUS=TESTED; TEST=tests/test_audit_fle_annotation.zig; OWNER=security; UPDATED=2026-12-22
+            // Audit 2026-12-22: a graph type is parsed, not stored, so
+            // `ssn text @encrypted` answered OK and encrypted nothing.
+            for (cgt.fields) |f| if (f.annotations.len > 0) return error.FieldAnnotationNotSupported;
             return ExecutionResult{
                 .columns = try allocator.alloc([]const u8, 0),
                 .rows = try allocator.alloc([]Value, 0),
@@ -3604,7 +3696,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
                 // SONNY-3132: the default graph's refusal was logged, and the
                 // statement answered ok. SONNY-6433: OutOfMemory: no room to
                 // record the graph lock, nothing dropped.
-                error.ObjectInUse, error.CannotDropDefaultGraph, error.OutOfMemory => return err,
+                error.ObjectInUse, error.CannotDropDefaultGraph, error.OutOfMemory, error.AuditLogNotKept => return err,
                 else => log.warn("dropGraphStore failed", &.{
                     Attr.string("graph_name", graph_name),
                     Attr.string("error", @errorName(err)),
@@ -4091,18 +4183,18 @@ pub const VariableLengthPath = struct {
 /// caches each node's verdict for the traversal.
 pub const PathStepFilter = struct {
     ctx: *anyopaque,
-    allowFn: *const fn (ctx: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) bool,
+    allowFn: *const fn (ctx: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool,
 
     /// Admits every step. Only for a caller with no session to apply (unit
     /// tests and benchmarks); every query traversal passes its HopScope.
     pub const unrestricted: PathStepFilter = .{ .ctx = &unrestricted_ctx, .allowFn = allowEveryStep };
     var unrestricted_ctx: u8 = 0;
 
-    fn allowEveryStep(_: *anyopaque, _: *graph_store.GraphStore, _: *const graph_store.Edge, _: u64) bool {
+    fn allowEveryStep(_: *anyopaque, _: *graph_store.GraphStore, _: *const graph_store.Edge, _: u64) anyerror!bool {
         return true;
     }
 
-    pub fn allows(self: PathStepFilter, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) bool {
+    pub fn allows(self: PathStepFilter, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool {
         return self.allowFn(self.ctx, store, edge, next_node_id);
     }
 };
@@ -4195,7 +4287,7 @@ pub const PathIterator = struct {
     }
 
     /// SONNY-2679: may the BFS take `edge` onto `next_node_id`?
-    fn stepVisible(self: *const PathIterator, edge: *const graph_store.Edge, next_node_id: u64) bool {
+    fn stepVisible(self: *const PathIterator, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool {
         return self.scope.allows(self.store, edge, next_node_id);
     }
 
@@ -4411,7 +4503,7 @@ pub const PathIterator = struct {
                         if (!std.mem.eql(u8, edge_ptr.label, rt)) continue;
                     }
                     if (self.shouldSkipByPathMode(&current_path, edge_ptr.id, edge_ptr.to_id)) continue;
-                    if (!self.stepVisible(edge_ptr, edge_ptr.to_id)) continue;
+                    if (!try self.stepVisible(edge_ptr, edge_ptr.to_id)) continue;
                     try self.expandEdge(&current_path, edge_ptr.id, edge_ptr.to_id, depth);
                 }
             }
@@ -4425,7 +4517,7 @@ pub const PathIterator = struct {
                     }
                     const next_node_id = edge_ptr.from_id;
                     if (self.shouldSkipByPathMode(&current_path, edge_ptr.id, next_node_id)) continue;
-                    if (!self.stepVisible(edge_ptr, next_node_id)) continue;
+                    if (!try self.stepVisible(edge_ptr, next_node_id)) continue;
                     try self.expandEdge(&current_path, edge_ptr.id, next_node_id, depth);
                 }
             }

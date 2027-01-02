@@ -650,7 +650,9 @@ message CancelRequest {
   string session_id = 2;
 }
 message CancelResponse {
-  // True when a matching in-flight stream was found and its cancel flag set.
+  // True when a statement was running on the target stream of the sender's
+  // connection and its cancellation was requested. A statement that never
+  // checks for cancellation still completes.
   bool cancelled = 1;
   string message = 2;
 }

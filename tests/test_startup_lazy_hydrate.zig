@@ -1521,7 +1521,7 @@ test "P3: warm reopen hydrates from loop2 snapshots — engine scan fully skippe
 
         // Tenant-filtered label count walks the posting and hydrates each
         // node body — exact, not resident-only.
-        try testing.expectEqual(N, store.countNodesByLabel(GRAPH, LABEL, "default"));
+        try testing.expectEqual(N, try store.countNodesByLabelForTenant(GRAPH, LABEL, "default"));
 
         // Introspection (tenant multisets restored from the counters snapshot).
         const labels_list = try store.listNodeLabels(allocator, null);
@@ -3240,8 +3240,9 @@ test "GAP-ENT-0048 snapshot-served: FULL checkpoint force-loads + parallel-build
         try testing.expect(adapter_mod.getExactEagerCheckpointBuildsForTesting() >= 1);
         try testing.expect(adapter_mod.getExactRebuildPoolTasksForTesting() >= 1); // PARALLEL fan-out
         try testing.expect(countPropExactIdx(allocator, data_dir) >= 1);
-        // divelife is now resident (force-loaded).
-        try testing.expect(adapter.isGraphEngineLoadedForTesting(G));
+        // The checkpoint closed divelife again: a graph kept open for nobody
+        // takes some 180 descriptors (test-audit-checkpoint-many-graphs).
+        try testing.expect(!adapter.isGraphEngineLoadedForTesting(G));
 
         graph_store.deinitGlobalStore();
     }
@@ -3982,10 +3983,13 @@ test "SONNY-1979: getNodePtrForScan return survives a resident-cache shard grow 
         _ = try store.createNodeWithGraph(&[_][]const u8{"L"}, G);
     }
 
-    // Precondition: the grow really MOVED X's resident value (else the test proves
-    // nothing) — a fresh lookup resolves to a different address.
+    // The cache holds pointers now, so the grow no longer moves the node.
     const after_addr = @intFromPtr(store.nodes.getPtr(x).?);
-    try testing.expect(after_addr != before_addr);
+    try testing.expectEqual(before_addr, after_addr);
+    // `p` is a copy all the same: an eviction still frees the resident node
+    // (tests/test_audit_node_cache_eviction.zig, "a node that a scan returned
+    // stays readable when the cache evicts and frees the node").
+    try testing.expect(@intFromPtr(p) != before_addr);
 
     // THE GATE: the pointer `getNodePtrForScan` handed back must still be valid and
     // correct after the move. Pre-fix `p` == the FREED old slot (use-after-move) →

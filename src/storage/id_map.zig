@@ -358,7 +358,21 @@ pub const IdMap = struct {
         }
     }
 
-    /// Remove a node mapping by UUID.
+    /// Room for so many removals to come, which then cannot be refused memory:
+    /// a delete makes it before its engine write. The caller holds the graph's
+    /// write lock until they are done.
+    pub fn reserveRemovals(self: *IdMap, nodes: usize, edges: usize) !void {
+        self.lockMu();
+        defer self.unlockMu();
+        if (self.mode != .mmap_backed) return;
+        try self.removed_node_uuids.ensureUnusedCapacity(@intCast(nodes));
+        try self.removed_node_slots.ensureUnusedCapacity(@intCast(nodes));
+        try self.removed_edge_uuids.ensureUnusedCapacity(@intCast(edges));
+        try self.removed_edge_slots.ensureUnusedCapacity(@intCast(edges));
+    }
+
+    /// Remove a node mapping by UUID. False when there is none, or when
+    /// memory for the removal is refused (`reserveRemovals`).
     pub fn removeNode(self: *IdMap, uuid: u128) bool {
         self.lockMu();
         defer self.unlockMu();
@@ -470,7 +484,7 @@ pub const IdMap = struct {
         }
     }
 
-    /// Remove an edge mapping by UUID.
+    /// Remove an edge mapping by UUID. False as for `removeNode`.
     pub fn removeEdge(self: *IdMap, uuid: u128) bool {
         self.lockMu();
         defer self.unlockMu();

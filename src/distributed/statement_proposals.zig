@@ -39,6 +39,10 @@ const cluster_mod = @import("cluster.zig");
 const raft_consensus = @import("raft_consensus.zig");
 const cluster_replication = @import("cluster_replication.zig");
 const fle_integration = @import("../fle_integration.zig");
+const fle_log_fence = @import("fle_log_fence.zig");
+const write_budget = @import("../write_budget.zig");
+const graph_store = @import("../graph_store.zig");
+const ast = @import("../gql/ast.zig");
 
 pub const Prop = cluster_replication.Prop;
 pub const MutationType = @FieldType(raft_consensus.GraphMutation, "mutation_type");
@@ -51,7 +55,7 @@ const backing: std.mem.Allocator = if (builtin.is_test) std.testing.allocator el
 /// in time (the outcome unknown), out of memory.
 /// SONNY-6541 (1): or the graph whose lock the statement holds is being
 /// dropped by a Raft drop_graph apply (GraphNotFound, nothing proposed).
-pub const Error = error{ ClusterWriteNotReplicable, ClusterNotLeader, ClusterProposeFailed, Timeout, OutOfMemory, GraphNotFound };
+pub const Error = error{ ClusterWriteNotReplicable, ClusterNotLeader, ClusterProposeFailed, Timeout, OutOfMemory, GraphNotFound, ClusterFleStateNotCurrent };
 
 fn narrow(err: anyerror) Error {
     return switch (err) {
@@ -61,6 +65,7 @@ fn narrow(err: anyerror) Error {
         error.GraphNotFound => error.GraphNotFound,
         error.ClusterWriteNotReplicable => error.ClusterWriteNotReplicable,
         error.Timeout => error.Timeout,
+        error.ClusterFleStateNotCurrent => error.ClusterFleStateNotCurrent,
         error.OutOfMemory => error.OutOfMemory,
         else => blk: {
             @import("logging").scoped("cluster").err("the statement's entry could not be proposed", &.{@import("logging").Attr.string("error", @errorName(err))});
@@ -85,6 +90,132 @@ const Batch = struct {
 
 threadlocal var t_active: bool = false;
 threadlocal var t_batch: ?*Batch = null;
+/// Audit GD-2: what the open statement's reads of protected fields rest on.
+threadlocal var t_fle_basis: ?fle_log_fence.Basis = null;
+
+/// How long a write to a protected field waits for the leader's store.
+const fle_wait_ms = 5000;
+
+// CANARY: REQ=REQ-AUDIT-GD2-FLE-LOG-FENCE; FEATURE="FieldLevelEncryption"; ASPECT=NoWaitUnderGraphLock; STATUS=TESTED; TEST=tests/test_audit_fle_cluster_log.zig; OWNER=security; UPDATED=2026-12-22
+/// Audit GD-2: call when a statement begins, before it reads anything.
+/// Returns once this leader's store reflects every entry its log holds that
+/// matters to `stmt`: all of them once (a session's earlier writes, answered
+/// when committed), and any protected one that came in while it waited. What
+/// enters the log afterwards refuses the proposal (`fle_log_fence`).
+///
+/// The request's graph lock is released while it waits, and taken again: a
+/// Raft snapshot holds the applies until it had the lock of every graph.
+/// Nothing to do for a statement that writes no protected key and changes no
+/// label that configures a field.
+pub fn prepareFleWrite(stmt: *const ast.Statement) (Error || write_budget.CheckError)!void {
+    if (!fle_integration.hasEncryptedFields() or !statementTouchesFle(stmt)) return;
+    const coord = cluster_mod.getGlobalClusterCoordinator() orelse return;
+    if (coord.role() != .leader) return; // refused where it writes
+    const start = nowMs();
+    var whole_log = true;
+    while (true) {
+        const basis = coord.raft.fleBasis() orelse return error.GraphNotFound;
+        const need = if (whole_log) basis.index else basis.protected;
+        if (coord.raft.appliedIndex() >= need) {
+            t_fle_basis = basis;
+            return;
+        }
+        whole_log = false;
+        if (!graph_store.releaseRequestWriteLock()) return error.ClusterFleStateNotCurrent;
+        const waited = waitFleApplied(coord, need, start);
+        graph_store.retakeRequestWriteLock() catch |err| return switch (err) {
+            error.GraphNotFound => error.GraphNotFound,
+            else => error.ClusterFleStateNotCurrent,
+        };
+        try waited;
+    }
+}
+
+fn nowMs() i64 {
+    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
+}
+
+fn waitFleApplied(coord: *cluster_mod.ClusterCoordinator, need: u64, start_ms: i64) (Error || write_budget.CheckError)!void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    while (coord.raft.appliedIndex() < need) {
+        try write_budget.check();
+        if (nowMs() - start_ms >= fle_wait_ms) return error.ClusterFleStateNotCurrent;
+        io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+}
+
+/// Audit GD-2: before a replicated write reads the labels or values of the
+/// nodes it writes. `prepareFleWrite` waited for the statement; a write it
+/// did not see takes its basis here, and is refused, not kept waiting, when
+/// the store is behind: the caller may hold a graph lock.
+pub fn requireFleState(sets: []const ast.SetClause, removes: []const ast.RemoveClause) Error!void {
+    if (!fle_integration.hasEncryptedFields() or !clausesTouchFle(sets, removes)) return;
+    if (t_active and t_fle_basis != null) return;
+    const coord = cluster_mod.getGlobalClusterCoordinator() orelse return;
+    const basis = coord.raft.fleBasis() orelse return error.GraphNotFound;
+    if (coord.raft.appliedIndex() < basis.protected) return error.ClusterFleStateNotCurrent;
+    t_fle_basis = basis;
+}
+
+fn clausesTouchFle(sets: []const ast.SetClause, removes: []const ast.RemoveClause) bool {
+    for (sets) |sc| switch (sc) {
+        .Property => |p| if (fle_integration.fieldEncryptedInAnyType(p.target.property)) return true,
+        .Labels => |ls| for (ls.labels) |l| if (fle_integration.typeEncryptsAnyField(l)) return true,
+        .AllProperties => return true,
+    };
+    for (removes) |rc| switch (rc) {
+        .Property => |p| if (fle_integration.fieldEncryptedInAnyType(p.property)) return true,
+        .Labels => |ls| for (ls.labels) |l| if (fle_integration.typeEncryptsAnyField(l)) return true,
+    };
+    return false;
+}
+
+fn mergeTouchesFle(m: *const ast.MergeStatement) bool {
+    return clausesTouchFle(m.on_match, &.{});
+}
+
+fn queryTouchesFle(first: *const ast.Query) bool {
+    var next: ?*const ast.Query = first;
+    while (next) |q| : (next = q.next_query) {
+        if (clausesTouchFle(q.set_clauses, q.remove_clauses)) return true;
+        if (q.merge_statement) |m| if (mergeTouchesFle(m)) return true;
+        if (q.for_statement) |f| if (f.body) |b| if (queryTouchesFle(b)) return true;
+        if (q.initial_call_subquery) |c| if (queryTouchesFle(c)) return true;
+    }
+    return false;
+}
+
+fn statementTouchesFle(stmt: *const ast.Statement) bool {
+    return switch (stmt.*) {
+        .Query => |*q| queryTouchesFle(q),
+        .Merge => |*m| mergeTouchesFle(m),
+        .For => |f| if (f.body) |b| queryTouchesFle(b) else false,
+        .Profile => |p| statementTouchesFle(p.query),
+        else => false,
+    };
+}
+
+/// What the entry with `effects` does to protected fields, or null: nothing.
+/// `a` holds the ids.
+fn fleClaim(a: std.mem.Allocator, effects: anytype) error{OutOfMemory}!?fle_log_fence.Claim {
+    if (!fle_integration.hasEncryptedFields()) return null;
+    var ids: std.ArrayListUnmanaged(u64) = .empty;
+    var claim: fle_log_fence.Claim = .{ .basis = t_fle_basis, .ids = &.{}, .labels = false, .values = false };
+    for (effects) |h| {
+        const e: cluster_replication.Effect = h.effect;
+        var labels = false;
+        var values = false;
+        for (e.written_labels) |l| labels = labels or fle_integration.typeEncryptsAnyField(l);
+        for (e.written_keys) |k| values = values or fle_integration.fieldEncryptedInAnyType(k);
+        if (!labels and !values) continue;
+        try ids.appendSlice(a, e.ids);
+        claim.labels = claim.labels or labels;
+        claim.values = claim.values or values;
+    }
+    if (!claim.labels and !claim.values) return null;
+    claim.ids = ids.items;
+    return claim;
+}
 
 /// SONNY-3348 (round 19): statements whose writes were proposed together
 /// (batches of two or more) and statements whose held writes were dropped
@@ -105,6 +236,7 @@ pub fn begin(owns: bool) void {
     if (!owns) return;
     discard();
     t_active = true;
+    t_fle_basis = null;
 }
 
 /// The statement that opened the scope `owns` failed: nothing it held is
@@ -127,13 +259,14 @@ pub fn flush(owns: bool) Error!void {
     const b = t_batch orelse return;
     const items = b.items.items;
     if (items.len == 0) return;
+    const claim = try fleClaim(b.arena.allocator(), items);
     if (items.len == 1) {
         return proposeNow(.{ .graph_mutation = .{
             .graph = items[0].graph,
             .mutation_type = items[0].mutation,
             .data = items[0].data,
             .txn_id = null,
-        } });
+        } }, claim);
     }
     const entries = try b.arena.allocator().alloc(cluster_replication.BatchEntry, items.len);
     var key: ?[]const u8 = null;
@@ -151,7 +284,7 @@ pub fn flush(owns: bool) Error!void {
         .mutation_type = .create,
         .data = payload,
         .txn_id = null,
-    } });
+    } }, claim);
 }
 
 /// Is a statement's batch open on this thread?
@@ -179,7 +312,12 @@ pub fn heldWrite(i: usize) struct { mutation: MutationType, graph: []const u8 } 
 /// what it writes (see `checkRead`).
 pub fn submit(mutation: MutationType, graph: []const u8, data: []const u8, reads: ?ReadFootprint) Error!void {
     if (!t_active) {
-        return proposeNow(.{ .graph_mutation = .{ .graph = graph, .mutation_type = mutation, .data = data, .txn_id = null } });
+        var scratch = std.heap.ArenaAllocator.init(backing);
+        defer scratch.deinit();
+        const claim = if (!fle_integration.hasEncryptedFields()) null else try fleClaim(scratch.allocator(), &[_]struct { effect: cluster_replication.Effect }{
+            .{ .effect = cluster_replication.effectOf(scratch.allocator(), data) catch return error.ClusterWriteNotReplicable },
+        });
+        return proposeNow(.{ .graph_mutation = .{ .graph = graph, .mutation_type = mutation, .data = data, .txn_id = null } }, claim);
     }
     const b = try batch();
     const a = b.arena.allocator();
@@ -338,7 +476,7 @@ fn discard() void {
     backing.destroy(b);
 }
 
-fn proposeNow(cmd_in: raft_consensus.Command) Error!void {
+fn proposeNow(cmd_in: raft_consensus.Command, claim: ?fle_log_fence.Claim) Error!void {
     // CANARY: REQ=REQ-SONNY-2726-REPLICATED-TENANT; FEATURE="DistributedCluster"; ASPECT=ProposeWithTenant; STATUS=TESTED; TEST=tests/test_sonny2726_replicated_tenant.zig; OWNER=distributed; UPDATED=2026-11-12
     // SONNY-2726: the entry carries the writing session's tenant (a GTN1
     // envelope, cluster_replication.wrapWithTenant), so every node applies
@@ -369,7 +507,7 @@ fn proposeNow(cmd_in: raft_consensus.Command) Error!void {
     }
     const coord = cluster_mod.getGlobalClusterCoordinator() orelse return error.ClusterWriteNotReplicable;
     // Lost leadership between the role check and the propose: fail closed.
-    const proposal = coord.proposeWriteTracked(cmd) catch |err| return narrow(err);
+    const proposal = coord.proposeWriteFenced(cmd, claim) catch |err| return narrow(err);
     // Commit-aware wait (RC-1, 2026-06-12): success on confirmed COMMIT
     // (apply is then guaranteed); error.Timeout only when commit cannot be
     // confirmed in budget. A proposal is never undone.

@@ -19,6 +19,7 @@
 //! this file only handles DDL + one-shot backfill of pre-existing nodes.
 
 const std = @import("std");
+const fle_values = @import("../fle_values.zig");
 const graph_store = @import("../graph_store.zig");
 const tokenizer = @import("../index/fts_tokenizer.zig");
 const adapter_mod = @import("../storage/fts_storage_adapter.zig");
@@ -603,8 +604,11 @@ fn backfillExistingNodes(
             doc_terms.deinit(allocator);
         }
 
+        const labels: []const []const u8 = if (try store.nodes.getOrHydratePtr(node_id)) |n| n.labels else &.{};
         for (properties) |prop| {
             const pv = (try store.getNodePropertyOrError(node_id, prop)) orelse continue;
+            // A field another label protects is not indexed, sealed or not.
+            if (fle_values.governingLabel(labels, prop) != null) continue;
             const text = switch (pv) {
                 .String => |s| s,
                 else => continue, // only string is indexable for FTS (skip Int/Float/Bool/Null/...)
@@ -802,7 +806,7 @@ pub fn maintainFulltextOnWrite(
     // create/update time). Fall back to the default graph if the node is gone.
     // A missing graph is a clean no-op — never fail a user write for missing FTS.
     const gname = graph_name orelse blk: {
-        const np = store.getNodePtr(node_id) orelse break :blk graph_store.DEFAULT_GRAPH_NAME;
+        const np = (try store.getNodePtrHydratedChecked(node_id)) orelse break :blk graph_store.DEFAULT_GRAPH_NAME;
         break :blk np.graph_name;
     };
 
@@ -975,6 +979,8 @@ fn indexNodeDocument(
             resident = true;
             for (properties) |prop| {
                 const pv = np.properties.get(prop) orelse continue;
+                // A field another label protects is not indexed, sealed or not.
+                if (fle_values.governingLabel(np.labels, prop) != null) continue;
                 const text = switch (pv) {
                     .String => |s| s,
                     else => continue, // only string is indexable for FTS
@@ -1064,6 +1070,13 @@ pub fn registerFtsApplyHook() void {
 }
 
 // CANARY: REQ=REQ-SONNY-6433-FOLLOWER-FTS-REBUILD; FEATURE="FullText"; ASPECT=ApplyRemovedTextRebuild; STATUS=TESTED; TEST=tests/test_sonny6433_follower_fts_rebuild.zig; OWNER=fts; UPDATED=2026-11-12
+fn hydratedForApply(store: *graph_store.GraphStore, node_id: u64) ?*const graph_store.Node {
+    return store.getNodePtrHydratedChecked(node_id) catch |err| {
+        log.err("fts maintain (raft apply): node {d} could not be read: {}", .{ node_id, err });
+        return null;
+    };
+}
+
 /// SONNY-6433: an applied entry took the text in `key` away from a node
 /// (see `cluster_replication.FtsApplyTextHooks`): queue the covering indexes
 /// for a rebuild, as the executor's SET and REMOVE do.
@@ -1075,7 +1088,7 @@ fn ftsApplyRemovedTextHook(
 ) void {
     const global = graph_store.getCurrentGlobalStore() orelse return;
     if (store != global) return;
-    const node = store.getNodePtr(node_id) orelse return;
+    const node = hydratedForApply(store, node_id) orelse return;
     queueRebuildForRemovedText(graph_name, node.labels, key);
 }
 
@@ -1108,7 +1121,7 @@ fn ftsApplyMaintenanceHook(
     if (store != global) return;
 
     // Labels still resolvable for `.delete`: the hook fires pre-delete.
-    const node_ptr = store.getNodePtr(node_id) orelse return;
+    const node_ptr = hydratedForApply(store, node_id) orelse return;
 
     var arena = std.heap.ArenaAllocator.init(graph_store.global_allocator());
     defer arena.deinit();

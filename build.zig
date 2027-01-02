@@ -787,6 +787,8 @@ const not_in_aggregate_steps = [_]NotInAggregate{
     .{ .name = "test-lsp-definition", .reason = "covered: per-file runner; the file runs in the aggregate through test-lsp (src/cli/lsp/test_runner.zig)" },
     .{ .name = "test-lsp-invalid-params", .reason = "covered: per-file runner; the file runs in the aggregate through test-lsp (src/cli/lsp/test_runner.zig)" },
     .{ .name = "test-lsp-server-auth", .reason = "covered: per-file runner; the file runs in the aggregate through test-lsp (src/cli/lsp/test_runner.zig)" },
+    .{ .name = "test-lsp-one-pass", .reason = "covered: per-file runner; the file runs in the aggregate through test-lsp (src/cli/lsp/test_runner.zig)" },
+    .{ .name = "test-lsp-fuzz", .reason = "covered: per-file runner; the file runs in the aggregate through test-lsp (src/cli/lsp/test_runner.zig)" },
     // Subprocess e2e: geode serve plus the geode CLI as child processes on real ports.
     .{ .name = "test-datadir-lock-subprocess", .reason = "subprocess e2e (two geode serve on one data dir); also referenced by tests/all_tests.zig" },
     .{ .name = "test-cli-batch-mode", .reason = "subprocess e2e (geode serve + geode query --batch on real ports); promotion owes a green run" },
@@ -6172,11 +6174,27 @@ pub fn build(b: *std.Build) void {
         mod.addImport("protobuf", protobuf_mod);
         mod.addImport("schema", schema_mod);
         mod.addImport("transport/quic", transport_quic_mod);
+        mod.addImport("stall_watch", b.createModule(.{ .root_source_file = b.path("src/server/stall_watch.zig"), .target = target, .optimize = optimize }));
         const tests = b.addTest(.{ .root_module = mod });
         spawnsBuiltGeode(tests);
         const run_tests = b.addRunArtifact(tests);
         shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
-        b.step("test-sonny6466-abandoned-read-cancel", "Run SONNY-6466 regression (a real geode serve, a comma join that runs for minutes: a client that vanishes without CONNECTION_CLOSE has its read cancelled at GEODE_QUIC_STALL_CANCEL_MS (10 s here; idle within 30 s) although another connection from its address stays open and keeps answering; a client that closes while its read runs on a sibling stream, after the first stream ended, leaves the server idle within 20 s)").dependOn(&run_tests.step);
+        b.step("test-sonny6466-abandoned-read-cancel", "Run SONNY-6466 regression (a real geode serve, a comma join that runs for minutes: a client that vanishes without CONNECTION_CLOSE has its read cancelled at GEODE_QUIC_STALL_CANCEL_MS (10 s here; idle within 30 s) although another connection from its address stays open and keeps answering; a client that closes while its read runs on a sibling stream, after the first stream ended, leaves the server idle within 20 s; the watchdog over all connections asks the reads to stop at GEODE_QUIC_STALL_CANCEL_MS when that is above 60 s)").dependOn(&run_tests.step);
+    }
+
+    // SI-1: a QUIC CANCEL reaches only its own connection and statement.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_si1_cancel_scope.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-si1-cancel-scope", "Run the SI-1 regression (a real geode serve over QUIC: a CANCEL from a connection that never logged in leaves another connection's stream working; a connection cancels its own running statement from a second stream (57014) and that stream runs the next one; a CANCEL to an idle stream fails nothing)").dependOn(&run_tests.step);
     }
 
     // SONNY-6466 item 2: a FOR statement with a write body is atomic.
@@ -6454,6 +6472,20 @@ pub fn build(b: *std.Build) void {
     // query return lists and nodes, explain the plan geode query prints,
     // {graph} is honoured, node/relationship templates read) and resource
     // URIs are parsed strictly (a real geode mcp --stdio session).
+    // (audit 2026-12-22, QR-7, QR-8 and QR-9 over the wire.)
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_txn_wire.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-txn-wire", "Run audit 2026-12-22 regressions (a real geode serve and geode mcp --stdio: BeginRequest.read_only refuses every change with 25G03 over QUIC; an empty node column is NODE over QUIC and gRPC; the MCP query tool refuses USE GRAPH, SESSION SET, START TRANSACTION, COMMIT and ROLLBACK whose effect ends with the call, and runs them with their statements in one query)").dependOn(&run_tests.step);
+    }
     {
         const mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6559_mcp_backend.zig"), .target = target, .optimize = optimize });
         mod.link_libc = true;
@@ -7960,6 +7992,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test-lsp-definition", .file = "src/cli/lsp/server_definition_test.zig", .needs_geode = true, .needs_intro = true, .needs_mcp_guards = false },
         .{ .name = "test-lsp-invalid-params", .file = "src/cli/lsp/server_invalid_params_test.zig", .needs_geode = true, .needs_intro = true, .needs_mcp_guards = false },
         .{ .name = "test-lsp-server-auth", .file = "src/cli/lsp/server_auth_test.zig", .needs_geode = true, .needs_intro = true, .needs_mcp_guards = false },
+        .{ .name = "test-lsp-one-pass", .file = "src/cli/lsp/one_pass_test.zig", .needs_geode = true, .needs_intro = true, .needs_mcp_guards = false },
+        .{ .name = "test-lsp-fuzz", .file = "src/cli/lsp/fuzz_test.zig", .needs_geode = true, .needs_intro = true, .needs_mcp_guards = false },
     };
     for (lsp_per_file) |entry| {
         const per_file_mod = b.createModule(.{ .root_source_file = b.path(entry.file), .target = target, .optimize = optimize });
@@ -9803,6 +9837,15 @@ pub fn build(b: *std.Build) void {
         .filters = &.{ "SharedConnState", "isIdleStreamReadError", "setMaxGlobalStreamThreads", "global stream throttle", "detached first-stream owner gate" },
     });
     const run_sonny6494_handler_tests = b.addRunArtifact(sonny6494_handler_tests);
+    // A process of its own: the gate it closes does not open again.
+    const audit_left_txn_tests = b.addTest(.{
+        .name = "audit-left-txn-gate",
+        .root_module = proto_reap_mod,
+        .filters = &.{"endLeftTransaction"},
+    });
+    const run_audit_left_txn_tests = b.addRunArtifact(audit_left_txn_tests);
+    shardDep(test_step, &run_audit_left_txn_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-left-txn-gate", "Run the audit regression: a waiting session's thread ends its transaction only while the shutdown counts it").dependOn(&run_audit_left_txn_tests.step);
     b.step("test-sonny6494-handler-inline", "Run SONNY-6494 item 2: src/server/quic_connection_handler.zig's inline tests no other step's filter named (SharedConnState stream slots and graph sync, isIdleStreamReadError, the global stream throttle, the detached first-stream owner gate)").dependOn(&run_sonny6494_handler_tests.step);
     shardDep(test_step, &run_sonny6494_handler_tests.step, 8, test_shard_loads, test_shard_index);
     const run_proto_reap_tests = b.addRunArtifact(proto_reap_tests);
@@ -10195,6 +10238,193 @@ pub fn build(b: *std.Build) void {
         const run_tests = b.addRunArtifact(tests);
         shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
         b.step("test-sonny2465-grpc-stream-node-scan", "Run SONNY-2465 regression (gRPC streaming Execute's push drain, pushResultPages, delivers every row of a statement the node-scan fast path served, ends with a final page and releases the stream; in process through the real handleExecute)").dependOn(&run_tests.step);
+    }
+
+    // GAP-0959 / SEC-011: one node scan is one version of the data across its
+    // lock batches and PULL pages, and a policy or grant change ends the cursor.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_read_snapshot.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        mod.addImport("grpc_impl", sonny1560_shim_mod);
+        mod.addImport("logging", logging_mod);
+        mod.addImport("rls", rls_mod);
+        mod.addImport("rls_types", rls_types_mod);
+        if (enable_openssl) {
+            mod.linkSystemLibrary("ssl", .{});
+            mod.linkSystemLibrary("crypto", .{});
+        }
+        if (target.result.os.tag == .linux and (is_native or enable_openssl)) {
+            mod.linkSystemLibrary("dl", .{});
+        }
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        spawnsBuiltGeode(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-read-snapshot", "Run GAP-0959 / SEC-011 regression (a node scan reads one version of the data across its lock batches and PULL pages, over QUIC and gRPC, and ends when a policy or grant changes)").dependOn(&run_tests.step);
+    }
+    // GAP-0959: a write copies a changed node once, however many cursors are open.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_scan_images.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("logging", logging_mod);
+        if (enable_openssl) {
+            mod.linkSystemLibrary("ssl", .{});
+            mod.linkSystemLibrary("crypto", .{});
+        }
+        if (target.result.os.tag == .linux and (is_native or enable_openssl)) {
+            mod.linkSystemLibrary("dl", .{});
+        }
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-scan-images", "Run GAP-0959 regression (scan cursors share the image of a changed node: one copy per write, one charge, freed with the last cursor)").dependOn(&run_tests.step);
+    }
+
+    // GAP-0959: every other read shape is one version of the data too.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_read_versions.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        mod.addImport("grpc_impl", sonny1560_shim_mod);
+        mod.addImport("logging", logging_mod);
+        if (enable_openssl) {
+            mod.linkSystemLibrary("ssl", .{});
+            mod.linkSystemLibrary("crypto", .{});
+        }
+        if (target.result.os.tag == .linux and (is_native or enable_openssl)) {
+            mod.linkSystemLibrary("dl", .{});
+        }
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        spawnsBuiltGeode(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-read-versions", "Run GAP-0959 regression (every read shape answers from one version of the data while a statement, bulk statements or Raft applies write, over QUIC and gRPC, and a read waiting for a writer ends when its client goes away)").dependOn(&run_tests.step);
+    }
+
+    // No acknowledged write is lost while the node caches evict.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_node_cache_stress.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("auth_graph_manager", auth_graph_manager_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        mod.addImport("logging", logging_mod);
+        if (enable_openssl) {
+            mod.linkSystemLibrary("ssl", .{});
+            mod.linkSystemLibrary("crypto", .{});
+        }
+        if (target.result.os.tag == .linux and (is_native or enable_openssl)) {
+            mod.linkSystemLibrary("dl", .{});
+        }
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        spawnsBuiltGeode(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-node-cache-stress", "Run the node cache stress (concurrent writers on several graphs and CREATE USER with a one-entry-a-shard cache: no write fails and every acknowledged write is there live, after SIGKILL and after a clean restart)").dependOn(&run_tests.step);
+    }
+
+    // DROP USER left the user's role edge in the store.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_dropped_user_role.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("auth_graph_manager", auth_graph_manager_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        mod.addImport("logging", logging_mod);
+        if (enable_openssl) {
+            mod.linkSystemLibrary("ssl", .{});
+            mod.linkSystemLibrary("crypto", .{});
+        }
+        if (target.result.os.tag == .linux and (is_native or enable_openssl)) {
+            mod.linkSystemLibrary("dl", .{});
+        }
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        spawnsBuiltGeode(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-dropped-user-role", "Run the dropped user's role regression (no user created after DROP USER of an admin gets that role: live, after a clean stop, a SIGKILL, and a restart that rebuilds the id maps from the engine)").dependOn(&run_tests.step);
+    }
+
+    // GAP-0959: what a long read costs other clients is bounded.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_read_holds.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("auth_graph_manager", auth_graph_manager_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        mod.addImport("logging", logging_mod);
+        if (enable_openssl) {
+            mod.linkSystemLibrary("ssl", .{});
+            mod.linkSystemLibrary("crypto", .{});
+        }
+        if (target.result.os.tag == .linux and (is_native or enable_openssl)) {
+            mod.linkSystemLibrary("dl", .{});
+        }
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        spawnsBuiltGeode(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-read-holds", "Run GAP-0959 regression (a long read and one write do not hold up other reads, reads and waiting writes end at their limits with an error, reads cannot suppress the auth chain check, a restore ends the reads that run, and open cursors are limited)").dependOn(&run_tests.step);
+    }
+
+    // RD-5: no checkpoint frees what a read or an unsent result still uses.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_read_checkpoint.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        mod.addImport("logging", logging_mod);
+        if (enable_openssl) {
+            mod.linkSystemLibrary("ssl", .{});
+            mod.linkSystemLibrary("crypto", .{});
+        }
+        if (target.result.os.tag == .linux and (is_native or enable_openssl)) {
+            mod.linkSystemLibrary("dl", .{});
+        }
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        spawnsBuiltGeode(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-read-checkpoint", "Run RD-5 regression (checkpoints during long reads, and while a slow client is sent a result, on sessions with and without a tenant)").dependOn(&run_tests.step);
+    }
+
+    // RD-5: a result holds nothing of the store that a write or a checkpoint frees.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_read_escape.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        mod.addImport("grpc_impl", sonny1560_shim_mod);
+        mod.addImport("logging", logging_mod);
+        if (enable_openssl) {
+            mod.linkSystemLibrary("ssl", .{});
+            mod.linkSystemLibrary("crypto", .{});
+        }
+        if (target.result.os.tag == .linux and (is_native or enable_openssl)) {
+            mod.linkSystemLibrary("dl", .{});
+        }
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-read-escape", "Run RD-5 regression (what a read answers does not change when the graph is written and checkpointed as soon as the read lets go of it: nodes, relationships, paths, texts and stored lists, parallel UNION arms, INTERSECT, EXCEPT, OTHERWISE and CALL, with and without a tenant)").dependOn(&run_tests.step);
     }
 
     // SONNY-2472: a string property projected twice by the node-scan fast path
@@ -10786,6 +11016,15 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_sonny6528_ev_tests.step, 1, test_shard_loads, test_shard_index);
     const sonny6528_ev_step = b.step("test-sonny6528-evicted-node-create", "Run SONNY-6528 item 3 regression (a create with a given node id of a node that already exists is refused whether or not the bounded node cache holds it: 200 replicated creates re-applied on a 16-entry cache, live and after a clean restart, leave 200 nodes)");
     sonny6528_ev_step.dependOn(&run_sonny6528_ev_tests.step);
+    // A write keeps the node it works on in the bounded node cache.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_node_cache_eviction.zig"), .target = target, .optimize = optimize });
+        mod.addImport("geode", root_mod);
+        mod.addImport("auth_graph_manager", auth_graph_manager_mod);
+        const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = mod }));
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-node-cache-eviction", "Run the node cache eviction regression (SET, REMOVE, label changes, MERGE, DELETE, edge writes, CREATE USER, SET PASSWORD and the bulk writers keep the node they work on when another graph's insert evicts it after any lookup, live and after a restart, and a rebuild that a write overtakes is not cached)").dependOn(&run_tests.step);
+    }
     // SONNY-6528 (4): a quarantined graph refuses in-process reads.
     const sonny6528_qi_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6528_quarantine_in_process.zig"), .target = target, .optimize = optimize });
     sonny6528_qi_test_mod.addImport("geode", root_mod);
@@ -12173,6 +12412,48 @@ pub fn build(b: *std.Build) void {
         shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
         b.step("test-sonny6589-lsp-auth", "Run SONNY-6589 item 3 regression (geode serve's embedded LSP authenticates initialize with the HELLO user name and password, refuses a wrong or missing credential with -32002, and completes only the session graph's labels and properties the user may read: two users of different roles on a real server)").dependOn(&run_tests.step);
     }
+    // Audit 2026-12-22: no bytes of a query, a value or a name end the server.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_query_bytes.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-query-bytes", "Run audit 2026-12-22 (a query, a value or a name with bytes that are not UTF-8 is refused or answered over QUIC and gRPC, and neither ends the server nor keeps it busy; every token takes some of the text; the refusal names the byte or character and its place)").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22: what a long query costs before it runs.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_parse_cost.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-parse-cost", "Run the cost of long queries (audit 2026-12-22): for each clause and expression, a text twice as long takes about twice as long to parse and check, the parser never holds more than 64 MiB, and a server answers a LET of thousands of definitions over QUIC and gRPC quickly and in little memory").dependOn(&run_tests.step);
+    }
+    // Audit 2026-12-22: no text a logged-in LSP user opens ends the server.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_lsp_panic.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-lsp-panic", "Run audit 2026-12-22 (a real server's LSP port: a quoted property name with a blank, and strings over two lines, do not end the server)").dependOn(&run_tests.step);
+    }
     // SONNY-6589 (4, 5): a refused REPL \connect prints the endpoint message
     // and keeps the session; a failed remote backup names the parsed address.
     {
@@ -12214,6 +12495,27 @@ pub fn build(b: *std.Build) void {
         const run_tests = b.addRunArtifact(tests);
         shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
         b.step("test-sonny6589-broken-graph-open", "Run SONNY-6589 item 6 regression (a real server opens a graph whose engine cannot be opened once per boot: one open failure logged across startup, three reads and the shutdown checkpoint, every read answered 58000, other graphs served)").dependOn(&run_tests.step);
+    }
+    // Audit merge review 1, E2: one deadline for the waits of a stop.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("src/server/shutdown_waits.zig"), .target = target, .optimize = optimize });
+        const run_tests = b.addRunArtifact(b.addTest(.{ .name = "audit-shutdown-waits", .root_module = mod }));
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-shutdown-waits", "Run the audit regression: all waits of a stopping server end at one deadline").dependOn(&run_tests.step);
+    }
+    // LIVE-G (2026-12-22 audit).
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_live_stop_status.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-live-stop-status", "Run the unclean-stop regressions (with a real server: a stop whose checkpoint fails or runs out of time prints an error, exits 74 or 75, never says the flush completed, and loses no committed write)").dependOn(&run_tests.step);
     }
     // SONNY-6606: the SONNY-6589 follow-ups. Each a real server or binary
     // except (2) and (6), which drive the GraphStore and the LSP auth state.
@@ -14032,6 +14334,55 @@ pub fn build(b: *std.Build) void {
     const sonny3348b_step = b.step("test-sonny3348-round19-undo", "Run SONNY-3348 round 19 regression (the statement undo record counts against the write budget: a DETACH DELETE of a graph whose images do not fit answers 53200 and leaves the graph; the record is leak-checked; an undo that cannot undo answers 40003; ROLLBACK continues past it and reports it; every failure path aborts the transaction; COMMIT after a failure answers 40000 on every transport; the delete image reads the checked adjacency; gRPC in process)");
     sonny3348b_step.dependOn(&run_sonny3348b_tests.step);
 
+    // Audit 2026-12-22, QR-3 round 2: undo after another session's change.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_txn_undo_conflicts.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("grpc_impl", sonny1560_shim_mod);
+        mod.addImport("logging", logging_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-txn-undo-conflicts", "Run audit 2026-12-22 QR-3 round 2 regressions (gRPC in process: ROLLBACK, a savepoint's rollback and startup recovery of a transaction another session changed the same node, relationship, property or label after, in every order: never over a committed change, never a graph out of service, always reported as success; a full disk does not make a rollback incomplete; an incomplete undo is never recorded as done and stops its own graph only; the refusal of a write behind an unrecorded rollback is RollbackNotRecorded and passes once the record is written)").dependOn(&run_tests.step);
+    }
+
+    // Audit 2026-12-22, QR-3 round 3: first writer wins.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_txn_claims.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("grpc_impl", sonny1560_shim_mod);
+        mod.addImport("logging", logging_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-txn-claims", "Run audit 2026-12-22 QR-3 round 3 regressions (gRPC in process: a change that overlaps another open transaction's is refused with 40001, by property, label, node, relationship, UNIQUE key and constraint, until that transaction ends; the claim limit; recovery of a log written before claims, one that cannot undo everything, and one that crashes; three random sessions with savepoints, relationships, deletes, constraints and a crash at any step against a model, GEODE_TXN_MODEL_SEED repeats a run)").dependOn(&run_tests.step);
+    }
+
+    // Audit 2026-12-22, QR-3, QR-4, QR-5, QR-6, QR-8 and QR-9 (gRPC in process).
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_txn_functions.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("grpc_impl", sonny1560_shim_mod);
+        mod.addImport("logging", logging_mod);
+        mod.addImport("rls_types", rls_types_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-txn-functions", "Run audit 2026-12-22 regressions (gRPC in process: a ROLLBACK whose end record fails with ENOSPC in txn_undo.wal refuses writes with 40000 until it is recorded, and a restart undoes no later commit; an auto-commit statement whose undo is incomplete quarantines its graph; a read-only transaction refuses every change with 25G03; an empty node result is declared NODE; round() to tens is half away from zero; cosine() reads DOUBLE elements; jaccard() compares sets)").dependOn(&run_tests.step);
+    }
+
     const sonny2725_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny2725_merge_atomicity.zig"), .target = target, .optimize = optimize });
     sonny2725_test_mod.link_libc = true;
     sonny2725_test_mod.addImport("geode", root_mod);
@@ -15541,6 +15892,16 @@ pub fn build(b: *std.Build) void {
     const run_sonny6645_qf_tests = b.addRunArtifact(sonny6645_qf_tests);
     shardDep(test_step, &run_sonny6645_qf_tests.step, 1, test_shard_loads, test_shard_index);
     b.step("test-sonny6645-query-followups", "Run SONNY-6645 items 1-4 regression (a chained part's initial WITH is bound for its MATCH, so its MATCH variables and WHERE see the right values; shortest_path / all_shortest_paths of a list or another non-path value are 22G03, not a fabricated path; a leading LET definition naming a later or its own definition is 42000; a NULL operand of bigint, smallint, real, double, toReal, datetime, power and knn is NULL; in-memory, persisted, tenant-scoped and RLS-policy sessions)").dependOn(&run_sonny6645_qf_tests.step);
+
+    // Audit 2026-12-22: a LET whose definitions read each other. See tests/test_audit_let_definitions.zig.
+    const audit_let_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_let_definitions.zig"), .target = target, .optimize = optimize });
+    audit_let_mod.addImport("geode", root_mod);
+    audit_let_mod.addImport("logging", logging_mod);
+    audit_let_mod.addImport("rls_types", rls_types_mod);
+    const audit_let_tests = b.addTest(.{ .root_module = audit_let_mod });
+    const run_audit_let_tests = b.addRunArtifact(audit_let_tests);
+    shardDep(test_step, &run_audit_let_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-let-definitions", "Run the LET definitions regression (audit 2026-12-22): a leading LET whose definitions read each other is one part and answers what one part per definition did, over every clause, subquery and write after it; in-memory, persisted, tenant-scoped and RLS-policy sessions").dependOn(&run_audit_let_tests.step);
     // SONNY-6555 item 5: a wrong number of arguments is 42000 for every function. See tests/test_sonny6555_function_arity.zig.
     const sonny6555_arity_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6555_function_arity.zig"), .target = target, .optimize = optimize });
     sonny6555_arity_mod.addImport("geode", root_mod);
@@ -16363,6 +16724,18 @@ pub fn build(b: *std.Build) void {
     const auth_unavailable_step = b.step("test-auth-unavailable-classification", "Run auth 'could not check' vs 'checked and rejected' classification regression (ENG-3954)");
     auth_unavailable_step.dependOn(&run_auth_unavailable_tests.step);
 
+    // RD-6: the login lookup holds the security graph while it reads it.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_login_checkpoint.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("user_storage", user_storage_mod);
+        mod.addImport("persistent_auth_resolver", persistent_auth_resolver_mod);
+        const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = mod }));
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-login-checkpoint", "Run RD-6 regression (no checkpoint frees an auth record while a login lookup reads it)").dependOn(&run_tests.step);
+    }
+
     // Scan-writer-progress concurrency regression: a long label scan's
     // per-shard SHARED hold must NOT starve the per-shard EXCLUSIVE apply.
     // The slot-collection scan chunks `mg.shard_locks[idx]` per page-batch so
@@ -16618,6 +16991,18 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_adapter_registry_restart_tests.step, 1, test_shard_loads, test_shard_index);
     const adapter_registry_restart_step = b.step("test-adapter-registry-restart", "Regression: NodePropertyExactIndex.loadFromFile self-deadlock on adapter reopen");
     adapter_registry_restart_step.dependOn(&run_adapter_registry_restart_tests.step);
+
+    // Audit merge review 1, M4: a full checkpoint of more than 64 graphs.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_checkpoint_many_graphs.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        mod.addImport("geode", root_mod);
+        mod.addImport("graph_storage", graph_storage_mod);
+        mod.addImport("storage/backup", storage_backup_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-checkpoint-many-graphs", "Run the audit regression: every checkpoint (periodic, full, backup, final flush) writes every graph of a store with 80").dependOn(&run_tests.step);
+    }
 
     // PHASE 1b (sub-second startup): deferred resident-load -> lazy per-graph
     // hydration. Open-no-scan + correctness + concurrency + snapshot/scan +
@@ -17982,6 +18367,69 @@ pub fn build(b: *std.Build) void {
     sonny2791_step.dependOn(&run_sonny2791_tests.step);
     shardDep(test_step, &run_sonny2791_tests.step, 1, test_shard_loads, test_shard_index);
 
+    // Audit round 1 (2026-12-22): the transport findings SI-2, SI-3, SI-6,
+    // T3, T6 and GS-7. Spawns servers.
+    const audit_transport_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_transport.zig"), .target = target, .optimize = optimize });
+    audit_transport_mod.link_libc = true;
+    audit_transport_mod.addImport("geode", root_mod);
+    audit_transport_mod.addImport("schema", schema_mod);
+    audit_transport_mod.addImport("protobuf", protobuf_mod);
+    audit_transport_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    audit_transport_mod.addImport("logging", logging_mod);
+    audit_transport_mod.addImport("transport/quic", transport_quic_mod);
+    audit_transport_mod.addImport("openssl_config", sonny1560_shim_mod.import_table.get("openssl_config").?);
+    if (enable_openssl) {
+        audit_transport_mod.linkSystemLibrary("ssl", .{});
+        audit_transport_mod.linkSystemLibrary("crypto", .{});
+    }
+    const audit_transport_tests = b.addTest(.{ .root_module = audit_transport_mod });
+    const run_audit_transport_tests = b.addRunArtifact(audit_transport_tests);
+    spawnsBuiltGeode(audit_transport_tests);
+    shardDep(test_step, &run_audit_transport_tests.step, 2, test_shard_loads, test_shard_index);
+    const audit_transport_step = b.step("test-audit-transport", "Run the audit round 1 transport regressions (gRPC handshake deadline and per-address ceiling, /health with slow clients, the QUIC HELLO deadline, scan page errors, gRPC query audit events, a malformed GEODE_METRICS_PORT; spawns servers)");
+    audit_transport_step.dependOn(&run_audit_transport_tests.step);
+    // The tests in files that need nothing but std.
+    for ([_][]const u8{ "src/security/audit_refusals.zig", "src/security/audit_live_file.zig", "src/transport/peer_conn_limit.zig", "src/transport/key_update_limit.zig" }) |path| {
+        const mod = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = mod }));
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        audit_transport_step.dependOn(&run_tests.step);
+    }
+
+    // Audit round 4, C1.
+    const audit_merge_reads_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_merge_reads.zig"), .target = target, .optimize = optimize });
+    audit_merge_reads_mod.link_libc = true;
+    audit_merge_reads_mod.addImport("geode", root_mod);
+    audit_merge_reads_mod.addImport("logging", logging_mod);
+    const audit_merge_reads_tests = b.addTest(.{ .root_module = audit_merge_reads_mod });
+    const run_audit_merge_reads_tests = b.addRunArtifact(audit_merge_reads_tests);
+    b.step("test-audit-merge-reads", "Run the audit round 4 merge regression: a node scan cut by its deadline or a cancel fails instead of ending").dependOn(&run_audit_merge_reads_tests.step);
+    shardDep(test_step, &run_audit_merge_reads_tests.step, 1, test_shard_loads, test_shard_index);
+
+    // Audit round 3, item 10: SIGTERM while a QUIC statement runs. Spawns servers.
+    const audit_shutdown_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_shutdown.zig"), .target = target, .optimize = optimize });
+    audit_shutdown_mod.link_libc = true;
+    audit_shutdown_mod.addImport("geode", root_mod);
+    audit_shutdown_mod.addImport("schema", schema_mod);
+    audit_shutdown_mod.addImport("protobuf", protobuf_mod);
+    audit_shutdown_mod.addImport("logging", logging_mod);
+    audit_shutdown_mod.addImport("transport/quic", transport_quic_mod);
+    if (enable_openssl) {
+        audit_shutdown_mod.linkSystemLibrary("ssl", .{});
+        audit_shutdown_mod.linkSystemLibrary("crypto", .{});
+    }
+    const audit_shutdown_tests = b.addTest(.{ .root_module = audit_shutdown_mod });
+    const run_audit_shutdown_tests = b.addRunArtifact(audit_shutdown_tests);
+    spawnsBuiltGeode(audit_shutdown_tests);
+    shardDep(test_step, &run_audit_shutdown_tests.step, 2, test_shard_loads, test_shard_index);
+    const handler_gate_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/server/quic_handler_gate.zig"), .target = target, .optimize = optimize }) });
+    const run_handler_gate_tests = b.addRunArtifact(handler_gate_tests);
+    shardDep(test_step, &run_handler_gate_tests.step, 1, test_shard_loads, test_shard_index);
+    const audit_shutdown_step = b.step("test-audit-shutdown", "Run the audit round 3 shutdown regression: SIGTERM while a QUIC statement runs, with no drain time (spawns servers)");
+    audit_shutdown_step.dependOn(&run_audit_shutdown_tests.step);
+    audit_shutdown_step.dependOn(&run_handler_gate_tests.step);
+
     // GAP-0514 Phase 6 P2: AuthGraphManager unit tests (global accessor,
     // periodic HMAC verification thread lifecycle, login-state persistence,
     // coarse LSP graph-visibility gate).
@@ -18192,6 +18640,7 @@ pub fn build(b: *std.Build) void {
             "GAP-0895",
             "GAP-ENT-0045",
             "SONNY-6466",
+            "SI-1 ",
         },
     });
     const run_sonny_quic_stream_tests = b.addRunArtifact(sonny_quic_stream_tests);
@@ -19142,6 +19591,85 @@ pub fn build(b: *std.Build) void {
     spawnsBuiltGeode(sonny6688_tests);
     shardDep(test_step, &run_sonny6688_tests.step, 1, test_shard_loads, test_shard_index);
     b.step("test-sonny6688-fle-migrate-encrypt", "Run SONNY-6688 regression (CALL geode.fle.migrateEncrypt and geode fle migrate-encrypt against a real server encrypt a field's values stored before it was configured as encrypted: none is on disk in plaintext afterwards, the permitted role reads them and others read [REDACTED]; edges too; batched, idempotent, a run stopped after a batch is finished by running it again; only the session's tenant; bad arguments, a foreign tenant, an internal graph and an explicit transaction refused)").dependOn(&run_sonny6688_tests.step);
+    const audit_fle_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_fle_types_labels.zig"), .target = target, .optimize = optimize });
+    audit_fle_test_mod.link_libc = true; // setenv/unsetenv
+    audit_fle_test_mod.addImport("geode", root_mod);
+    audit_fle_test_mod.addImport("schema", schema_mod);
+    audit_fle_test_mod.addImport("protobuf", protobuf_mod);
+    audit_fle_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    audit_fle_test_mod.addImport("logging", logging_mod);
+    audit_fle_test_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_fle_tests = b.addTest(.{ .root_module = audit_fle_test_mod });
+    const run_audit_fle_tests = b.addRunArtifact(audit_fle_tests);
+    spawnsBuiltGeode(audit_fle_tests);
+    shardDep(test_step, &run_audit_fle_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-fle-types-labels", "Run audit GS-1/GS-2 regression (a property configured for field-level encryption is sealed at rest whatever its type and whatever the position or arrival time of the protected label, over QUIC and in process; values come back typed to the permitted role, redacted to others; migrateEncrypt converts both kinds of old plaintext)").dependOn(&run_audit_fle_tests.step);
+    const audit_fle_log_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_fle_cluster_log.zig"), .target = target, .optimize = optimize });
+    audit_fle_log_test_mod.addImport("geode", root_mod);
+    audit_fle_log_test_mod.addImport("schema", schema_mod);
+    audit_fle_log_test_mod.addImport("protobuf", protobuf_mod);
+    audit_fle_log_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    audit_fle_log_test_mod.addImport("logging", logging_mod);
+    audit_fle_log_test_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_fle_log_tests = b.addTest(.{ .root_module = audit_fle_log_test_mod });
+    const run_audit_fle_log_tests = b.addRunArtifact(audit_fle_log_tests);
+    spawnsBuiltGeode(audit_fle_log_tests);
+    shardDep(test_step, &run_audit_fle_log_tests.step, 1, test_shard_loads, test_shard_index);
+    const run_audit_fle_fence_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/distributed/fle_log_fence.zig"), .target = target, .optimize = optimize }) }));
+    shardDep(test_step, &run_audit_fle_fence_tests.step, 1, test_shard_loads, test_shard_index);
+    const audit_fle_race_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_fle_fence.zig"), .target = target, .optimize = optimize });
+    audit_fle_race_test_mod.link_libc = true;
+    audit_fle_race_test_mod.addImport("geode", root_mod);
+    audit_fle_race_test_mod.addImport("schema", schema_mod);
+    audit_fle_race_test_mod.addImport("protobuf", protobuf_mod);
+    audit_fle_race_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    audit_fle_race_test_mod.addImport("logging", logging_mod);
+    audit_fle_race_test_mod.addImport("transport/quic", transport_quic_mod);
+    const run_audit_fle_race_tests = b.addRunArtifact(b.addTest(.{ .root_module = audit_fle_race_test_mod }));
+    shardDep(test_step, &run_audit_fle_race_tests.step, 1, test_shard_loads, test_shard_index);
+    const audit_fle_log_step = b.step("test-audit-fle-cluster-log", "Run audit GD-2 regression (a real cluster's Raft log holds no plaintext of a protected field: a value set right after its node took the protected label, in one request, a transaction or separate requests, by MATCH SET and MERGE, and with two sessions racing; a label change that cannot be sealed is refused before it is proposed)");
+    audit_fle_log_step.dependOn(&run_audit_fle_log_tests.step);
+    audit_fle_log_step.dependOn(&run_audit_fle_fence_tests.step);
+    audit_fle_log_step.dependOn(&run_audit_fle_race_tests.step);
+
+    const audit_fle_annotation_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_fle_annotation.zig"), .target = target, .optimize = optimize });
+    audit_fle_annotation_test_mod.addImport("geode", root_mod);
+    audit_fle_annotation_test_mod.addImport("schema", schema_mod);
+    audit_fle_annotation_test_mod.addImport("protobuf", protobuf_mod);
+    audit_fle_annotation_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    audit_fle_annotation_test_mod.addImport("logging", logging_mod);
+    audit_fle_annotation_test_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_fle_annotation_tests = b.addTest(.{ .root_module = audit_fle_annotation_test_mod });
+    const run_audit_fle_annotation_tests = b.addRunArtifact(audit_fle_annotation_tests);
+    spawnsBuiltGeode(audit_fle_annotation_tests);
+    shardDep(test_step, &run_audit_fle_annotation_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-fle-annotation", "Run audit 2026-12-22 regression (CREATE GRAPH TYPE with a field annotation such as @encrypted is refused with 0A000 and names geode.fle.configureField, over QUIC; it answered OK and encrypted nothing)").dependOn(&run_audit_fle_annotation_tests.step);
+
+    const audit_fle_removal_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_fle_label_removal.zig"), .target = target, .optimize = optimize });
+    audit_fle_removal_test_mod.addImport("geode", root_mod);
+    audit_fle_removal_test_mod.addImport("schema", schema_mod);
+    audit_fle_removal_test_mod.addImport("protobuf", protobuf_mod);
+    audit_fle_removal_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    audit_fle_removal_test_mod.addImport("logging", logging_mod);
+    audit_fle_removal_test_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_fle_removal_tests = b.addTest(.{ .root_module = audit_fle_removal_test_mod });
+    const run_audit_fle_removal_tests = b.addRunArtifact(audit_fle_removal_tests);
+    spawnsBuiltGeode(audit_fle_removal_tests);
+    shardDep(test_step, &run_audit_fle_removal_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-fle-label-removal", "Run audit 2026-12-22 regression (removing a protected value, needs a role from the visibility list of the field, removing a label that configures one also needs decrypt_field: 42501 in every form of the statement, standalone and in cluster mode)").dependOn(&run_audit_fle_removal_tests.step);
+
+    const audit_fle_copies_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_fle_copies.zig"), .target = target, .optimize = optimize });
+    audit_fle_copies_test_mod.addImport("geode", root_mod);
+    audit_fle_copies_test_mod.addImport("schema", schema_mod);
+    audit_fle_copies_test_mod.addImport("protobuf", protobuf_mod);
+    audit_fle_copies_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    audit_fle_copies_test_mod.addImport("logging", logging_mod);
+    audit_fle_copies_test_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_fle_copies_tests = b.addTest(.{ .root_module = audit_fle_copies_test_mod });
+    const run_audit_fle_copies_tests = b.addRunArtifact(audit_fle_copies_tests);
+    spawnsBuiltGeode(audit_fle_copies_tests);
+    shardDep(test_step, &run_audit_fle_copies_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-fle-copies", "Run audit GS-1/GD-2 regression (no copy of the data holds a value of a field configured for encryption in plaintext: ordered, spatial and interval indexes, the undo log of a transaction a crash ended, backups, a restored directory, the server log, Raft snapshots; over QUIC and gRPC, with and without GEODE_TDE_KEY)").dependOn(&run_audit_fle_copies_tests.step);
 
     const sonny6341_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6341_fle_role_binding.zig"), .target = target, .optimize = optimize });
     sonny6341_test_mod.link_libc = true; // setenv/unsetenv

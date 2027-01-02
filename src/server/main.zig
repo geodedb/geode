@@ -94,6 +94,8 @@ fn posixGetenv(name: [*:0]const u8) ?[]const u8 {
     return if (std.c.getenv(name)) |p| std.mem.span(p) else null;
 }
 
+/// `cli_args` has refused a value that is not a number in its range
+/// (`env_numbers.settings`) or said which one is used instead.
 fn envUsize(allocator: std.mem.Allocator, name: []const u8, default_value: usize, min_value: usize, max_value: usize) usize {
     const raw = getEnvVarOwned(allocator, name) catch return default_value;
     defer allocator.free(raw);
@@ -131,6 +133,7 @@ const diagnostics = @import("geode").diagnostics;
 const eval = geode.eval;
 const eval_extended = geode.eval_ext;
 const SelectivityEstimator = @import("index_selectivity").SelectivityEstimator;
+const peer_conn_limit = @import("../transport/peer_conn_limit.zig");
 const quic_transport = @import("transport/quic");
 const grpc_transport = @import("../transport/grpc_server.zig");
 const thread_pool = @import("transport/thread_pool");
@@ -147,6 +150,7 @@ const logging = @import("logging");
 const log = logging.scoped("server");
 const Attr = logging.Attr;
 const audit = geode.security.audit;
+const query_audit = geode.query_audit;
 // CANARY: REQ=REQ-PROMETHEUS-WIRE-003; FEATURE="Prometheus Metrics Endpoint"; ASPECT=ServerImport; STATUS=TESTED; TEST=geodetestlab/specs/gap_0166_prometheus_metrics.yml; OWNER=monitoring; UPDATED=2026-01-14
 // GAP-0166: Import metrics server for Prometheus endpoint
 const metrics_server = @import("../monitoring/metrics_server.zig");
@@ -176,6 +180,8 @@ const quic_connection_handler = @import("quic_connection_handler.zig");
 const quic_metrics = @import("quic_connection_metrics.zig");
 const leaked_conn_reaper = @import("leaked_conn_reaper.zig");
 const acceptor_watchdog = @import("acceptor_watchdog.zig");
+const StallWatch = @import("stall_watch.zig").StallWatch;
+const Waits = @import("shutdown_waits.zig").Waits;
 const proto_reader_metrics = @import("buffered_proto_reader_metrics.zig");
 const quic_response_metrics = @import("quic_response_metrics");
 // CANARY: REQ=REQ-ABAC-WIRE-017; FEATURE="ABAC Enforcement"; ASPECT=AsyncConnection; STATUS=TESTED; TEST=tests/test_gap0514_repl_dispatch.zig; OWNER=server; UPDATED=2026-06-11
@@ -258,6 +264,9 @@ else
 // headroom for compatibility-mode multiplexed streams and fallback owners.
 const default_quic_stream_worker_count = 64;
 const default_quic_stream_queue_capacity = 8192;
+/// How long a cancelled QUIC statement gets to notice at shutdown (five times
+/// that where the drain limit allows it).
+const quic_cancel_grace_ms: u64 = 1_000;
 const default_quic_acceptor_worker_count = 64;
 const default_quic_connection_worker_count = 64;
 const default_quic_detached_first_stream_threads = if (builtin.mode == .Debug) 64 else 256;
@@ -377,7 +386,32 @@ const ConnectionContext = struct {
     // whole life and silently disabled multiplexing past the worker count.
     stream_pool: *thread_pool.ThreadPool,
     admission_gate: ?*ConnectionAdmissionGate = null,
+    /// Counted in `g_admissions_per_peer`.
+    peer: ?peer_conn_limit.PeerKey = null,
+
+    /// The connection has logged in, or it is over.
+    fn finish(self: *ConnectionContext) void {
+        const gate = self.admission_gate;
+        if (self.peer) |key| g_admissions_per_peer.release(key);
+        self.allocator.destroy(self);
+        if (gate) |g| g.release(); // Last: shutdown waits for it.
+    }
 };
+
+// CANARY: REQ=REQ-AUDIT-R3-7-QUIC-ADMISSION-PER-IP; FEATURE="DetachedConnectionAdmission"; ASPECT=PerAddressCeiling; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=transport; UPDATED=2026-12-22
+/// QUIC connections that have not logged in yet, per client address: one
+/// address must not hold every admission thread until the HELLO deadline.
+/// A connection that has logged in is not counted.
+var g_admissions_per_peer = peer_conn_limit.PeerConnLimit{ .allocator = std.heap.c_allocator };
+/// GEODE_QUIC_MAX_LOGINS_PER_IP.
+var g_max_admissions_per_peer: usize = 0;
+
+/// By default a quarter of the admission threads, as gRPC gives an address a
+/// quarter of its connections, and at least 64: clients behind one NAT
+/// address share it.
+fn defaultAdmissionsPerPeer(threads: usize) usize {
+    return @max(threads / 4, 64);
+}
 
 // CANARY: REQ=REQ-QUIC-HC-012; FEATURE="DetachedConnectionAdmission"; ASPECT=HelloFanout; STATUS=TESTED; TEST=tests/e2e_quic_high_concurrency.zig; OWNER=transport; UPDATED=2026-06-11
 //
@@ -448,10 +482,7 @@ const PollLoopContext = struct {
 // GAP-0202: Callback wrapper for thread pool execution
 fn handleConnectionAsync(context: *anyopaque) void {
     const ctx: *ConnectionContext = @ptrCast(@alignCast(context));
-    defer {
-        if (ctx.admission_gate) |gate| gate.release();
-        ctx.allocator.destroy(ctx);
-    }
+    defer ctx.finish();
     quic_connection_handler.handleQuicConnection(
         ctx.allocator,
         ctx.transport,
@@ -572,6 +603,12 @@ const EmbeddedLsp = struct {
         self.thread = try std.Thread.spawn(.{}, runLspListener, .{self});
     }
 
+    /// Threads that still run after `stop`, and may use the store.
+    fn threadsLeft(self: *const EmbeddedLsp) usize {
+        const listener: usize = @intFromBool(self.abandoned.load(.acquire) and !self.finished.load(.acquire));
+        return self.live_sessions.load(.acquire) + listener;
+    }
+
     fn unregister(self: *EmbeddedLsp, io: std.Io, session: *LspSessionArgs) void {
         self.sessions_mutex.lockUncancelable(io);
         defer self.sessions_mutex.unlock(io);
@@ -592,15 +629,17 @@ const EmbeddedLsp = struct {
         stream.close(io);
     }
 
-    /// Stop accepting, close every open session and wait (bounded) for the
-    /// listener thread to return. Idempotent.
-    fn stop(self: *EmbeddedLsp) void {
+    /// The listener's own drain is bounded by lsp_session_drain_timeout_ms;
+    /// allow it that plus a margin.
+    const stop_timeout_ms: u64 = lsp_session_drain_timeout_ms + 2_000;
+
+    /// Stop accepting, close every open session and wait at most `timeout_ms`
+    /// for the listener thread to return. Idempotent.
+    fn stop(self: *EmbeddedLsp, timeout_ms: u64) void {
         if (self.thread == null) return;
         const t0 = compat_milliTimestamp();
         self.stopping.store(true, .release);
-        // The listener's own drain is bounded by
-        // lsp_session_drain_timeout_ms; allow it that plus a margin.
-        const deadline = t0 + @as(i64, @intCast(lsp_session_drain_timeout_ms)) + 2_000;
+        const deadline = t0 + @as(i64, @intCast(timeout_ms));
         var next_wake: i64 = 0;
         while (!self.finished.load(.acquire)) {
             const now = compat_milliTimestamp();
@@ -634,7 +673,7 @@ const EmbeddedLsp = struct {
     /// `stop`, then free the provider and this struct unless something that
     /// borrows them is still running.
     fn shutdown(self: *EmbeddedLsp) void {
-        self.stop();
+        self.stop(stop_timeout_ms);
         if (self.abandoned.load(.acquire)) return;
         self.sessions.deinit(self.allocator);
         self.provider.deinit();
@@ -918,13 +957,8 @@ const LspBootstrapConfig = struct {
 fn parseLspBootstrapConfig(allocator: std.mem.Allocator) LspBootstrapConfig {
     var cfg: LspBootstrapConfig = .{};
     if (posixGetenv("GEODE_LSP_PORT")) |v| {
-        cfg.port = std.fmt.parseUnsigned(u16, v, 10) catch blk: {
-            log.warn("GEODE_LSP_PORT is not a port number; using the default", &.{
-                Attr.string("value", v),
-                Attr.int("port", @as(i64, cfg.port)),
-            });
-            break :blk cfg.port;
-        };
+        // cli_args refused a malformed port, here and below; a blank one is unset.
+        cfg.port = std.fmt.parseUnsigned(u16, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.port;
     }
     const args = process_args.getArgs(allocator) catch return cfg;
     defer allocator.free(args);
@@ -999,6 +1033,30 @@ var g_shutdown_flush_done = std.atomic.Value(bool).init(false);
 /// shutdown yet), so the last teardown line can report the whole shutdown.
 var g_shutdown_started_ms = std.atomic.Value(i64).init(0);
 
+/// When the time of `shutdownFlushWatchdogMain` began (`shutdownNowMs`).
+var g_shutdown_flush_from_ms = std.atomic.Value(u64).init(0);
+
+/// Milliseconds on the monotonic clock: a clock that is set must not cut a
+/// flush short.
+fn shutdownNowMs() u64 {
+    return graph_store.monoNanosNowPub() / std.time.ns_per_ms;
+}
+
+/// Exit codes of a stop that did not save the data files (docs/SERVER_FEATURES.md,
+/// "Stopping the server"). Committed writes are in the write-ahead log.
+const exit_flush_failed: u8 = 74; // EX_IOERR
+const exit_flush_timeout: u8 = 75; // EX_TEMPFAIL
+
+/// What a stop reports once nothing more is retried.
+fn shutdownExitCode() u8 {
+    if (!graph_store.cleanShutdownUnflushed()) return 0;
+    std.debug.print(
+        "[shutdown] ERROR: the data flush failed; this was not a clean stop, the next start recovers from the write-ahead log (exit code {d})\n",
+        .{exit_flush_failed},
+    );
+    return exit_flush_failed;
+}
+
 fn compat_sleepMs(ms: u64) void {
     if (comptime @import("builtin").os.tag == .linux) {
         const req = std.os.linux.timespec{
@@ -1029,7 +1087,7 @@ fn compat_sleepMs(ms: u64) void {
 /// completed, so by the time it can fire, everything durable is already on disk
 /// and WAL replay makes the next open clean. It then gives the remaining
 /// teardown (pool joins, store free, transport deinit) a bounded budget and
-/// force-exits rc=0 if the budget lapses — a stalled QUIC handler must never
+/// force-exits (rc=0 after a good flush) if the budget lapses — a stalled QUIC handler must never
 /// turn a graceful shutdown into a SIGKILL-only hang. (GAP-0065 FIX D moved the
 /// FULL checkpoint before this arm point to guarantee the reload snapshots are
 /// written; its own — much more generous — first-stage watchdog,
@@ -1042,11 +1100,12 @@ fn shutdownTeardownWatchdogMain(budget_ms: u64) void {
         compat_sleepMs(slice);
         remaining -= slice;
     }
+    const code = shutdownExitCode();
     std.debug.print(
-        "[shutdown] teardown watchdog: forcing process exit rc=0 after {d}ms — a connection handler or pool join is wedged (gap 0039); the data flush completed before the watchdog was armed\n",
-        .{budget_ms},
+        "[shutdown] teardown watchdog: forcing process exit rc={d} after {d}ms — a connection handler or pool join is wedged (gap 0039)\n",
+        .{ code, budget_ms },
     );
-    std.process.exit(0);
+    std.process.exit(code);
 }
 
 /// Spawn the detached gap-0039 teardown watchdog. Best-effort: if the thread
@@ -1070,7 +1129,7 @@ fn armShutdownTeardownWatchdog(budget_ms: u64) void {
 /// flips a flag; quic.zig relies on this watchdog for that case). Because FIX D
 /// runs that flush before the gap-0039 teardown watchdog is armed, a wedge would
 /// otherwise HANG THE PROCESS FOREVER (only external SIGKILL ends it). This
-/// watchdog force-exits rc=0 if the flush has not completed within a GENEROUS
+/// watchdog force-exits rc=75 if the flush has not completed within a GENEROUS
 /// budget (default 30 min, `GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS`) — comfortably
 /// longer than a legitimate full 14.27M checkpoint + snapshot write, so a normal
 /// clean shutdown is NEVER prematurely killed; a genuine deadlock still
@@ -1080,11 +1139,11 @@ fn armShutdownTeardownWatchdog(budget_ms: u64) void {
 /// long-but-legitimate flush is visible instead of a silent hang.
 fn shutdownFlushWatchdogMain(budget_ms: u64) void {
     const tick_ms: u64 = 30_000;
-    var elapsed: u64 = 0;
-    while (elapsed < budget_ms) {
-        const slice = @min(tick_ms, budget_ms - elapsed);
-        compat_sleepMs(slice);
-        elapsed += slice;
+    while (true) {
+        const before = shutdownNowMs() -| g_shutdown_flush_from_ms.load(.acquire);
+        if (before >= budget_ms) break;
+        compat_sleepMs(@min(tick_ms, budget_ms - before));
+        const elapsed = shutdownNowMs() -| g_shutdown_flush_from_ms.load(.acquire);
         if (g_shutdown_flush_done.load(.acquire)) return; // flush completed → disarm
         std.debug.print(
             "[shutdown] durability flush still in progress ({d}s / {d}s budget, GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS) — large-graph checkpoint or a wedged lock holder\n",
@@ -1093,16 +1152,17 @@ fn shutdownFlushWatchdogMain(budget_ms: u64) void {
     }
     if (g_shutdown_flush_done.load(.acquire)) return;
     std.debug.print(
-        "[shutdown] durability flush exceeded {d}ms budget (GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS) — a graph-lock holder is wedged; force-exiting rc=0. The next reopen replays the WAL tail and rebuilds (no data loss).\n",
-        .{budget_ms},
+        "[shutdown] ERROR: durability flush exceeded {d}ms budget (GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS) — a graph-lock holder is wedged; this was not a clean stop, force-exiting rc={d}. The next start recovers from the write-ahead log.\n",
+        .{ budget_ms, exit_flush_timeout },
     );
-    std.process.exit(0);
+    std.process.exit(exit_flush_timeout);
 }
 
 /// Spawn the detached GAP-0065 first-stage flush watchdog. Best-effort: if the
 /// thread cannot be spawned we proceed with the (unbounded) flush rather than
 /// failing shutdown — matching `armShutdownTeardownWatchdog`.
 fn armShutdownFlushWatchdog(budget_ms: u64) void {
+    g_shutdown_flush_from_ms.store(shutdownNowMs(), .release);
     const t = std.Thread.spawn(.{}, shutdownFlushWatchdogMain, .{budget_ms}) catch |err| {
         log.warn("Failed to arm shutdown flush watchdog; the durability flush is unbounded this run", &.{
             Attr.string("error", @errorName(err)),
@@ -1522,6 +1582,8 @@ pub fn main() !void {
             "[shutdown] teardown complete ({d}ms after the signal)\n",
             .{compat_milliTimestamp() - g_shutdown_started_ms.load(.acquire)},
         );
+        const code = shutdownExitCode();
+        if (code != 0) std.process.exit(code);
     };
     var gpa_instance = ServerAllocator{};
     defer {
@@ -1546,7 +1608,7 @@ pub fn main() !void {
     // usage error (exit 2, as `geode backup create`); the parser has printed
     // which argument.
     const config_opt = cli_args.parseArgs(gpa) catch |err| switch (err) {
-        error.UnknownServeOption, error.MissingArgument => std.process.exit(2),
+        error.UnknownServeOption, error.MissingArgument, error.InvalidServeOptionValue => std.process.exit(2),
         // SONNY-1336: a --listen-grpc address the listener cannot bind as given.
         error.InvalidGrpcListenPort, error.GrpcListenAddressNotIpv4, error.GrpcPortOnlyListenNotIpv4 => std.process.exit(2),
         else => return err,
@@ -1588,6 +1650,7 @@ pub fn main() !void {
     // SONNY-6422: likewise a half-configured audit key pair, a short
     // GEODE_MASTER_KEY, or a GEODE_WAL_KEY nothing reads.
     try server_init.refuseUnusableKeyConfig(gpa);
+    const metrics_port = try server_init.metricsPortFromEnv();
     // SONNY-6453: GEODE_MTLS_REQUIRED verifies client certificates against
     // GEODE_MTLS_CLIENT_CA and nothing else; without a usable one, or with a
     // gRPC listener (which cannot verify client certificates), refuse to start.
@@ -2008,6 +2071,7 @@ pub fn main() !void {
     // GAP-0908: an unopenable audit sink (e.g. EACCES on the file or its
     // directory) is a graceful fail-closed refusal to start — not an
     // unhandled-error crash that also leaked the logger allocation.
+    audit_config.rotate_bytes = (try audit.AuditLogger.sizesFromEnv()).rotate;
     var audit_logger = audit.AuditLogger.createHeap(gpa, audit_config) catch |err| {
         log.err("cannot open audit log sink; refusing to start (fail-closed)", &.{
             Attr.string("path", audit_config.file_path),
@@ -2425,10 +2489,6 @@ pub fn main() !void {
 
     // CANARY: REQ=REQ-PROMETHEUS-WIRE-004; FEATURE="Prometheus Metrics Endpoint"; ASPECT=ServerInit; STATUS=TESTED; TEST=geodetestlab/specs/gap_0166_prometheus_metrics.yml; OWNER=monitoring; UPDATED=2026-01-14
     // GAP-0166: Initialize Prometheus metrics server if enabled via environment
-    // Default port is 9090 for Prometheus metrics endpoint
-    const metrics_port_env = getEnvVarOwned(gpa, "GEODE_METRICS_PORT") catch null;
-    defer if (metrics_port_env) |p| gpa.free(p);
-    const metrics_port: ?u16 = if (metrics_port_env) |p| std.fmt.parseInt(u16, p, 10) catch 9090 else null;
     if (metrics_port) |port| {
         _ = metrics_server.initGlobalMetrics(gpa, port) catch |err| {
             log.warn("Failed to initialize metrics server", &.{
@@ -2513,6 +2573,16 @@ pub fn main() !void {
                 });
             }
         } else |_| {}
+    }
+
+    // Audit T6: test hook, Debug builds only (see
+    // node_scan_stream.armScanFault).
+    if (comptime geode.node_scan_stream.scan_fault_hook_available) {
+        const fault_after = envUsize(gpa, "GEODE_TEST_SCAN_FAULT_AFTER", 0, 0, 1_000_000);
+        if (fault_after > 0) {
+            geode.node_scan_stream.armScanFault(fault_after);
+            log.warn("TEST HOOK: label scans will fail to read nodes past a count (Debug build only)", &.{Attr.int("after", @intCast(fault_after))});
+        }
     }
 
     // SONNY-6658: test hook, Debug builds only (see
@@ -2731,8 +2801,11 @@ pub fn main() !void {
             // GAP-0756: Parity with QUIC — gRPC handlers hit the same
             // cross-connection SharedQueryOptimizer plan cache.
             .shared_optimizer = init_ctx.shared_optimizer,
+            .scan_query_timeout_ms = init_ctx.env_config.scan_query_timeout_ms,
+            .graph_write_lock_timeout_ms = init_ctx.env_config.graph_write_lock_timeout_ms,
             // SONNY-3032: session lifetimes (the reaper `start` runs).
             .idle_in_transaction_timeout_ms = config.grpc_idle_in_transaction_timeout_ms,
+            .transaction_timeout_ms = config.transaction_timeout_ms,
             .session_idle_timeout_ms = config.grpc_session_idle_timeout_ms,
             .max_sessions_per_principal = config.grpc_max_sessions_per_principal,
         };
@@ -2804,6 +2877,8 @@ pub fn main() !void {
         // GAP-0927: wire --idle-timeout into the per-connection idle-reap
         // deadline too (previously hardcoded 300000ms, decoupled from the flag).
         quic_connection_handler.BufferedProtoReader.setIdleReapDeadlineMs(@intCast(config.idle_timeout_ms));
+        quic_connection_handler.setIdleInTransactionTimeoutMs(config.grpc_idle_in_transaction_timeout_ms);
+        quic_connection_handler.setTransactionTimeoutMs(config.transaction_timeout_ms);
         // CANARY: REQ=REQ-QUIC-HC-021; FEATURE="HighFanoutConnectionLimit"; ASPECT=ServerEnv; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-05-26
         quic_init_cfg.max_connections = if (config.max_connections > 0)
             config.max_connections
@@ -3271,6 +3346,18 @@ pub fn main() !void {
             connection_admission_cap,
             @as(usize, std.math.maxInt(u32)),
         )));
+        g_max_admissions_per_peer = blk: {
+            const name = "GEODE_QUIC_MAX_LOGINS_PER_IP";
+            const text = getEnvVarOwned(gpa, name) catch break :blk defaultAdmissionsPerPeer(connection_admission_cap);
+            defer gpa.free(text);
+            if (text.len == 0) break :blk defaultAdmissionsPerPeer(connection_admission_cap);
+            const n = std.fmt.parseInt(usize, text, 10) catch 0;
+            if (n == 0) {
+                log.err("not a positive integer; refusing to start", &.{ Attr.string("variable", name), Attr.string("value", text) });
+                return error.InvalidQuicLimit;
+            }
+            break :blk n;
+        };
         // SONNY-3253 (round 15, F13): see `default_quic_admission_stack_mb`.
         g_quic_admission_stack_size = envUsize(
             gpa,
@@ -3646,18 +3733,6 @@ pub fn main() !void {
         // futexWait returns void on timeout, signal, OR spurious wake, and
         // the caller is responsible for differentiating via the predicate.
         const metricsLoop = struct {
-            // #864 frozen-counter observability: threshold beyond which
-            // a proto-reader stall is logged at error level so operators
-            // get a non-silent signal.  60 s is well past the longest
-            // expected handler hop (large query + storage commit) and
-            // sub-300 s (QUIC idle reap) so the alert fires before
-            // clients see CONNECTION_CLOSE.
-            const stall_threshold_ns: u64 = 60 * std.time.ns_per_s;
-            // Suppress repeat-fire of the same stall: only log when the
-            // stall starts (idle crosses the threshold) and every 30 s
-            // thereafter while it persists.
-            const stall_relog_interval_ns: u64 = 30 * std.time.ns_per_s;
-
             fn run(ctx_ptr: *anyopaque) void {
                 const ctx: *MetricsCtx = @ptrCast(@alignCast(ctx_ptr));
                 const io = std.Io.Threaded.global_single_threaded.io();
@@ -3665,7 +3740,7 @@ pub fn main() !void {
                     .raw = std.Io.Duration.fromSeconds(5),
                     .clock = .awake,
                 } };
-                var last_stall_log_idle_ns: u64 = 0;
+                var stall_watch = StallWatch.init(ctx.conn_stall_threshold_ns);
                 var last_metrics_delivered: u64 = 0;
                 const metrics_full_dump = std.c.getenv("GEODE_METRICS_LOG_FULL") != null;
                 // Accept-path wedge watchdog config (parsed once). See
@@ -3723,36 +3798,26 @@ pub fn main() !void {
                     // to seconds.
                     const idle_ns = proto_reader_metrics.getIdleNs();
                     const pending = quic_connection_handler.getGlobalStreamThreadCount();
-                    if (idle_ns >= stall_threshold_ns and pending > 0) {
-                        const since_last_log = if (idle_ns > last_stall_log_idle_ns)
-                            idle_ns - last_stall_log_idle_ns
-                        else
-                            0;
-                        const fresh_stall = last_stall_log_idle_ns < stall_threshold_ns;
-                        if (fresh_stall or since_last_log >= stall_relog_interval_ns) {
-                            // GAP-ENT-0045: ABORT the wedged executors, don't
-                            // just log. Every registered reader's counters are
-                            // frozen with handlers pending — each in-flight
-                            // executor gets its cancel flag set; the read
-                            // budget/cancel polls abort it at the next
-                            // row/batch boundary with SQLSTATE 57014 and the
-                            // handler thread returns to its read loop. The
-                            // 2026-07-05 OOM proof: two abandoned GROUP BYs
-                            // ran ~50 min unbounded because this watchdog only
-                            // logged. Cancellation is read-only w.r.t. data
-                            // (aborts BETWEEN rows); a wedged WRITE handler is
-                            // untouched (write paths don't install the read
-                            // scope), preserving the old mid-transaction
-                            // safety stance for mutations.
-                            const cancel_requested_n = quic_connection_handler.getProtoReaderRegistry().cancelAll();
-                            std.log.err(
-                                "proto_reader stall detected: idle_ms={d} pending_handlers={d} (handlers wedged downstream of BufferedProtoReader.nextMessage; requested executor cancellation for {d} in-flight readers — SQLSTATE 57014 at the next row boundary; restart pod if the stall persists)",
-                                .{ idle_ns / std.time.ns_per_ms, pending, cancel_requested_n },
-                            );
-                            last_stall_log_idle_ns = idle_ns;
-                        }
-                    } else {
-                        last_stall_log_idle_ns = 0;
+                    if (stall_watch.due(idle_ns, pending)) {
+                        // GAP-ENT-0045: ABORT the wedged executors, don't
+                        // just log. Every registered reader's counters are
+                        // frozen with handlers pending — each in-flight
+                        // executor gets its cancel flag set; the read
+                        // budget/cancel polls abort it at the next
+                        // row/batch boundary with SQLSTATE 57014 and the
+                        // handler thread returns to its read loop. The
+                        // 2026-07-05 OOM proof: two abandoned GROUP BYs
+                        // ran ~50 min unbounded because this watchdog only
+                        // logged. Cancellation is read-only w.r.t. data
+                        // (aborts BETWEEN rows); a wedged WRITE handler is
+                        // untouched (write paths don't install the read
+                        // scope), preserving the old mid-transaction
+                        // safety stance for mutations.
+                        const cancel_requested_n = quic_connection_handler.getProtoReaderRegistry().cancelAll();
+                        std.log.err(
+                            "proto_reader stall detected: idle_ms={d} pending_handlers={d} (handlers wedged downstream of BufferedProtoReader.nextMessage; requested executor cancellation for {d} in-flight readers — SQLSTATE 57014 at the next row boundary; restart pod if the stall persists)",
+                            .{ idle_ns / std.time.ns_per_ms, pending, cancel_requested_n },
+                        );
                     }
 
                     // #864 §10 per-stream stall watchdog (GAP-0895): only
@@ -3911,6 +3976,8 @@ pub fn main() !void {
         while (!g_shutdown_requested.load(.acquire)) {
             // GAP-0203: Process deferred connection cleanups on the main thread.
             transport.drainPendingDestroy();
+            query_audit.tellSuppressed(false);
+            transport.closeKeyUpdateFloods();
 
             // #49: Admission control — skip accept when at capacity.
             //
@@ -3994,6 +4061,20 @@ pub fn main() !void {
                 .stream_pool = stream_pool,
             };
 
+            if (conn.peerKey()) |key| {
+                switch (g_admissions_per_peer.acquire(key, g_max_admissions_per_peer) catch .refused) {
+                    .admitted => ctx.peer = key,
+                    .refused, .refused_first => |refusal| {
+                        if (refusal == .refused_first) log.warn("QUIC connections without a login from one address are at their ceiling; refusing more (GEODE_QUIC_MAX_LOGINS_PER_IP)", &.{
+                            Attr.int("max", @intCast(g_max_admissions_per_peer)),
+                        });
+                        transport.destroyConnectionWithError(conn, quic_transport.app_error.server_teardown);
+                        ctx.finish();
+                        continue;
+                    },
+                }
+            }
+
             if (detached_connection_admission) {
                 if (!g_connection_admission_gate.tryAcquire()) {
                     log.warn("Connection admission thread cap reached, rejecting connection", &.{
@@ -4002,7 +4083,7 @@ pub fn main() !void {
                     });
                     // SONNY-1219: server-initiated refusal, not a graceful close.
                     transport.destroyConnectionWithError(conn, quic_transport.app_error.server_teardown);
-                    gpa.destroy(ctx);
+                    ctx.finish();
                     continue;
                 }
                 ctx.admission_gate = &g_connection_admission_gate;
@@ -4015,11 +4096,9 @@ pub fn main() !void {
                     log.warn("Failed to spawn connection admission thread, rejecting connection", &.{
                         Attr.string("error", @errorName(err)),
                     });
-                    ctx.admission_gate = null;
-                    g_connection_admission_gate.release();
                     // SONNY-1219: server-initiated refusal, not a graceful close.
                     transport.destroyConnectionWithError(conn, quic_transport.app_error.server_teardown);
-                    gpa.destroy(ctx);
+                    ctx.finish();
                     continue;
                 };
                 admission_thread.detach();
@@ -4045,7 +4124,7 @@ pub fn main() !void {
                     });
                     // SONNY-1219: server-initiated refusal, not a graceful close.
                     transport.destroyConnectionWithError(conn, quic_transport.app_error.server_teardown);
-                    gpa.destroy(ctx);
+                    ctx.finish();
                 } else {
                     log.debug("Connection submitted to thread pool", &.{});
                 }
@@ -4060,11 +4139,15 @@ pub fn main() !void {
         // instant (mirrors transport.requestShutdown for QUIC). The in-flight
         // drain happens below, after the QUIC connection drain.
         grpc_transport.requestGrpcShutdown();
+        quic_connection_handler.handler_gate.refuseRequests();
         // SONNY-6605 (3): and stop its accept loop, so the pool running it
         // (`grpc_pool_owner`) joins at teardown instead of timing out and
         // leaving the teardown watchdog to force the exit.
         if (grpc_server_owner) |grpc_srv| grpc_srv.stopAccepting();
-        if (detached_connection_admission and !g_connection_admission_gate.waitForZero(10 * std.time.ns_per_s)) {
+        const drain_timeout_ms = envUsize(gpa, "GEODE_SHUTDOWN_DRAIN_TIMEOUT_MS", 30_000, 0, 86_400_000);
+        // Every wait below, up to the flush, shares this deadline.
+        const waits = Waits.begin(shutdownNowMs(), drain_timeout_ms);
+        if (detached_connection_admission and !g_connection_admission_gate.waitForZero(waits.left(shutdownNowMs(), 10_000) * std.time.ns_per_ms)) {
             log.warn("Connection admission threads still active during shutdown", &.{
                 Attr.int("active_admission", @intCast(g_connection_admission_gate.active.load(.acquire))),
             });
@@ -4074,6 +4157,12 @@ pub fn main() !void {
         // SONNY-6459: checkpoint runs this shutdown makes (reported below).
         const checkpoint_runs_at_signal = graph_store.checkpointRunsTotal();
 
+        // ── Embedded LSP (SONNY-6374) ──
+        // Stop accepting and close open LSP sessions (bounded) before the
+        // data flush, and before the drain below, which can use up the time.
+        // The provider is freed by the `embedded_lsp` defer.
+        if (embedded_lsp) |lsp| lsp.stop(waits.left(shutdownNowMs(), EmbeddedLsp.stop_timeout_ms));
+
         // ── Gap 0039: bounded graceful connection drain ─────────────────
         // Abandoned peers (client vanished without CONNECTION_CLOSE) used to
         // wedge this shutdown forever: handlers waiting on them never
@@ -4082,15 +4171,15 @@ pub fn main() !void {
         // a bounded window to unwind gracefully, then force-close whatever
         // is left and move on. The window also covers connections admitted
         // a heartbeat before the signal.
-        const drain_timeout_ms = envUsize(gpa, "GEODE_SHUTDOWN_DRAIN_TIMEOUT_MS", 30_000, 0, 86_400_000);
         {
             const drain_t0 = compat_milliTimestamp();
+            const drain_limit_ms = waits.left(shutdownNowMs(), drain_timeout_ms);
             std.debug.print(
                 "[shutdown] draining {d} connections (timeout {d}ms, GEODE_SHUTDOWN_DRAIN_TIMEOUT_MS)\n",
                 .{ transport.getConnectionCount(), drain_timeout_ms },
             );
             while (transport.getConnectionCount() > 0 and
-                compat_milliTimestamp() - drain_t0 < @as(i64, @intCast(drain_timeout_ms)))
+                compat_milliTimestamp() - drain_t0 < @as(i64, @intCast(drain_limit_ms)))
             {
                 // This is the accept-loop thread — the required caller of
                 // drainPendingDestroy. Handlers queue their closed inner
@@ -4120,11 +4209,6 @@ pub fn main() !void {
             }
         }
 
-        // ── Embedded LSP (SONNY-6374) ──
-        // Stop accepting and close open LSP sessions (bounded) before the
-        // data flush. The provider is freed by the `embedded_lsp` defer.
-        if (embedded_lsp) |lsp| lsp.stop();
-
         // ── gRPC in-flight handler drain (REQ-TRANSPORT-GRPC-SHUTDOWN-001) ──
         // gRPC handlers run on threads the vendored accept loop detaches, so
         // they are invisible to the QUIC connection drain above and to
@@ -4137,11 +4221,12 @@ pub fn main() !void {
             const gdrain_t0 = compat_milliTimestamp();
             const grpc_inflight0 = grpc_transport.grpcInflightCount();
             if (grpc_inflight0 > 0) {
+                const grpc_limit_ms = waits.left(shutdownNowMs(), drain_timeout_ms);
                 std.debug.print(
                     "[shutdown] draining {d} in-flight gRPC handler(s) (timeout {d}ms)\n",
-                    .{ grpc_inflight0, drain_timeout_ms },
+                    .{ grpc_inflight0, grpc_limit_ms },
                 );
-                const residual = grpc_transport.waitForGrpcInflightZero(drain_timeout_ms);
+                const residual = grpc_transport.waitForGrpcInflightZero(grpc_limit_ms);
                 if (residual > 0) {
                     std.debug.print(
                         "[shutdown] {d} gRPC handler(s) still in flight after {d}ms; leaking store to avoid use-after-free and proceeding\n",
@@ -4159,10 +4244,26 @@ pub fn main() !void {
             }
         }
 
+        // ── QUIC in-flight handler drain ──
+        // The connection drain above counts connections; a statement of a
+        // force-closed one can still run on its (detached or pooled) thread.
+        // Its cancel flag is set, and it is given what a statement needs to
+        // see it, whatever the drain limit.
+        const quic_residual = quic_connection_handler.handler_gate.drainAndClose(waits.left(shutdownNowMs(), @min(drain_timeout_ms +| quic_cancel_grace_ms, quic_cancel_grace_ms * 5)));
+        if (quic_residual > 0) {
+            std.debug.print("[shutdown] {d} QUIC handler(s) still running after the drain\n", .{quic_residual});
+            log.warn("QUIC handlers still running after the drain", &.{Attr.int("quic_inflight", @intCast(quic_residual))});
+        }
+
         // ── Data safety: final flush + WAL checkpoint, UNBOUNDED ────────
         // Runs on this thread BEFORE any pool-deinit defer can wedge on a
         // stuck handler, and before the teardown watchdog is armed. However
         // long the checkpoint takes, the watchdog cannot cut it short.
+        // The watchdog is armed for the joins before the flush, and its time
+        // begins anew with the flush, which always gets all of it.
+        const flush_budget_ms = envUsize(gpa, "GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS", 1_800_000, 5_000, 86_400_000);
+        g_shutdown_flush_done.store(false, .release);
+        armShutdownFlushWatchdog(flush_budget_ms);
         const pstop_t0 = compat_milliTimestamp();
         // SONNY-6459: no final light checkpoint here when the FULL one below
         // applies — it flushes the same pages and truncates the same WAL.
@@ -4193,17 +4294,6 @@ pub fn main() !void {
         // (→ rebuild-on-restart, no data loss) instead of hanging the process
         // forever. The budget must comfortably exceed a legitimate full 14.27M
         // checkpoint+snapshot write, so a normal clean shutdown is never killed.
-        const flush_budget_ms = envUsize(gpa, "GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS", 1_800_000, 5_000, 86_400_000);
-        g_shutdown_flush_done.store(false, .release);
-        armShutdownFlushWatchdog(flush_budget_ms);
-        // TEST/chaos hook (off by default; production never sets it): stall the
-        // durability-flush region to deterministically exercise the first-stage
-        // watchdog's force-exit path (simulates a wedged mg.rwlock holder).
-        const flush_stall_ms = envUsize(gpa, "GEODE_TEST_SHUTDOWN_FLUSH_STALL_MS", 0, 0, 86_400_000);
-        if (flush_stall_ms > 0) {
-            std.debug.print("[shutdown] TEST: stalling durability flush {d}ms (GEODE_TEST_SHUTDOWN_FLUSH_STALL_MS) to exercise the liveness watchdog\n", .{flush_stall_ms});
-            compat_sleepMs(flush_stall_ms);
-        }
         // ── Cluster transport (SONNY-6451) ──
         // Stop the raft loops, the outbox drains, the client poll / peer
         // re-resolve thread and the inbound cluster handlers BEFORE the final
@@ -4223,19 +4313,73 @@ pub fn main() !void {
             );
         }
 
+        query_audit.tellSuppressed(true); // Before the store lock: it takes the adapter's.
+        // A handler that still runs must not write after the flush: every graph
+        // lock is taken under the store lock, which this thread keeps until
+        // the process ends.
+        // CANARY: REQ=REQ-AUDIT-R4-M4-LSP-OUTLIVES-DRAIN; FEATURE="GracefulShutdown"; ASPECT=LspSessionCounted; STATUS=TESTED; TEST=tests/test_audit_shutdown.zig; OWNER=server; UPDATED=2026-12-23
+        const lsp_left = if (embedded_lsp) |lsp| lsp.threadsLeft() else 0;
+        const handlers_left = quic_connection_handler.handler_gate.runningCount() + grpc_transport.grpcInflightCount() + lsp_left;
+        if (handlers_left > 0) {
+            const lock_limit_ms = waits.storeLock(shutdownNowMs());
+            graph_store.acquireStoreWriteLockCancelable(graph_store.monoNanosNowPub() + lock_limit_ms * std.time.ns_per_ms) catch {
+                log.warn("a handler still holds the store lock; flushing beside it", &.{Attr.int("handlers", @intCast(handlers_left))});
+            };
+        }
+
+        std.debug.print("[shutdown] ready to flush {d}ms after the signal (waits are limited to {d}ms)\n", .{ shutdownNowMs() -| waits.began_ms, waits.limit_ms });
+
+        // The flush's own time begins here.
+        g_shutdown_flush_from_ms.store(shutdownNowMs(), .release);
+        // TEST/chaos hook (off by default; production never sets it): stall the
+        // durability-flush region to deterministically exercise the first-stage
+        // watchdog's force-exit path (simulates a wedged mg.rwlock holder).
+        const flush_stall_ms = envUsize(gpa, "GEODE_TEST_SHUTDOWN_FLUSH_STALL_MS", 0, 0, 86_400_000);
+        if (flush_stall_ms > 0) {
+            std.debug.print("[shutdown] TEST: stalling durability flush {d}ms (GEODE_TEST_SHUTDOWN_FLUSH_STALL_MS) to exercise the liveness watchdog\n", .{flush_stall_ms});
+            compat_sleepMs(flush_stall_ms);
+        }
         const flush_t0 = compat_milliTimestamp();
         graph_store.flushForCleanShutdown();
         g_shutdown_flush_done.store(true, .release); // disarm the first-stage watchdog
         persistence_flushed_eagerly = true;
-        std.debug.print(
-            "[shutdown] data flush complete ({d}ms, checkpoint runs since the signal: {d})\n",
-            .{ compat_milliTimestamp() - flush_t0, graph_store.checkpointRunsTotal() -| checkpoint_runs_at_signal },
-        );
+        const flush_ms = compat_milliTimestamp() - flush_t0;
+        if (graph_store.cleanShutdownUnflushed()) {
+            std.debug.print("[shutdown] ERROR: data flush failed after {d}ms\n", .{flush_ms});
+        } else {
+            // CANARY: REQ=REQ-AUDIT-FLUSH-NAMES-SKIPPED; FEATURE="Shutdown"; ASPECT=UnopenedGraphsNamed; STATUS=TESTED; TEST=tests/test_audit_live_stop_status.zig; OWNER=storage; UPDATED=2026-12-24
+            // A graph that cannot be opened has nothing in memory to lose, and
+            // a restart would not repair it: named, and still a clean stop.
+            var left_out: usize = 0;
+            graph_store.forEachUnopenedAtShutdown(&left_out, struct {
+                fn name(count: *usize, graph: geode.graph_storage_adapter.StorageAdapter.UnopenedGraph) void {
+                    count.* += 1;
+                    std.debug.print("[shutdown] graph '{f}' was not checkpointed: it cannot be opened ({s}); its files are unchanged\n", .{ std.zig.fmtString(graph.name), @errorName(graph.err) });
+                }
+            }.name);
+            const runs = graph_store.checkpointRunsTotal() -| checkpoint_runs_at_signal;
+            if (left_out > 0) {
+                std.debug.print("[shutdown] data flush done except for the {d} graph(s) named above ({d}ms, checkpoint runs since the signal: {d})\n", .{ left_out, flush_ms, runs });
+            } else {
+                std.debug.print("[shutdown] data flush complete ({d}ms, checkpoint runs since the signal: {d})\n", .{ flush_ms, runs });
+            }
+        }
+
+        // Counted again: the flush can have taken long.
+        const lsp_left_now = if (embedded_lsp) |lsp| lsp.threadsLeft() else 0;
+        const left_now = quic_connection_handler.handler_gate.runningCount() + grpc_transport.grpcInflightCount() + lsp_left_now;
+        if (handlers_left > 0 or left_now > 0) {
+            // Unwinding would free the store and the services the handlers use.
+            // No teardown means no second try of a flush that failed.
+            std.debug.print("[shutdown] {d} handler(s) were still running; exiting without freeing what they use\n", .{@max(handlers_left, left_now)});
+            // CANARY: REQ=REQ-AUDIT-M3-FAILED-FLUSH-TOLD; FEATURE="Shutdown"; ASPECT=ExitWithHandlersLeft; STATUS=TESTED; TEST=tests/test_audit_shutdown.zig; OWNER=server; UPDATED=2026-12-23
+            std.process.exit(shutdownExitCode());
+        }
 
         // ── Gap 0039: bounded teardown ──────────────────────────────────
         // Everything durable is on disk. If the remaining LIFO teardown
         // (pool joins, store free, transport deinit) wedges on a stalled
-        // handler, the watchdog force-exits rc=0 instead of hanging forever.
+        // handler, the watchdog force-exits instead of hanging forever.
         // 5 s floor: a HEALTHY idle teardown already spends ~2 s in pool
         // deinit drain budgets, so the floor must clear that comfortably —
         // the watchdog exists for the wedged-forever case, not to shave

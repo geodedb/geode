@@ -11,6 +11,8 @@ const ast = @import("ast.zig");
 const temporal = @import("../temporal.zig");
 const Lexer = @import("lexer.zig").Lexer;
 const identifier_words = @import("identifier_words.zig");
+const name_set = @import("name_set.zig");
+const LimitedAllocator = @import("limited_allocator.zig").LimitedAllocator;
 const stack_guard = @import("../stack_guard.zig");
 
 // CANARY: REQ=REQ-SONNY-3133-PARSER-NESTING; FEATURE="GQLParser"; ASPECT=StackGuard; STATUS=TESTED; TEST=tests/test_sonny3133_parser_nesting.zig; OWNER=parser; UPDATED=2026-09-27
@@ -623,7 +625,7 @@ pub const Parser = struct {
     // ENG-3906: `UnknownIndexParameter` — a WITH parameter a vector index does
     // not implement. Distinct from `UnexpectedToken` so the diagnostic can say
     // "this knob does not exist" rather than "syntax error".
-    const ParserError = error{ UnexpectedToken, OutOfMemory, Overflow, InvalidCharacter, InvalidIndexType, UnknownIndexParameter, UnknownIndexOption, UnsupportedAggregateFunction, TooManyWriteClauses, TooManyStatements, ParseMemoryLimit, QueryNestingTooDeep, UndirectedEdgeNotSupported, UnsupportedQueryShape };
+    const ParserError = error{ UnexpectedToken, OutOfMemory, Overflow, InvalidCharacter, InvalidIndexType, UnknownIndexParameter, UnknownIndexOption, UnsupportedAggregateFunction, TooManyWriteClauses, TooManyLetDefinitions, TooManyStatements, ParseMemoryLimit, QueryNestingTooDeep, UndirectedEdgeNotSupported, UnsupportedQueryShape };
 
     // CANARY: REQ=REQ-SONNY-3190-CLAUSE-CAP; FEATURE="WriteClauseCap"; ASPECT=Parser; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist.zig; OWNER=parser; UPDATED=2026-09-27
     /// SONNY-3190: the most SET, REMOVE, CREATE and MERGE clauses one query
@@ -649,11 +651,10 @@ pub const Parser = struct {
     /// could hold about 19 GB. 54000 (program limit exceeded).
     pub const max_statements_per_request: usize = 1024;
 
-    /// SONNY-3244: the most memory the parser may hold for one request (its
-    /// arena's capacity, checked every 1024 tokens, at every statement and
-    /// query part, and at the end). The arena grows by whole blocks, so a
-    /// request refused here held at most about twice this, briefly, mostly
-    /// untouched. 54000 (program limit exceeded).
+    /// SONNY-3244: the most memory the parser may hold for one request. The
+    /// arena is refused what would take it past this (`parseProgram`, audit
+    /// 2026-12-22); it is also looked at every 1024 tokens, at every statement
+    /// and query part, and at the end. 54000 (program limit exceeded).
     pub const max_parse_arena_bytes: usize = 64 * 1024 * 1024;
 
     /// SONNY-3244: how deep queries may nest in queries: the parts of a WITH
@@ -967,22 +968,27 @@ pub const Parser = struct {
     }
 
     pub fn parseProgram(self: *Parser) ParserError!ast.Program {
-        try self.desugarNext();
-        // SONNY-3244: a parse cut short by `max_parse_arena_bytes` (`advance`)
-        // is refused as such, whatever the truncated input parsed as.
-        const program = self.parseProgramInner() catch |err| {
-            if (self.parse_memory_exceeded) {
-                self.last_error = "parsing the request needs more than 64 MiB";
-                return error.ParseMemoryLimit;
-            }
-            return err;
-        };
-        // The last tokens' allocations, too.
-        if (self.parse_memory_exceeded or self.arena.queryCapacity() > max_parse_arena_bytes) {
+        // Audit 2026-12-22: whatever the parser takes, it takes from here, so
+        // that no path can hold more than `max_parse_arena_bytes` between two
+        // checks. (Checked only now and then, a LET of 34 KB held 839 MB.)
+        const child = self.arena.child_allocator;
+        var limited = LimitedAllocator{ .child = child, .left = max_parse_arena_bytes -| self.arena.queryCapacity() };
+        self.arena.child_allocator = limited.allocator();
+        defer self.arena.child_allocator = child;
+        const parsed = self.parseWholeProgram();
+        // SONNY-3244: a parse cut short by the limit (`advance`, or memory
+        // refused here) is refused as such, whatever the truncated input
+        // parsed as, and whatever an allocation's caller made of the refusal.
+        if (limited.refused or self.parse_memory_exceeded or self.arena.queryCapacity() > max_parse_arena_bytes) {
             self.last_error = "parsing the request needs more than 64 MiB";
             return error.ParseMemoryLimit;
         }
-        return program;
+        return parsed;
+    }
+
+    fn parseWholeProgram(self: *Parser) ParserError!ast.Program {
+        try self.desugarNext();
+        return self.parseProgramInner();
     }
 
     /// SONNY-6343: refuse a query shape Geode does not run, with 0A000 and
@@ -1952,14 +1958,15 @@ pub const Parser = struct {
                 self.advance();
                 if (self.cur.kind == .TRANSACTION) {
                     self.advance();
-                    // Parse optional transaction characteristics: READ ONLY | READ WRITE
+                    // One access mode, READ ONLY or READ WRITE. (The grammar
+                    // lists modes with commas for implementation-defined ones;
+                    // Geode has none.)
+                    var read_only = false;
                     if (self.cur.kind == .READ) {
                         self.advance();
-                        if (self.cur.kind == .ONLY) {
-                            self.advance();
-                        } else if (self.cur.kind == .WRITE) {
-                            self.advance();
-                        }
+                        read_only = self.cur.kind == .ONLY;
+                        if (!read_only and self.cur.kind != .WRITE) return self.unexpected("a transaction is READ ONLY or READ WRITE");
+                        self.advance();
                     }
 
                     // Parse optional transaction body: START TRANSACTION { statements }
@@ -1984,7 +1991,7 @@ pub const Parser = struct {
                         body = try statements.toOwnedSlice(self.arena.allocator());
                     }
 
-                    break :blk2 .{ .StartTransaction = .{ .body = body } };
+                    break :blk2 .{ .StartTransaction = .{ .body = body, .read_only = read_only } };
                 }
                 return error.UnexpectedToken;
             },
@@ -2614,81 +2621,73 @@ pub const Parser = struct {
         base.* = .{ .Call = .{ .callee = cp, .args = args } };
     }
 
-    const LetStages = struct { stages: []ast.Query, tail: *ast.Query };
+    /// The most definitions one LET may hold when one of them reads another:
+    /// each is evaluated over the ones before it. 54000 past it.
+    pub const max_let_definitions: usize = 4096;
 
-    // CANARY: REQ=REQ-SONNY-6637-LET-SEQUENTIAL; FEATURE="LetStatement"; ASPECT=DefinitionsSeeEarlierOnes; STATUS=TESTED; TEST=tests/test_sonny6637_query_items.zig; OWNER=parser; UPDATED=2026-11-15
+    const LetPart = struct { part: *ast.Query, tail: *ast.Query };
+
+    // CANARY: REQ=REQ-SONNY-6637-LET-SEQUENTIAL; FEATURE="LetStatement"; ASPECT=DefinitionsSeeEarlierOnes; STATUS=TESTED; TEST=tests/test_sonny6637_query_items.zig; OWNER=parser; UPDATED=2026-12-24
+    // CANARY: REQ=REQ-AUDIT-PARSE-COST; FEATURE="LetStatement"; ASPECT=OnePartPerLet; STATUS=TESTED; TEST=tests/test_audit_parse_cost.zig; OWNER=parser; UPDATED=2026-12-24
     /// SONNY-6637 item 5: ISO/IEC 39075:2024 14.7 SR 9-11 run a LET's
     /// definitions as one <binding variable definition block>, each seeing
     /// the ones before it (9.2 SR 2 f). A leading LET was parsed as one
     /// initial WITH, whose items see none of each other, so `LET a = 1, b =
-    /// a + 1` read `a` as NULL. When a definition reads an earlier one, the
-    /// LET runs as a chain of parts, one per definition, each passing the
-    /// earlier ones on (SONNY-6645: also when one reads its own or a later
-    /// one) (`RETURN d1 NEXT RETURN a1, d2 NEXT ...`), and the
-    /// query that follows the LET is the part after them (`tail`), reading
-    /// every definition from the record the chain passes it, as a part
-    /// after `MATCH ... WITH` does. Null when no definition reads an earlier
-    /// one.
-    noinline fn letStages(self: *Parser, items: []ast.ReturnItem) ParserError!?LetStages {
-        if (items.len == 0) return null;
+    /// a + 1` read `a` as NULL. When a definition reads an earlier one
+    /// (SONNY-6645: or its own or a later one), the LET is a part of its own,
+    /// marked `let_definitions`: its items are evaluated in order, each over
+    /// the ones before it, and the query that follows the LET is the part
+    /// after it (`tail`), reading every definition from the record the chain
+    /// passes it, as a part after `MATCH ... WITH` does. Null when no
+    /// definition reads one of the LET's names.
+    ///
+    /// Audit 2026-12-22: it was a chain of one part per definition, each
+    /// holding a copy of every definition before it: 34 KB of text took
+    /// 839 MB.
+    noinline fn letPart(self: *Parser, items: []ast.ReturnItem) ParserError!?LetPart {
         const a = self.arena.allocator();
-        const names = try a.alloc([]const u8, items.len);
-        for (items, names) |item, *name| name.* = item.alias.?;
+        var names: LetNames = .empty;
+        try names.ensureTotalCapacity(a, std.math.cast(u32, items.len) orelse return error.OutOfMemory);
+        for (items) |item| names.putAssumeCapacity(item.alias.?, {});
         // SONNY-6645 item 3: and when one reads its own name or a later
-        // definition's. Each part's items are checked against what comes in
-        // (14.7 SR 7), so a definition read before it is defined is refused
-        // (42000) rather than read as NULL; an outer variable of that name
-        // is still read, as SR 7 allows.
-        const reads_definition = for (items) |item| {
-            if (letMentions(&item.expr, names)) break true;
+        // definition's, which nothing binds yet (14.7 SR 7): the scope check
+        // refuses it (42000) rather than reading NULL; an outer variable of
+        // that name is still read, as SR 7 allows.
+        const reads_definition = for (items) |*item| {
+            if (letMentions(&item.expr, &names)) break true;
         } else false;
         if (!reads_definition) return null;
-        const stages = try a.alloc(ast.Query, items.len);
+        if (items.len > max_let_definitions) {
+            self.last_error = "a LET whose definitions read each other may hold at most 4096 definitions";
+            return error.TooManyLetDefinitions;
+        }
+        const part = try a.create(ast.Query);
         const tail = try a.create(ast.Query);
-        for (stages, 0..) |*stage, k| {
-            stage.* = .{
-                .optional_match = false,
-                .match = .{ .chains = &.{} },
-                .create_pattern = null,
-                .where_clause = null,
-                .with_clause = null,
-                .set_clauses = &.{},
-                .remove_clauses = &.{},
-                .ret = .{ .items = try self.letStageItems(items, k), .distinct = false },
-                .order_by = null,
-                .limit = null,
-                .offset = null,
-                .next_query = if (k + 1 < stages.len) &stages[k + 1] else tail,
-                .group_by = null,
-                .having = null,
-            };
-        }
-        return .{ .stages = stages, .tail = tail };
+        part.* = .{
+            .optional_match = false,
+            .match = .{ .chains = &.{} },
+            .create_pattern = null,
+            .where_clause = null,
+            .with_clause = null,
+            .set_clauses = &.{},
+            .remove_clauses = &.{},
+            .ret = .{ .items = items, .distinct = false },
+            .order_by = null,
+            .limit = null,
+            .offset = null,
+            .next_query = tail,
+            .group_by = null,
+            .having = null,
+            .let_definitions = true,
+        };
+        return .{ .part = part, .tail = tail };
     }
 
-    /// The query parsed after a staged LET becomes the part after its
-    /// stages (`let_tail`), and the first stage the query.
-    noinline fn finishLetStages(stages: []ast.Query, tail: *ast.Query, out: *ast.Query) void {
-        tail.* = out.*;
-        out.* = stages[0];
-    }
-
-    /// The items of LET part `k`: the definitions before it passed on, then
-    /// its own.
-    fn letStageItems(self: *Parser, items: []const ast.ReturnItem, k: usize) ParserError![]ast.ReturnItem {
-        const a = self.arena.allocator();
-        const out = try a.alloc(ast.ReturnItem, k + 1);
-        const unicode = @import("../unicode/unicode_tables.zig");
-        for (items[0..k], out[0..k]) |item, *o| {
-            const name = item.alias.?;
-            const cnf = unicode.caseFoldToUpper(a, name) catch |fold_err| switch (fold_err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => name,
-            };
-            o.* = .{ .expr = .{ .Ident = .{ .orig = name, .cnf = cnf } }, .alias = name };
-        }
-        out[k] = items[k];
-        return out;
+    /// The query parsed after a LET's part becomes the part after it
+    /// (`tail`), and the LET's part the query.
+    noinline fn finishLetPart(let: LetPart, out: *ast.Query) void {
+        let.tail.* = out.*;
+        out.* = let.part.*;
     }
 
     fn parseQueryInto(self: *Parser, out: *ast.Query) ParserError!void {
@@ -2707,16 +2706,15 @@ pub const Parser = struct {
         // projection `WITH 4 AS x` (each definition adds a column, GR 2), and
         // is parsed as that initial WITH. It was a syntax error ("expected $").
         var leading_let_items: ?[]ast.ReturnItem = null;
-        // SONNY-6637 item 5: the chain parts a leading LET whose definitions
-        // read earlier ones runs as (`letStages`); the query parsed below
-        // becomes the last part, `let_tail`, once it is whole.
-        var let_stages: ?[]ast.Query = null;
-        var let_tail: *ast.Query = undefined;
+        // SONNY-6637 item 5: the part a leading LET whose definitions read
+        // earlier ones runs as (`letPart`); the query parsed below becomes
+        // the part after it once it is whole.
+        var let_part: ?LetPart = null;
         // A call, not the copies inline: the defer is expanded at every
         // return of this recursive function, and each inline Query copy took
         // its own stack slot (SONNY-3133's depth guard counts this frame).
-        defer if (let_stages) |stages| finishLetStages(stages, let_tail, out);
-        errdefer let_stages = null;
+        defer if (let_part) |let| finishLetPart(let, out);
+        errdefer let_part = null;
         if (self.cur.kind == .LET and self.peekKind() != .dollar) {
             self.advance();
             var items = std.ArrayList(ast.ReturnItem).empty;
@@ -2729,11 +2727,8 @@ pub const Parser = struct {
             }
             if (self.cur.kind == .WITH or self.cur.kind == .LET) return self.refuseShape("a statement-leading LET followed by WITH or another LET is not supported: write the definitions in one LET, or as a WITH");
             leading_let_items = try items.toOwnedSlice(self.arena.allocator());
-            if (try self.letStages(leading_let_items.?)) |staged| {
-                let_stages = staged.stages;
-                let_tail = staged.tail;
-                leading_let_items = null;
-            }
+            let_part = try self.letPart(leading_let_items.?);
+            if (let_part != null) leading_let_items = null;
         }
         if (self.cur.kind == .LET) {
             self.advance();
@@ -7269,7 +7264,7 @@ pub const Parser = struct {
 
     fn patternVariableItems(self: *Parser, pattern: ast.GraphPattern) ParserError![]ast.ReturnItem {
         const a = self.arena.allocator();
-        var names = std.ArrayList([]const u8).empty;
+        var names: std.StringArrayHashMapUnmanaged(void) = .empty;
         for (pattern.chains) |chain| {
             var candidates = std.ArrayList(?[]const u8).empty;
             try candidates.append(a, chain.name);
@@ -7279,15 +7274,11 @@ pub const Parser = struct {
                 try candidates.append(a, hop.rel.name);
                 try candidates.append(a, hop.right.name);
             }
-            next: for (candidates.items) |maybe| {
-                const name = maybe orelse continue;
-                for (names.items) |seen| if (std.mem.eql(u8, seen, name)) continue :next;
-                try names.append(a, name);
-            }
+            for (candidates.items) |maybe| if (maybe) |name| try names.put(a, name, {});
         }
         const unicode = @import("../unicode/unicode_tables.zig");
-        const items = try a.alloc(ast.ReturnItem, names.items.len);
-        for (names.items, items) |name, *item| {
+        const items = try a.alloc(ast.ReturnItem, names.count());
+        for (names.keys(), items) |name, *item| {
             const cnf = unicode.caseFoldToUpper(a, name) catch |fold_err| switch (fold_err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => name,
@@ -9131,25 +9122,21 @@ test "#733 parser - unterminated nested map literal is a clean parse error" {
     try std.testing.expectError(error.UnexpectedToken, result);
 }
 
+/// The names a LET defines, in any case.
+const LetNames = name_set.Map(void);
+
 /// SONNY-6637 item 5: whether `e` may read one of `names`. A pattern, a
 /// subquery or anything else this cannot see into counts as reading them.
-fn letMentions(e: *const ast.Expr, names: []const []const u8) bool {
+fn letMentions(e: *const ast.Expr, names: *const LetNames) bool {
     return switch (e.*) {
-        .Ident => |id| letNameIn(names, id.orig),
-        .PropertyAccess => |p| letNameIn(names, p.object),
-        .HasLabel => |h| letNameIn(names, h.node),
+        .Ident => |id| names.contains(id.orig),
+        .PropertyAccess => |p| names.contains(p.object),
+        .HasLabel => |h| names.contains(h.node),
         inline else => |payload| letPayloadMentions(@TypeOf(payload), payload, names),
     };
 }
 
-fn letNameIn(names: []const []const u8, name: []const u8) bool {
-    for (names) |n| {
-        if (std.ascii.eqlIgnoreCase(n, name)) return true;
-    }
-    return false;
-}
-
-fn letPayloadMentions(comptime T: type, v: T, names: []const []const u8) bool {
+fn letPayloadMentions(comptime T: type, v: T, names: *const LetNames) bool {
     switch (@typeInfo(T)) {
         .@"struct" => |st| {
             inline for (st.fields) |field| {

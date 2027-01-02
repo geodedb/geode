@@ -6,6 +6,7 @@ const value_types = @import("../value_types.zig");
 const decimal_text = @import("../types/decimal_text.zig");
 const fle_hooks = @import("fle_hooks.zig");
 const fle_integration = @import("../fle_integration.zig"); // SONNY-6347
+const fle_values = @import("../fle_values.zig");
 // A4b: fulltext write-maintenance hook (delete-then-index on SET).
 const fts_index_ops = @import("fts_index_ops.zig");
 
@@ -351,13 +352,19 @@ pub fn coercePropertyValue(allocator: std.mem.Allocator, value: Value) !graph_st
     };
 }
 
-pub fn clearNodeProperties(store: *graph_store.GraphStore, node: *graph_store.Node) void {
+/// Remove the node's properties, except the FLE-encrypted ones `replacement`
+/// (a map) sets again: the stored value says which label governs the new one
+/// (`fle_values`, rule 1).
+fn clearNodeProperties(store: *graph_store.GraphStore, node: *graph_store.Node, replacement: Value) !void {
     var keys = std.ArrayList([]const u8).empty;
     defer keys.deinit(store.allocator);
 
     var prop_iter = node.properties.iterator();
     while (prop_iter.next()) |prop_entry| {
-        keys.append(store.allocator, prop_entry.key_ptr.*) catch return;
+        const key = prop_entry.key_ptr.*;
+        if (replacement.Map.get(key)) |v| if (v != .Null and fle_integration.fieldEncryptedInAnyType(key)) continue;
+        try fle_values.checkValueRemoval(store.allocator, node, key);
+        try keys.append(store.allocator, key);
     }
 
     for (keys.items) |key| {
@@ -379,6 +386,25 @@ pub fn clearEdgeProperties(store: *graph_store.GraphStore, edge: *graph_store.Ed
     }
 }
 
+/// The node's stored plaintext `key` was replaced by its envelope outside a
+/// property write of the executor: the vector and full-text indexes over it
+/// on any of the node's labels are rebuilt without the old value.
+pub fn queueIndexRebuildsForSealed(store: *graph_store.GraphStore, node_id: u64, key: []const u8) !void {
+    const pinned = (try store.nodes.pin(node_id)) orelse return;
+    defer pinned.release();
+    const node = pinned.ptr;
+    for (node.labels) |label| rebuildAdvancedIndexesForProperty(store, label, key);
+    fts_index_ops.queueRebuildForRemovedText(node.graph_name, node.labels, key);
+}
+
+/// `value` as a property holds it, owned by `allocator`.
+fn coerceForStore(allocator: std.mem.Allocator, value: Value) !graph_store.PropertyValue {
+    return switch (value) {
+        .Str => |s| .{ .String = try allocator.dupe(u8, s) },
+        else => try coercePropertyValue(allocator, value),
+    };
+}
+
 pub fn setNodePropertyFromValue(
     allocator: std.mem.Allocator,
     store: *graph_store.GraphStore,
@@ -393,14 +419,16 @@ pub fn setNodePropertyFromValue(
     // value and `CREATE (n {p: null})` stored it, so `keys(n)` named p.
     if (value == .Null) {
         const node = (try store.nodes.getOrHydratePtr(node_id)) orelse return error.NodeNotFound;
-        if (node.properties.contains(key)) removeNodeProperty(store, node, key);
+        if (node.properties.contains(key)) try removeNodeProperty(store, node, key);
         return;
     }
     // GAP-0854 follow-up: resolve the node's graph so the FLE hook can exclude
     // the internal __geode_security graph. Cheap pointer lookup; the security
     // graph must never receive an FLE envelope (its records feed the auth HMAC
     // chain, which is computed over plaintext).
-    const resident = store.getNodePtr(node_id);
+    const pinned = try store.nodes.pin(node_id);
+    defer if (pinned) |p| p.release();
+    const resident: ?*const graph_store.Node = if (pinned) |p| p.ptr else null;
     const node_graph: ?[]const u8 = if (resident) |n| n.graph_name else null;
     // CANARY: REQ=REQ-SONNY-3319-CURRENT-LABELS; FEATURE="VectorIndex"; ASPECT=WriteChokepointLabels; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist_r4b.zig; OWNER=engine; UPDATED=2026-09-28
     // SONNY-3319: the node's labels as they are now, not as the caller read
@@ -411,11 +439,15 @@ pub fn setNodePropertyFromValue(
     // are used only for a node that is not resident.
     const labels: [][]const u8 = if (resident) |n| n.labels else caller_labels;
 
+    // A value that is sealed is no vector to any index (it is stored as its
+    // envelope), so it neither checks nor pins a dimension.
+    const protected = fle_values.governingLabel(labels, key) != null;
+
     // CANARY: REQ=REQ-GAP-0918-VECTOR-INDEX-VALIDATION; FEATURE="VectorIndex"; ASPECT=WriteChokepoint; STATUS=TESTED; TEST=tests/test_gap0918_vector_validation.zig; OWNER=index; UPDATED=2026-07-10
     // GAP-0918: reject dimension-mismatched vectors before they reach an
     // HNSW-indexed property (this is the single chokepoint for all node
     // property writes: CREATE, MATCH...SET, MERGE ON CREATE/MATCH).
-    switch (value) {
+    if (!protected) switch (value) {
         .ExtValue => |ev| {
             if (ev == .VectorF32) {
                 // ENG-3912(d): arm the guard from the catalog if this process
@@ -425,13 +457,13 @@ pub fn setNodePropertyFromValue(
             }
         },
         else => {},
-    }
+    };
     // CANARY: REQ=REQ-ENG-3922-VECTOR-DIM-GUARD; FEATURE="VectorIndex"; ASPECT=UnindexedDimWriteCheck; STATUS=TESTED; TEST=tests/test_eng3922_dim_guard.zig; OWNER=index; UPDATED=2026-08-29
     // ENG-3922(a): the same check now also covers an (label, property) with NO
     // vector index, scoped to the node's own graph (`node_graph`, already
     // resolved above — the most precise answer available at this point, since
     // the node exists).
-    switch (value) {
+    if (!protected) switch (value) {
         .ExtValue => |ev| {
             if (ev == .VectorF32) {
                 if (index_manager.ensureGlobalIndexManagerForDimGuard()) |mgr| {
@@ -443,10 +475,10 @@ pub fn setNodePropertyFromValue(
             }
         },
         else => {},
-    }
+    };
     // SONNY-7103: a value an index takes as a vector (a numeric list, a
     // VECTOR_I32) is held to the property's INDEXED pin too.
-    if (indexedOnlyVectorDim(value)) |dim| {
+    if (if (protected) null else indexedOnlyVectorDim(value)) |dim| {
         const statement_dispatcher = @import("statement_dispatcher.zig");
         try statement_dispatcher.armVectorDimGuard(allocator, labels, key);
         if (index_manager.ensureGlobalIndexManagerForDimGuard()) |mgr| {
@@ -454,26 +486,13 @@ pub fn setNodePropertyFromValue(
         }
     }
 
-    const prop_value = switch (value) {
-        .Str => |s| blk: {
-            // SONNY-6347: the record's stored tenant is the encryption
-            // identity's (hydrated here when the node is not resident).
-            const record_tenant = if (resident) |n| n.tenant_id else if (try store.nodes.getOrHydratePtr(node_id)) |n| n.tenant_id else fle_integration.tenantPreferringActiveContext();
-            const encrypted_or_plain = try fle_hooks.encryptPropertyIfNeeded(
-                allocator,
-                node_graph,
-                labels,
-                key,
-                s,
-                node_id,
-                record_tenant,
-            );
-            defer if (encrypted_or_plain.ptr != s.ptr or encrypted_or_plain.len != s.len) allocator.free(encrypted_or_plain);
-            break :blk graph_store.PropertyValue{ .String = try allocator.dupe(u8, encrypted_or_plain) };
-        },
-        else => try coercePropertyValue(allocator, value),
-    };
-    defer property_codec.freePropertyValue(allocator, prop_value);
+    const plain_value = try coerceForStore(allocator, value);
+    defer property_codec.freePropertyValue(allocator, plain_value);
+    // SONNY-6347: the record's stored tenant is the encryption identity's.
+    const record_tenant = if (resident) |n| n.tenant_id else fle_integration.tenantPreferringActiveContext();
+    const sealed = try fle_hooks.sealProperty(allocator, node_graph, .{ .kind = .node, .labels = labels, .id = node_id, .tenant = record_tenant, .stored = if (resident) |n| &n.properties else null }, key, plain_value);
+    defer sealed.deinit(allocator);
+    const prop_value = sealed.value;
 
     // Property-write atomicity, defence in depth: the statement-level pre-pass
     // (execution/write_precheck.zig) is what actually makes a statement
@@ -494,7 +513,7 @@ pub fn setNodePropertyFromValue(
     try store.setNodeProperty(node_id, key, prop_value);
 
     if (replaced_text) {
-        const graph_name = node_graph orelse if (store.getNodePtr(node_id)) |n| n.graph_name else graph_store.DEFAULT_GRAPH_NAME;
+        const graph_name = node_graph orelse graph_store.DEFAULT_GRAPH_NAME;
         fts_index_ops.queueRebuildForRemovedText(graph_name, labels, key);
     }
 
@@ -504,7 +523,7 @@ pub fn setNodePropertyFromValue(
     // effect of merely CHECKING it, so a statement that was subsequently
     // refused still pinned the property forever (verified: a refused mixed-dim
     // CREATE bricked an EMPTY property).
-    if (index_manager.getGlobalIndexManager()) |mgr| {
+    if (if (protected) null else index_manager.getGlobalIndexManager()) |mgr| {
         switch (value) {
             .ExtValue => |ev| {
                 if (ev == .VectorF32) {
@@ -567,27 +586,15 @@ pub fn setEdgePropertyFromValue(
     // GAP-0854 follow-up: resolve the edge's graph so the FLE hook can exclude
     // the internal __geode_security graph (HAS_ROLE etc. feed the auth chain).
     const edge_graph: ?[]const u8 = if ((try store.getEdgePtrHydratedChecked(edge_id))) |e| e.graph_name else null;
-    const prop_value = switch (value) {
-        .Str => |s| blk: {
-            // SONNY-6347: the record's stored tenant is the encryption identity's.
-            // SONNY-6567 (2): an edge that cannot be read fails the write; it
-            // was encrypted under the session's tenant instead of its own.
-            const record_tenant = if (try store.getEdgePtrHydratedChecked(edge_id)) |e| e.tenant_id else fle_integration.tenantPreferringActiveContext();
-            const encrypted_or_plain = try fle_hooks.encryptEdgePropertyIfNeeded(
-                allocator,
-                edge_graph,
-                edge_type,
-                key,
-                s,
-                edge_id,
-                record_tenant,
-            );
-            defer if (encrypted_or_plain.ptr != s.ptr or encrypted_or_plain.len != s.len) allocator.free(encrypted_or_plain);
-            break :blk graph_store.PropertyValue{ .String = try allocator.dupe(u8, encrypted_or_plain) };
-        },
-        else => try coercePropertyValue(allocator, value),
-    };
-    defer property_codec.freePropertyValue(allocator, prop_value);
+    const plain_value = try coerceForStore(allocator, value);
+    defer property_codec.freePropertyValue(allocator, plain_value);
+    // SONNY-6347: the record's stored tenant is the encryption identity's.
+    // SONNY-6567 (2): an edge that cannot be read fails the write; it
+    // was encrypted under the session's tenant instead of its own.
+    const record_tenant = if (try store.getEdgePtrHydratedChecked(edge_id)) |e| e.tenant_id else fle_integration.tenantPreferringActiveContext();
+    const sealed = try fle_hooks.sealProperty(allocator, edge_graph, .{ .kind = .edge, .labels = &.{edge_type}, .id = edge_id, .tenant = record_tenant }, key, plain_value);
+    defer sealed.deinit(allocator);
+    const prop_value = sealed.value;
 
     // Property-write atomicity, defence in depth — see setNodePropertyFromValue.
     // CANARY: REQ=REQ-PROPERTY-WRITE-ATOMICITY; FEATURE="PropertyStorage"; ASPECT=WriteChokepoint; STATUS=TESTED; TEST=tests/test_property_write_atomicity.zig; OWNER=engine; UPDATED=2026-08-25
@@ -613,10 +620,7 @@ fn replacementMap(arena: std.mem.Allocator, rhs: Value) !Value {
             var map = std.StringHashMap(Value).init(arena);
             var it = src.properties.iterator();
             while (it.next()) |entry| {
-                const v: Value = if (entry.value_ptr.* == .String)
-                    Value{ .Str = try fle_integration.readStoredStringForEntity(arena, .node, if (src.labels.len > 0) src.labels[0] else "Unknown", entry.key_ptr.*, entry.value_ptr.String, src.id, src.tenant_id) }
-                else
-                    try property_codec.propertyValueToProjectedValue(arena, entry.value_ptr.*);
+                const v = try fle_values.readEntityValue(arena, fle_values.nodeOwner(src), entry.key_ptr.*, entry.value_ptr.*);
                 try map.put(entry.key_ptr.*, v);
             }
             return Value{ .Map = map };
@@ -625,10 +629,7 @@ fn replacementMap(arena: std.mem.Allocator, rhs: Value) !Value {
             var map = std.StringHashMap(Value).init(arena);
             var it = src.properties.iterator();
             while (it.next()) |entry| {
-                const v: Value = if (entry.value_ptr.* == .String)
-                    Value{ .Str = try fle_integration.readStoredStringForEntity(arena, .edge, src.label, entry.key_ptr.*, entry.value_ptr.String, src.id, src.tenant_id) }
-                else
-                    try property_codec.propertyValueToProjectedValue(arena, entry.value_ptr.*);
+                const v = try fle_values.readEntityValue(arena, fle_values.edgeOwner(src), entry.key_ptr.*, entry.value_ptr.*);
                 try map.put(entry.key_ptr.*, v);
             }
             return Value{ .Map = map };
@@ -640,11 +641,15 @@ fn replacementMap(arena: std.mem.Allocator, rhs: Value) !Value {
 pub fn replaceNodeProperties(
     allocator: std.mem.Allocator,
     store: *graph_store.GraphStore,
-    node: *graph_store.Node,
+    bound: *graph_store.Node,
     rhs: Value,
 ) !void {
     // SONNY-6705: `SET a = a` keeps a as it is.
-    if (rhs == .Node and rhs.Node.id == node.id) return;
+    if (rhs == .Node and rhs.Node.id == bound.id) return;
+    // `bound` can be a copy that was evicted before an earlier SET.
+    const pinned = (try store.nodes.pin(bound.id)) orelse return error.NodeNotFound;
+    defer pinned.release();
+    const node = pinned.ptr;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const props_value = try replacementMap(arena_state.allocator(), rhs);
@@ -652,7 +657,7 @@ pub fn replaceNodeProperties(
     // in the fulltext index (the clear below and the SETs after it see no old
     // value): queue its covering indexes for a rebuild at the statement's end.
     queueRebuildsForReplacedText(node, props_value);
-    clearNodeProperties(store, node);
+    try clearNodeProperties(store, node, props_value);
 
     var map_iter = props_value.Map.iterator();
     while (map_iter.next()) |entry| {
@@ -687,11 +692,14 @@ fn queueRebuildsForReplacedText(node: *graph_store.Node, props_value: Value) voi
 pub fn replaceEdgeProperties(
     allocator: std.mem.Allocator,
     store: *graph_store.GraphStore,
-    edge: *graph_store.Edge,
+    bound: *graph_store.Edge,
     rhs: Value,
 ) !void {
     // SONNY-6705: `SET r = r` keeps r as it is.
-    if (rhs == .Edge and rhs.Edge.id == edge.id) return;
+    if (rhs == .Edge and rhs.Edge.id == bound.id) return;
+    const pinned = (try store.edges.pin(bound.id)) orelse return error.EdgeNotFound;
+    defer pinned.release();
+    const edge = pinned.ptr;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const props_value = try replacementMap(arena_state.allocator(), rhs);
@@ -723,7 +731,8 @@ pub fn removeNodeProperty(
     store: *graph_store.GraphStore,
     node: *graph_store.Node,
     key: []const u8,
-) void {
+) !void {
+    try fle_values.checkValueRemoval(store.allocator, node, key);
     // SONNY-6612 (1): a value that cannot be read may be indexed text.
     const removed_text = if (store.getNodePropertyOrError(node.id, key)) |maybe| (if (maybe) |pv| pv == .String and pv.String.len > 0 else false) else |_| true;
     store.removeNodeProperty(node.id, key);
@@ -743,7 +752,27 @@ pub fn addNodeLabel(
     node_id: u64,
     label: []const u8,
 ) !void {
+    // Audit GS-2: the store seals the plaintext values `label` protects; the
+    // indexes of the node's other labels over them are rebuilt without them.
+    var protected: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (protected.items) |k| allocator.free(k);
+        protected.deinit(allocator);
+    }
+    if (fle_integration.hasEncryptedFields()) {
+        if (try store.nodes.getOrHydratePtr(node_id)) |n| {
+            if (!hasLabel(n.labels, label)) for (n.properties.entries) |entry| {
+                if (!fle_integration.fieldRequiresEncryption(label, entry.key)) continue;
+                const key_copy = try allocator.dupe(u8, entry.key);
+                protected.append(allocator, key_copy) catch |err| {
+                    allocator.free(key_copy);
+                    return err;
+                };
+            };
+        }
+    }
     try store.addNodeLabel(node_id, label);
+    for (protected.items) |key| try queueIndexRebuildsForSealed(store, node_id, key);
     maintainAdvancedIndexesForLabelAdded(store, label, node_id);
     fts_index_ops.maintainFulltextOnWrite(allocator, null, node_id, &.{label}, .create) catch |err| {
         log.warn("fts maintain (SET label) failed for node {d} label '{s}': {}", .{ node_id, label, err });
@@ -764,12 +793,14 @@ pub fn removeNodeLabel(
     node_id: u64,
     label: []const u8,
 ) !void {
-    const carried = if (store.getNodePtr(node_id)) |n| hasLabel(n.labels, label) else true;
+    const pinned = try store.nodes.pin(node_id);
+    defer if (pinned) |p| p.release();
+    if (pinned) |p| if (fle_integration.hasEncryptedFields()) try fle_values.checkLabelRemoval(p.ptr, label);
+    const carried = if (pinned) |p| hasLabel(p.ptr.labels, label) else true;
     try store.removeNodeLabel(node_id, label);
     if (!carried) return;
     rebuildAdvancedIndexesForLabel(store, label);
-    const graph_name = if (store.getNodePtr(node_id)) |n| n.graph_name else graph_store.DEFAULT_GRAPH_NAME;
-    fts_index_ops.queueRebuildForRemovedLabel(store, graph_name, node_id, label);
+    fts_index_ops.queueRebuildForRemovedLabel(store, if (pinned) |p| p.ptr.graph_name else graph_store.DEFAULT_GRAPH_NAME, node_id, label);
 }
 
 fn hasLabel(labels: []const []const u8, label: []const u8) bool {

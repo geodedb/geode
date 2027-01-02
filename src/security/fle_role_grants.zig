@@ -24,6 +24,16 @@ const alloc: std.mem.Allocator = std.heap.c_allocator;
 const RoleSet = std.StringHashMapUnmanaged(void);
 var grants: std.StringHashMapUnmanaged(RoleSet) = .empty;
 var map_mutex: std.Io.Mutex = std.Io.Mutex.init;
+/// SEC-011: counts every change to `grants`
+/// (`security/authorization_epoch.zig`).
+pub var changes: std.atomic.Value(u64) = .init(0);
+/// How many of them this thread made (`authorization_epoch.ofRequest`).
+pub threadlocal var own_changes: u64 = 0;
+
+fn changed() void {
+    own_changes +%= 1;
+    _ = changes.fetchAdd(1, .acq_rel);
+}
 var change_mutex: std.Io.Mutex = std.Io.Mutex.init;
 
 fn io() std.Io {
@@ -60,6 +70,7 @@ pub fn holds(username: []const u8, role: []const u8) bool {
 pub fn load(username: []const u8, role: []const u8) !void {
     map_mutex.lockUncancelable(io());
     defer map_mutex.unlock(io());
+    defer changed();
     const entry = try grants.getOrPut(alloc, username);
     if (!entry.found_existing) {
         entry.key_ptr.* = alloc.dupe(u8, username) catch |err| {
@@ -80,6 +91,7 @@ pub fn load(username: []const u8, role: []const u8) !void {
 fn unload(username: []const u8, role: []const u8) bool {
     map_mutex.lockUncancelable(io());
     defer map_mutex.unlock(io());
+    defer changed();
     const set = grants.getPtr(username) orelse return false;
     const kv = set.fetchRemove(role) orelse return false;
     alloc.free(kv.key);
@@ -115,6 +127,7 @@ pub fn revoke(username: []const u8, role: []const u8) !bool {
 pub fn forgetUser(username: []const u8) void {
     map_mutex.lockUncancelable(io());
     defer map_mutex.unlock(io());
+    defer changed();
     var kv = grants.fetchRemove(username) orelse return;
     freeSet(&kv.value);
     alloc.free(kv.key);
@@ -133,6 +146,7 @@ pub fn resetForTesting() void {
     persistence = null;
     map_mutex.lockUncancelable(io());
     defer map_mutex.unlock(io());
+    defer changed();
     var it = grants.iterator();
     while (it.next()) |e| {
         freeSet(e.value_ptr);

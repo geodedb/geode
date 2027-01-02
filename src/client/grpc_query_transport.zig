@@ -107,6 +107,9 @@ pub const HelloOptions = struct {
     /// The tenant the session asks to be bound to (SONNY-7102: the server
     /// binds it only as the user's tenant-binding grants allow).
     tenant_id: ?[]const u8 = null,
+    /// The FLE role the session asks to act under (SONNY-6341: the server
+    /// takes it only when the user holds it).
+    role: ?[]const u8 = null,
 };
 
 const H2Frame = struct {
@@ -546,6 +549,7 @@ pub fn helloOn(
         .password = options.password orelse "",
         .tenant_id = options.tenant_id,
         .graph = options.graph,
+        .role = options.role,
     };
     const hello_bytes = try encodeMessage(allocator, hello_req);
     defer allocator.free(hello_bytes);

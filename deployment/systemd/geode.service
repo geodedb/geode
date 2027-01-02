@@ -12,6 +12,11 @@ Group=geode
 ExecStart=/usr/bin/geode serve --data-dir /var/lib/geode --log-level warn
 Restart=on-failure
 RestartSec=5s
+# A stop waits for connections, writes every changed page and then exits.
+# systemd kills after 90 seconds by default, in the middle of the write of a
+# large store (nothing is lost, but the next start recovers from the log).
+# See docs/SERVER_FEATURES.md, "Stopping the Server", for how long yours needs.
+TimeoutStopSec=300
 
 # Security hardening
 NoNewPrivileges=true

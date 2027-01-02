@@ -524,6 +524,36 @@ pub fn changesStoredState(program: *const ast.Program) bool {
     return programActions(program).changesState();
 }
 
+// CANARY: REQ=REQ-AUDIT-QR8-READ-ONLY-TXN; FEATURE="TransactionManagement"; ASPECT=ReadOnlyTransactionClassifier; STATUS=TESTED; TEST=tests/test_audit_txn_functions.zig; OWNER=engine; UPDATED=2026-12-22
+/// Does `program` change stored state (`changesStoredState`) inside a
+/// read-only transaction: the session's open one (`in_read_only_txn`), or one
+/// it starts itself (START TRANSACTION READ ONLY)? Followed in program order;
+/// a COMMIT or ROLLBACK ends the transaction and its access mode.
+pub fn changesStateInReadOnlyTxn(program: *const ast.Program, in_read_only_txn: bool) bool {
+    var read_only = in_read_only_txn;
+    for (program.statements, 0..) |*stmt, i| {
+        const one = ast.Program{ .statements = program.statements[i .. i + 1] };
+        switch (stmt.*) {
+            .StartTransaction => |st| {
+                if (st.body == null) {
+                    read_only = read_only or st.read_only;
+                } else if ((read_only or st.read_only) and changesStoredState(&one)) return true;
+            },
+            .Commit, .Rollback => read_only = false,
+            else => if (read_only and changesStoredState(&one)) return true,
+        }
+    }
+    return false;
+}
+
+/// What the handlers answer to a change inside a read-only transaction:
+/// GQLSTATUS 25G03, invalid transaction state, read-only GQL-transaction. (A
+/// read-only request, `ExecuteRequest.read_only`, answers 42501.) The code is
+/// from secondary sources: ISO/IEC 39075 is not in docs/kb/gql/, so it is to
+/// be confirmed against its clause 23 (status codes).
+pub const read_only_txn_code = "25G03";
+pub const read_only_txn_message = "Read-only transaction: the change was refused (invalid transaction state, read-only GQL-transaction)";
+
 /// Check if a single statement is a mutation (DML write, DDL, or a Query
 /// containing inline CREATE/SET/REMOVE/DELETE clauses).
 ///

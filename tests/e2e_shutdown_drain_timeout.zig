@@ -362,7 +362,7 @@ pub fn main() !void {
     {
         const exec_req = schema.ExecuteRequest{
             .session_id = client_c.session_id,
-            .query = "UNWIND range(1, 200000) AS n RETURN n",
+            .query = "FOR n IN range(1, 100000) RETURN n",
             .params = std.ArrayList(schema.Param).empty,
         };
         try client_c.writeMessage(.{ .execute = exec_req });

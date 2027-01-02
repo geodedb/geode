@@ -33,6 +33,8 @@ const property_tag_ext: u8 = 0x86;
 
 const ext_tag_list: u8 = 0xFE;
 
+/// A failed copy frees what it copied so far: a read whose budget ends in the
+/// middle of one is an ordinary answer.
 pub fn cloneExtValue(allocator: std.mem.Allocator, value: ExtValue) !ExtValue {
     return switch (value) {
         .Null => .{ .Null = {} },
@@ -76,24 +78,34 @@ pub fn cloneExtValue(allocator: std.mem.Allocator, value: ExtValue) !ExtValue {
             .dim = vec.dim,
             .data = try allocator.dupe(i32, vec.data),
         } },
-        .Hash => |h| .{ .Hash = .{
-            .alg = h.alg,
-            .digest = try allocator.dupe(u8, h.digest),
-            .salt = if (h.salt) |s| try allocator.dupe(u8, s) else null,
-            .params = h.params,
-        } },
-        .Url => |u| .{ .Url = .{
-            .scheme = try allocator.dupe(u8, u.scheme),
-            .host = try allocator.dupe(u8, u.host),
-            .port = u.port,
-            .path = try allocator.dupe(u8, u.path),
-            .query = if (u.query) |q| try allocator.dupe(u8, q) else null,
-            .fragment = if (u.fragment) |f| try allocator.dupe(u8, f) else null,
-        } },
+        .Hash => |h| blk: {
+            const digest = try allocator.dupe(u8, h.digest);
+            errdefer allocator.free(digest);
+            const salt = if (h.salt) |s| try allocator.dupe(u8, s) else null;
+            break :blk .{ .Hash = .{ .alg = h.alg, .digest = digest, .salt = salt, .params = h.params } };
+        },
+        .Url => |u| blk: {
+            const scheme = try allocator.dupe(u8, u.scheme);
+            errdefer allocator.free(scheme);
+            const host = try allocator.dupe(u8, u.host);
+            errdefer allocator.free(host);
+            const path = try allocator.dupe(u8, u.path);
+            errdefer allocator.free(path);
+            const query = if (u.query) |q| try allocator.dupe(u8, q) else null;
+            errdefer if (query) |q| allocator.free(q);
+            const fragment = if (u.fragment) |f| try allocator.dupe(u8, f) else null;
+            break :blk .{ .Url = .{ .scheme = scheme, .host = host, .port = u.port, .path = path, .query = query, .fragment = fragment } };
+        },
         .Domain => |d| blk: {
             const labels_copy = try allocator.alloc([]const u8, d.labels.len);
-            for (d.labels, 0..) |label, i| {
-                labels_copy[i] = try allocator.dupe(u8, label);
+            var filled: usize = 0;
+            errdefer {
+                for (labels_copy[0..filled]) |label| allocator.free(label);
+                allocator.free(labels_copy);
+            }
+            for (d.labels) |label| {
+                labels_copy[filled] = try allocator.dupe(u8, label);
+                filled += 1;
             }
             break :blk .{ .Domain = .{ .labels = labels_copy } };
         },
@@ -117,8 +129,14 @@ pub fn cloneExtValue(allocator: std.mem.Allocator, value: ExtValue) !ExtValue {
         } },
         .List => |list| blk: {
             const copied = try allocator.alloc(ExtValue, list.len);
-            for (list, 0..) |item, i| {
-                copied[i] = try cloneExtValue(allocator, item);
+            var filled: usize = 0;
+            errdefer {
+                for (copied[0..filled]) |item| freeExtValue(allocator, item);
+                allocator.free(copied);
+            }
+            for (list) |item| {
+                copied[filled] = try cloneExtValue(allocator, item);
+                filled += 1;
             }
             break :blk .{ .List = copied };
         },

@@ -3,6 +3,7 @@ const ast = @import("../gql/ast.zig");
 const eval = @import("../eval.zig");
 const graph_store = @import("../graph_store.zig");
 const fle_integration = @import("../fle_integration.zig"); // SONNY-6362
+const fle_values = @import("../fle_values.zig");
 const property_codec = @import("../property_value_codec.zig");
 const read_budget = @import("../read_budget.zig"); // SONNY-6747
 const property_mutation = @import("property_mutation.zig");
@@ -24,6 +25,7 @@ const Attr = logging.Attr;
 
 // CANARY: REQ=REQ-TXN-UNDO-008; FEATURE="TransactionUndoLog"; ASPECT=CrudImport; STATUS=TESTED; TEST=geodetestlab/specs/transaction_state_basic.yml; OWNER=engine; UPDATED=2025-12-23
 const txn_undo_log = @import("../txn_undo_log.zig");
+const undo_conflicts = @import("../undo_conflicts.zig");
 
 // Import from parent execution module
 const execution = @import("../execution.zig");
@@ -415,9 +417,9 @@ const MergeVisibility = struct {
     /// docs/kb/RLS_IMPLEMENTATION.md), so every one is recorded with the
     /// user, the graph, the labels and the property KEYS, never the values
     /// (the values are the secret being guessed).
-    fn bindNode(self: *MergeVisibility, match: MergeMatch, labels: []const []const u8, props: ?[]const EvaluatedPatternProp) error{ MergeMatchNotVisible, MergeRefusalRateLimited }!?u64 {
+    fn bindNode(self: *MergeVisibility, match: MergeMatch, labels: []const []const u8, props: ?[]const EvaluatedPatternProp) error{ MergeMatchNotVisible, MergeRefusalRateLimited, TransactionConflict }!?u64 {
         try self.refuseIfLimited("node", labels);
-        return match.bindable() catch |err| {
+        const found = match.bindable() catch |err| {
             var keys: [16][]const u8 = undefined;
             var n: usize = 0;
             if (props) |ps| for (ps) |p| {
@@ -429,13 +431,15 @@ const MergeVisibility = struct {
             self.noteRefusal("node", labels);
             return err;
         };
+        if (found) |id| try undo_conflicts.checkFound(id, false, labels, props orelse &.{});
+        return found;
     }
 
     /// SONNY-2728: `bindNode` for the edge of a relationship pattern: its
     /// types and the keys of its inline properties.
-    fn bindEdge(self: *MergeVisibility, match: EdgeMatch, rel: ast.RelPattern) error{ MergeMatchNotVisible, MergeRefusalRateLimited }!?u64 {
+    fn bindEdge(self: *MergeVisibility, match: EdgeMatch, rel: ast.RelPattern) error{ MergeMatchNotVisible, MergeRefusalRateLimited, TransactionConflict }!?u64 {
         try self.refuseIfLimited("relationship", rel.types);
-        return match.bindable() catch |err| {
+        const found = match.bindable() catch |err| {
             var keys: [16][]const u8 = undefined;
             var n: usize = 0;
             if (rel.props) |ps| for (ps) |p| {
@@ -447,6 +451,8 @@ const MergeVisibility = struct {
             self.noteRefusal("relationship", rel.types);
             return err;
         };
+        if (found) |id| try undo_conflicts.checkFound(id, true, &.{}, rel.props orelse &.{});
+        return found;
     }
 
     fn auditRefusal(self: *MergeVisibility, pattern: []const u8, labels: []const []const u8, keys: []const []const u8) void {
@@ -663,7 +669,11 @@ fn collectCandidateNodeIds(
     labels: []const []const u8,
     props: ?[]const EvaluatedPatternProp,
 ) ![]u64 {
-    _ = props;
+    // GS-1: the callers compare the pattern with the stored bytes, which are
+    // ciphertext: refused, or the statement would silently match nothing.
+    if (props) |list| for (list) |p| {
+        if (fle_integration.fieldEncryptedInAnyType(p.key)) return error.ClusterWriteNotReplicable;
+    };
     if (labels.len > 0) {
         var candidates = try read_store.getNodesByLabels(allocator, graph_name, labels, tenant_visibility.storageTenantFilter(filter_tenant));
         return try candidates.toOwnedSlice(allocator);
@@ -1924,7 +1934,7 @@ pub fn executeCreateQuery(
             .Property => |prop| {
                 if (created_nodes.get(prop.object)) |node_id| {
                     if ((try store.nodes.getOrHydratePtr(node_id))) |node_ptr| {
-                        property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                        try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                     }
                 }
             },
@@ -2258,6 +2268,56 @@ fn effectiveIdempotencyKey(buf: *[32]u8) []const u8 {
     return buf[0..32];
 }
 
+// CANARY: REQ=REQ-AUDIT-GD2-FLE-NOT-IN-RAFT-LOG; FEATURE="FieldLevelEncryption"; ASPECT=ClusterProposal; STATUS=TESTED; TEST=tests/test_audit_fle_types_labels.zig; OWNER=security; UPDATED=2026-12-22
+/// Audit GD-2: an entry a leader proposes is written to every node's Raft
+/// log, so it must not carry the plaintext of an FLE-encrypted field. A node
+/// or edge the entry creates has no id before the entry commits, and the
+/// envelope is bound to the id, so a create that sets one is refused.
+fn refuseProtectedCreate(labels: []const []const u8, props: []const cluster_replication.Prop) error{EncryptedFieldNotReplicable}!void {
+    for (props) |p| {
+        if (p.value != .Null and fle_values.governingLabel(labels, p.key) != null) return error.EncryptedFieldNotReplicable;
+    }
+}
+
+/// GD-2: a value an entry sets on an existing node, sealed under the label
+/// that governs it (each node keeps an envelope as it is, so all hold the
+/// same bytes). `arena` holds the envelope until the entry is serialized.
+fn sealReplicated(arena: std.mem.Allocator, owner: fle_values.Owner, key: []const u8, value: graph_store.PropertyValue) !graph_store.PropertyValue {
+    return (fle_values.seal(arena, owner, key, value) catch |err| return switch (err) {
+        error.OutOfMemory, error.FleValueNotEncodable, error.FleValueTooLarge, error.FleCatalogUnavailable => |e| e,
+        else => error.EncryptionRequired,
+    }).value;
+}
+
+/// GD-2: the values `node` holds in plaintext that a label in `add_labels`
+/// configures, sealed into the entry that adds it (`set_props`), except keys
+/// the entry writes or removes. Sealed here, on the leader, so that a value
+/// that cannot be sealed refuses the statement instead of failing the apply
+/// on every node, and so that every node stores the same envelope.
+fn sealForReplicatedLabels(
+    allocator: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    node: *const graph_store.Node,
+    add_labels: []const []const u8,
+    remove_props: []const []const u8,
+    set_props: *std.ArrayList(cluster_replication.Prop),
+) !void {
+    if (add_labels.len == 0 or !fle_integration.hasEncryptedFields()) return;
+    var owner = fle_values.nodeOwner(node);
+    owner.arriving = add_labels;
+    const written = set_props.items.len;
+    var it = node.properties.iterator();
+    next: while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (fle_values.governingLabel(add_labels, key) == null) continue;
+        for (set_props.items[0..written]) |p| if (std.mem.eql(u8, p.key, key)) continue :next;
+        for (remove_props) |k| if (std.mem.eql(u8, k, key)) continue :next;
+        const sealed = try sealReplicated(arena, owner, key, entry.value_ptr.*);
+        if (sealed != .String or (entry.value_ptr.* == .String and sealed.String.ptr == entry.value_ptr.String.ptr)) continue;
+        try set_props.append(allocator, .{ .key = key, .value = sealed });
+    }
+}
+
 /// Replicate an eligible single-node `CREATE (:Label {props})` through Raft and
 /// return its result. Called ONLY when this node is the cluster leader. The
 /// create is proposed to the Raft log (never written locally) and applied
@@ -2352,6 +2412,7 @@ fn clusterReplicateNodeCreate(
     // apply time (no duplicate row). Client key from the request, else leader-generated.
     var idem_buf: [32]u8 = undefined;
     const idem_key = effectiveIdempotencyKey(&idem_buf);
+    try refuseProtectedCreate(node.labels, props.items);
     const payload = cluster_replication.serializeNodeCreateKeyed(allocator, graph, node.labels, props.items, idem_key) catch |err| switch (err) {
         cluster_replication.CodecError.UnsupportedPropertyType => return error.ClusterWriteNotReplicable,
         else => return err,
@@ -2544,6 +2605,8 @@ fn clusterReplicateEdgeCreate(
     defer edge_specs.deinit(allocator);
 
     try buildCreateSpecs(allocator, chains, env, &node_specs, &edge_specs);
+    for (node_specs.items) |n| try refuseProtectedCreate(n.labels, n.props);
+    for (edge_specs.items) |e| try refuseProtectedCreate(&.{e.edge_type}, e.props);
 
     const graph = current_graph orelse "default";
     // RC-3 (2026-06-12): carry an idempotency key so a retried edge-CREATE dedups
@@ -3360,6 +3423,7 @@ fn clusterMergeOverlay(
 ) !*graph_store.Node {
     const node = try arena.create(graph_store.Node);
     node.* = .{ .id = if (base) |b| b.id else 0, .labels = labels, .properties = graph_store.CompactPropertyMap.init(arena) };
+    if (base) |b| node.tenant_id = b.tenant_id; // its values are sealed under it
     if (base) |b| {
         var it = b.properties.iterator();
         while (it.next()) |entry| try node.properties.put(entry.key_ptr.*, entry.value_ptr.*);
@@ -3420,6 +3484,9 @@ fn clusterReplicateMerge(
     const read_store = graph_store.getWritableGlobalStore(allocator);
     const target_graph = current_graph orelse "default";
     const filter_tenant = try tenantFilterFromContext(context);
+
+    // Audit GD-2: before the labels and values of the nodes are read.
+    try statement_proposals.requireFleState(m.on_match, &.{});
 
     // Evaluate the MERGE match locally on the leader (same predicate the local
     // path uses) — this is the ONE authoritative match-or-create decision.
@@ -3491,6 +3558,8 @@ fn clusterReplicateMerge(
         const overlay = try clusterMergeOverlay(prop_arena.allocator(), matched_node, node_pattern.labels, null);
         try resolveMergeSetProps(prop_arena.allocator(), m.on_match, m.on_match_ends, node_pattern.name, overlay, context, &set_props);
         if (set_props.items.len == 0) return empty_result;
+        for (set_props.items) |*p| if (p.value == .Null) try fle_values.checkValueRemoval(prop_arena.allocator(), matched_node, p.key);
+        for (set_props.items) |*p| p.value = try sealReplicated(prop_arena.allocator(), fle_values.nodeOwner(matched_node), p.key, p.value);
 
         const payload = cluster_replication.serializeMerge(allocator, target_graph, node_id, set_props.items) catch |err| switch (err) {
             cluster_replication.CodecError.UnsupportedPropertyType => return error.ClusterWriteNotReplicable,
@@ -3523,6 +3592,7 @@ fn clusterReplicateMerge(
     const created_overlay = try clusterMergeOverlay(prop_arena.allocator(), null, node_pattern.labels, evaluated_props);
     try resolveMergeSetProps(prop_arena.allocator(), m.on_create, m.on_create_ends, node_pattern.name, created_overlay, context, &props);
 
+    try refuseProtectedCreate(node_pattern.labels, props.items);
     const payload = cluster_replication.serializeNodeCreate(allocator, target_graph, node_pattern.labels, props.items) catch |err| switch (err) {
         cluster_replication.CodecError.UnsupportedPropertyType => return error.ClusterWriteNotReplicable,
         else => return err,
@@ -4432,6 +4502,11 @@ fn clusterReplicateMatchSet(
     const update_reads = try readFootprint(fp_arena.allocator(), q.match, q.where_clause != null);
     try statement_proposals.checkPendingRead(filter_graph, update_reads);
 
+    // Audit GD-2: before the labels and values of the nodes are read.
+    try statement_proposals.requireFleState(q.set_clauses, q.remove_clauses);
+    var labels_set: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (q.set_clauses) |sc| if (sc == .Labels) try labels_set.appendSlice(fp_arena.allocator(), sc.Labels.labels);
+
     // Resolve the MATCH set to stable candidate ids (tenant-honored, GAP-0840).
     var match_prop_arena = std.heap.ArenaAllocator.init(allocator);
     defer match_prop_arena.deinit();
@@ -4546,8 +4621,16 @@ fn clusterReplicateMatchSet(
                         // Statement-atomicity pre-pass: refuse before PROPOSING.
                         // CANARY: REQ=REQ-PROPERTY-WRITE-ATOMICITY; FEATURE="PropertyStorage"; ASPECT=ClusterSetPrePass; STATUS=IMPL; OWNER=engine; UPDATED=2026-08-25
                         try write_precheck.checkPropertyWritable(allocator, &.{}, prop.target.property, val);
+                        if (val == .Null) try fle_values.checkValueRemoval(allocator, node, prop.target.property);
                         const pv = clusterPropValue(allocator, val) orelse return error.ClusterWriteNotReplicable;
-                        try set_props.append(allocator, .{ .key = prop.target.property, .value = pv });
+                        // Under the labels the node has at this clause, as on
+                        // a single node, or takes in a later one.
+                        var owner = fle_values.nodeOwner(node);
+                        if (fle_integration.hasEncryptedFields()) {
+                            owner.labels = try std.mem.concat(match_prop_arena.allocator(), []const u8, &.{ node.labels, add_labels.items });
+                            owner.arriving = labels_set.items;
+                        }
+                        try set_props.append(allocator, .{ .key = prop.target.property, .value = try sealReplicated(match_prop_arena.allocator(), owner, prop.target.property, pv) });
                         try overlay.properties.put(prop.target.property, property_codec.valueToPropertyValue(match_prop_arena.allocator(), val) catch return error.ClusterWriteNotReplicable);
                     },
                     .Labels => |ls| {
@@ -4559,12 +4642,20 @@ fn clusterReplicateMatchSet(
         }
         for (q.remove_clauses) |rc| {
             switch (rc) {
-                .Property => |prop| try remove_props.append(allocator, prop.property),
+                .Property => |prop| {
+                    try fle_values.checkValueRemoval(allocator, node, prop.property);
+                    try remove_props.append(allocator, prop.property);
+                },
                 .Labels => |ls| {
-                    for (ls.labels) |label| try remove_labels.append(allocator, label);
+                    for (ls.labels) |label| {
+                        try fle_values.checkLabelRemoval(node, label);
+                        try remove_labels.append(allocator, label);
+                    }
                 },
             }
         }
+
+        try sealForReplicatedLabels(allocator, match_prop_arena.allocator(), node, add_labels.items, remove_props.items, &set_props);
 
         // Detach the four owned slices, then append. If `append` OOMs, free the
         // just-detached slices so nothing leaks (the errdefers above no longer
@@ -4838,6 +4929,7 @@ fn clusterReplicateMatchCreate(
         }
     }
     if (edge_specs.items.len == 0) return error.ClusterWriteNotReplicable;
+    for (edge_specs.items) |e| try refuseProtectedCreate(&.{e.edge_type}, e.props);
 
     // RC-3 (2026-06-12): carry an idempotency key so a retried MATCH…CREATE edge
     // dedups at apply time (no duplicate edge). Client key from the request, else
