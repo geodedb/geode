@@ -238,6 +238,7 @@ pub const UnionMetrics = struct {
 // Additional imports needed for ServerState (use relative imports since this file is part of geode module)
 const execution = @import("../execution.zig");
 const node_scan_stream = @import("node_scan_stream.zig");
+const authorization_epoch = @import("../security/authorization_epoch.zig");
 const query_plan_cache = @import("query_plan_cache.zig");
 // Note: query_ast_cache type reference is opaque to avoid circular dependency with lib.zig
 // The actual type is query_ast_cache.SharedAstCache but we use *anyopaque here
@@ -262,6 +263,9 @@ pub const ServerState = struct {
     active_result: bool = false,
     // Optional value-backed result set for protobuf paging.
     active_result_values: ?execution.ExecutionResult = null,
+    /// SEC-011: the policies and grants `active_result_values` was authorized
+    /// under (`security/authorization_epoch.zig`).
+    active_result_epoch: u64 = 0,
     active_node_scan_stream: ?node_scan_stream.NodeScanStream = null,
     // Pointer to the shared connection state for cross-stream PULL fallback.
     // Set during stream handler init; null for standalone (non-multiplexed) usage.
@@ -587,6 +591,7 @@ pub const ServerState = struct {
     /// the next. `self` must outlive the request (both keep the session's
     /// state for its lifetime).
     pub fn installRequestThreadState(self: *const ServerState) void {
+        authorization_epoch.beginRequest();
         const fle_integration = @import("../fle_integration.zig");
         const audit_mod = @import("../security/audit.zig");
         const tenant = if (self.session_config) |cfg| cfg.tenant_id else null;
@@ -639,6 +644,7 @@ pub const ServerState = struct {
 
     /// SONNY-6334: undoes `installRequestThreadState`.
     pub fn clearRequestThreadState() void {
+        authorization_epoch.endRequest();
         const fle_integration = @import("../fle_integration.zig");
         const audit_mod = @import("../security/audit.zig");
         fle_integration.clearCurrentThreadState();

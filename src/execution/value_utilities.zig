@@ -16,6 +16,7 @@ const execution = @import("../execution.zig");
 const value_types = @import("../value_types.zig");
 const decimal_text = @import("../types/decimal_text.zig");
 const query_arena = @import("../server/query_arena.zig");
+const read_budget = @import("../read_budget.zig");
 
 // CANARY: REQ=REQ-LIB-MIGRATION-JSON-019; FEATURE="JSON Library Migration"; ASPECT=ValueUtilities; STATUS=TESTED; OWNER=execution; UPDATED=2026-01-24
 const json_lib = @import("json");
@@ -134,27 +135,52 @@ pub fn duplicateResult(allocator: std.mem.Allocator, original: ExecutionResult) 
 /// aborted the server with an integer overflow in `nodeToProto`; a release
 /// build would have sent freed memory). One element held twice is copied
 /// once.
+///
+/// RD-5: so are the extended values, which `freeValue` does not free and
+/// `duplicateValue` therefore copies by reference: they pointed into the store.
 pub fn ownGraphEntities(allocator: std.mem.Allocator, result: *ExecutionResult) !void {
     const entities = try execution.OwnedGraphEntities.init(allocator);
     entities.destroy_node = destroyOwnedNode;
     entities.destroy_edge = destroyOwnedEdge;
-    var copier = EntityCopier{ .allocator = allocator, .entities = entities };
-    defer copier.nodes.deinit(allocator);
-    defer copier.edges.deinit(allocator);
     errdefer entities.deinit();
-    for (result.rows) |row| for (row) |*value| try copier.own(value);
-    if (entities.nodes.items.len == 0 and entities.edges.items.len == 0) {
+    {
+        // With a free of its own the result owns its extended values already.
+        var copier = EntityCopier{ .allocator = allocator, .entities = entities, .values = .init(allocator), .copy_values = result.free_value == null };
+        defer entities.values = copier.values.state;
+        defer copier.nodes.deinit(allocator);
+        defer copier.edges.deinit(allocator);
+        for (result.rows) |row| {
+            try read_budget.check();
+            for (row) |*value| try copier.own(value);
+        }
+    }
+    if (entities.nodes.items.len == 0 and entities.edges.items.len == 0 and entities.values.used_list == null) {
         entities.deinit();
         return;
     }
-    // The entities the result tracked before: no row points at them now.
-    if (result.owned_graph_entities) |old| old.deinit();
+    // What the result tracked before: no row points at it now, but for the
+    // path arrays of rows that do not own theirs.
+    if (result.owned_graph_entities) |old| {
+        if (result.owns_value_memory) old.deinit() else entities.link(old);
+    }
     result.owned_graph_entities = entities;
 }
+
+/// RD-5: make `result` own everything its rows hold, so that nothing it was
+/// read from (the store, a copy of it, a scratch arena) must outlive it.
+pub fn ownResult(allocator: std.mem.Allocator, result: *ExecutionResult) !void {
+    try ownResultValues(allocator, result);
+    try ownGraphEntities(allocator, result);
+}
+
+/// How many elements of a list are copied between two polls.
+const poll_every = 1024;
 
 const EntityCopier = struct {
     allocator: std.mem.Allocator,
     entities: *execution.OwnedGraphEntities,
+    values: std.heap.ArenaAllocator,
+    copy_values: bool,
     nodes: std.AutoHashMapUnmanaged(usize, *graph_store.Node) = .empty,
     edges: std.AutoHashMapUnmanaged(usize, *graph_store.Edge) = .empty,
 
@@ -162,7 +188,10 @@ const EntityCopier = struct {
         switch (value.*) {
             .Node => |n| value.* = .{ .Node = try self.node(n) },
             .Edge => |e| value.* = .{ .Edge = try self.edge(e) },
-            .List => |items| for (items) |*item| try self.own(item),
+            .List => |items| for (items, 0..) |*item, i| {
+                if (i % poll_every == poll_every - 1) try read_budget.check();
+                try self.own(item);
+            },
             .Map => |map| {
                 var it = map.valueIterator();
                 while (it.next()) |item| try self.own(item);
@@ -172,6 +201,15 @@ const EntityCopier = struct {
             .Path => |path| {
                 for (@constCast(path.nodes)) |*n| n.* = try self.node(n.*);
                 for (@constCast(path.edges)) |*e| e.* = try self.edge(e.*);
+            },
+            .ExtValue => |ext| if (self.copy_values) {
+                value.* = .{ .ExtValue = try property_codec.cloneExtValue(self.values.allocator(), ext) };
+            },
+            .Char, .Varchar, .Text, .Bytea, .Json, .Jsonb, .Xml, .Url, .Domain, .BitString, .VarBit => if (self.copy_values) {
+                value.* = property_codec.extValueToValue(try property_codec.valueToExtValue(self.values.allocator(), value.*));
+            },
+            .Decimal => |d| if (self.copy_values) if (d.orig_repr) |text| {
+                value.Decimal.orig_repr = try self.values.allocator().dupe(u8, text);
             },
             else => {},
         }
@@ -575,6 +613,27 @@ fn valueHoldsMap(v: Value, metadata: anytype) bool {
     return false;
 }
 
+/// `duplicateValue` for a cell that may be all a query answers
+/// (`collect(n)`): it ends with the read too.
+fn duplicatePolled(allocator: std.mem.Allocator, value: Value) !Value {
+    const list = switch (value) {
+        .List => |list| list,
+        else => return duplicateValue(allocator, value),
+    };
+    const copy = try allocator.alloc(Value, list.len);
+    var filled: usize = 0;
+    errdefer {
+        for (copy[0..filled]) |item| freeValue(allocator, item);
+        allocator.free(copy);
+    }
+    for (list, copy) |item, *out| {
+        if (filled % poll_every == poll_every - 1) try read_budget.check();
+        out.* = try duplicateValue(allocator, item);
+        filled += 1;
+    }
+    return .{ .List = copy };
+}
+
 /// SONNY-3148: make `result` own its row values (deep copies, and copies of
 /// its flag strings, which `deinit` then frees too), so that memory its rows
 /// borrowed can be freed. An owned result is left as it is: it holds copies.
@@ -612,8 +671,9 @@ pub fn ownResultValues(allocator: std.mem.Allocator, result: *ExecutionResult) !
     }
     for (result.rows) |row| {
         cells_done = 0;
+        try read_budget.check();
         for (row) |*val| {
-            val.* = try duplicateValue(allocator, val.*);
+            val.* = try duplicatePolled(allocator, val.*);
             cells_done += 1;
         }
         rows_done += 1;

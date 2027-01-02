@@ -275,6 +275,7 @@ pub const streaming = struct {
 pub const server_state = @import("server/server_state.zig");
 pub const capability_gate = @import("server/capability_gate.zig");
 pub const node_scan_stream = @import("server/node_scan_stream.zig");
+pub const read_regime = @import("server/read_regime.zig");
 // Note: query_ast_cache is imported directly by server files to avoid circular dependency
 // (it needs ParseOptions/ParseResult which are defined in this file)
 // Re-export query_plan_cache for unified binary
@@ -493,6 +494,8 @@ pub const security = struct {
     pub const policy_expression = @import("security/policy_expression.zig");
     // GPS Phase 6 (Task 6-1): global monotonic policy version counter for cache invalidation.
     pub const policy_version = @import("security/policy_version.zig");
+    /// SEC-011: ends a result's cursor when a policy or grant changes.
+    pub const authorization_epoch = @import("security/authorization_epoch.zig");
     // GPS Phase 7 (Task 7-1): bounded LRU decision cache keyed by (auth_version, policy_version, action, resource_hash).
     pub const decision_cache = @import("security/decision_cache.zig");
     // NOTE: policy_persistence.zig is NOT exported from lib.zig because it imports
@@ -842,6 +845,7 @@ pub const write_budget = @import("write_budget.zig");
 // GAP-ENT-0044/0045 (T5): read-executor working-set budget + cancel-on-
 // disconnect — re-exported for the budget/cancel regression tests.
 pub const read_budget = @import("read_budget.zig");
+pub const read_gate = @import("storage/read_gate.zig");
 // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-030; FEATURE="AuthDDLPersistence"; ASPECT=LibExport; STATUS=IMPL; OWNER=security; UPDATED=2026-05-12
 // Re-export auth_dispatch so server_init can install callbacks without needing a
 // separate module import (auth_dispatch is part of root_mod, not a standalone module).

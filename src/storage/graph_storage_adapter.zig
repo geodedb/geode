@@ -24,6 +24,7 @@ const ts_mod = @import("../timeseries/timeseries.zig");
 const fulltext = @import("../index/fulltext.zig");
 const adapter_mod = @import("fts_storage_adapter.zig");
 const label_dict_divergence = @import("label_dict_divergence.zig");
+pub const scan_snapshot = @import("scan_snapshot.zig");
 const graph_restore_intent = @import("graph_restore_intent.zig");
 const txn_durable_undo = @import("../txn_durable_undo.zig");
 const statement_undo = @import("../statement_undo.zig");
@@ -32,6 +33,7 @@ const statement_undo = @import("../statement_undo.zig");
 // handler wedged inside the O(graph) first-access rebuild. `read_budget` is a
 // leaf module (imports only std), so there is no import cycle.
 const read_budget = @import("../read_budget.zig");
+const read_gate = @import("read_gate.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.graph_storage_adapter);
@@ -1635,6 +1637,11 @@ const NodePropertyExactIndex = struct {
                 };
                 posting.appendAssumeCapacity(nid);
             }
+            dropRepeats(self.allocator, &posting) catch {
+                posting.deinit(self.allocator);
+                self.allocator.free(key);
+                return .stale;
+            };
 
             const shard_idx = exactNodePropertyIndexShardForEncodedKey(key);
             self.shards[shard_idx].postings.put(key, posting) catch {
@@ -1645,6 +1652,27 @@ const NodePropertyExactIndex = struct {
         }
 
         return .loaded;
+    }
+
+    /// Earlier binaries saved a node twice under a label that `SET n:L` gave
+    /// it again.
+    fn dropRepeats(allocator: Allocator, posting: *std.ArrayList(u64)) !void {
+        const ids = posting.items;
+        if (ids.len < 2) return;
+        const ascending = for (ids[1..], ids[0 .. ids.len - 1]) |id, before| {
+            if (id <= before) break false;
+        } else true;
+        if (ascending) return;
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen.deinit(allocator);
+        try seen.ensureTotalCapacity(allocator, std.math.cast(u32, ids.len) orelse return error.OutOfMemory);
+        var kept: usize = 0;
+        for (ids) |id| {
+            if (seen.getOrPutAssumeCapacity(id).found_existing) continue;
+            ids[kept] = id;
+            kept += 1;
+        }
+        posting.shrinkRetainingCapacity(kept);
     }
 };
 
@@ -1673,6 +1701,15 @@ pub fn setLegacyStringKeysForTest(on: bool) void {
 
 fn legacyStringKeys() bool {
     return builtin.is_test and legacy_string_keys_for_test;
+}
+
+/// Test-only: `SET n:L` indexes a node that has `L` again, as earlier
+/// binaries did, so a test can load an index saved with such entries.
+var repeat_label_postings_for_test: bool = false;
+
+pub fn setRepeatLabelPostingsForTest(on: bool) void {
+    if (!builtin.is_test) @compileError("test-only helper");
+    repeat_label_postings_for_test = on;
 }
 
 fn exactIndexMagicForWrite() []const u8 {
@@ -2065,7 +2102,7 @@ pub fn freeOwnedStorageProperty(allocator: Allocator, val: gs.PropertyValue) voi
 
 /// Free a property map `getAllNodeProperties` / `getAllEdgeProperties` built:
 /// every key and value, then the table.
-fn freeReadPropertyMap(allocator: Allocator, map: *std.StringHashMap(gs.PropertyValue)) void {
+pub fn freeReadPropertyMap(allocator: Allocator, map: *std.StringHashMap(gs.PropertyValue)) void {
     var it = map.iterator();
     while (it.next()) |entry| {
         allocator.free(entry.key_ptr.*);
@@ -2459,6 +2496,8 @@ fn commitMirroredTxn(mg: *ManagedGraph, txn: gs.TxnId, site: []const u8) !void {
 /// SONNY-6529: the commit of a transaction whose writes the store's
 /// in-memory copy holds failed with `err` (see `commitMirroredTxn`).
 fn failMirroredTxn(mg: *ManagedGraph, txn: gs.TxnId, err: anyerror, site: []const u8) void {
+    // A scan may have begun after these writes; no image holds what they undo.
+    mg.scan_registry.loseAll();
     abortShardedCounted(mg, txn) catch |abort_err| switch (abort_err) {
         // TxnNotFound: the failed commit ended it.
         error.TxnNotFound => {},
@@ -2477,6 +2516,16 @@ pub const SecurityWriteHold = struct {
 
     pub fn release(self: SecurityWriteHold) void {
         if (self.mg) |mg| self.adapter.?.releaseGraphWriteLock(mg);
+    }
+};
+
+/// RD-6: see `StorageAdapter.holdSecurityGraphForRead`.
+pub const SecurityReadHold = struct {
+    adapter: ?*StorageAdapter = null,
+    acq: ReadLockAcquisition = undefined,
+
+    pub fn release(self: SecurityReadHold) void {
+        if (self.adapter) |adapter| adapter.releaseGraphReadLock(self.acq.mg, self.acq.hold_start_ns, .point_read);
     }
 };
 
@@ -2502,6 +2551,22 @@ pub const ManagedGraph = struct {
     engine: *gs.ShardedGraphEngine,
     label_dict: LabelStringDict,
     exact_node_property_index: NodePropertyExactIndex,
+    /// GAP-0959: the running node scans, for which every node write here
+    /// first keeps the node as it was (`captureForScans`).
+    scan_registry: *scan_snapshot.Registry,
+    /// GAP-0959: odd while a Raft apply writes to this graph, which holds
+    /// neither `rwlock` nor a shard lock (`beginScanSnapshot`).
+    replicated_apply_seq: std.atomic.Value(u64) = .init(0),
+    /// GAP-0959: materialized reads against the bulk paths' statements.
+    read_gate: read_gate.Gate = .{},
+    /// GAP-0959: times `rwlock` was taken EXCLUSIVE through the graph-lock
+    /// API, and cancellable SHARED acquirers whose turn has come
+    /// (`lockSharedCancelable`).
+    exclusive_grants: std.atomic.Value(u64) = .init(0),
+    shared_overdue: std.atomic.Value(u32) = .init(0),
+    /// GAP-0959: how long cancellable SHARED acquirers queue behind the
+    /// EXCLUSIVE ones that wait.
+    reader_queue: read_gate.ReaderQueue = .{},
     name: []const u8, // owned
     uuid: [16]u8,
     /// SONNY-6523: why the graph is quarantined (REQ-GQL-028: its first-touch
@@ -2521,6 +2586,11 @@ pub const ManagedGraph = struct {
     /// while it proposes (taking `inner_mutex`). Lock order: `rwlock` ->
     /// this; the apply never takes `rwlock` while it holds this.
     replicated_apply_mutex: std.Io.Mutex = .init,
+    // CANARY: REQ=REQ-GAP-0959-APPLY-HOLD; FEATURE="StatementIsolation"; ASPECT=BoundedHold; STATUS=TESTED; TEST=tests/test_audit_read_holds.zig; OWNER=storage; UPDATED=2026-12-23
+    /// GAP-0959: while a read holds `replicated_apply_mutex`, the time
+    /// (CLOCK_MONOTONIC) it may do so; else 0. Whoever sets it back to 0 owns
+    /// the mutex: the read when it is done, or an apply that waited as long.
+    apply_read_hold_until: std.atomic.Value(u64) = .init(0),
     /// SONNY-6528 (1): the thread holding `replicated_apply_mutex` for an
     /// apply (`StorageAdapter.currentThreadTag`), 0 when none. A checkpoint
     /// the apply itself starts (its hydration's persist-on-complete) does
@@ -2840,7 +2910,7 @@ pub const ManagedGraph = struct {
     }
 
     pub fn isDropped(self: *const ManagedGraph) bool {
-        return self.pins.load(.acquire) & dropped_bit != 0;
+        return self.pins.load(.seq_cst) & dropped_bit != 0;
     }
 
     /// Obtain the vtable-based `GraphStorage` interface for direct low-level
@@ -3144,6 +3214,8 @@ pub const ManagedGraph = struct {
         self.exact_node_property_index.deinit();
         allocator.free(self.merge_tuple_locks);
         self.label_dict.deinit();
+        self.scan_registry.loseAll();
+        self.scan_registry.unref();
         allocator.free(self.name);
         allocator.destroy(self);
     }
@@ -3180,6 +3252,40 @@ fn resolvePersistedLabelId(mg: *ManagedGraph, label: []const u8) !gs.LabelId {
     // name.
     // CANARY: REQ=REQ-GAP-0915-LABEL-INDEX-CRASH-REBUILD; FEATURE="CrashRecovery"; ASPECT=LabelDictFirstSightPersist; STATUS=TESTED; TEST=tests/test_gap0910_0915_crash_recovery.zig; OWNER=storage; UPDATED=2026-11-13
     return try mg.engine.getOrAssignLabel(label);
+}
+
+/// GAP-0959: keep node `node_id` as it is now for the scans still to read it.
+/// Every node write calls it before its first change to the node.
+fn captureForScans(mg: *ManagedGraph, node_id: u64) void {
+    if (mg.scan_registry.idle()) return;
+    const Source = struct {
+        mg: *ManagedGraph,
+
+        pub fn read(self: @This(), slot: u64, node: *scan_snapshot.NodeState, aa: Allocator) !void {
+            if (try self.mg.engine.getNode(slot) == null) return;
+            node.labels = try StorageAdapter.getNodeLabelsPinned(self.mg, slot, aa);
+            node.props = (try StorageAdapter.getAllNodePropertiesPinned(self.mg, slot, aa)).unmanaged;
+            if (try StorageAdapter.getNodePropertyPinned(self.mg, slot, graph_store.INTERNAL_NODE_ID_PROPERTY_KEY, aa)) |id| {
+                node.public_id = switch (id) {
+                    .string => |text| graph_store.parsePersistedPublicId(text),
+                    .int => |n| if (n >= 0) @as(u64, @intCast(n)) else null,
+                    else => null,
+                };
+            }
+            node.present = true;
+        }
+    };
+    mg.scan_registry.capture(node_id, Source{ .mg = mg });
+}
+
+/// GAP-0959: `captureForScans` for a slot just allocated: the running scans
+/// have no such node.
+fn captureCreatedForScans(mg: *ManagedGraph, node_id: u64) void {
+    if (mg.scan_registry.idle()) return;
+    const Absent = struct {
+        pub fn read(_: @This(), _: u64, _: *scan_snapshot.NodeState, _: Allocator) !void {}
+    };
+    mg.scan_registry.capture(node_id, Absent{});
 }
 
 // CANARY: REQ=REQ-SONNY-6523-FAILED-CREATE-COUNT; FEATURE="StorageIntegrity"; ASPECT=FailedCreateGivesSlotBack; STATUS=TESTED; TEST=tests/test_sonny6523_failed_create_count.zig; OWNER=storage; UPDATED=2026-11-13
@@ -4908,6 +5014,23 @@ pub fn threadHoldsGraphLock(mg: *const ManagedGraph) bool {
     return false;
 }
 
+/// GAP-0959: the graphs a thread holds locked, for a thread it starts and
+/// joins under those locks (a parallel UNION arm) to go by: without them the
+/// arm took the graph's lock again and stood back for a writer that waits for
+/// the statement itself.
+pub const HeldGraphLocks = struct {
+    held: [max_tracked_graph_locks]?*const ManagedGraph = @splat(null),
+
+    pub fn ofThread() HeldGraphLocks {
+        return .{ .held = t_held_graph_locks };
+    }
+
+    /// On the new thread, once, before it reads. It ends with the thread.
+    pub fn adopt(self: HeldGraphLocks) void {
+        t_held_graph_locks = self.held;
+    }
+};
+
 /// SONNY-6541 (1): does this thread hold any graph's `rwlock` through the
 /// graph-lock API?
 pub fn threadHoldsAnyGraphLock() bool {
@@ -5558,12 +5681,26 @@ pub const StorageAdapter = struct {
     /// GraphNotFound).
     pub fn beginReplicatedApply(self: *StorageAdapter, graph_name: []const u8) !*ManagedGraph {
         const mg = try self.pinOrCreateGraph(graph_name);
-        mg.replicated_apply_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        lockForReplicatedApply(mg);
         mg.replicated_apply_holder.store(currentThreadTag(), .release);
+        _ = mg.replicated_apply_seq.fetchAdd(1, .seq_cst);
         return mg;
     }
 
+    /// `replicated_apply_mutex` for an apply. It waits in the Raft thread, so
+    /// no longer for a read than the read may hold it, whether that one polls
+    /// or not: then it takes the lock over. The read finds the graph changed
+    /// and is no answer, as when an apply ran while it held nothing.
+    fn lockForReplicatedApply(mg: *ManagedGraph) void {
+        while (!mg.replicated_apply_mutex.tryLock()) {
+            const until = mg.apply_read_hold_until.load(.seq_cst);
+            if (until != 0 and monoNanosNow() >= until and mg.apply_read_hold_until.cmpxchgStrong(until, 0, .seq_cst, .seq_cst) == null) return;
+            std.Io.Threaded.global_single_threaded.io().sleep(.fromMicroseconds(50), .awake) catch {};
+        }
+    }
+
     pub fn endReplicatedApply(self: *StorageAdapter, mg: *ManagedGraph) void {
+        _ = mg.replicated_apply_seq.fetchAdd(1, .seq_cst);
         mg.replicated_apply_holder.store(0, .release);
         mg.replicated_apply_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         self.unpinGraph(mg);
@@ -5598,7 +5735,7 @@ pub const StorageAdapter = struct {
         // `snapshot_copying` before it takes the mutex.
         if (!mg.replicated_apply_mutex.tryLock()) {
             if (mg.snapshot_copying.load(.acquire)) return;
-            mg.replicated_apply_mutex.lockUncancelable(io);
+            lockForReplicatedApply(mg);
         }
         mg.replicated_apply_holder.store(currentThreadTag(), .release);
         defer {
@@ -5678,6 +5815,23 @@ pub const StorageAdapter = struct {
         if (!std.mem.eql(u8, mg.name, graph_store.SECURITY_GRAPH_NAME)) return .{};
         if (self.threadHoldsGraphWriteLock(mg.name)) return .{};
         return .{ .adapter = self, .mg = try self.acquireGraphWriteLock(mg.name) };
+    }
+
+    // CANARY: REQ=REQ-RD-6-LOGIN-CHECKPOINT; FEATURE="GQLAuthDDL"; ASPECT=SecurityGraphReadLock; STATUS=TESTED; TEST=tests/test_audit_login_checkpoint.zig; OWNER=security; UPDATED=2026-12-23
+    /// RD-6: hold the security graph for a read of its records: a checkpoint
+    /// of it frees nodes and edges that its caches evicted, so a reader that
+    /// has a pointer to one excludes it. Taken last, as
+    /// `holdSecurityGraphForWrite` is; a thread that holds the graph already
+    /// holds nothing more. `ReadQueryCancelled` after `timeout_ns`.
+    pub fn holdSecurityGraphForRead(self: *StorageAdapter, timeout_ns: u64) !SecurityReadHold {
+        const mg = self.pinGraph(graph_store.SECURITY_GRAPH_NAME) orelse return .{};
+        defer self.unpinGraph(mg);
+        if (threadHoldsGraphLock(mg)) return .{};
+        const acq = self.acquireGraphReadLockCancelable(graph_store.SECURITY_GRAPH_NAME, .{ .until_ns = monoNanosNow() + timeout_ns }) catch |err| switch (err) {
+            error.GraphNotFound => return .{},
+            else => return err,
+        };
+        return .{ .adapter = self, .acq = acq };
     }
 
     /// SONNY-6523: the graph's first-touch hydration failed with `err`
@@ -5948,8 +6102,13 @@ pub const StorageAdapter = struct {
             }
 
             dropped_uuid = mg.uuid;
+            // After the dropped bit, which may free `mg`: a scan that begins
+            // later sees the bit (`beginScanSnapshot`).
+            const scans = mg.scan_registry.ref();
+            defer scans.unref();
+            defer scans.loseAll();
             // SONNY-3028: pinned graphs are freed by their last unpin.
-            const prev = mg.pins.fetchOr(ManagedGraph.dropped_bit, .acq_rel);
+            const prev = mg.pins.fetchOr(ManagedGraph.dropped_bit, .seq_cst);
             if (prev == 0) mg.deinit(self.allocator, false);
         } else if (self.findRegistryEntryLocked(name)) |entry| {
             dropped_uuid = entry.uuid;
@@ -6152,7 +6311,8 @@ pub const StorageAdapter = struct {
                 if (self.default_engine == mg) self.default_engine = null;
                 // Our pin keeps it allocated through the drain below.
                 _ = mg.pins.fetchAdd(1, .acq_rel);
-                _ = mg.pins.fetchOr(ManagedGraph.dropped_bit, .acq_rel);
+                _ = mg.pins.fetchOr(ManagedGraph.dropped_bit, .seq_cst);
+                mg.scan_registry.loseAll();
                 d.* = mg;
             }
         }
@@ -6490,6 +6650,7 @@ pub const StorageAdapter = struct {
         // issued) go back with the record.
         errdefer if (own_txn) abortUnmirroredTxn(mg, node_shard, local_txn, "node create");
         const node_id = try node_shard.allocNodeTxn(local_txn);
+        captureCreatedForScans(mg, node_id);
         if (node_slot_allocated_hook) |hook| hook(mg);
         // SONNY-6523 (2): a failure from here on gives the slot back; runs
         // before the abort above, in the live txn.
@@ -6737,6 +6898,8 @@ pub const StorageAdapter = struct {
         //      via the returned struct (or GraphLockHandle.hold_start_ns at
         //      higher layers).
         // All three measure: release_ts - acquire_ts, monotonic-ns, saturating.
+        try enterWriteGate(mg); // GAP-0959
+        defer leaveWriteGate(mg);
         exclusiveWaitingBackoff(mg); // GAP-0900 / edge-40001: yield to a pending exclusive (checkpoint or edge schema/MERGE).
         const _t_start = monoNanosNow();
         mg.rwlock.lockSharedUncancelable(io);
@@ -6834,6 +6997,7 @@ pub const StorageAdapter = struct {
         // id) while the store's in-memory copy does not hold the node.
         errdefer if (own_txn) abortUnmirroredTxn(mg, node_shard, local_txn, "bulk node insert");
         const slot_id = try node_shard.allocNodeTxn(local_txn);
+        captureCreatedForScans(mg, slot_id);
         if (node_slot_allocated_hook) |hook| hook(mg);
         // SONNY-6523 (2): before the abort above; not once the node is in
         // the in-memory store (a later failure leaves it, as before).
@@ -6966,6 +7130,10 @@ pub const StorageAdapter = struct {
         }
         var mem_undo = try store.reserveReservedNodeUndo(labels, graph_name, request_tenant, longest_property_key);
         defer mem_undo.deinit(store);
+        // Kept until its properties and their merge entries are in: an
+        // eviction in between dropped those, and a MERGE made a second node.
+        try store.nodes.pinKey(reserved_id);
+        defer store.nodes.unpinKey(reserved_id);
 
         {
             mg.string_indexes_mutex.lockUncancelable(io);
@@ -7062,6 +7230,8 @@ pub const StorageAdapter = struct {
         // cross-shard target is gone (there is no dst-shard write to protect).
         const src_shard = self.nodeEngineShard(graph_name, source_id); // SONNY-6671
 
+        try enterWriteGate(mg); // GAP-0959
+        defer leaveWriteGate(mg);
         exclusiveWaitingBackoff(mg); // GAP-0900 / edge-40001: yield to a pending exclusive (checkpoint or edge schema/MERGE).
         const _t_start = monoNanosNow();
         mg.rwlock.lockSharedUncancelable(io);
@@ -7222,6 +7392,8 @@ pub const StorageAdapter = struct {
         // serialize and cannot both miss-then-create (no duplicate edge).
         const src_shard = self.nodeEngineShard(graph_name, source_id); // SONNY-6671
 
+        try enterWriteGate(mg); // GAP-0959
+        defer leaveWriteGate(mg);
         exclusiveWaitingBackoff(mg);
         const _t_start = monoNanosNow();
         mg.rwlock.lockSharedUncancelable(io);
@@ -7311,7 +7483,7 @@ pub const StorageAdapter = struct {
                 // directly off the source-shard engine (no self.mutex). A slot
                 // with neither is an orphan / not-yet-mapped edge → skip.
                 const public_id = blk_pub: {
-                    if ((src_engine.getEdge(edge_slot) catch null)) |rec| {
+                    if (try src_engine.getEdge(edge_slot)) |rec| {
                         if (rec.public_id != 0) break :blk_pub rec.public_id;
                     }
                     _ = graph_store.edge_id_property_fallback_reads.fetchAdd(1, .monotonic);
@@ -7320,7 +7492,11 @@ pub const StorageAdapter = struct {
                         edge_slot,
                         graph_store.INTERNAL_EDGE_ID_PROPERTY_KEY,
                         self.allocator,
-                    ) catch null) orelse continue;
+                    ) catch |err| switch (err) {
+                        error.EdgeNotFound => null,
+                        // Skipped, the edge would be created a second time.
+                        else => return err,
+                    }) orelse continue;
                     defer freeOwnedStorageProperty(self.allocator, stored);
                     switch (stored) {
                         .string => |text| break :blk_pub graph_store.parsePersistedPublicId(text) orelse continue,
@@ -7412,6 +7588,8 @@ pub const StorageAdapter = struct {
         const store = graph_store.getGlobalStore(graph_store.global_allocator());
         const io = std.Io.Threaded.global_single_threaded.io();
 
+        try enterWriteGate(mg); // GAP-0959
+        defer leaveWriteGate(mg);
         exclusiveWaitingBackoff(mg); // yield to a pending exclusive (checkpoint / CREATE INDEX) ONCE for the batch.
         const _t_start = monoNanosNow();
         mg.rwlock.lockSharedUncancelable(io);
@@ -7589,6 +7767,8 @@ pub const StorageAdapter = struct {
         // stripes and proceed in parallel; only same-key MERGE races
         // serialize. The stripe hold spans probe+insert so two writers for
         // the same key cannot both miss-then-insert (no double node).
+        try enterWriteGate(mg); // GAP-0959
+        defer leaveWriteGate(mg);
         const merge_props_1 = [_]PropKV{.{ .key = merge_key, .value = merge_value }};
         const tuple_lock_idx = mergeTupleLockIndex(label, &merge_props_1);
         const tuple_wait_start = monoNanosNow();
@@ -7788,6 +7968,8 @@ pub const StorageAdapter = struct {
         const store = graph_store.getGlobalStore(graph_store.global_allocator());
         const io = std.Io.Threaded.global_single_threaded.io();
 
+        try enterWriteGate(mg); // GAP-0959
+        defer leaveWriteGate(mg);
         const tuple_lock_idx = mergeTupleLockIndex(label, merge_props);
         const tuple_wait_start = monoNanosNow();
         mg.merge_tuple_locks[tuple_lock_idx].lockUncancelable(io);
@@ -8190,8 +8372,10 @@ pub const StorageAdapter = struct {
         // read lock, then released it before acquiring the write lock we
         // now hold.  A concurrent writer could have deleted either node in
         // the gap.  Surface that cleanly before mutating any state.
-        if (store.nodes.getPtr(source_id) == null) return error.SourceNodeNotFound;
-        if (store.nodes.getPtr(target_id) == null) return error.TargetNodeNotFound;
+        // Not the node cache: an evicted endpoint dropped the edge, and the
+        // statement reported success.
+        if (!store.edgeEndpointExists(graph_name, source_id)) return error.SourceNodeNotFound;
+        if (!store.edgeEndpointExists(graph_name, target_id)) return error.TargetNodeNotFound;
 
         // Statement-txn batching: same pattern as `bulkInsertEdge`.
         var stmt_txn: StatementTxn = undefined;
@@ -8616,6 +8800,7 @@ pub const StorageAdapter = struct {
             const node_id = try node_shard.allocNodeTxn(local_txn);
             out[i] = node_id;
             allocated = i + 1;
+            captureCreatedForScans(mg, node_id);
             try node_shard.putNodeTxn(node_id, rec_template, local_txn);
             for (label_ids) |label_id| {
                 try node_shard.addLabelTxn(node_id, label_id, local_txn);
@@ -8651,6 +8836,7 @@ pub const StorageAdapter = struct {
         const shard = mg.shardEngineForNode(node_id);
         const label_ids = try shard.label_store.getLabels(rec.label_head, self.allocator);
         defer self.allocator.free(label_ids);
+        captureForScans(mg, node_id);
         removeNodePropertiesForLabels(mg, node_id, label_ids, rec.prop_head);
 
         // R7 (2026-04-22): wrap the engine deleteNode call in an explicit
@@ -8712,6 +8898,57 @@ pub const StorageAdapter = struct {
         const shard = gs.shard_count.shardOfNode(node_id);
         mg.shard_locks[shard].lockSharedUncancelable(std.Io.Threaded.global_single_threaded.io());
         return .{ .mg = mg, .shard = shard };
+    }
+
+    /// GAP-0959: begin a snapshot of the graph's nodes for a scan: from here
+    /// on, each node write keeps the node as it was for the scan. Null when
+    /// there is no such graph. End it with `Snapshot.end`. `owner`: see
+    /// `Snapshot.owner`.
+    ///
+    /// Registering takes one instant at which no write to the graph is under
+    /// way: the graph lock SHARED (executor statements hold it EXCLUSIVE;
+    /// not taken again when this thread holds it), every shard lock SHARED in
+    /// ascending order (the bulk paths hold theirs EXCLUSIVE for a write),
+    /// and an even, unchanged `replicated_apply_seq` (a Raft apply holds
+    /// neither). They are all let go again before this returns. The caller
+    /// holds no shard lock.
+    pub fn beginScanSnapshot(self: *StorageAdapter, graph_name: []const u8, owner: u64) !?*scan_snapshot.Snapshot {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const mg = self.pinExistingGraph(graph_name) catch |err| switch (err) {
+            error.GraphNotFound => return null,
+            else => return err,
+        };
+        defer self.unpinGraph(mg);
+        const cancel = read_budget.requestCancelFlags();
+        const give_up_ns = monoNanosNow() + 10 * std.time.ns_per_s;
+        while (true) {
+            const own_lock: ?ReadLockAcquisition = if (threadHoldsGraphLock(mg)) null else self.acquireGraphReadLockCancelable(graph_name, cancel) catch |err| switch (err) {
+                error.GraphNotFound => return null,
+                else => return err,
+            };
+            var released = false;
+            defer if (!released) {
+                if (own_lock) |l| self.releaseGraphReadLock(l.mg, l.hold_start_ns, .misc);
+            };
+            const graph = if (own_lock) |l| l.mg else mg;
+            const seq = graph.replicated_apply_seq.load(.seq_cst);
+            if (seq & 1 == 0) {
+                for (&graph.shard_locks) |*l| l.lockSharedUncancelable(io);
+                defer for (&graph.shard_locks) |*l| l.unlockShared(io);
+                const snapshot = try graph.scan_registry.begin(owner);
+                const quiet = graph.replicated_apply_seq.load(.seq_cst) == seq;
+                if (quiet and !graph.isDropped()) return snapshot;
+                snapshot.end();
+                if (graph.isDropped()) return null;
+            }
+            // A Raft apply is under way: wait for its end, and let local
+            // writers have the graph meanwhile.
+            if (own_lock) |l| self.releaseGraphReadLock(l.mg, l.hold_start_ns, .misc);
+            released = true;
+            if (cancel.tripped()) return error.ReadQueryCancelled;
+            if (monoNanosNow() > give_up_ns) return error.ReadSnapshotLost;
+            io.sleep(.fromNanoseconds(50 * std.time.ns_per_us), .awake) catch {};
+        }
     }
 
     /// Retrieve the string labels for a node. Caller owns the returned
@@ -9036,6 +9273,7 @@ pub const StorageAdapter = struct {
         // H4: a live write must never mutate an unbuilt (deferred) exact index.
         try ensureExactNodePropertyIndexBuilt(self, mg);
         var rec = try mg.engine.getNode(node_id) orelse return error.NodeNotFound;
+        captureForScans(mg, node_id);
         const node_shard = mg.shardEngineForNode(node_id);
         noteEngineShardWrite(gs.shard_count.shardOfNode(node_id)); // SONNY-6671
         const label_ids = try node_shard.label_store.getLabels(rec.label_head, self.allocator);
@@ -9118,6 +9356,7 @@ pub const StorageAdapter = struct {
         // H4: a live write must never mutate an unbuilt (deferred) exact index.
         try ensureExactNodePropertyIndexBuilt(self, mg);
         var rec = try mg.engine.getNode(node_id) orelse return error.NodeNotFound;
+        captureForScans(mg, node_id);
         const node_shard = mg.shardEngineForNode(node_id);
         noteEngineShardWrite(gs.shard_count.shardOfNode(node_id)); // SONNY-6671
         const label_ids = try node_shard.label_store.getLabels(rec.label_head, self.allocator);
@@ -9194,6 +9433,7 @@ pub const StorageAdapter = struct {
         // H4: a live write must never mutate an unbuilt (deferred) exact index.
         try ensureExactNodePropertyIndexBuilt(self, mg);
         var rec = try mg.engine.getNode(node_id) orelse return error.NodeNotFound;
+        captureForScans(mg, node_id);
         const node_shard = mg.shardEngineForNode(node_id);
         const label_ids = try node_shard.label_store.getLabels(rec.label_head, self.allocator);
         defer self.allocator.free(label_ids);
@@ -11144,6 +11384,93 @@ pub const StorageAdapter = struct {
         return mg.engine.getEdgeProperty(from_id, edge_id, key, allocator);
     }
 
+    /// Delete engine edge `edge_slot`, one of whose ends was deleted without
+    /// it. Nothing when there is no such edge.
+    pub fn deleteEdgeWithoutEnd(self: *StorageAdapter, graph_name: []const u8, edge_slot: u64) !void {
+        const rec = (try self.getEdgeRecordBySlot(graph_name, edge_slot, self.allocator)) orelse return;
+        defer self.allocator.free(rec.label);
+        const mg = blk: {
+            self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+            defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+            break :blk try self.requireExistingGraphLocked(graph_name);
+        };
+        if (try mg.engine.getNode(rec.from_slot) != null) return self.deleteEdge(graph_name, rec.from_slot, rec.to_slot, edge_slot);
+        return self.deleteEdgeWithoutSource(mg, rec.from_slot, rec.to_slot, edge_slot);
+    }
+
+    // CANARY: REQ=REQ-NODE-DELETE-STALE-EDGE; FEATURE="StorageIntegrity"; ASPECT=StaleEdgeOfDeletedNode; STATUS=TESTED; TEST=tests/test_audit_node_cache_eviction.zig; OWNER=storage; UPDATED=2026-12-24
+    /// Delete the edge with `public_id` (engine slot `edge_slot`, null when the
+    /// id map has none) of node `kept_slot` if its other end was deleted
+    /// without it. False, and nothing done, unless that is proven: the other
+    /// end's record is there and marked deleted. A missing record is damage.
+    pub fn deleteEdgeOfDeletedNode(self: *StorageAdapter, graph_name: []const u8, kept_slot: u64, edge_slot: ?u64, public_id: u64) !bool {
+        const mg = blk: {
+            self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+            defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+            break :blk try self.requireExistingGraphLocked(graph_name);
+        };
+        const Found = struct { from: u64, to: u64, slot: u64 };
+        const found: Found = blk: {
+            if (edge_slot) |slot| {
+                const shard = mg.shardEngineForNode(slot);
+                try shard.ensureDerivedHydrated();
+                if (try shard.edge_index.get(slot)) |e| break :blk .{ .from = e.from, .to = e.neighbor, .slot = slot };
+            }
+            // An index rebuilt from the nodes lacks the edges of a deleted
+            // source; the lists of the node that is left have them.
+            const in = try mg.engine.expandIn(kept_slot, null, self.allocator);
+            defer self.allocator.free(in);
+            for (in) |e| if (if (edge_slot) |s| e.edge_id == s else e.public_id == public_id) break :blk .{ .from = e.neighbor, .to = kept_slot, .slot = e.edge_id };
+            const out = try mg.engine.expandOut(kept_slot, null, self.allocator);
+            defer self.allocator.free(out);
+            for (out) |e| if (if (edge_slot) |s| e.edge_id == s else e.public_id == public_id) break :blk .{ .from = kept_slot, .to = e.neighbor, .slot = e.edge_id };
+            return false;
+        };
+        const other = if (found.from == kept_slot) found.to else if (found.to == kept_slot) found.from else return false;
+        const rec = (try mg.shardEngineForNode(other).node_store.getRawSlot(other)) orelse return false;
+        if (!gs.node.isDeleted(&rec)) return false;
+        if (other == found.to) {
+            try self.deleteEdge(graph_name, found.from, found.to, found.slot);
+        } else {
+            try self.deleteEdgeWithoutSource(mg, found.from, found.to, found.slot);
+        }
+        return true;
+    }
+
+    /// Delete an edge whose source is deleted. The engine deletes an edge
+    /// through its source, whose list went with it: left are the target's list
+    /// and the indexes.
+    fn deleteEdgeWithoutSource(self: *StorageAdapter, mg: *ManagedGraph, from_slot: u64, to_slot: u64, edge_slot: u64) !void {
+        const graph_name = mg.name;
+        try refuseQuarantinedWrite(mg);
+        const security_hold = try self.holdSecurityGraphForWrite(mg);
+        defer security_hold.release();
+        const shard = mg.shardEngineForNode(from_slot);
+        try shard.ensureDerivedHydrated();
+        const joined = try self.statementLocalTxn(graph_name, from_slot);
+        const txn = joined orelse try shard.beginTxn();
+        errdefer if (joined == null) abortUnmirroredTxn(mg, shard, txn, "delete of an edge without its source");
+        const in_head = try shard.in_head_dir.getHead(to_slot);
+        if (try shard.adj_in_remote.removeEdge(in_head, edge_slot)) |page| try shard.logPagePublic(txn, .in_idx, page);
+        if (try shard.node_store.getRawSlot(to_slot)) |to| if (to.in_head != 0) {
+            if (try shard.adj_in.removeEdge(to.in_head, edge_slot)) |page| try shard.logPagePublic(txn, .adj_in, page);
+        };
+        // After a crash the indexes are derived again for the nodes whose page
+        // is in the log.
+        try shard.logPagePublic(txn, .nodes, shard.nodePageId(from_slot));
+        if (try shard.edge_index.get(edge_slot)) |e| {
+            try shard.edge_exist_index.remove(from_slot, e.rel_type, to_slot, edge_slot);
+            shard.edge_exist_index_dirty = true;
+            shard.prop_rev_index.removeEdge(e.prop_head, edge_slot);
+            shard.prop_rev_index_dirty = true;
+            try shard.edge_index.remove(edge_slot);
+            shard.edge_index_dirty = true;
+            if (shard.manifest.edge_count > 0) shard.manifest.edge_count -= 1;
+        }
+        shard.markDirty();
+        if (joined == null) try shard.commitTxn(txn);
+    }
+
     /// PHASE 1 (edge-engine-direct): the engine-side record for an edge,
     /// addressed by its ENGINE edge slot. Resolves the full edge-index entry
     /// (endpoints + rel-type + prop_head) and the rel-type's label string from
@@ -11263,7 +11590,10 @@ pub const StorageAdapter = struct {
                         edge_slot,
                         graph_store.INTERNAL_EDGE_ID_PROPERTY_KEY,
                         c.alloc,
-                    ) catch null) orelse return; // orphan / not-yet-mapped: skip
+                    ) catch |err| switch (err) {
+                        error.EdgeNotFound => null,
+                        else => return err,
+                    }) orelse return; // orphan / not-yet-mapped: skip
                     defer freeOwnedStorageProperty(c.alloc, stored);
                     switch (stored) {
                         .string => |text| {
@@ -12106,6 +12436,7 @@ pub const StorageAdapter = struct {
         // never leaves readers backing off forever (safety valve).
         if (set_writer_pref) {
             _ = mg.exclusive_waiting.fetchAdd(1, .release);
+            mg.reader_queue.writerWaits(monoNanosNow());
         }
         defer if (set_writer_pref) {
             _ = mg.exclusive_waiting.fetchSub(1, .release);
@@ -12178,6 +12509,7 @@ pub const StorageAdapter = struct {
                 return .skipped_busy;
             }
         }
+        mg.reader_queue.writerIn();
         _ = mg.rwlock_exclusive_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
         // SONNY-3028: dropped while this checkpoint waited for its lock (the
         // caller pinned it): there is nothing left to save.
@@ -13534,6 +13866,9 @@ pub const StorageAdapter = struct {
         const merge_tuple_locks = try initMergeTupleLocks(self.allocator);
         errdefer self.allocator.free(merge_tuple_locks);
 
+        const scan_registry = try scan_snapshot.Registry.create(self.allocator);
+        errdefer scan_registry.unref();
+
         // GAP-0512: Only create per-graph audit for the security graph.
         // Other graphs use the global audit logger. Per-graph audit on every
         // graph caused recursive mutex deadlocks and unnecessary I/O.
@@ -13548,6 +13883,7 @@ pub const StorageAdapter = struct {
             .label_dict = LabelStringDict.initView(&engine.shards[0].label_dict),
             .exact_node_property_index = NodePropertyExactIndex.initForGraph(self.allocator, cfg.encryption_key, graph_uuid),
             .merge_tuple_locks = merge_tuple_locks,
+            .scan_registry = scan_registry,
             .name = owned_name,
             .uuid = graph_uuid,
             .audit_logger = if (is_security_graph) try initAuditForGraph(self.allocator, self.data_dir, graph_uuid) else null,
@@ -13666,11 +14002,15 @@ pub const StorageAdapter = struct {
         const merge_tuple_locks = try initMergeTupleLocks(self.allocator);
         errdefer self.allocator.free(merge_tuple_locks);
 
+        const scan_registry = try scan_snapshot.Registry.create(self.allocator);
+        errdefer scan_registry.unref();
+
         mg.* = .{
             .engine = engine,
             .label_dict = LabelStringDict.initView(&engine.shards[0].label_dict),
             .exact_node_property_index = NodePropertyExactIndex.initForGraph(self.allocator, cfg.encryption_key, graph_uuid),
             .merge_tuple_locks = merge_tuple_locks,
+            .scan_registry = scan_registry,
             .name = owned_name,
             .uuid = graph_uuid,
             .audit_logger = if (is_security_graph) try initAuditForGraph(self.allocator, self.data_dir, graph_uuid) else null,
@@ -14185,6 +14525,13 @@ pub const StorageAdapter = struct {
         const rec = try mg.engine.getNode(node_id) orelse return error.NodeNotFound;
         const label_id = try resolvePersistedLabelId(mg, label);
         const node_shard = mg.shardEngineForNode(node_id);
+        // A second entry for the node in the label's exact-index postings
+        // made a seek return it twice.
+        const carried = try node_shard.label_store.getLabels(rec.label_head, self.allocator);
+        defer self.allocator.free(carried);
+        const repeat = builtin.is_test and repeat_label_postings_for_test;
+        if (!repeat and std.mem.indexOfScalar(gs.LabelId, carried, label_id) != null) return;
+        captureForScans(mg, node_id);
         // R10: join active session/statement engine txn if on the same shard.
         if (try self.statementLocalTxn(graph_name, node_id)) |local| { // SONNY-6658
             try node_shard.addLabelTxn(node_id, label_id, local);
@@ -14213,6 +14560,7 @@ pub const StorageAdapter = struct {
         try ensureExactNodePropertyIndexBuilt(self, mg);
         const rec = try mg.engine.getNode(node_id) orelse return error.NodeNotFound;
         const label_id = mg.label_dict.getId(label) orelse return; // nothing to remove
+        captureForScans(mg, node_id);
         removeNodePropertiesForLabels(mg, node_id, &[_]gs.LabelId{label_id}, rec.prop_head);
         const node_shard = mg.shardEngineForNode(node_id);
         // R10: join active session/statement engine txn if on the same shard.
@@ -14338,6 +14686,53 @@ pub const StorageAdapter = struct {
         return .{ .mg = mg, .hold_start_ns = hold_start_ns };
     }
 
+    /// GAP-0959: `acquireGraphReadLock` for a wait `cancel` ends
+    /// (`ReadQueryCancelled`).
+    pub fn acquireGraphReadLockCancelable(self: *StorageAdapter, graph_name: []const u8, cancel: read_budget.CancelFlags) !ReadLockAcquisition {
+        return self.acquireGraphReadLockSince(graph_name, cancel, monoNanosNow());
+    }
+
+    fn acquireGraphReadLockSince(self: *StorageAdapter, graph_name: []const u8, cancel: read_budget.CancelFlags, since: u64) !ReadLockAcquisition {
+        try reserveGraphLockSlot();
+        const mg = self.pinGraph(graph_name) orelse return error.GraphNotFound;
+        errdefer self.unpinGraph(mg);
+        const start_ns = monoNanosNow();
+        try lockSharedCancelable(mg, cancel, since);
+        const hold_start_ns = monoNanosNow();
+        _ = mg.rwlock_shared_wait_ns_total.fetchAdd(hold_start_ns -| start_ns, .monotonic);
+        _ = mg.rwlock_shared_acquired_total.fetchAdd(1, .monotonic);
+        if (mg.isDropped()) {
+            mg.rwlock.unlockShared(std.Io.Threaded.global_single_threaded.io());
+            return error.GraphNotFound;
+        }
+        noteGraphLockTaken(mg);
+        noteReadLockTaken(mg);
+        return .{ .mg = mg, .hold_start_ns = hold_start_ns };
+    }
+
+    // CANARY: REQ=REQ-GAP-0959-READ-REGIME; FEATURE="StatementIsolation"; ASPECT=GraphHeldForMaterializedRead; STATUS=TESTED; TEST=tests/test_audit_read_versions.zig; OWNER=storage; UPDATED=2026-12-22
+    /// GAP-0959: hold `graph_name` for a read that builds its whole result:
+    /// no executor statement (`rwlock`), no bulk statement (`read_gate`)
+    /// writes to it until `endMaterializedRead`. A Raft apply still does: see
+    /// `ManagedGraph.replicated_apply_seq`. It queues behind waiting writers
+    /// as `read_gate.ReaderQueue` says, from `since` on.
+    pub fn beginMaterializedRead(self: *StorageAdapter, graph_name: []const u8, cancel: read_budget.CancelFlags, since: u64) !ReadLockAcquisition {
+        const mg = self.pinGraph(graph_name) orelse return error.GraphNotFound;
+        defer self.unpinGraph(mg);
+        try mg.read_gate.enter(.readers, cancel, since);
+        errdefer mg.read_gate.leave(.readers);
+        const acq = try self.acquireGraphReadLockSince(graph_name, cancel, since);
+        if (acq.mg == mg) return acq;
+        // The name was given to another graph meanwhile.
+        self.releaseGraphReadLock(acq.mg, acq.hold_start_ns, .misc);
+        return error.GraphNotFound;
+    }
+
+    pub fn endMaterializedRead(self: *StorageAdapter, acq: ReadLockAcquisition, site_tag: graph_store.LockSiteTag) void {
+        acq.mg.read_gate.leave(.readers);
+        self.releaseGraphReadLock(acq.mg, acq.hold_start_ns, site_tag);
+    }
+
     pub fn releaseGraphReadLock(self: *StorageAdapter, mg: *ManagedGraph, hold_start_ns: u64, site_tag: graph_store.LockSiteTag) void {
         // SONNY-3028: the pin `acquireGraphReadLock` took goes with the lock.
         defer self.unpinGraph(mg);
@@ -14390,7 +14785,8 @@ pub const StorageAdapter = struct {
         // is immune to a lost semaphore `post()`.
         const io = std.Io.Threaded.global_single_threaded.io();
         const _t_start = monoNanosNow();
-        if (mg.rwlock.tryLock(io)) {
+        var yield: SharedTurn = .{};
+        if (yield.over(mg) and mg.rwlock.tryLock(io)) {
             _ = mg.rwlock_exclusive_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
             return lockedUnlessDropped(mg);
         }
@@ -14402,7 +14798,7 @@ pub const StorageAdapter = struct {
                 .nsec = @intCast(sleep_ns % std.time.ns_per_s),
             };
             std.Io.Threaded.global_single_threaded.io().sleep(.fromNanoseconds(@as(i96, req.sec) * std.time.ns_per_s + req.nsec), .awake) catch {};
-            if (mg.rwlock.tryLock(io)) {
+            if (yield.over(mg) and mg.rwlock.tryLock(io)) {
                 _ = mg.rwlock_exclusive_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
                 return lockedUnlessDropped(mg);
             }
@@ -14414,7 +14810,10 @@ pub const StorageAdapter = struct {
     /// (see `ManagedGraph.batch_txns_open`): waits while a thread holds or
     /// waits for the graph's write lock. The caller holds no graph lock, and
     /// calls `leaveBatchTxn` once the transaction committed or aborted.
-    pub fn enterBatchTxn(_: *StorageAdapter, mg: *ManagedGraph) void {
+    pub fn enterBatchTxn(_: *StorageAdapter, mg: *ManagedGraph) !void {
+        // GAP-0959: the operations' submitters are in (`enterBulkWrite`), and
+        // wait for this thread. Not in this graph if its name was given away.
+        if (mg.read_gate.join(.writers)) noteWriteGate(mg) else try enterWriteGate(mg);
         var nap_ns: u64 = 20 * std.time.ns_per_us;
         while (true) {
             if (mg.write_lock_claims.load(.seq_cst) == 0) {
@@ -14427,8 +14826,25 @@ pub const StorageAdapter = struct {
         }
     }
 
+    /// GAP-0959: keep materialized reads of `graph_name` out while this thread
+    /// has bulk writes under way there, until `leaveBulkWrite`. Waits for
+    /// those that run: `GraphWriteLockTimeout` or `WriteQueryCancelled`, and
+    /// nothing was written. Null: no such graph is open.
+    pub fn enterBulkWrite(self: *StorageAdapter, graph_name: []const u8) !?*ManagedGraph {
+        const mg = self.pinGraph(graph_name) orelse return null;
+        errdefer self.unpinGraph(mg);
+        try enterWriteGate(mg);
+        return mg;
+    }
+
+    pub fn leaveBulkWrite(self: *StorageAdapter, mg: *ManagedGraph) void {
+        leaveWriteGate(mg);
+        self.unpinGraph(mg);
+    }
+
     pub fn leaveBatchTxn(_: *StorageAdapter, mg: *ManagedGraph) void {
         _ = mg.batch_txns_open.fetchSub(1, .seq_cst);
+        leaveWriteGate(mg);
     }
 
     /// SONNY-3029: announce this thread's claim on `mg`'s write lock, and wait
@@ -14471,6 +14887,8 @@ pub const StorageAdapter = struct {
             return error.GraphNotFound;
         }
         mg.write_holder.store(currentThreadTag(), .release);
+        _ = mg.exclusive_grants.fetchAdd(1, .release); // GAP-0959
+        mg.reader_queue.writerIn();
         noteGraphLockTaken(mg); // SONNY-6375
         return mg;
     }
@@ -14626,12 +15044,14 @@ pub const StorageAdapter = struct {
         // RwLock semaphore, preserving the lost-wakeup immunity from 9bd9b81b.
         _ = mg.exclusive_waiting.fetchAdd(1, .release);
         defer _ = mg.exclusive_waiting.fetchSub(1, .release);
+        mg.reader_queue.writerWaits(monoNanosNow());
 
         // SONNY-6783: read before each probe, so a release between a failed
         // probe and the wait below ends the wait at once.
         var seen_release = mg.lock_release_seq.load(.acquire);
         // Fast path: uncontended acquire in one call.
-        if (mg.rwlock.tryLock(io)) {
+        var yield: SharedTurn = .{};
+        if (yield.over(mg) and mg.rwlock.tryLock(io)) {
             _ = mg.rwlock_exclusive_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
             return lockedUnlessDropped(mg);
         }
@@ -14683,7 +15103,7 @@ pub const StorageAdapter = struct {
             } };
             io.futexWaitTimeout(u32, &mg.lock_release_seq.raw, seen_release, nap) catch {};
             seen_release = mg.lock_release_seq.load(.acquire);
-            if (mg.rwlock.tryLock(io)) {
+            if (yield.over(mg) and mg.rwlock.tryLock(io)) {
                 _ = mg.rwlock_exclusive_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
                 return lockedUnlessDropped(mg);
             }
@@ -15728,6 +16148,8 @@ test "StorageAdapter: create and query graph" {
 /// so two pending exclusives never wedge each other (they race `tryLock`).
 fn exclusiveWaitingBackoff(mg: *ManagedGraph) void {
     if (mg.exclusive_waiting.load(.acquire) == 0) return;
+    // GAP-0959: this thread holds the lock already: the waiter waits for it.
+    if (threadHoldsGraphLock(mg)) return;
     const start_ns = monoNanosNow();
     // The safety-valve MUST outlast the checkpoint's own bounded acquire
     // deadline (checkpointAllEx LIGHT path: 5s). If it is shorter, backing-off
@@ -15754,6 +16176,79 @@ fn exclusiveWaitingBackoff(mg: *ManagedGraph) void {
         std.Io.Threaded.global_single_threaded.io().sleep(.fromNanoseconds(@as(i96, req.sec) * std.time.ns_per_s + req.nsec), .awake) catch {};
         sleep_ns = @min(sleep_ns * 2, max_sleep_ns);
     }
+}
+
+/// GAP-0959: `mg.rwlock` SHARED for a wait `cancel` ends. The exclusive
+/// acquirers waiting now go first, those that come later do not, and none
+/// for longer than `mg.reader_queue` says: they wait for the reads that run.
+/// Its turn come, it is `shared_overdue`, and exclusive acquirers let it in
+/// (`SharedTurn`).
+fn lockSharedCancelable(mg: *ManagedGraph, cancel: read_budget.CancelFlags, since: u64) error{ReadQueryCancelled}!void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const ahead = mg.exclusive_waiting.load(.acquire);
+    if (ahead > 0 and !threadHoldsGraphLock(mg)) {
+        const due = mg.exclusive_grants.load(.acquire) + ahead;
+        while (mg.exclusive_waiting.load(.acquire) > 0 and mg.exclusive_grants.load(.acquire) < due and
+            mg.reader_queue.queues(since, monoNanosNow()))
+        {
+            if (cancel.tripped()) return error.ReadQueryCancelled;
+            StorageAdapter.napNs(100 * std.time.ns_per_us);
+        }
+    }
+    if (mg.rwlock.tryLockShared(io)) return;
+    _ = mg.shared_overdue.fetchAdd(1, .acq_rel);
+    defer _ = mg.shared_overdue.fetchSub(1, .acq_rel);
+    var nap_ns: u64 = 20 * std.time.ns_per_us;
+    while (!mg.rwlock.tryLockShared(io)) {
+        if (cancel.tripped()) return error.ReadQueryCancelled;
+        StorageAdapter.napNs(nap_ns);
+        nap_ns = @min(nap_ns * 2, 500 * std.time.ns_per_us);
+    }
+}
+
+/// GAP-0959: an exclusive acquirer stands back while a SHARED one is overdue,
+/// for 10 ms at most.
+const SharedTurn = struct {
+    until_ns: u64 = 0,
+
+    fn over(self: *SharedTurn, mg: *const ManagedGraph) bool {
+        if (mg.shared_overdue.load(.acquire) == 0) return true;
+        const now = monoNanosNow();
+        if (self.until_ns == 0) self.until_ns = now + 10 * std.time.ns_per_ms;
+        return now >= self.until_ns;
+    }
+};
+
+/// GAP-0959: the graph whose `read_gate` this thread is in as a writer. A
+/// group-commit batch enters once for all its operations.
+threadlocal var t_write_gate: ?*ManagedGraph = null;
+threadlocal var t_write_gate_depth: u32 = 0;
+
+fn enterWriteGate(mg: *ManagedGraph) error{ GraphWriteLockTimeout, WriteQueryCancelled }!void {
+    if (t_write_gate == mg) {
+        t_write_gate_depth += 1;
+        return;
+    }
+    std.debug.assert(t_write_gate == null);
+    var cancel = read_budget.requestCancelFlags();
+    const now = monoNanosNow();
+    cancel.until_ns = now +| read_gate.writer_timeout_ns.load(.monotonic);
+    mg.read_gate.enter(.writers, cancel, now) catch
+        return if (cancel.requestTripped()) error.WriteQueryCancelled else error.GraphWriteLockTimeout;
+    noteWriteGate(mg);
+}
+
+fn noteWriteGate(mg: *ManagedGraph) void {
+    t_write_gate = mg;
+    t_write_gate_depth = 1;
+}
+
+fn leaveWriteGate(mg: *ManagedGraph) void {
+    std.debug.assert(t_write_gate == mg);
+    t_write_gate_depth -= 1;
+    if (t_write_gate_depth > 0) return;
+    t_write_gate = null;
+    mg.read_gate.leave(.writers);
 }
 
 /// Acquire EXCLUSIVE mode on the single shard owning `key`.
@@ -15846,6 +16341,7 @@ pub fn acquireWholeGraphExclusive(mg: *ManagedGraph) void {
     // never consult the backoff, so two exclusives never wedge each other.
     _ = mg.exclusive_waiting.fetchAdd(1, .release);
     defer _ = mg.exclusive_waiting.fetchSub(1, .release);
+    mg.reader_queue.writerWaits(monoNanosNow());
     // HANG FIX (2026-05-22): re-probe via `tryLock` rather than parking
     // unboundedly on the RwLock's internal counting semaphore (which can be
     // wedged forever by a lost wakeup — see the rationale in
@@ -15864,6 +16360,7 @@ pub fn acquireWholeGraphExclusive(mg: *ManagedGraph) void {
             sleep_ns = @min(sleep_ns * 2, max_sleep_ns);
         }
     }
+    mg.reader_queue.writerIn();
     _ = mg.rwlock_exclusive_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
     for (&mg.shard_locks) |*sl| sl.lockUncancelable(io);
 }

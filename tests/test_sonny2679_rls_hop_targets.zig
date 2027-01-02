@@ -629,15 +629,15 @@ test "SONNY-2679: while a traversal's label-deny snapshot is current, the checks
     defer row.deinit();
 
     // The engine denies SECRET to the session.
-    try testing.expect(!execution.passesEdgeRLSFilter(&row, &secret));
+    try testing.expect(!try execution.passesEdgeRLSFilter(&row, &secret));
 
     const snapshot = execution.LabelDenySnapshot.begin(testing.allocator, graph_store.DEFAULT_GRAPH_NAME, session_user) orelse return error.NoSnapshot;
     engine.removeDenyPolicy(graph_store.DEFAULT_GRAPH_NAME, "SECRET", session_user);
     // The engine no longer denies it; the current snapshot still does.
-    try testing.expect(!execution.passesEdgeRLSFilter(&row, &secret));
+    try testing.expect(!try execution.passesEdgeRLSFilter(&row, &secret));
     snapshot.end();
     // With no snapshot current, the engine answers again.
-    try testing.expect(execution.passesEdgeRLSFilter(&row, &secret));
+    try testing.expect(try execution.passesEdgeRLSFilter(&row, &secret));
 
     // A traversal after the change takes its own snapshot and follows the edge.
     var f: Failures = .{};

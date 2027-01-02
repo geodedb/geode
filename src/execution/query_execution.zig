@@ -1755,7 +1755,7 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
 /// through a dead vtable pointer (the 2 crashes the gap0044 regression
 /// caught). Audited capture sites: ExecutionResult.owned_graph_entities and
 /// ExecutionResult.variable_bindings; every other field is unmanaged.
-fn repointResultAllocators(result: *ExecutionResult, allocator: std.mem.Allocator) void {
+pub fn repointResultAllocators(result: *ExecutionResult, allocator: std.mem.Allocator) void {
     if (result.owned_graph_entities) |entities| entities.setAllocator(allocator);
     if (result.variable_bindings) |bindings| bindings.allocator = allocator;
     // A `Value.Map` in a result row is a managed std.StringHashMap that stored

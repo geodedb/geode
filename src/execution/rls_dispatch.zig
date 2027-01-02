@@ -112,6 +112,8 @@ const dispatch_table = std.StaticStringMap(RlsHandler).initComptime(.{
     .{ "geode.rls.add_attribute_policy", handleAddAttributePolicy },
     .{ "geode.rls.remove_attribute_policy", handleRemoveAttributePolicy },
 });
+/// The procedures registered here.
+pub const names = dispatch_table.keys();
 
 const read_only_set = std.StaticStringMap(void).initComptime(.{
     .{ "geode.rls.list_deny_policies", {} },

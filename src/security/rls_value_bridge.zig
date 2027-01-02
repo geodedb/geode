@@ -49,7 +49,8 @@ pub fn toRLSValue(val: value_types.Value) rls.Value {
 ///   .Bool(v)    → .{ .boolean = v }
 ///   .Null       → .{ .null = {} }
 ///   .Decimal    → .{ .float = coeff / 10^scale }
-///   .ExtValue   → .{ .null = {} }    (opaque; cannot map to scalar)
+///   .ExtValue   → .{ .other = {} }   (a date, list, vector, ...: not NULL,
+///                                     and not comparable)
 ///
 /// Caller owns the returned map (must call .deinit()).
 pub fn nodePropertiesToRLSRow(
@@ -94,6 +95,7 @@ pub fn nodePropertiesToRLSRowInto(
     }
 }
 
+// CANARY: REQ=REQ-AUDIT-ROWSEC-ROW-VALUES; FEATURE="RLS Expression Wiring"; ASPECT=NotNullNotComparable; STATUS=TESTED; TEST=tests/test_audit_rowsec_row_values.zig; OWNER=security; UPDATED=2026-12-23
 /// Convert a single PropertyValue to rls.Value.
 fn propertyValueToRLS(pv: graph_store.PropertyValue) rls.Value {
     return switch (pv) {
@@ -107,7 +109,7 @@ fn propertyValueToRLS(pv: graph_store.PropertyValue) rls.Value {
             const float_val = @as(f64, @floatFromInt(d.coeff)) / divisor;
             break :blk .{ .float = float_val };
         },
-        .ExtValue => .{ .null = {} },
+        .ExtValue => .{ .other = {} },
     };
 }
 

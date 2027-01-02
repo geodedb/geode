@@ -244,6 +244,15 @@ fn sessionTenantConcrete(context: ExecutionContext) bool {
     return resolved != null;
 }
 
+// CANARY: REQ=REQ-AUDIT-ROWSEC-COUNTS; FEATURE="RLS Query Enforcement"; ASPECT=ProfileStoreCounts; STATUS=TESTED; TEST=tests/test_audit_rowsec_counts_wire.zig; OWNER=security; UPDATED=2026-12-24
+/// The store's node and edge counts for a PROFILE. They count every row of
+/// every graph and tenant, so a session that a row policy, a label deny or a
+/// tenant scope hides rows from gets 0.
+pub fn profileStoreCounts(store: *graph_store.GraphStore, context: *const ExecutionContext) [2]u64 {
+    if (sessionTenantConcrete(context.*) or execution.sessionUnderRowPolicies(context)) return .{ 0, 0 };
+    return .{ @intCast(store.getNodeCount()), @intCast(store.getEdgeCount()) };
+}
+
 /// SONNY-2679: may this session's rows be hidden from it (a concrete tenant
 /// scope, or an RLS policy that may deny a row)? The storage-native runtime
 /// enforces neither, so `buildPlanIfSupported` demotes such a session to the
@@ -293,7 +302,11 @@ pub fn buildPlanIfSupported(allocator: std.mem.Allocator, q: *const ast.Query, c
         // legacy (RLS-aware) executor whenever the active session (pushed by
         // executeProfiledIfSupported above) would evaluate RLS policies.
         // CANARY: REQ=REQ-PROFILE-RLS-TENANT-001; FEATURE="PROFILE"; ASPECT=RLSBlindFastPathDemotion; STATUS=TESTED; TEST=tests/test_profile_rls_tenant.zig; OWNER=security; UPDATED=2026-08-29
-        if (concrete or execution.wouldEvaluateRLS()) {
+        // CANARY: REQ=REQ-AUDIT-ROWSEC-COUNTS; FEATURE="RLS Query Enforcement"; ASPECT=ExplainUnderPolicy; STATUS=TESTED; TEST=tests/test_audit_rowsec_counts_wire.zig; OWNER=security; UPDATED=2026-12-24
+        // Of the session asked for: a transport's EXPLAIN has no active one,
+        // and showed the size of a hidden label in a plan that is not the one
+        // the statement runs with.
+        if (concrete or execution.rlsMayDeny(&context)) {
             // Bail to the legacy (tenant/RLS-aware) executor. Free the only
             // two allocations made so far (`graph_name` dupe + any binding
             // names); the rest are `defer`-freed. A `null` return is NOT an

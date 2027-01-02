@@ -28,6 +28,7 @@ const value_types = @import("../value_types.zig");
 const fulltext = @import("../index/fulltext.zig");
 
 const execution = @import("../execution.zig");
+const read_budget = @import("../read_budget.zig");
 const execution_helpers = @import("execution_helpers.zig");
 const filterYieldColumns = execution_helpers.filterYieldColumns;
 const ExecutionResult = execution.ExecutionResult;
@@ -61,6 +62,15 @@ const Value = value_types.Value;
 /// Default cap on returned hits when the optional `max` argument is omitted.
 const DEFAULT_MAX_RESULTS: usize = 100;
 
+/// The procedures registered here: a name that is not in it does not run.
+const registered = std.StaticStringMap(void).initComptime(.{
+    .{"geode.fts.search"},
+    .{"geode.fts.phrase"},
+    .{"geode.fts.proximity"},
+    .{"geode.fts.rebuild"},
+});
+pub const names = registered.keys();
+
 /// Execute a `geode.fts.*` procedure. Returns null if the procedure name is not
 /// recognized by this dispatcher (the router falls through to UnknownProcedure).
 ///
@@ -72,6 +82,7 @@ pub fn execute(
     call_stmt: ast.CallProcedure,
     context: ExecutionContext,
 ) !?ExecutionResult {
+    if (!registered.has(proc_name)) return null;
     if (std.mem.eql(u8, proc_name, "geode.fts.search")) {
         return try handleFtsSearch(allocator, call_stmt, context);
     }
@@ -149,31 +160,8 @@ fn handleFtsSearch(
     // tenant-scoped procedures use.
     const filter_tenant = try resolveHandlerScope(context);
 
-    // SONNY-7103: resolve the named fulltext facade on the SESSION's graph
-    // (it was always the default graph's, SONNY-2790): an index of that name
-    // in another graph is another index and is never read here. A missing
-    // adapter, graph, or index is a hard failure so the client gets a clear
-    // error, not a silent empty set.
-    const facade = try resolveFacade(graph, index_name);
-
-    // FullTextIndex.search(query, max) → []SearchResult{ doc_id, score }.
-    // OWNERSHIP: the facade allocates the returned slice with its OWN stored
-    // allocator (`facade.allocator`, the global-store allocator — see
-    // FullTextIndex.search: `self.allocator.alloc(SearchResult, n)`), NOT the
-    // per-request `allocator` passed to this handler. It must therefore be freed
-    // with `facade.allocator`; freeing it with the request allocator is an
-    // invalid free that crashes over the wire (the request and global allocators
-    // differ on the server; they only coincide in the in-process test harness).
-    const hits = facade.search(query_text, max_results) catch return error.Unsupported;
-    defer facade.allocator.free(hits);
-
-    // Spec geode-vectorization-and-reranking (FTS data boundary): over-fetch
-    // ids -> resolve under database-enforced authorization -> discard
-    // unauthorized rows BEFORE results leave the engine.
     // CANARY: REQ=REQ-FTS-ROW-VISIBILITY-001; FEATURE="FullText"; ASPECT=SearchRowFilter; STATUS=TESTED; TEST=tests/test_fts_authorization.zig; OWNER=security; UPDATED=2026-08-28
-    var label_arena = std.heap.ArenaAllocator.init(allocator);
-    defer label_arena.deinit();
-    var authorized = try filterAuthorizedHits(allocator, graph, hits, filter_tenant, try indexLabels(label_arena.allocator(), context, graph, index_name));
+    var authorized = try authorizedHits(allocator, context, graph, index_name, query_text, .words, max_results, filter_tenant);
     defer authorized.deinit(allocator);
 
     // Build the (node, score) binding table. Column names are dupe'd so they own
@@ -243,17 +231,8 @@ fn handleFtsPhrase(
     // SONNY-1318 review m-3: refuse before the index read (see handleFtsSearch).
     const filter_tenant = try resolveHandlerScope(context);
 
-    const facade = try resolveFacade(graph, index_name);
-    const hits = facade.phraseSearch(phrase_text, max_results) catch return error.Unsupported;
-    defer facade.allocator.free(hits);
-
-    // Spec geode-vectorization-and-reranking (FTS data boundary): over-fetch
-    // ids -> resolve under database-enforced authorization -> discard
-    // unauthorized rows BEFORE results leave the engine.
     // CANARY: REQ=REQ-FTS-ROW-VISIBILITY-001; FEATURE="FullText"; ASPECT=PhraseRowFilter; STATUS=TESTED; TEST=tests/test_fts_authorization.zig; OWNER=security; UPDATED=2026-08-28
-    var label_arena = std.heap.ArenaAllocator.init(allocator);
-    defer label_arena.deinit();
-    var authorized = try filterAuthorizedHits(allocator, graph, hits, filter_tenant, try indexLabels(label_arena.allocator(), context, graph, index_name));
+    var authorized = try authorizedHits(allocator, context, graph, index_name, phrase_text, .phrase, max_results, filter_tenant);
     defer authorized.deinit(allocator);
 
     return try buildNodeScoreResult(allocator, call_stmt, authorized.items);
@@ -300,20 +279,8 @@ fn handleFtsProximity(
     // SONNY-1318 review m-3: refuse before the index read (see handleFtsSearch).
     const filter_tenant = try resolveHandlerScope(context);
 
-    const facade = try resolveFacade(graph, index_name);
-    const hits = facade.proximitySearch(query_text, distance, max_results) catch |err| switch (err) {
-        error.TooFewTerms => return error.InvalidArgs,
-        else => return error.Unsupported,
-    };
-    defer facade.allocator.free(hits);
-
-    // Spec geode-vectorization-and-reranking (FTS data boundary): over-fetch
-    // ids -> resolve under database-enforced authorization -> discard
-    // unauthorized rows BEFORE results leave the engine.
     // CANARY: REQ=REQ-FTS-ROW-VISIBILITY-001; FEATURE="FullText"; ASPECT=ProximityRowFilter; STATUS=TESTED; TEST=tests/test_fts_authorization.zig; OWNER=security; UPDATED=2026-08-28
-    var label_arena = std.heap.ArenaAllocator.init(allocator);
-    defer label_arena.deinit();
-    var authorized = try filterAuthorizedHits(allocator, graph, hits, filter_tenant, try indexLabels(label_arena.allocator(), context, graph, index_name));
+    var authorized = try authorizedHits(allocator, context, graph, index_name, query_text, .{ .proximity = distance }, max_results, filter_tenant);
     defer authorized.deinit(allocator);
 
     return try buildNodeScoreResult(allocator, call_stmt, authorized.items);
@@ -429,6 +396,61 @@ fn handleFtsRebuild(
     return result;
 }
 
+const SearchKind = union(enum) { words, phrase, proximity: u32 };
+
+/// The best `max_results` hits (0: all) that the session may see.
+///
+/// Spec geode-vectorization-and-reranking (FTS data boundary): the hits are
+/// resolved under database-enforced authorization, and the unauthorized ones
+/// discarded BEFORE results leave the engine; the limit counts what is left.
+/// The engine has no top k: it reads every posting of the terms whatever the
+/// limit, so it is asked once, for all hits. That runs under the statement's
+/// budget, and ends when the statement is cancelled.
+fn authorizedHits(
+    allocator: std.mem.Allocator,
+    context: ExecutionContext,
+    graph: []const u8,
+    index_name: []const u8,
+    text: []const u8,
+    kind: SearchKind,
+    max_results: usize,
+    filter_tenant: ?[]const u8,
+) !std.ArrayList(fulltext.FullTextIndex.SearchResult) {
+    // SONNY-7103: the facade of the SESSION's graph: an index of that name in
+    // another graph is another index. A missing adapter, graph or index is an
+    // error, not an empty answer.
+    const facade = try resolveFacade(graph, index_name);
+
+    // CANARY: REQ=REQ-AUDIT-ROWSEC-FULLTEXT; FEATURE="FullText"; ASPECT=SearchBudgetAndCancel; STATUS=TESTED; TEST=tests/test_audit_rowsec_fulltext.zig; OWNER=fts; UPDATED=2026-12-24
+    // A CALL that is a statement of its own has no read scope yet.
+    var scope = read_budget.Scope.init();
+    const own_scope = read_budget.activeScope() == null and !read_budget.inWriteWindow();
+    if (own_scope) read_budget.beginScope(&scope);
+    defer if (own_scope) read_budget.endScope(&scope);
+
+    // The facade's own allocator (the store's) under the statement's budget.
+    // The hits belong to it, not to `allocator`: another one on a server.
+    var metered = read_budget.MeteredAllocator{ .inner = facade.allocator };
+    var search = facade.*;
+    search.allocator = metered.allocator();
+    search.poll = &read_budget.check;
+    const hits = (switch (kind) {
+        .words => search.search(text, 0),
+        .phrase => search.phraseSearch(text, 0),
+        .proximity => |distance| search.proximitySearch(text, distance, 0),
+    }) catch |err| return switch (err) {
+        error.ReadQueryCancelled, error.ReadQueryBudgetExceeded => err,
+        error.OutOfMemory => if (read_budget.exceeded()) error.ReadQueryBudgetExceeded else err,
+        error.TooFewTerms => error.InvalidArgs,
+        else => error.Unsupported,
+    };
+    defer search.allocator.free(hits);
+
+    var label_arena = std.heap.ArenaAllocator.init(allocator);
+    defer label_arena.deinit();
+    return filterAuthorizedHits(allocator, graph, hits, max_results, filter_tenant, try indexLabels(label_arena.allocator(), context, graph, index_name));
+}
+
 /// Filter fts-storage hits down to the rows the caller is authorized to see.
 ///
 /// Spec geode-vectorization-and-reranking (FTS data boundary): "ACL/RLS/
@@ -460,6 +482,8 @@ fn filterAuthorizedHits(
     allocator: std.mem.Allocator,
     graph: []const u8,
     hits: []const fulltext.FullTextIndex.SearchResult,
+    /// 0: no limit.
+    max_results: usize,
     filter_tenant: ?[]const u8,
     index_labels: []const []const u8,
 ) !std.ArrayList(fulltext.FullTextIndex.SearchResult) {
@@ -467,9 +491,14 @@ fn filterAuthorizedHits(
     var reusable_row = std.StringHashMap(rls.Value).init(allocator);
     defer reusable_row.deinit();
 
-    var authorized = try std.ArrayList(fulltext.FullTextIndex.SearchResult).initCapacity(allocator, hits.len);
+    var authorized = try std.ArrayList(fulltext.FullTextIndex.SearchResult).initCapacity(allocator, if (max_results == 0) hits.len else @min(max_results, hits.len));
     errdefer authorized.deinit(allocator);
-    for (hits) |hit| {
+    for (hits, 0..) |hit, i| {
+        // CANARY: REQ=REQ-AUDIT-ROWSEC-FULLTEXT; FEATURE="FullText"; ASPECT=LimitAfterRowFilter; STATUS=TESTED; TEST=tests/test_audit_rowsec_fulltext.zig; OWNER=fts; UPDATED=2026-12-24
+        // Best hits first: done once the limit is reached. The hits a policy
+        // hides are read on the way, so a cancelled statement stops here.
+        if (max_results != 0 and authorized.items.len == max_results) break;
+        if (i % 256 == 0) try read_budget.check();
         var resident_node: ?graph_store.Node = null;
         {
             store.nodes.lockShardShared(hit.doc_id);
@@ -502,7 +531,7 @@ fn filterAuthorizedHits(
         // document out, and a label can go by a path that does no index
         // maintenance (an undo of SET n:L, a replicated apply).
         if (index_labels.len > 0 and !carriesAnyLabel(node.labels, index_labels)) continue;
-        if (match_operations.passesRowVisibilityFilters(&reusable_row, node, filter_tenant)) {
+        if (try match_operations.passesRowVisibilityFilters(&reusable_row, node, filter_tenant)) {
             authorized.appendAssumeCapacity(hit);
         }
     }

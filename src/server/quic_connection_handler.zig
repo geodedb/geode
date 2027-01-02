@@ -80,6 +80,7 @@ const CatalogGraph = geode.server_state.CatalogGraph;
 const execution = geode.execution;
 const server_flags = geode.server_flags;
 const graph_store = geode.graph_store;
+const read_regime = geode.read_regime;
 const proto_util = geode.proto_util;
 const gql_print = geode.printer;
 const gql_ast = geode.gql.ast;
@@ -91,6 +92,7 @@ const diagnostics = geode.diagnostics;
 const user_mgmt = geode.user_management;
 const planned_read_runtime = geode.planned_read_runtime;
 const node_scan_stream = geode.node_scan_stream;
+const authorization_epoch = geode.security.authorization_epoch;
 const pooled = @import("transport/thread_pool");
 // Issue #444: Import AST cache to wire into parse hot path
 const query_ast_cache = @import("query_ast_cache");
@@ -2627,6 +2629,8 @@ fn sendSinglePageExecutionResultBatched(
 
 /// SONNY-2729: the RLS post-filter could not run and withheld every row;
 /// the request is answered with its error instead of the rows.
+/// The caller sets `failed_in_txn` first: the statement failed for its client,
+/// so its explicit transaction is rolled back, as after any other error.
 fn sendPostFilterError(allocator: std.mem.Allocator, stream: *quic_transport.QuicStream, err: anyerror) !void {
     const info = proto_util.mapError(err);
     try sendExecuteError(allocator, stream, info.code, info.message, &.{}, &.{});
@@ -2790,16 +2794,6 @@ pub const SharedConnState = struct {
     /// treat every accept notification as a new handler-worthy stream.
     active_stream_registry: stream_registry.ActiveStreamRegistry = .{},
 
-    /// Pending result transferred from a stream handler that exited before the
-    /// client's PULL arrived.  The QUIC library can report a spurious stream
-    /// FIN under concurrent load, causing the handler to exit while the client
-    /// still has an active result.  Protected by streams_mu.
-    pending_result: ?execution.ExecutionResult = null,
-    pending_node_scan_stream: ?node_scan_stream.NodeScanStream = null,
-    pending_result_page_index: usize = 0,
-    pending_result_ordered: bool = false,
-    pending_result_order_keys: []const []const u8 = &.{},
-
     /// Snapshot shared identity from a fully-initialized ServerState (after HELLO).
     pub fn captureFromState(self: *SharedConnState, state: *const ServerState) !void {
         if (state.authenticated_user) |u| {
@@ -2830,10 +2824,6 @@ pub const SharedConnState = struct {
         if (self.tenant_id) |tid| self.allocator.free(tid);
         if (self.fle_user_role) |role| self.allocator.free(role);
         if (self.current_graph) |g| self.allocator.free(g);
-        if (self.pending_result) |*r| r.deinit(self.allocator);
-        if (self.pending_node_scan_stream) |*s| s.deinit();
-        for (self.pending_result_order_keys) |k| self.allocator.free(k);
-        if (self.pending_result_order_keys.len > 0) self.allocator.free(self.pending_result_order_keys);
         // peer_ip freed by the connection handler's defer
     }
 
@@ -7068,6 +7058,32 @@ fn readWillStreamEngineSide(
     return node_scan_stream.isEligible(&target.Query, sessionTenantId(state));
 }
 
+fn sendCountError(gpa: std.mem.Allocator, stream: *quic_transport.QuicStream, hold: *read_regime.ReadHold, err: anyerror) !void {
+    hold.releaseLocks();
+    const info = proto_util.mapError(err);
+    try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
+}
+
+/// A count fast path of the executor, for `ReadHold.run`.
+const CountJob = struct {
+    pub const Result = ?execution.ExecutionResult;
+
+    count: *const fn (std.mem.Allocator, geode.ast.Query, []const u8, ?[]const u8) anyerror!Result,
+    allocator: std.mem.Allocator,
+    query: geode.ast.Query,
+    graph: []const u8,
+    tenant: ?[]const u8,
+
+    pub fn run(self: CountJob) anyerror!Result {
+        return self.count(self.allocator, self.query, self.graph, self.tenant);
+    }
+
+    pub fn discard(self: CountJob, result: Result) void {
+        var r = result orelse return;
+        r.deinit(self.allocator);
+    }
+};
+
 /// GAP-0902 / P3a: true iff this read will be served ENGINE-DIRECT (no whole-graph
 /// snapshot clone) by EITHER the `node_scan_stream` fast path OR the
 /// storage-native planned-read path (single-chain ORDER BY / DISTINCT /
@@ -8255,23 +8271,29 @@ fn handleClientMessage(
                     return;
                 };
 
-                // CANARY: REQ=REQ-QUIC-HC-146; FEATURE="QUIC High-Concurrency Reads"; ASPECT=GraphLockFreeLabelCount; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-05-28
+                // CANARY: REQ=REQ-QUIC-HC-146; FEATURE="QUIC High-Concurrency Reads"; ASPECT=LabelRefcountCount; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-05-28
                 //
                 // The dominant mixed fan-out read shape is a tenantless
-                // single-label count. That can be answered from the exact
-                // label refcount under GraphStore's label-count mutex, so it
-                // does not need the per-graph SHARED rwlock at all. Broader
-                // count shapes fall through to the existing locked active
-                // read-store path below.
+                // single-label count, answered from the exact label refcount.
+                // GAP-0959: under the graph's locks, as every read: the
+                // counter moves while a statement runs.
+                var count_hold: read_regime.ReadHold = undefined;
+                count_hold.begin(gpa, query_graph_name, .live, .point_read) catch |err| {
+                    const info = proto_util.mapError(err);
+                    try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
+                    return;
+                };
+                defer count_hold.deinit();
                 {
                     const prev_ctx = execution.pushActiveContext(&exec_context);
                     defer execution.popActiveContext(prev_ctx);
                     const first_stream_execute_start_ns = monoNsFromHandler();
-                    const fast_result_opt = try execution.countNodesLabelRefcountFastPath(gpa, target.Query, query_graph_name, fast_count_tenant);
+                    const fast_result_opt = count_hold.run(CountJob{ .count = execution.countNodesLabelRefcountFastPath, .allocator = gpa, .query = target.Query, .graph = query_graph_name, .tenant = fast_count_tenant }, true) catch |err| return sendCountError(gpa, stream, &count_hold, err);
                     quic_response_metrics.recordFirstStreamReadQueryExecute(monoNsFromHandler() -| first_stream_execute_start_ns);
                     if (fast_result_opt) |fast_result| {
                         var exec_result = fast_result;
                         defer exec_result.deinit(gpa);
+                        count_hold.releaseLocks();
                         if (try refuseQuarantinedAnswer(gpa, stream)) return; // SONNY-6523
 
                         for (flags.items) |flag| {
@@ -8286,27 +8308,17 @@ fn handleClientMessage(
                     }
                 }
 
-                const count_lock = graph_store.acquireGraphReadLockTagged(query_graph_name, .point_read);
-                var count_lock_held = true;
-                defer if (count_lock_held) graph_store.releaseGraphLock(count_lock);
-
-                const live_store = graph_store.getWritableGlobalStore(gpa);
-                const prev_read_store = graph_store.pushActiveQueryReadStore(live_store);
-                defer graph_store.popActiveQueryReadStore(prev_read_store);
-
                 const prev_ctx = execution.pushActiveContext(&exec_context);
                 defer execution.popActiveContext(prev_ctx);
 
                 const first_stream_execute_start_ns = monoNsFromHandler();
-                const fast_result_opt = try execution.countNodesFastPath(gpa, target.Query, query_graph_name, fast_count_tenant);
+                const fast_result_opt = count_hold.run(CountJob{ .count = execution.countNodesFastPath, .allocator = gpa, .query = target.Query, .graph = query_graph_name, .tenant = fast_count_tenant }, true) catch |err| return sendCountError(gpa, stream, &count_hold, err);
                 quic_response_metrics.recordFirstStreamReadQueryExecute(monoNsFromHandler() -| first_stream_execute_start_ns);
                 if (fast_result_opt) |fast_result| {
                     var exec_result = fast_result;
                     defer exec_result.deinit(gpa);
+                    count_hold.releaseLocks();
                     if (try refuseQuarantinedAnswer(gpa, stream)) return; // SONNY-6523
-
-                    graph_store.releaseGraphLock(count_lock);
-                    count_lock_held = false;
 
                     for (flags.items) |flag| {
                         try appendFlagToResult(gpa, &exec_result, flag);
@@ -8328,14 +8340,12 @@ fn handleClientMessage(
                 }
 
                 // GAP-ENT-0002: O(1) count(r) fast path (untyped directed shape).
-                const edge_fast_result_opt = try execution.countEdgesFastPath(gpa, target.Query, query_graph_name, fast_count_tenant);
+                const edge_fast_result_opt = count_hold.run(CountJob{ .count = execution.countEdgesFastPath, .allocator = gpa, .query = target.Query, .graph = query_graph_name, .tenant = fast_count_tenant }, true) catch |err| return sendCountError(gpa, stream, &count_hold, err);
                 if (edge_fast_result_opt) |edge_fast_result| {
                     var exec_result = edge_fast_result;
                     defer exec_result.deinit(gpa);
+                    count_hold.releaseLocks();
                     if (try refuseQuarantinedAnswer(gpa, stream)) return; // SONNY-6523
-
-                    graph_store.releaseGraphLock(count_lock);
-                    count_lock_held = false;
 
                     for (flags.items) |flag| {
                         try appendFlagToResult(gpa, &exec_result, flag);
@@ -8356,14 +8366,12 @@ fn handleClientMessage(
                 // (measured 4.64s on 60K nodes). Declines (null → normal
                 // dispatch) on any non-simple WHERE / RLS / tenant shape it
                 // cannot serve identically.
-                const filtered_count_opt = try execution.countFilteredFastPath(gpa, target.Query, query_graph_name, fast_count_tenant);
+                const filtered_count_opt = count_hold.run(CountJob{ .count = execution.countFilteredFastPath, .allocator = gpa, .query = target.Query, .graph = query_graph_name, .tenant = fast_count_tenant }, true) catch |err| return sendCountError(gpa, stream, &count_hold, err);
                 if (filtered_count_opt) |filtered_count_result| {
                     var exec_result = filtered_count_result;
                     defer exec_result.deinit(gpa);
+                    count_hold.releaseLocks();
                     if (try refuseQuarantinedAnswer(gpa, stream)) return; // SONNY-6523
-
-                    graph_store.releaseGraphLock(count_lock);
-                    count_lock_held = false;
 
                     for (flags.items) |flag| {
                         try appendFlagToResult(gpa, &exec_result, flag);
@@ -8510,22 +8518,15 @@ fn handleClientMessage(
             }
 
             var graph_lock_handle: ?graph_store.GraphLockHandle = null;
-            // GAP-0753: Read path takes the shared graph lock only long
-            // enough to capture a QueryReadSession snapshot; downstream
-            // parse + plan + execute + row materialization runs against the
-            // snapshot without holding the graph lock. Mutations still take
-            // the exclusive writer lock for their full duration.
-            //
-            // GAP-0805 (M1.3): Simple point-reads (single-node MATCH with
-            // single-label + single-property equality, no traversal/
-            // aggregation/ordering) bypass the QueryReadSession deep-clone
-            // and use a zero-copy `PointReadView` while holding the shared
-            // read lock across the (short) execute window. Non-point reads
-            // and any failure to initialise the view fall back to the
-            // snapshot path.
-            var read_session: ?graph_store.QueryReadSession = null;
-            var point_read_view: ?graph_store.PointReadView = null;
-            var prev_active_read_store: ?*graph_store.GraphStore = null;
+            // GAP-0959: a read holds its graphs while its whole result is built
+            // (`read_regime`), and lets go before anything is sent. GAP-0753
+            // let go once a copy was taken, but not everything reads the copy.
+            // Mutations take the exclusive writer lock for their full duration.
+            var read_hold_store: read_regime.ReadHold = undefined;
+            var read_hold: ?*read_regime.ReadHold = null;
+            // Set for a node scan that may be streamed, on a snapshot of its
+            // own: begun below when it is not.
+            var read_hold_deferred = false;
             // Task 1 (throughput plan): start per-mutation timing sample.
             // Scope note: only mutations go through the write-lock branch and
             // then the executeProgramWithContext path in `.rows`; read queries
@@ -8581,97 +8582,31 @@ fn handleClientMessage(
                     // No live fallback: it would hold one graph's lock.
                     const read_graphs = try query_traits.programDataGraphList(gpa, &parse_result.program, query_graph_name, homeGraphName(state));
                     defer gpa.free(read_graphs);
-                    if (graph_store.snapshotUnderReadLocks(gpa, read_graphs, &exec_context)) |session| {
-                        read_session = session;
-                        prev_active_read_store = graph_store.pushActiveQueryReadStore(
-                            read_session.?.store(),
-                        );
-                    } else |err| {
+                    read_hold_store.beginSeveral(gpa, read_graphs, &exec_context) catch |err| {
                         const info = proto_util.mapError(err);
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
-                    }
-                } else if (stmt_plan.point_read and !execution.wouldEvaluateRLS()) {
-                    // GAP-0805: hold the shared read lock across the brief
-                    // point-read execute window, backed by a zero-copy view.
-                    // SONNY-2743: only when the rest of the program does
-                    // nothing (`stmt_plan.point_read`).
-                    // `graph_lock_handle` keeps the lock alive until the
-                    // defer block releases it.
-                    // NOTE: RLS-evaluating reads bypass this path (wouldEvaluateRLS()
-                    // returns true) and fall through to the snapshot path below, so
-                    // the SHARED rwlock is released before per-node row construction.
-                    graph_lock_handle = graph_store.acquireGraphReadLockTagged(lock_graph, .point_read);
-                    const store_ref = graph_store.getWritableGlobalStore(gpa);
-                    if (graph_store.PointReadView.init(store_ref)) |view| {
-                        point_read_view = view;
-                        prev_active_read_store = graph_store.pushActiveQueryReadStore(
-                            point_read_view.?.store(),
-                        );
-                    } else |_| {
-                        // Fall back cleanly: release the read lock we just
-                        // took and use the snapshot path instead.
-                        if (graph_lock_handle) |h| graph_store.releaseGraphLock(h);
-                        graph_lock_handle = null;
-                        if (graph_store.snapshotUnderReadLock(gpa, lock_graph)) |session| {
-                            read_session = session;
-                            prev_active_read_store = graph_store.pushActiveQueryReadStore(
-                                read_session.?.store(),
-                            );
-                        } else |_| {
-                            graph_lock_handle = graph_store.acquireGraphReadLockTagged(lock_graph, .fallback);
-                        }
-                    }
-                } else if (readServedEngineDirect(state, &analysis, query_graph_name)) {
-                    // GAP-0900 / GAP-0902 (scan/analytical no-clone): the read is
-                    // served ENGINE-DIRECT in the `.rows` arm below — either by
-                    // the `node_scan_stream` fast path (bounded `MATCH (n:Label)
-                    // RETURN n [LIMIT k]`, projection, simple WHERE, count) OR,
-                    // for the analytical shapes (single-chain ORDER BY / DISTINCT
-                    // / multi-aggregate / WHERE-count), by the storage-native
-                    // planned-read + fast paths (top-K, property-aggregate). All
-                    // read slot ids + the needed properties straight from the
-                    // storage adapter (O(result)/O(scanned) cheap-property reads,
-                    // never the cache map) and never consume the active read
-                    // store, so the O(all-nodes) `QueryReadSession` deep-clone
-                    // here was pure wasted work AND — under the bounded node cache
-                    // — materialized EVERY evicted node into an O(N)-resident
-                    // snapshot (81 GB at 14.27M, the RSS balloon).
-                    //
-                    // Skip the snapshot entirely: leave the active read store
-                    // unpushed so the executor's `getGlobalStore` resolves to the
-                    // live store (whose IdMap + label index are the authoritative
-                    // source the clone copied anyway). The engine-direct paths
-                    // take their own brief per-graph/per-shard read locks while
-                    // reading, so isolation against concurrent ingest is the same
-                    // fuzzy-live semantics they already have for the scan shape.
-                    // FLE decrypt-on-read and tenant filtering are unaffected;
-                    // P3a: RLS-evaluating reads are NO LONGER excluded by
-                    // `readServedEngineDirect` — the secondary gate at QCH:7040
-                    // (!rls_active) keeps them off node_scan_stream, routing them
-                    // to executeProgramWithContext (legacy executor, live store)
-                    // which applies passesRLSFilter per candidate.  The snapshot
-                    // clone is therefore NOT needed for isolation.
-                    // `isStorageNativeReadShape` guarantees these analytical reads
-                    // run engine-direct (never the legacy resident-only executor),
-                    // so a skipped snapshot can never strand them on a partial
-                    // (resident-only) view.
+                    };
+                    read_hold = &read_hold_store;
+                } else if (readServedEngineDirect(state, &analysis, query_graph_name) and
+                    analysis.target.?.* == .Query and node_scan_stream.isEligible(&analysis.target.?.Query, sessionTenantId(state)))
+                {
+                    // GAP-0900: `node_scan_stream` reads the engine.
+                    read_hold_deferred = true;
                 } else {
-                    // Reads: snapshot under the shared reader lock, then
-                    // release immediately. Executor reads from the thread-
-                    // local active-snapshot store installed below.
-                    // SONNY-2749: the graph the program reads (`lock_graph`).
-                    if (graph_store.snapshotUnderReadLock(gpa, lock_graph)) |session| {
-                        read_session = session;
-                        prev_active_read_store = graph_store.pushActiveQueryReadStore(
-                            read_session.?.store(),
-                        );
-                    } else |_| {
-                        // Snapshot path unavailable (e.g. legacy no-adapter
-                        // test path): fall back to the wide-scope shared
-                        // reader lock, same semantics as GAP-0752.
-                        graph_lock_handle = graph_store.acquireGraphReadLockTagged(lock_graph, .fallback);
-                    }
+                    // The graph the program reads (`lock_graph`, SONNY-2749).
+                    // No O(graph) copy for a point read (GAP-0805) nor for a
+                    // read served from the engine (GAP-0900, GAP-0902): with
+                    // the node cache bounded, the copy brought every evicted
+                    // node into memory.
+                    const live = (stmt_plan.point_read and !execution.wouldEvaluateRLS()) or
+                        readServedEngineDirect(state, &analysis, query_graph_name);
+                    read_hold_store.begin(gpa, lock_graph, if (live) .live else .copy, if (stmt_plan.point_read) .point_read else .snapshot) catch |err| {
+                        const info = proto_util.mapError(err);
+                        try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
+                        return;
+                    };
+                    read_hold = &read_hold_store;
                 }
             }
             // Safety net: release on any unexpected error path not explicitly handled.
@@ -8721,23 +8656,7 @@ fn handleClientMessage(
                         rebuildPendingIndexes(gpa, lock_graph, &pending_index_rebuilds, null);
                     }
                 }
-                // The snapshot session is owned by this handler scope —
-                // always pop the active-store thread-local and deinit the
-                // session on every exit path (including early returns on
-                // error).  `pushActiveQueryReadStore` returned the previous
-                // value so nested read scopes restore correctly.
-                if (read_session) |*session| {
-                    graph_store.popActiveQueryReadStore(prev_active_read_store);
-                    session.deinit();
-                }
-                // GAP-0805 (M1.3): mirror the cleanup for the zero-copy
-                // point-read view. The graph read lock that scopes the
-                // view is released by the `graph_lock_handle` branch
-                // above; `PointReadView.deinit` itself is a no-op.
-                if (point_read_view) |*view| {
-                    graph_store.popActiveQueryReadStore(prev_active_read_store);
-                    view.deinit();
-                }
+                if (read_hold) |h| h.deinit();
                 // GAP-0755: Always pop the scratch allocator and return the
                 // arena to the pool on every exit path (including early
                 // error returns).  Release resets the arena so the next
@@ -8782,10 +8701,12 @@ fn handleClientMessage(
                         .status = status,
                         .payload = .{ .explain = explain_msg },
                     };
+                    if (read_hold) |h| h.releaseLocks();
                     try sendQuicMessage(gpa, stream, .{ .execute = resp });
                 },
                 .profile => {
                     const target_stmt = analysis.target orelse {
+                        if (read_hold) |h| h.releaseLocks();
                         try sendExecuteError(gpa, stream, "0A000", "PROFILE target missing", &.{}, &.{});
                         return;
                     };
@@ -8798,22 +8719,19 @@ fn handleClientMessage(
                     execution.validateProgramShapes(&parse_result.program, exec_context) catch |err| {
                         failed_in_txn = true;
                         const info = proto_util.mapError(err);
+                        if (read_hold) |h| h.releaseLocks();
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
                     };
 
                     if (target_stmt.* == .Query) {
                         var planned_query = target_stmt.Query;
-                        if (planned_read_runtime.executeProfiledIfSupported(
-                            gpa,
-                            &planned_query,
-                            exec_context,
-                            bindings.names,
-                            bindings.values,
-                            true,
-                        ) catch |err| {
+                        const job: read_regime.ProfileJob = .{ .allocator = gpa, .query = &planned_query, .source = target_stmt.Query, .context = exec_context, .param_names = bindings.names, .param_values = bindings.values, .reads = read_hold != null };
+                        const profiled = if (read_hold) |h| h.run(job, true) else job.run();
+                        if (profiled catch |err| {
                             failed_in_txn = true;
                             const info = proto_util.mapError(err);
+                            if (read_hold) |h| h.releaseLocks();
                             try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                             return;
                         }) |planned| {
@@ -8827,6 +8745,7 @@ fn handleClientMessage(
                             geode.graph_storage_adapter.settleThreadSessionTxn() catch |err| {
                                 failed_in_txn = true;
                                 const info = proto_util.mapError(err);
+                                if (read_hold) |h| h.releaseLocks();
                                 try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                                 return;
                             };
@@ -8840,11 +8759,11 @@ fn handleClientMessage(
                             }
 
                             const store = graph_store.getGlobalStore(gpa);
-                            const profile_node_count: u64 = @intCast(store.getNodeCount());
-                            const profile_edge_count: u64 = @intCast(store.getEdgeCount());
+                            const profile_node_count, const profile_edge_count = planned_read_runtime.profileStoreCounts(store, &exec_context);
                             const profile_is_dirty = store.isDirty();
 
                             if (needs_store_lock) {
+                                if (read_hold) |h| h.releaseLocks();
                                 if (graph_lock_handle) |h| {
                                     // GAP-0511: Release lock before index rebuild
                                     graph_store.releaseGraphLock(h);
@@ -8856,7 +8775,11 @@ fn handleClientMessage(
                             if (rls_filter.getGlobalRLSFilterEngine()) |rls_engine| {
                                 if (state.authenticated_user) |auth_user| {
                                     const rls_graph = state.sessionGraph(); // SONNY-2776: the graph the rows came from
-                                    _ = rls_filter.applyRLSFilter(gpa, &owned_planned.result, rls_engine, auth_user, rls_graph) catch |err| return sendPostFilterError(gpa, stream, err);
+                                    _ = rls_filter.applyRLSFilter(gpa, &owned_planned.result, rls_engine, auth_user, rls_graph) catch |err| {
+                                        if (read_hold) |h| h.releaseLocks();
+                                        failed_in_txn = true;
+                                        return sendPostFilterError(gpa, stream, err);
+                                    };
                                 }
                             }
 
@@ -8887,9 +8810,12 @@ fn handleClientMessage(
                     // SONNY-6596: the version-1 PROFILE reports this measured time.
                     const legacy_start_ns = profile_payload.monotonicNs();
                     _ = execution.takeExactSeek();
-                    var exec_result = execution.executeStatementWithContext(gpa, target_stmt.*, exec_context) catch |err| {
+                    const legacy_job: read_regime.StatementJob = .{ .allocator = gpa, .statement = target_stmt, .context = exec_context, .reads = read_hold != null };
+                    const legacy_run = if (read_hold) |h| h.run(legacy_job, true) else legacy_job.run();
+                    var exec_result = legacy_run catch |err| {
                         failed_in_txn = true;
                         const info = proto_util.mapError(err);
+                        if (read_hold) |h| h.releaseLocks();
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
                     };
@@ -8906,6 +8832,7 @@ fn handleClientMessage(
                     geode.graph_storage_adapter.settleThreadSessionTxn() catch |err| {
                         failed_in_txn = true;
                         const info = proto_util.mapError(err);
+                        if (read_hold) |h| h.releaseLocks();
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
                     };
@@ -8918,8 +8845,7 @@ fn handleClientMessage(
 
                     // Capture store stats while under lock
                     const store = graph_store.getGlobalStore(gpa);
-                    const profile_node_count: u64 = @intCast(store.getNodeCount());
-                    const profile_edge_count: u64 = @intCast(store.getEdgeCount());
+                    const profile_node_count, const profile_edge_count = planned_read_runtime.profileStoreCounts(store, &exec_context);
                     const profile_is_dirty = store.isDirty();
 
                     // CANARY: REQ=REQ-SEC-RLS-ALGO-001; FEATURE="RLS Algorithm Filtering"; ASPECT=QUICProfileWire; STATUS=IMPL; OWNER=security; UPDATED=2026-04-01
@@ -8927,13 +8853,18 @@ fn handleClientMessage(
                     if (rls_filter.getGlobalRLSFilterEngine()) |rls_engine| {
                         if (state.authenticated_user) |auth_user| {
                             const rls_graph = state.sessionGraph(); // SONNY-2776: the graph the rows came from
-                            _ = rls_filter.applyAlgorithmRLSFilter(gpa, &exec_result, rls_engine, store, auth_user, rls_graph) catch |err| return sendPostFilterError(gpa, stream, err);
+                            if (rls_filter.rowsAreProcedureColumns(&parse_result.program)) _ = rls_filter.applyAlgorithmRLSFilter(gpa, &exec_result, rls_engine, store, auth_user, rls_graph) catch |err| {
+                                if (read_hold) |h| h.releaseLocks();
+                                failed_in_txn = true;
+                                return sendPostFilterError(gpa, stream, err);
+                            };
                         }
                     }
 
                     // #52: Release lock before serialization and network send.
                     // exec_result is a thread-local copy; store stats are captured above.
                     if (needs_store_lock) {
+                        if (read_hold) |h| h.releaseLocks();
                         if (graph_lock_handle) |h| {
                             // GAP-0511: Release lock before index rebuild
                             graph_store.releaseGraphLock(h);
@@ -8946,7 +8877,11 @@ fn handleClientMessage(
                     if (rls_filter.getGlobalRLSFilterEngine()) |rls_engine| {
                         if (state.authenticated_user) |auth_user| {
                             const rls_graph = state.sessionGraph(); // SONNY-2776: the graph the rows came from
-                            _ = rls_filter.applyRLSFilter(gpa, &exec_result, rls_engine, auth_user, rls_graph) catch |err| return sendPostFilterError(gpa, stream, err);
+                            _ = rls_filter.applyRLSFilter(gpa, &exec_result, rls_engine, auth_user, rls_graph) catch |err| {
+                                if (read_hold) |h| h.releaseLocks();
+                                failed_in_txn = true;
+                                return sendPostFilterError(gpa, stream, err);
+                            };
                         }
                     }
 
@@ -9012,6 +8947,7 @@ fn handleClientMessage(
                                     // SONNY-6547 (1): and a storage-integrity
                                     // refusal answers as itself, as a limit does.
                                     const info = proto_util.statementErrorInfo(err) orelse return err;
+                                    if (read_hold) |h| h.releaseLocks();
                                     try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                                     return;
                                 };
@@ -9032,6 +8968,7 @@ fn handleClientMessage(
                                     bindScanStreamCancel(stream, &active_stream);
 
                                     if (needs_store_lock) {
+                                        if (read_hold) |h| h.releaseLocks();
                                         if (graph_lock_handle) |h| {
                                             // GAP-0511: Release lock before index rebuild
                                             graph_store.releaseGraphLock(h);
@@ -9052,6 +8989,7 @@ fn handleClientMessage(
                                         // its transaction, as the executor's do.
                                         failed_in_txn = true;
                                         const info = proto_util.mapError(err);
+                                        if (read_hold) |h| h.releaseLocks();
                                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                                         active_stream.deinit();
                                         return;
@@ -9070,7 +9008,7 @@ fn handleClientMessage(
                                     }
 
                                     var page_final = false;
-                                    if (state.inline_results_enabled) inline_blk: {
+                                    if (state.inline_results_enabled) {
                                         const inline_max = if (state.inline_results_max_rows == 0) node_scan_stream.default_inline_rows else state.inline_results_max_rows;
                                         // P1: materialization runs under the per-graph SHARED read
                                         // lock to prevent data races with concurrent ingest. The
@@ -9093,23 +9031,19 @@ fn handleClientMessage(
                                         // Peak memory stays O(one page): each page's rows are freed
                                         // (defer) before the next is built, so this streams inline
                                         // rather than materializing the whole result.
-                                        var pages_sent: usize = 0;
                                         while (true) {
                                             var page_result = active_stream.buildNextPage(gpa, inline_max) catch |err| {
-                                                // Inline page failed (e.g. concurrent ingest modified
-                                                // nodes). If nothing was sent yet, rewind the stream so
-                                                // PULL starts clean (cursor, LIMIT/OFFSET counters and
-                                                // any rows prefetched for the schema frame, SONNY-1221)
-                                                // and fall through to store the stream for PULL. If
-                                                // pages were already pushed, we cannot cleanly restart
-                                                // mid-stream — leave the cursor where it is and defer
-                                                // the REMAINDER to PULL (page_final stays false, so the
-                                                // stream is stored below).
-                                                log.warn("Inline page build failed, deferring to PULL", &.{
-                                                    Attr.string("error", @errorName(err)),
-                                                });
-                                                if (pages_sent == 0) active_stream.rewind();
-                                                break :inline_blk;
+                                                // Audit T6: a node that vanished is skipped by the
+                                                // scan itself, so this page could not be read. It was
+                                                // deferred to PULL, which lost the page's rows once
+                                                // pages had been pushed, and left a client that reads
+                                                // pushed pages only with an answer cut short.
+                                                failed_in_txn = true;
+                                                const info = proto_util.mapError(err);
+                                                if (read_hold) |h| h.releaseLocks();
+                                                try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
+                                                active_stream.deinit();
+                                                return;
                                             };
                                             defer page_result.result.deinit(gpa);
 
@@ -9124,7 +9058,6 @@ fn handleClientMessage(
                                                 .payload = .{ .page = page },
                                             };
                                             try sendQuicMessage(pa, stream, .{ .execute = page_resp });
-                                            pages_sent += 1;
                                             if (page_result.final) break;
                                         }
                                     }
@@ -9151,9 +9084,23 @@ fn handleClientMessage(
                     }
 
                     const first_stream_execute_start_ns = monoNsFromHandler();
-                    var exec_result = execution.executeProgramWithContext(gpa, &parse_result.program, exec_context) catch |err| {
+                    if (read_hold_deferred) {
+                        read_hold_store.begin(gpa, lock_graph, .live, .snapshot) catch |err| {
+                            const info = proto_util.mapError(err);
+                            if (read_hold) |h| h.releaseLocks();
+                            try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
+                            return;
+                        };
+                        read_hold = &read_hold_store;
+                    }
+                    const job: read_regime.ProgramJob = .{ .allocator = gpa, .program = &parse_result.program, .context = exec_context, .reads = read_hold != null };
+                    // GAP-0959: a program of one statement reads and does
+                    // nothing else, so it can run again.
+                    const executed = if (read_hold) |h| h.run(job, parse_result.program.statements.len == 1) else job.run();
+                    var exec_result = executed catch |err| {
                         failed_in_txn = true;
                         const info = proto_util.mapError(err);
+                        if (read_hold) |h| h.releaseLocks();
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
                     };
@@ -9170,6 +9117,7 @@ fn handleClientMessage(
                     geode.graph_storage_adapter.settleThreadSessionTxn() catch |err| {
                         failed_in_txn = true;
                         const info = proto_util.mapError(err);
+                        if (read_hold) |h| h.releaseLocks();
                         try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
                         return;
                     };
@@ -9177,6 +9125,7 @@ fn handleClientMessage(
                     // it, recorded before anything below (the post-filter, the
                     // response) can fail the request.
                     updateTxnStateFromProgram(state, &parse_result.program, if (stmt_plan.is_mutation) lock_graph else null);
+                    const result_epoch = authorization_epoch.ofRequest(); // SEC-011
                     const store = graph_store.getGlobalStore(gpa);
 
                     // CANARY: REQ=REQ-SEC-RLS-ALGO-001; FEATURE="RLS Algorithm Filtering"; ASPECT=QUICWire; STATUS=IMPL; OWNER=security; UPDATED=2026-04-01
@@ -9189,7 +9138,11 @@ fn handleClientMessage(
                         if (rls_filter.getGlobalRLSFilterEngine()) |rls_engine| {
                             if (state.authenticated_user) |auth_user| {
                                 const rls_graph = state.sessionGraph(); // SONNY-2776: the graph the rows came from
-                                _ = rls_filter.applyAlgorithmRLSFilter(gpa, &exec_result, rls_engine, store, auth_user, rls_graph) catch |err| return sendPostFilterError(gpa, stream, err);
+                                if (rls_filter.rowsAreProcedureColumns(&parse_result.program)) _ = rls_filter.applyAlgorithmRLSFilter(gpa, &exec_result, rls_engine, store, auth_user, rls_graph) catch |err| {
+                                    if (read_hold) |h| h.releaseLocks();
+                                    failed_in_txn = true;
+                                    return sendPostFilterError(gpa, stream, err);
+                                };
                             }
                         }
                     }
@@ -9199,6 +9152,7 @@ fn handleClientMessage(
                     // Everything below (flags, ordering, serialization, send, txn state update)
                     // does not access the store and does not need the lock.
                     if (needs_store_lock) {
+                        if (read_hold) |h| h.releaseLocks();
                         if (graph_lock_handle) |h| {
                             // GAP-0511: Release lock before index rebuild
                             graph_store.releaseGraphLock(h);
@@ -9219,7 +9173,10 @@ fn handleClientMessage(
                     if (rls_filter.getGlobalRLSFilterEngine()) |rls_engine| {
                         if (state.authenticated_user) |auth_user| {
                             const rls_graph = state.sessionGraph(); // SONNY-2776: the graph the rows came from
-                            _ = rls_filter.applyRLSFilter(gpa, &exec_result, rls_engine, auth_user, rls_graph) catch |err| return sendPostFilterError(gpa, stream, err);
+                            _ = rls_filter.applyRLSFilter(gpa, &exec_result, rls_engine, auth_user, rls_graph) catch |err| {
+                                failed_in_txn = true;
+                                return sendPostFilterError(gpa, stream, err);
+                            };
                         }
                     }
 
@@ -9274,6 +9231,13 @@ fn handleClientMessage(
                         // This avoids the PULL round-trip which is unreliable under
                         // concurrent load due to a QUIC library stream FIN race.
                         while (!first_page_final and sent_rows < exec_result.rows.len) {
+                            // SEC-011: no page is sent after a policy or grant changed.
+                            authorization_epoch.check(result_epoch) catch |err| {
+                                failed_in_txn = true;
+                                const info = proto_util.mapError(err);
+                                try sendExecuteError(gpa, stream, info.code, info.message, &.{}, &.{});
+                                return;
+                            };
                             var page_arena = std.heap.ArenaAllocator.init(gpa);
                             defer page_arena.deinit();
                             const pa = page_arena.allocator();
@@ -9311,46 +9275,6 @@ fn handleClientMessage(
 
             const page_size = pull_req.page_size;
 
-            // If this stream has no active result, check the shared connection
-            // state for one transferred from a prior stream handler.  The QUIC
-            // library can report a spurious stream FIN, causing the handler that
-            // stored the result to exit and transfer it to SharedConnState.
-            // The PULL may arrive on a new handler before the transfer completes,
-            // so we poll with a brief backoff.
-            if (state.active_node_scan_stream == null and state.active_result_values == null) {
-                if (state.shared_conn) |shared_ptr| {
-                    const shared: *SharedConnState = @ptrCast(@alignCast(shared_ptr));
-                    var wait_attempts: usize = 0;
-                    while (wait_attempts < 100) : (wait_attempts += 1) {
-                        shared.streams_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-                        const found_result = shared.pending_result != null;
-                        const found_stream = shared.pending_node_scan_stream != null;
-                        if (found_result) {
-                            state.active_result_values = shared.pending_result;
-                            shared.pending_result = null;
-                            state.active_result = true;
-                            state.result_page_index = shared.pending_result_page_index;
-                            state.result_ordered = shared.pending_result_ordered;
-                            state.result_order_keys = shared.pending_result_order_keys;
-                            shared.pending_result_order_keys = &.{};
-                            shared.pending_result_page_index = 0;
-                            shared.pending_result_ordered = false;
-                        }
-                        if (found_stream) {
-                            state.active_node_scan_stream = shared.pending_node_scan_stream;
-                            shared.pending_node_scan_stream = null;
-                            state.active_result = true;
-                        }
-                        shared.streams_mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                        if (found_result or found_stream) break;
-                        {
-                            const req = std.os.linux.timespec{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
-                            std.Io.Threaded.global_single_threaded.io().sleep(.fromNanoseconds(@as(i96, req.sec) * std.time.ns_per_s + req.nsec), .awake) catch {};
-                        }
-                    }
-                }
-            }
-
             // Arena allocator for pull page serialization (Issue #446)
             var pull_arena = std.heap.ArenaAllocator.init(gpa);
             defer pull_arena.deinit();
@@ -9372,33 +9296,19 @@ fn handleClientMessage(
                 // O(scanned) WHERE scan (where-scan-writer-progress). No outer
                 // lock here — an outer hold would defeat the chunking.
                 var page_result = active_stream.buildNextPage(gpa, page_size) catch |err| {
-                    // SONNY-3251 (round 15, F6): a limit a page's WHERE ran
-                    // into ends the stream with its SQLSTATE, not a final
-                    // page that reads as a complete answer.
-                    if (geode.eval.isResourceLimitError(err)) {
-                        const info = proto_util.mapError(err);
-                        var lim_resp = try buildErrorResponse(pa, info.code, info.message, &.{}, &.{});
-                        _ = &lim_resp;
-                        state.resetResult();
-                        // SONNY-3348 (round 19, m2): a later page's failure
-                        // fails the transaction the statement ran in.
-                        if (state.in_txn) abortFailedTransaction(state, state.sessionGraph(), false);
-                        try sendQuicMessage(pa, stream, .{ .pull = .{ .response = lim_resp } });
-                        return;
-                    }
-                    // Node disappeared during concurrent ingest — send empty
-                    // final page so the client sees what was collected so far.
+                    // SONNY-3251 (round 15, F6), audit T6: a page that could
+                    // not be built ends the stream with its SQLSTATE, not a
+                    // final page that reads as a complete answer.
                     log.warn("PULL page build failed, closing stream", &.{
                         Attr.string("error", @errorName(err)),
                     });
-                    const empty_page = try proto_util.buildDataPageFromRows(pa, &.{}, true, false, &.{});
-                    const err_status = try proto_util.buildStatus(pa, "00000", active_stream.flags);
-                    const err_resp = schema.ExecutionResponse{
-                        .status = err_status,
-                        .payload = .{ .page = empty_page },
-                    };
-                    try sendQuicMessage(pa, stream, .{ .pull = .{ .response = err_resp } });
+                    const info = proto_util.mapError(err);
+                    const err_resp = try buildErrorResponse(pa, info.code, info.message, &.{}, &.{});
                     state.resetResult();
+                    // SONNY-3348 (round 19, m2): a later page's failure
+                    // fails the transaction the statement ran in.
+                    if (state.in_txn) abortFailedTransaction(state, state.sessionGraph(), false);
+                    try sendQuicMessage(pa, stream, .{ .pull = .{ .response = err_resp } });
                     return;
                 };
                 defer page_result.result.deinit(gpa);
@@ -9432,41 +9342,8 @@ fn handleClientMessage(
                 return;
             }
 
-            if (state.active_result_values == null) {
-                try sendPullError(gpa, stream, "02000", "no active result set", &.{}, &.{});
-                return;
-            }
-
-            const start = state.result_page_index;
-            const result = &state.active_result_values.?;
-
-            const page = try proto_util.buildDataPage(pa, result, start, page_size, state.result_ordered, state.result_order_keys);
-            state.result_page_index = start + page.rows.items.len;
-
-            if (state.telemetry_paging) {
-                var ps_buf: [32]u8 = undefined;
-                const ps_str = std.fmt.bufPrint(&ps_buf, "{d}", .{page_size}) catch "0";
-                var rows_buf: [32]u8 = undefined;
-                const rows_str = std.fmt.bufPrint(&rows_buf, "{d}", .{page.rows.items.len}) catch "0";
-                log.info("telemetry", &.{
-                    Attr.string("type", "TELEMETRY"),
-                    Attr.string("event", "PULL_PAGE"),
-                    Attr.string("page_size", ps_str),
-                    Attr.string("rows_emitted", rows_str),
-                    Attr.string("final", if (page.final) "true" else "false"),
-                });
-            }
-
-            const status = try proto_util.buildStatus(pa, "00000", result.flags.items);
-            const resp = schema.ExecutionResponse{
-                .status = status,
-                .payload = .{ .page = page },
-            };
-            try sendQuicMessage(pa, stream, .{ .pull = .{ .response = resp } });
-
-            if (page.final) {
-                state.resetResult();
-            }
+            // A materialized result is sent whole by EXECUTE.
+            try sendPullError(gpa, stream, "02000", "no active result set", &.{}, &.{});
         },
         .ping => {
             try sendQuicMessage(gpa, stream, .{ .ping = .{ .ok = true } });

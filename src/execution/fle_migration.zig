@@ -248,7 +248,7 @@ fn collectRecord(allocator: std.mem.Allocator, store: *graph_store.GraphStore, k
                 report.skipped_tenant += 1;
                 return;
             }
-            if (!match_operations.nodeVisibleUnderSessionRls(allocator, node.*)) {
+            if (!try match_operations.nodeVisibleUnderSessionRls(allocator, node.*)) {
                 report.skipped_rls += 1;
                 return;
             }

@@ -634,6 +634,8 @@ const dispatch_table = std.StaticStringMap(AuthHandler).initComptime(.{
     .{ "geode.auth.mfa_enable", handleMfaEnableDisable },
     .{ "geode.auth.mfa_disable", handleMfaEnableDisable },
 });
+/// The procedures registered here.
+pub const procedure_names = dispatch_table.keys();
 
 const read_only_set = std.StaticStringMap(void).initComptime(.{
     .{ "geode.auth.user_show", {} },
@@ -1721,22 +1723,34 @@ fn handlePolicyList(allocator: std.mem.Allocator, _: []const u8, _: ast.CallProc
     // SONNY-2732: `valid` is false for a stored policy whose expression no
     // longer compiles (kept fail-closed until rewritten).
     // `condition`: the USING condition as written (`true` when there was none).
-    const columns = try allocator.alloc([]const u8, 4);
+    // `reason`: why it is not valid, and null when it is.
+    const columns = try allocator.alloc([]const u8, 5);
     columns[0] = try allocator.dupe(u8, "name");
     columns[1] = try allocator.dupe(u8, "scope_graph");
     columns[2] = try allocator.dupe(u8, "valid");
     columns[3] = try allocator.dupe(u8, "condition");
+    columns[4] = try allocator.dupe(u8, "reason");
     var rows_list = std.ArrayList([]Value).empty;
     if (policy_catalog_mod.getGlobalCatalog()) |pol_cat| {
         // SONNY-2756: copied under a shared hold of the catalog.
         const view = pol_cat.acquireRead();
         defer view.release();
         for (view.policies()) |*pol| {
-            const row = try allocator.alloc(Value, 4);
+            const row = try allocator.alloc(Value, 5);
             row[0] = Value{ .Str = try allocator.dupe(u8, pol.name) };
             row[1] = Value{ .Str = try allocator.dupe(u8, pol.scope_graph) };
             row[2] = Value{ .Bool = policy_catalog_mod.PolicyCatalog.policyIsValid(pol) };
             row[3] = Value{ .Str = try allocator.dupe(u8, pol.expression_source) };
+            row[4] = if (policy_catalog_mod.PolicyCatalog.invalidReason(pol)) |why| Value{ .Str = try allocator.dupe(u8, why) } else .Null;
+            try rows_list.append(allocator, row);
+        }
+        for (view.refused()) |*r| {
+            const row = try allocator.alloc(Value, 5);
+            row[0] = Value{ .Str = try allocator.dupe(u8, r.name) };
+            row[1] = Value{ .Str = try allocator.dupe(u8, r.scope_graph) };
+            row[2] = Value{ .Bool = false };
+            row[3] = .Null;
+            row[4] = Value{ .Str = try allocator.dupe(u8, r.reason) };
             try rows_list.append(allocator, row);
         }
     }

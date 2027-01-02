@@ -802,7 +802,7 @@ pub fn maintainFulltextOnWrite(
     // create/update time). Fall back to the default graph if the node is gone.
     // A missing graph is a clean no-op — never fail a user write for missing FTS.
     const gname = graph_name orelse blk: {
-        const np = store.getNodePtr(node_id) orelse break :blk graph_store.DEFAULT_GRAPH_NAME;
+        const np = (try store.getNodePtrHydratedChecked(node_id)) orelse break :blk graph_store.DEFAULT_GRAPH_NAME;
         break :blk np.graph_name;
     };
 
@@ -1064,6 +1064,13 @@ pub fn registerFtsApplyHook() void {
 }
 
 // CANARY: REQ=REQ-SONNY-6433-FOLLOWER-FTS-REBUILD; FEATURE="FullText"; ASPECT=ApplyRemovedTextRebuild; STATUS=TESTED; TEST=tests/test_sonny6433_follower_fts_rebuild.zig; OWNER=fts; UPDATED=2026-11-12
+fn hydratedForApply(store: *graph_store.GraphStore, node_id: u64) ?*const graph_store.Node {
+    return store.getNodePtrHydratedChecked(node_id) catch |err| {
+        log.err("fts maintain (raft apply): node {d} could not be read: {}", .{ node_id, err });
+        return null;
+    };
+}
+
 /// SONNY-6433: an applied entry took the text in `key` away from a node
 /// (see `cluster_replication.FtsApplyTextHooks`): queue the covering indexes
 /// for a rebuild, as the executor's SET and REMOVE do.
@@ -1075,7 +1082,7 @@ fn ftsApplyRemovedTextHook(
 ) void {
     const global = graph_store.getCurrentGlobalStore() orelse return;
     if (store != global) return;
-    const node = store.getNodePtr(node_id) orelse return;
+    const node = hydratedForApply(store, node_id) orelse return;
     queueRebuildForRemovedText(graph_name, node.labels, key);
 }
 
@@ -1099,6 +1106,7 @@ fn ftsApplyMaintenanceHook(
     graph_name: []const u8,
     node_id: u64,
     op: cluster_replication.FtsApplyOp,
+    labels: ?[]const []const u8,
 ) void {
     // Only the process-global store has FTS adapter state; a foreign store
     // (bare codec unit tests applying onto a local GraphStore) has nothing to
@@ -1107,8 +1115,8 @@ fn ftsApplyMaintenanceHook(
     const global = graph_store.getCurrentGlobalStore() orelse return;
     if (store != global) return;
 
-    // Labels still resolvable for `.delete`: the hook fires pre-delete.
-    const node_ptr = store.getNodePtr(node_id) orelse return;
+    // A deleted node's labels come with the call.
+    const node_labels = labels orelse (hydratedForApply(store, node_id) orelse return).labels;
 
     var arena = std.heap.ArenaAllocator.init(graph_store.global_allocator());
     defer arena.deinit();
@@ -1118,7 +1126,7 @@ fn ftsApplyMaintenanceHook(
         .upsert => .upsert,
         .delete => .delete,
     };
-    maintainFulltextOnWrite(arena.allocator(), graph_name, node_id, node_ptr.labels, write_op) catch |err| {
+    maintainFulltextOnWrite(arena.allocator(), graph_name, node_id, node_labels, write_op) catch |err| {
         log.warn("fts maintain (raft apply, {s}) failed for node {d}: {}", .{ @tagName(op), node_id, err });
     };
 }

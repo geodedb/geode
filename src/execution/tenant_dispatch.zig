@@ -82,6 +82,20 @@ const Attr = logging.Attr;
 
 const Value = value_types.Value;
 
+/// The procedures registered here: a name that is not in it does not run.
+const registered = std.StaticStringMap(void).initComptime(.{
+    .{"geode.tenant.create"},
+    .{"geode.tenant.list"},
+    .{"geode.tenant.show"},
+    .{"geode.tenant.drop"},
+    .{"geode.tenant.set_quota"},
+    .{"geode.tenant.grant"},
+    .{"geode.tenant.revoke"},
+    .{"geode.tenant.grants"},
+    .{"geode.tenant.backfill_edge_tags"},
+});
+pub const names = registered.keys();
+
 /// Execute a `geode.tenant.*` procedure. Returns null if the procedure name is
 /// not recognized by this dispatcher (the router falls through to
 /// UnknownProcedure).
@@ -94,6 +108,7 @@ pub fn execute(
     call_stmt: ast.CallProcedure,
     context: ExecutionContext,
 ) !?ExecutionResult {
+    if (!registered.has(proc_name)) return null;
     // Recognize the family up-front so unknown geode.tenant.* names produce a
     // clear UnknownProcedure (null) AFTER the family is confirmed, not before.
     const is_create = std.mem.eql(u8, proc_name, "geode.tenant.create");

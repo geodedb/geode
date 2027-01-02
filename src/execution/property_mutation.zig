@@ -400,7 +400,9 @@ pub fn setNodePropertyFromValue(
     // the internal __geode_security graph. Cheap pointer lookup; the security
     // graph must never receive an FLE envelope (its records feed the auth HMAC
     // chain, which is computed over plaintext).
-    const resident = store.getNodePtr(node_id);
+    const pinned = try store.nodes.pin(node_id);
+    defer if (pinned) |p| p.release();
+    const resident: ?*const graph_store.Node = if (pinned) |p| p.ptr else null;
     const node_graph: ?[]const u8 = if (resident) |n| n.graph_name else null;
     // CANARY: REQ=REQ-SONNY-3319-CURRENT-LABELS; FEATURE="VectorIndex"; ASPECT=WriteChokepointLabels; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist_r4b.zig; OWNER=engine; UPDATED=2026-09-28
     // SONNY-3319: the node's labels as they are now, not as the caller read
@@ -457,8 +459,8 @@ pub fn setNodePropertyFromValue(
     const prop_value = switch (value) {
         .Str => |s| blk: {
             // SONNY-6347: the record's stored tenant is the encryption
-            // identity's (hydrated here when the node is not resident).
-            const record_tenant = if (resident) |n| n.tenant_id else if (try store.nodes.getOrHydratePtr(node_id)) |n| n.tenant_id else fle_integration.tenantPreferringActiveContext();
+            // identity's.
+            const record_tenant = if (resident) |n| n.tenant_id else fle_integration.tenantPreferringActiveContext();
             const encrypted_or_plain = try fle_hooks.encryptPropertyIfNeeded(
                 allocator,
                 node_graph,
@@ -494,7 +496,7 @@ pub fn setNodePropertyFromValue(
     try store.setNodeProperty(node_id, key, prop_value);
 
     if (replaced_text) {
-        const graph_name = node_graph orelse if (store.getNodePtr(node_id)) |n| n.graph_name else graph_store.DEFAULT_GRAPH_NAME;
+        const graph_name = node_graph orelse graph_store.DEFAULT_GRAPH_NAME;
         fts_index_ops.queueRebuildForRemovedText(graph_name, labels, key);
     }
 
@@ -640,11 +642,15 @@ fn replacementMap(arena: std.mem.Allocator, rhs: Value) !Value {
 pub fn replaceNodeProperties(
     allocator: std.mem.Allocator,
     store: *graph_store.GraphStore,
-    node: *graph_store.Node,
+    bound: *graph_store.Node,
     rhs: Value,
 ) !void {
     // SONNY-6705: `SET a = a` keeps a as it is.
-    if (rhs == .Node and rhs.Node.id == node.id) return;
+    if (rhs == .Node and rhs.Node.id == bound.id) return;
+    // `bound` can be a copy that was evicted before an earlier SET.
+    const pinned = (try store.nodes.pin(bound.id)) orelse return error.NodeNotFound;
+    defer pinned.release();
+    const node = pinned.ptr;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const props_value = try replacementMap(arena_state.allocator(), rhs);
@@ -687,11 +693,14 @@ fn queueRebuildsForReplacedText(node: *graph_store.Node, props_value: Value) voi
 pub fn replaceEdgeProperties(
     allocator: std.mem.Allocator,
     store: *graph_store.GraphStore,
-    edge: *graph_store.Edge,
+    bound: *graph_store.Edge,
     rhs: Value,
 ) !void {
     // SONNY-6705: `SET r = r` keeps r as it is.
-    if (rhs == .Edge and rhs.Edge.id == edge.id) return;
+    if (rhs == .Edge and rhs.Edge.id == bound.id) return;
+    const pinned = (try store.edges.pin(bound.id)) orelse return error.EdgeNotFound;
+    defer pinned.release();
+    const edge = pinned.ptr;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const props_value = try replacementMap(arena_state.allocator(), rhs);
@@ -764,12 +773,13 @@ pub fn removeNodeLabel(
     node_id: u64,
     label: []const u8,
 ) !void {
-    const carried = if (store.getNodePtr(node_id)) |n| hasLabel(n.labels, label) else true;
+    const pinned = try store.nodes.pin(node_id);
+    defer if (pinned) |p| p.release();
+    const carried = if (pinned) |p| hasLabel(p.ptr.labels, label) else true;
     try store.removeNodeLabel(node_id, label);
     if (!carried) return;
     rebuildAdvancedIndexesForLabel(store, label);
-    const graph_name = if (store.getNodePtr(node_id)) |n| n.graph_name else graph_store.DEFAULT_GRAPH_NAME;
-    fts_index_ops.queueRebuildForRemovedLabel(store, graph_name, node_id, label);
+    fts_index_ops.queueRebuildForRemovedLabel(store, if (pinned) |p| p.ptr.graph_name else graph_store.DEFAULT_GRAPH_NAME, node_id, label);
 }
 
 fn hasLabel(labels: []const []const u8, label: []const u8) bool {

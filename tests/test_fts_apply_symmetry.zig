@@ -224,3 +224,29 @@ test "raft GUPD update apply maintains the fulltext index (new term indexed, old
     // re-indexes the node (fts-storage tombstones are permanent per doc_id).
     try testing.expectEqual(@as(usize, 0), try h.searchCount("doc_idx", "zraven"));
 }
+
+test "raft GDEL delete apply that fails leaves the node in the fulltext index; the re-apply takes it out" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const a = testing.allocator;
+
+    try h.run("CREATE INDEX doc_idx FOR (d:Doc) ON (d.body) USING fulltext");
+    try h.run("CREATE (:Doc {body: 'kept zraven doc'})");
+    const store = graph_store.getGlobalStore(a);
+    const ids = store.getNodesByLabel(graph_store.DEFAULT_GRAPH_NAME, "Doc") orelse return error.DocNodeMissing;
+    try testing.expectEqual(@as(usize, 1), ids.len);
+    const nid = ids[0];
+
+    const payload = try cr.serializeDelete(a, graph_store.DEFAULT_GRAPH_NAME, &.{}, &.{nid});
+    defer a.free(payload);
+
+    graph_store.setAdapterWriteFaultForTesting(.delete_node, 0);
+    const failed = cr.applyDeletePayload(a, store, payload);
+    graph_store.setAdapterWriteFaultForTesting(.none, 0);
+    try testing.expectError(error.InjectedAdapterFault, failed);
+    try testing.expect((try store.getNodePtrHydratedChecked(nid)) != null);
+    try testing.expectEqual(@as(usize, 1), try h.searchCount("doc_idx", "zraven"));
+
+    try testing.expectEqual(@as(usize, 1), try cr.applyDeletePayload(a, store, payload));
+    try testing.expectEqual(@as(usize, 0), try h.searchCount("doc_idx", "zraven"));
+}

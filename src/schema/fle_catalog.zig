@@ -34,6 +34,17 @@ pub const SchemaCatalog = struct {
     /// field encrypted at all" answer the read and write paths check first.
     is_global: bool = false,
 
+    /// SEC-011: counts every change to a catalog
+    /// (`security/authorization_epoch.zig`).
+    pub var changes: std.atomic.Value(u64) = .init(0);
+    /// How many of them this thread made (`authorization_epoch.ofRequest`).
+    pub threadlocal var own_changes: u64 = 0;
+
+    fn changed() void {
+        own_changes +%= 1;
+        _ = changes.fetchAdd(1, .acq_rel);
+    }
+
     /// Initialize a new schema catalog
     pub fn init(allocator: std.mem.Allocator) SchemaCatalog {
         return .{
@@ -55,6 +66,7 @@ pub const SchemaCatalog = struct {
     pub fn reset(self: *SchemaCatalog) void {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         self.clearSchemasLocked();
         self.schemas = std.StringHashMap(*annotations.TypeMetadata).init(self.allocator);
@@ -78,6 +90,7 @@ pub const SchemaCatalog = struct {
     ) !void {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         // Check if type already exists
         if (self.schemas.contains(type_name)) {
@@ -312,6 +325,7 @@ pub const SchemaCatalog = struct {
     pub fn removeType(self: *SchemaCatalog, type_name: []const u8) !void {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         if (self.schemas.fetchRemove(type_name)) |kv| {
             destroyTypeMeta(self.allocator, kv.value);
@@ -362,6 +376,7 @@ pub const SchemaCatalog = struct {
     ) !void {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         // Deep-copy the field metadata so the catalog owns all strings.
         // The caller's strings (e.g. AST nodes) may be freed after this call.
@@ -440,6 +455,7 @@ pub const SchemaCatalog = struct {
     ) !void {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         // Get the type metadata (mutable)
         const type_meta = self.schemas.get(type_name) orelse return error.TypeNotFound;
@@ -493,6 +509,7 @@ pub const SchemaCatalog = struct {
     ) !void {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         // Get the type metadata (mutable)
         const type_meta = self.schemas.get(type_name) orelse return error.TypeNotFound;

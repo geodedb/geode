@@ -91,7 +91,14 @@ Returns one row per match with two columns:
 - `node` — the matching node's id
 - `score` — the BM25 relevance score
 
-The optional third argument caps the number of results. The call is reachable
+The optional third argument caps the number of results (0: no cap). It counts
+the hits the user may see: one that a policy hides takes no place in it. The
+engine reads every posting of the query's terms whatever the cap, so a common
+word costs the same time with a cap of 10 as without one; the hits a policy
+hides are checked on the way to the cap. All of it counts against the
+statement's read budget (`GEODE_READ_EXECUTOR_BUDGET_MB`, 53200) and ends when
+the statement is cancelled (57014). The same holds for `phrase` and
+`proximity`. The call is reachable
 over the QUIC wire because results ride the generic GQL Execute+rows protocol —
 **no client, proto, or transport changes are required** to consume them.
 
@@ -222,6 +229,14 @@ After an index exists, ordinary write paths keep it current automatically:
   thread — never a group-commit worker thread — satisfying the fts engine's
   single-writer-thread contract. Bulk-MERGE'd nodes are searchable
   **immediately**, no rebuild required.
+- **A search may see another version than the nodes** — on the bulk paths
+  (simple `CREATE`, bulk `MERGE`, `/*+BATCH*/`) the index is brought up to date
+  after the write, when reads may run again (before the write is answered). A
+  read of another client in between sees the new node, but `geode.fts.*` does
+  not find it yet, or finds it by its old text. The vector indexes behind
+  `knn` are the same. All other parts of a read are of one version; see
+  [ENHANCED_TRANSACTION_ISOLATION.md](ENHANCED_TRANSACTION_ISOLATION.md)
+  (GAP-0959).
 - **After a restart** — the hooks find an index through a label -> index
   registry held in memory. The first hook on a graph after a restart fills
   it from the catalog's fulltext rows (written by CREATE INDEX, removed by

@@ -1055,7 +1055,8 @@ test "store-free scalar reads bypass graph snapshot locks" {
     try testing.expect(std.mem.indexOf(u8, handler, "query_traits.statementPlan(&parse_result.program, &analysis, query_graph_name, homeGraphName(state), .quic)") != null);
     try testing.expect(std.mem.indexOf(u8, traits, "analysis.kind == .rows and analysis.is_store_free and rest_is_noop") != null);
     // SONNY-2749: reads snapshot the graph the program reads (`lock_graph`).
-    try testing.expect(std.mem.indexOf(u8, handler, "snapshotUnderReadLock(gpa, lock_graph)") != null);
+    // GAP-0959: and hold it while the result is built.
+    try testing.expect(std.mem.indexOf(u8, handler, "read_hold_store.begin(gpa, lock_graph, if (live) .live else .copy,") != null);
 }
 
 test "password auth coalesces concurrent identical verifies" {
@@ -2551,13 +2552,14 @@ test "quic count-only reads bypass query snapshot clone" {
 
     try testing.expect(std.mem.indexOf(u8, content, "REQ=REQ-QUIC-HC-008") != null);
     try testing.expect(std.mem.indexOf(u8, content, "REQ=REQ-QUIC-HC-146") != null);
-    const direct_count = std.mem.indexOf(u8, content, "execution.countNodesLabelRefcountFastPath") orelse return error.MissingGraphLockFreeCountPath;
-    const point_read_lock = std.mem.indexOf(u8, content, "graph_store.acquireGraphReadLockTagged(query_graph_name, .point_read)") orelse return error.MissingPointReadLock;
-    try testing.expect(direct_count < point_read_lock);
+    // GAP-0959: the label count reads a live counter, under the graph's locks.
+    const count_hold = std.mem.indexOf(u8, content, "count_hold.begin(gpa, query_graph_name, .live, .point_read)") orelse return error.MissingCountHold;
+    const direct_count = std.mem.indexOf(u8, content, "execution.countNodesLabelRefcountFastPath") orelse return error.MissingLabelCountPath;
+    try testing.expect(count_hold < direct_count);
     const fast_path = std.mem.indexOf(u8, content, "execution.countNodesFastPath") orelse return error.MissingCountFastPath;
-    const snapshot_path = std.mem.indexOf(u8, content, "graph_store.snapshotUnderReadLock(gpa, lock_graph)") orelse return error.MissingSnapshotPath;
+    const snapshot_path = std.mem.indexOf(u8, content, "read_hold_store.begin(gpa, lock_graph, if (live) .live else .copy,") orelse return error.MissingSnapshotPath;
+    try testing.expect(direct_count < fast_path);
     try testing.expect(fast_path < snapshot_path);
-    try testing.expect(std.mem.indexOf(u8, content, "graph_store.acquireGraphReadLockTagged(query_graph_name, .point_read)") != null);
 }
 
 test "quic count fast path batches schema and page responses" {

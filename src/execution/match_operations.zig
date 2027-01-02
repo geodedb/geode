@@ -252,8 +252,8 @@ pub fn passesRowVisibilityFilters(
     reusable_row: *std.StringHashMap(rls.Value),
     node: graph_store.Node,
     filter_tenant: ?[]const u8,
-) bool {
-    return passesTenantFilter(node, filter_tenant) and passesRLSFilter(reusable_row, node);
+) std.mem.Allocator.Error!bool {
+    return passesTenantFilter(node, filter_tenant) and try passesRLSFilter(reusable_row, node);
 }
 
 /// SONNY-2679: can an installed RLS policy deny any row to this session?
@@ -265,15 +265,32 @@ pub fn passesRowVisibilityFilters(
 /// unscoped session without a policy gets the same answer and pays nothing per
 /// hop.
 pub fn rlsMayDenyForSession() bool {
-    const ctx = execution.getActiveContext() orelse return false;
+    return rlsMayDeny(execution.getActiveContext() orelse return false);
+}
+
+/// `rlsMayDenyForSession` for `ctx`, active or not.
+pub fn rlsMayDeny(ctx: *const ExecutionContext) bool {
     if (rlsUsername(ctx) == null) return false;
     return activeRlsPoliciesConfigured();
+}
+
+/// May a row policy hide a row from this session, in any graph? A label deny
+/// holds for an Admin too; the other row policies let an Admin past.
+pub fn sessionUnderRowPolicies(ctx: *const ExecutionContext) bool {
+    const username = rlsUsername(ctx) orelse return false;
+    if (rls_types.getGlobalRLSFilterEngine()) |engine| {
+        if (engine.deniesUser(username)) return true;
+    }
+    if (ctx.role) |r| if (r == .Admin) return false;
+    if (gps.rowPoliciesConfigured()) return true;
+    const expr_engine: *rls.RLSEngine = @ptrCast(@alignCast(rls_types.getGlobalExprRLSEngine() orelse return false));
+    return expr_engine.hasPolicies();
 }
 
 /// The identity RLS is evaluated under: the GPS-resolved principal's username
 /// when one is attached, else the connection user; null when there is neither
 /// (RLS then allows every row). See `passesRLSFilter`.
-fn rlsUsername(ctx: *const ExecutionContext) ?[]const u8 {
+pub fn rlsUsername(ctx: *const ExecutionContext) ?[]const u8 {
     if (ctx.principal) |p| {
         if (p.username) |u| return u;
     }
@@ -283,7 +300,7 @@ fn rlsUsername(ctx: *const ExecutionContext) ?[]const u8 {
 /// SONNY-2679: the RLS half of `passesRowVisibilityFilters`, for a read path
 /// that applies the tenant half itself (graph_algorithms.zig's expression
 /// path uses `tenant_visibility`).
-pub fn passesRowRLSFilter(reusable_row: *std.StringHashMap(rls.Value), node: graph_store.Node) bool {
+pub fn passesRowRLSFilter(reusable_row: *std.StringHashMap(rls.Value), node: graph_store.Node) std.mem.Allocator.Error!bool {
     return passesRLSFilter(reusable_row, node);
 }
 
@@ -385,7 +402,7 @@ pub fn beginTraversalLabelDeny(allocator: std.mem.Allocator, graph: []const u8, 
 /// edge's own properties. No traversal applied either to an edge before, so a
 /// denied relationship, its properties, and every row reached through it were
 /// returned. True (allow) with no active session or no user, as for a node.
-pub fn passesEdgeRLSFilter(reusable_row: *std.StringHashMap(rls.Value), edge: *const graph_store.Edge) bool {
+pub fn passesEdgeRLSFilter(reusable_row: *std.StringHashMap(rls.Value), edge: *const graph_store.Edge) std.mem.Allocator.Error!bool {
     const ctx = execution.getActiveContext() orelse return true;
     const username = rlsUsername(ctx) orelse return true;
     const tables = [_][]const u8{edge.label};
@@ -456,7 +473,7 @@ pub const HopScope = struct {
     }
 
     /// May a traversal return, or step onto, `node`?
-    pub fn nodeVisible(self: *const HopScope, node: *const graph_store.Node) bool {
+    pub fn nodeVisible(self: *const HopScope, node: *const graph_store.Node) std.mem.Allocator.Error!bool {
         if (!std.mem.eql(u8, node.graph_name, self.filter_graph)) return false;
         if (!passesTenantFilter(node.*, self.filter_tenant)) return false;
         if (!self.rls_may_deny) return true;
@@ -472,13 +489,13 @@ pub const HopScope = struct {
     /// passed; the node it reaches is checked before it is bound, and
     /// `stepAllowed` checks it for a variable-length step. A `default` tag
     /// gets no exception (see `edgeTraversable`).
-    pub fn edgeVisible(self: *const HopScope, edge: *const graph_store.Edge) bool {
+    pub fn edgeVisible(self: *const HopScope, edge: *const graph_store.Edge) std.mem.Allocator.Error!bool {
         if (!std.mem.eql(u8, edge.graph_name, self.filter_graph)) return false;
         if (!passesTenantFilterEdge(edge.*, self.filter_tenant)) return false;
         return self.edgeRlsAllows(edge);
     }
 
-    fn edgeRlsAllows(self: *const HopScope, edge: *const graph_store.Edge) bool {
+    fn edgeRlsAllows(self: *const HopScope, edge: *const graph_store.Edge) std.mem.Allocator.Error!bool {
         if (!self.rls_may_deny) return true;
         return passesEdgeRLSFilter(self.rls_row, edge);
     }
@@ -486,9 +503,9 @@ pub const HopScope = struct {
     /// `nodeVisible` for a node in hand, deciding each node once per
     /// traversal. For the end node of a variable-length path, whose every
     /// step `stepAllowed` has already decided.
-    pub fn nodeVisibleCached(self: *HopScope, node: *const graph_store.Node) bool {
+    pub fn nodeVisibleCached(self: *HopScope, node: *const graph_store.Node) std.mem.Allocator.Error!bool {
         if (self.verdicts.get(node.id)) |visible| return visible;
-        const visible = self.nodeVisible(node);
+        const visible = try self.nodeVisible(node);
         // The cache only saves work: a failed insert re-decides next time.
         self.verdicts.put(self.allocator, node.id, visible) catch {};
         return visible;
@@ -497,17 +514,17 @@ pub const HopScope = struct {
     /// `PathIterator`'s gate: may a path be extended by `edge` onto the node
     /// `next_node_id`? A node that resolves nowhere is not visible. The node
     /// is read through a transient copy and its verdict cached; nothing is
-    /// retained in the store.
-    pub fn stepAllowed(self: *HopScope, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) bool {
-        if (!self.edgeVisible(edge)) return false;
+    /// retained in the store. A node that cannot be read fails the traversal.
+    pub fn stepAllowed(self: *HopScope, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool {
+        if (!try self.edgeVisible(edge)) return false;
         if (!self.restrictsNodes()) return true;
         if (self.verdicts.get(next_node_id)) |visible| return visible;
-        const visible = store.decideOnTransientNode(next_node_id, self, decideTransientNode) orelse false;
+        const visible = (try store.decideOnTransientNode(next_node_id, self, decideTransientNode)) orelse false;
         self.verdicts.put(self.allocator, next_node_id, visible) catch {};
         return visible;
     }
 
-    fn decideTransientNode(self: *HopScope, node: *const graph_store.Node) bool {
+    fn decideTransientNode(self: *HopScope, node: *const graph_store.Node) std.mem.Allocator.Error!bool {
         // The RLS row borrows the transient node's properties: empty it
         // before the node is freed.
         defer self.rls_row.clearRetainingCapacity();
@@ -520,7 +537,7 @@ pub const HopScope = struct {
         return .{ .ctx = self, .allowFn = stepAllowedErased };
     }
 
-    fn stepAllowedErased(ctx: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) bool {
+    fn stepAllowedErased(ctx: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool {
         const self: *HopScope = @ptrCast(@alignCast(ctx));
         return self.stepAllowed(store, edge, next_node_id);
     }
@@ -532,7 +549,7 @@ pub const HopScope = struct {
 // or the node passes both label-deny and expression checks.
 /// SONNY-6688: may the active session see `node` under its row policies
 /// (`passesRLSFilter`, as a MATCH decides)? True when no policy can deny it.
-pub fn nodeVisibleUnderSessionRls(allocator: std.mem.Allocator, node: graph_store.Node) bool {
+pub fn nodeVisibleUnderSessionRls(allocator: std.mem.Allocator, node: graph_store.Node) std.mem.Allocator.Error!bool {
     if (!rlsMayDenyForSession()) return true;
     var row = std.StringHashMap(rls.Value).init(allocator);
     defer row.deinit();
@@ -543,7 +560,7 @@ pub fn nodeVisibleUnderSessionRls(allocator: std.mem.Allocator, node: graph_stor
 fn passesRLSFilter(
     reusable_row: *std.StringHashMap(rls.Value),
     node: graph_store.Node,
-) bool {
+) std.mem.Allocator.Error!bool {
     const ctx = execution.getActiveContext() orelse return true;
     // CANARY: REQ=REQ-GPS-WIRE-001; FEATURE="GPS Wire Principal Forwarding"; ASPECT=MatchRLSPrincipalUsername; STATUS=TESTED; TEST=geodetestlab/specs/rls_injection_resistance.yml; OWNER=security; UPDATED=2026-06-11
     // GPS Phase 7 Task 7-6: row-level security must be evaluated under the
@@ -563,7 +580,7 @@ fn passesRLSFilter(
     // "default" (no label entries apply to it), as before.
     const unlabeled = [_][]const u8{"default"};
     const tables: []const []const u8 = if (node.labels.len > 0) node.labels else &unlabeled;
-    if (!gpsRowPoliciesAllow(ctx, username, &node.properties, node.graph_name)) return false;
+    if (!try gpsRowPoliciesAllow(ctx, username, &node.properties, node.graph_name)) return false;
     return rowPoliciesAllow(reusable_row, &node.properties, node.graph_name, tables, node.labels.len > 0, username);
 }
 
@@ -596,7 +613,7 @@ fn gpsRowPoliciesAllow(
     username: []const u8,
     properties: *const graph_store.CompactPropertyMap,
     graph_name: []const u8,
-) bool {
+) std.mem.Allocator.Error!bool {
     if (ctx.role) |r| {
         if (r == .Admin) return true;
     }
@@ -628,7 +645,10 @@ fn gpsRowPoliciesAllow(
 /// visible only if every table allows it (SONNY-2690). A deny entry hides
 /// the row for everyone, admin sessions included; an admin session bypasses
 /// the expression policies. With no expression engine the label entries
-/// decide. Fails closed on a conversion or evaluation error (GAP-0524).
+/// decide. Fails closed on an evaluation error (GAP-0524). Refused memory says
+/// nothing about the row: it is an error, and the statement fails (53200).
+/// It used to hide the row from an answer reported as complete.
+// CANARY: REQ=REQ-AUDIT-ROWSEC-CHECK-ERRORS; FEATURE="RLS Expression Wiring"; ASPECT=RefusedMemoryIsAnError; STATUS=TESTED; TEST=tests/test_audit_rowsec_unreadable_node.zig; OWNER=security; UPDATED=2026-12-23
 fn rowPoliciesAllow(
     reusable_row: *std.StringHashMap(rls.Value),
     properties: *const graph_store.CompactPropertyMap,
@@ -636,7 +656,7 @@ fn rowPoliciesAllow(
     tables: []const []const u8,
     tables_are_labels: bool,
     username: []const u8,
-) bool {
+) std.mem.Allocator.Error!bool {
     const filter_engine = rls_types.getGlobalRLSFilterEngine();
     // A restrictive label entry needs no row: it hides the row at once.
     for (tables) |table| {
@@ -663,14 +683,21 @@ fn rowPoliciesAllow(
     // checks) and for tables with no policies at all, the VM never touches
     // the row, so an empty scratch row is sufficient and the per-property
     // conversion + hash-insert cost vanishes from the per-row hot path. The
-    // row is built at most once, however many tables read it.
+    // row is built at most once, however many tables read it. One hold of the
+    // policies covers this question and the check: a policy replaced in
+    // between was evaluated on a row that was never built for it.
+    // CANARY: REQ=REQ-AUDIT-ROWSEC-ROW-VALUES; FEATURE="RLS Expression Wiring"; ASPECT=OnePolicyHold; STATUS=TESTED; TEST=tests/test_audit_rowsec_row_values.zig; OWNER=security; UPDATED=2026-12-23
+    expr_engine.acquirePoliciesRead();
+    defer expr_engine.releasePoliciesRead();
     const needs_row = for (tables) |table| {
-        if (expr_engine.needsRowDataForTable(.select, graph_name, table)) break true;
+        if (expr_engine.needsRowDataForTableHeld(.select, graph_name, table)) break true;
     } else false;
     if (needs_row) {
         // Reuse the caller's row buffer to avoid one HashMap init/deinit per
         // node. GAP-0524: Fail closed on conversion errors.
-        rls_value_bridge.nodePropertiesToRLSRowInto(reusable_row, properties) catch return false;
+        rls_value_bridge.nodePropertiesToRLSRowInto(reusable_row, properties) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
     } else {
         // Keep the scratch row empty so stale entries from a previous node
         // can never leak into a policy evaluation (hygiene; no allocation).
@@ -689,14 +716,14 @@ fn rowPoliciesAllow(
     const duration = om.DurationTimer.start();
     const allowed = for (tables) |table| {
         const seed = labelSeed(filter_engine, graph_name, table, tables_are_labels, username);
-        const table_allows = expr_engine.checkRowAccessByUsernameSeeded(
+        const table_allows = expr_engine.checkRowAccessByUsernameHeld(
             reusable_row,
             .select,
             username,
             graph_name,
             table,
             seed,
-        ) catch false;
+        ) catch |err| if (@as(anyerror, err) == error.OutOfMemory) return error.OutOfMemory else false;
         if (!table_allows) break false;
     } else true;
     const dur_s = duration.seconds();
@@ -1185,7 +1212,7 @@ pub fn countNodesFastPath(
         break :blk fallback_read_view.getReadStore();
     };
     const n: usize = if (plan.label) |label|
-        store.countNodesByLabel(filter_graph, label, filter_tenant)
+        try store.countNodesByLabelForTenant(filter_graph, label, filter_tenant)
     else
         try store.countNodesForGraph(filter_graph, filter_tenant);
 
@@ -1195,16 +1222,16 @@ pub fn countNodesFastPath(
     return try buildCountFastPathResult(allocator, plan.column_name, n);
 }
 
-// CANARY: REQ=REQ-QUIC-HC-146; FEATURE="QUIC High-Concurrency Reads"; ASPECT=GraphLockFreeLabelCount; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=execution; UPDATED=2026-05-28
+// CANARY: REQ=REQ-QUIC-HC-146; FEATURE="QUIC High-Concurrency Reads"; ASPECT=LabelRefcountCount; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=execution; UPDATED=2026-05-28
 /// Narrow count-only fast path for the QUIC handler's hot read shape.
 ///
 /// The general `countNodesFastPath` must be prepared to scan unlabeled nodes or
 /// tenant-filtered label postings, so the transport handler historically took a
 /// graph SHARED lock before calling it. The common high-concurrency query,
 /// `MATCH (n:<Label>) RETURN count(n)`, can be answered from GraphStore's
-/// maintained graph+label refcount under its own short mutex. That avoids
-/// thousands of graph-rwlock acquisitions during mixed read/write fan-out while
-/// preserving the locked fallback for every broader shape.
+/// maintained graph+label refcount under its own short mutex. The counter moves
+/// while a statement runs, so the caller holds the graph (GAP-0959,
+/// `server/read_regime.zig`).
 pub fn countNodesLabelRefcountFastPath(
     allocator: std.mem.Allocator,
     q: ast.Query,
@@ -4775,7 +4802,7 @@ pub fn executeMultiNodeMatch(allocator: std.mem.Allocator, q: ast.Query, param_n
                 // sibling tenant returned other siblings' rows (proven cross-tenant leak).
                 if (!passesTenantFilter(node.*, filter_tenant)) continue;
                 // GAP-0510: Filter by RLS denied labels
-                if (!passesRLSFilter(&rls_row_local, node.*)) continue;
+                if (!try passesRLSFilter(&rls_row_local, node.*)) continue;
 
                 var matches_pattern = true;
 
@@ -4835,7 +4862,7 @@ pub fn executeMultiNodeMatch(allocator: std.mem.Allocator, q: ast.Query, param_n
             while (try node_iter.next()) |node| {
                 if (!passesTenantFilter(node.*, filter_tenant)) continue;
                 // GAP-0510: Filter by RLS denied labels
-                if (!passesRLSFilter(&rls_row_local, node.*)) continue;
+                if (!try passesRLSFilter(&rls_row_local, node.*)) continue;
 
                 var matches_pattern = true;
 
@@ -5414,7 +5441,7 @@ fn expandVarLengthHop(
         const end_node = try nodes.get(end_id) orelse continue;
         // Graph scoping + tenant + RLS on the endpoint, same as every other
         // seeding site in this executor.
-        if (!scope.nodeVisibleCached(end_node)) continue;
+        if (!try scope.nodeVisibleCached(end_node)) continue;
         if (!matchesLabels(end_node, hop.right.labels)) continue;
         if (!try nodeMatchesProps(allocator, end_node, hop.right.props, prop_env)) continue;
 
@@ -5427,7 +5454,7 @@ fn expandVarLengthHop(
             };
             // GAP-0846 / SONNY-2679: graph and tenant check on every
             // relationship traversed.
-            if (!scope.edgeVisible(ep)) {
+            if (!try scope.edgeVisible(ep)) {
                 edges_ok = false;
                 break;
             }
@@ -5613,7 +5640,7 @@ const MultiChainJoin = struct {
     fn nodeFits(self: MultiChainJoin, scratch: std.mem.Allocator, node: *graph_store.Node, pattern: ast.NodePattern) !bool {
         if (!std.mem.eql(u8, node.graph_name, self.filter_graph)) return false;
         if (!passesTenantFilter(node.*, self.filter_tenant)) return false;
-        if (!passesRLSFilter(self.rls_row, node.*)) return false;
+        if (!try passesRLSFilter(self.rls_row, node.*)) return false;
         if (!matchesLabels(node, pattern.labels)) return false;
         return try nodeMatchesProps(scratch, node, pattern.props, self.prop_env);
     }
@@ -5794,7 +5821,7 @@ const MultiChainJoin = struct {
                         if (scanned % poll_every == 0) try poll();
                         const edge = (try self.store.getEdgePtrHydratedChecked(edge_id)) orelse continue;
                         if (!typeFits(hop.rel.types, edge.label)) continue;
-                        if (!self.scope.edgeVisible(edge)) continue;
+                        if (!try self.scope.edgeVisible(edge)) continue;
                         if (!try matchesEdgeProperties(scratch, edge.*, hop.rel.props)) continue;
                         if (hop.rel.name) |rn| if (b.edge_vars.get(rn)) |bound| if (bound.id != edge.id) continue;
                         const far_id = if (side == 0) edge.to_id else edge.from_id;
@@ -6390,7 +6417,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                 for (label_node_ids.items) |node_id| {
                     const left_node = (try store.getNodePtrForScan(node_id)) orelse continue;
                     if (!passesTenantFilter(left_node.*, filter_tenant)) continue;
-                    if (!passesRLSFilter(&rls_row_local, left_node.*)) continue;
+                    if (!try passesRLSFilter(&rls_row_local, left_node.*)) continue;
                     if (!try nodeMatchesProps(allocator, left_node, left_props, prop_env)) continue;
                     try left_candidates.append(allocator, left_node);
                 }
@@ -6398,7 +6425,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                 var node_iter = store.iterateNodesInGraph(filter_graph);
                 while (try node_iter.next()) |left_node| {
                     if (!passesTenantFilter(left_node.*, filter_tenant)) continue;
-                    if (!passesRLSFilter(&rls_row_local, left_node.*)) continue;
+                    if (!try passesRLSFilter(&rls_row_local, left_node.*)) continue;
                     if (!try nodeMatchesProps(allocator, left_node, left_props, prop_env)) continue;
                     try left_candidates.append(allocator, left_node);
                 }
@@ -6436,7 +6463,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                 // the relaxed storageTenantFilter() label scan (anchor node).
                 if (!passesTenantFilter(left_node.*, filter_tenant)) continue;
                 // GAP-0510: Filter by RLS denied labels
-                if (!passesRLSFilter(&rls_row_local, left_node.*)) continue;
+                if (!try passesRLSFilter(&rls_row_local, left_node.*)) continue;
                 // BUG-731: honor the anchor's inline property predicate.
                 if (!try nodeMatchesProps(allocator, left_node, left_props, prop_env)) continue;
 
@@ -6450,12 +6477,12 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                     if (!MultiChainJoin.typeFits(rel_types, edge.label)) continue;
                     // SONNY-2693: the edge's own tag, like every other hop; the
                     // anchor was checked above and the far node is checked below.
-                    if (!hop_scope.edgeVisible(edge)) continue;
+                    if (!try hop_scope.edgeVisible(edge)) continue;
                     if (!try matchesEdgeProperties(allocator, edge.*, rel_props)) continue;
                     if ((try store.getNodePtrForScan(edge.to_id))) |right_node| {
                         if (!std.mem.eql(u8, right_node.graph_name, filter_graph)) continue;
                         if (!passesTenantFilter(right_node.*, filter_tenant)) continue;
-                        if (!passesRLSFilter(&rls_row_local, right_node.*)) continue;
+                        if (!try passesRLSFilter(&rls_row_local, right_node.*)) continue;
                         if (!matchesLabels(right_node, right_labels)) continue;
                         // BUG-731: honor the right pattern's inline property predicate.
                         if (!try nodeMatchesProps(allocator, right_node, right_props, prop_env)) continue;
@@ -6474,12 +6501,12 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                     if (!MultiChainJoin.typeFits(rel_types, edge.label)) continue;
                     // SONNY-2693: the edge's own tag, like every other hop; the
                     // anchor was checked above and the far node is checked below.
-                    if (!hop_scope.edgeVisible(edge)) continue;
+                    if (!try hop_scope.edgeVisible(edge)) continue;
                     if (!try matchesEdgeProperties(allocator, edge.*, rel_props)) continue;
                     if ((try store.getNodePtrForScan(edge.from_id))) |right_node| {
                         if (!std.mem.eql(u8, right_node.graph_name, filter_graph)) continue;
                         if (!passesTenantFilter(right_node.*, filter_tenant)) continue;
-                        if (!passesRLSFilter(&rls_row_local, right_node.*)) continue;
+                        if (!try passesRLSFilter(&rls_row_local, right_node.*)) continue;
                         if (!matchesLabels(right_node, right_labels)) continue;
                         // BUG-731: honor the right pattern's inline property predicate.
                         if (!try nodeMatchesProps(allocator, right_node, right_props, prop_env)) continue;
@@ -6503,7 +6530,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                 // GAP-0846 follow-up: per-row hierarchy-aware tenant compensator for
                 // the relaxed storageTenantFilter() label scan (anchor node).
                 if (!passesTenantFilter(right_node.*, filter_tenant)) continue;
-                if (!passesRLSFilter(&rls_row_local, right_node.*)) continue;
+                if (!try passesRLSFilter(&rls_row_local, right_node.*)) continue;
                 // BUG-731: honor the right pattern's inline property predicate.
                 if (!try nodeMatchesProps(allocator, right_node, right_props, prop_env)) continue;
 
@@ -6518,12 +6545,12 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                     // GAP-0846 hardening: tenant-check the edge OBJECT itself, not
                     // just its endpoints (symmetry with the left-anchor branch at
                     // ~2813/2834). Fail-closed, cheap string compare.
-                    if (!hop_scope.edgeVisible(edge)) continue;
+                    if (!try hop_scope.edgeVisible(edge)) continue;
                     if (!try matchesEdgeProperties(allocator, edge.*, rel_props)) continue;
                     if ((try store.getNodePtrForScan(edge.from_id))) |left_node| {
                         if (!std.mem.eql(u8, left_node.graph_name, filter_graph)) continue;
                         if (!passesTenantFilter(left_node.*, filter_tenant)) continue;
-                        if (!passesRLSFilter(&rls_row_local, left_node.*)) continue;
+                        if (!try passesRLSFilter(&rls_row_local, left_node.*)) continue;
                         // BUG-731: honor the anchor's inline property predicate.
                         if (!try nodeMatchesProps(allocator, left_node, left_props, prop_env)) continue;
                         var binding = MatchBinding.init(allocator);
@@ -6541,12 +6568,12 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                     if (!MultiChainJoin.typeFits(rel_types, edge.label)) continue;
                     // GAP-0846 hardening: tenant-check the edge OBJECT itself
                     // (symmetry with the left-anchor branch). Fail-closed.
-                    if (!hop_scope.edgeVisible(edge)) continue;
+                    if (!try hop_scope.edgeVisible(edge)) continue;
                     if (!try matchesEdgeProperties(allocator, edge.*, rel_props)) continue;
                     if ((try store.getNodePtrForScan(edge.to_id))) |left_node| {
                         if (!std.mem.eql(u8, left_node.graph_name, filter_graph)) continue;
                         if (!passesTenantFilter(left_node.*, filter_tenant)) continue;
-                        if (!passesRLSFilter(&rls_row_local, left_node.*)) continue;
+                        if (!try passesRLSFilter(&rls_row_local, left_node.*)) continue;
                         // BUG-731: honor the anchor's inline property predicate.
                         if (!try nodeMatchesProps(allocator, left_node, left_props, prop_env)) continue;
                         var binding = MatchBinding.init(allocator);
@@ -6597,7 +6624,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                         // undirected pattern evaluates this edge again below with the
                         // endpoints swapped — skipping the iteration would drop the
                         // reversed orientation that may well satisfy the predicate.
-                        if (hop_scope.edgeVisible(edge_ptr) and std.mem.eql(u8, from_node.graph_name, filter_graph) and std.mem.eql(u8, to_node.graph_name, filter_graph) and passesTenantFilter(from_node.*, filter_tenant) and passesTenantFilter(to_node.*, filter_tenant) and passesRLSFilter(&rls_row_local, from_node.*) and passesRLSFilter(&rls_row_local, to_node.*) and try nodeMatchesProps(allocator, from_node, left_props, prop_env) and try nodeMatchesProps(allocator, to_node, right_props, prop_env)) {
+                        if (try hop_scope.edgeVisible(edge_ptr) and std.mem.eql(u8, from_node.graph_name, filter_graph) and std.mem.eql(u8, to_node.graph_name, filter_graph) and passesTenantFilter(from_node.*, filter_tenant) and passesTenantFilter(to_node.*, filter_tenant) and try passesRLSFilter(&rls_row_local, from_node.*) and try passesRLSFilter(&rls_row_local, to_node.*) and try nodeMatchesProps(allocator, from_node, left_props, prop_env) and try nodeMatchesProps(allocator, to_node, right_props, prop_env)) {
                             var binding = MatchBinding.init(allocator);
                             errdefer binding.deinit();
                             if (hop.left.name) |v| try binding.vars.put(v, from_node);
@@ -6613,7 +6640,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                         // GAP-0846 hardening: edge-object tenant check (symmetry).
                         // BUG-731: endpoints' inline property predicates folded into the
                         // guard — see the note on the .right/.undirected branch above.
-                        if (hop_scope.edgeVisible(edge_ptr) and std.mem.eql(u8, from_node.graph_name, filter_graph) and std.mem.eql(u8, to_node.graph_name, filter_graph) and passesTenantFilter(from_node.*, filter_tenant) and passesTenantFilter(to_node.*, filter_tenant) and passesRLSFilter(&rls_row_local, from_node.*) and passesRLSFilter(&rls_row_local, to_node.*) and try nodeMatchesProps(allocator, to_node, left_props, prop_env) and try nodeMatchesProps(allocator, from_node, right_props, prop_env)) {
+                        if (try hop_scope.edgeVisible(edge_ptr) and std.mem.eql(u8, from_node.graph_name, filter_graph) and std.mem.eql(u8, to_node.graph_name, filter_graph) and passesTenantFilter(from_node.*, filter_tenant) and passesTenantFilter(to_node.*, filter_tenant) and try passesRLSFilter(&rls_row_local, from_node.*) and try passesRLSFilter(&rls_row_local, to_node.*) and try nodeMatchesProps(allocator, to_node, left_props, prop_env) and try nodeMatchesProps(allocator, from_node, right_props, prop_env)) {
                             var binding = MatchBinding.init(allocator);
                             errdefer binding.deinit();
                             if (hop.left.name) |v| try binding.vars.put(v, to_node);
@@ -6635,7 +6662,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
             var node_iter = store.iterateNodesInGraph(filter_graph);
             while (try node_iter.next()) |left_node| {
                 if (!passesTenantFilter(left_node.*, filter_tenant)) continue;
-                if (!passesRLSFilter(&rls_row_local, left_node.*)) continue;
+                if (!try passesRLSFilter(&rls_row_local, left_node.*)) continue;
                 // BUG-731: honor the anchor's inline property predicate.
                 if (!try nodeMatchesProps(allocator, left_node, left_props, prop_env)) continue;
 
@@ -6644,12 +6671,12 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
 
                 for (outgoing_edge_ids) |edge_id| {
                     const edge = (try store.getEdgePtrHydratedChecked(edge_id)) orelse continue;
-                    if (!hop_scope.edgeVisible(edge)) continue;
+                    if (!try hop_scope.edgeVisible(edge)) continue;
                     if (!try matchesEdgeProperties(allocator, edge.*, rel_props)) continue;
                     if ((try store.getNodePtrForScan(edge.to_id))) |right_node| {
                         if (!std.mem.eql(u8, right_node.graph_name, filter_graph)) continue;
                         if (!passesTenantFilter(right_node.*, filter_tenant)) continue;
-                        if (!passesRLSFilter(&rls_row_local, right_node.*)) continue;
+                        if (!try passesRLSFilter(&rls_row_local, right_node.*)) continue;
                         // BUG-731: honor the right pattern's inline property predicate.
                         if (!try nodeMatchesProps(allocator, right_node, right_props, prop_env)) continue;
                         var binding = MatchBinding.init(allocator);
@@ -6664,12 +6691,12 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
 
                 for (incoming_edge_ids) |edge_id| {
                     const edge = (try store.getEdgePtrHydratedChecked(edge_id)) orelse continue;
-                    if (!hop_scope.edgeVisible(edge)) continue;
+                    if (!try hop_scope.edgeVisible(edge)) continue;
                     if (!try matchesEdgeProperties(allocator, edge.*, rel_props)) continue;
                     if ((try store.getNodePtrForScan(edge.from_id))) |right_node| {
                         if (!std.mem.eql(u8, right_node.graph_name, filter_graph)) continue;
                         if (!passesTenantFilter(right_node.*, filter_tenant)) continue;
-                        if (!passesRLSFilter(&rls_row_local, right_node.*)) continue;
+                        if (!try passesRLSFilter(&rls_row_local, right_node.*)) continue;
                         // BUG-731: honor the right pattern's inline property predicate.
                         if (!try nodeMatchesProps(allocator, right_node, right_props, prop_env)) continue;
                         var binding = MatchBinding.init(allocator);
@@ -6700,7 +6727,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                 // the relaxed storageTenantFilter() label scan; also restores the
                 // RLS denied-labels check missing on this index fast path.
                 if (!passesTenantFilter(node.*, filter_tenant)) continue;
-                if (!passesRLSFilter(&rls_row_local, node.*)) continue;
+                if (!try passesRLSFilter(&rls_row_local, node.*)) continue;
                 if (!try nodeMatchesProps(allocator, node, node_pattern.props, prop_env)) continue;
                 var binding = MatchBinding.init(allocator);
                 errdefer binding.deinit();
@@ -6715,7 +6742,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
             var node_iter = store.iterateNodesInGraph(filter_graph);
             while (try node_iter.next()) |node| {
                 if (!passesTenantFilter(node.*, filter_tenant)) continue;
-                if (!passesRLSFilter(&rls_row_local, node.*)) continue;
+                if (!try passesRLSFilter(&rls_row_local, node.*)) continue;
                 if (!try nodeMatchesProps(allocator, node, node_pattern.props, prop_env)) continue;
                 var binding = MatchBinding.init(allocator);
                 errdefer binding.deinit();
@@ -7298,7 +7325,7 @@ fn executeVariableLengthPathTraversal(
         const right_node_ptr = (try store.getNodePtrForScan(right_node_id)) orelse continue;
         // SONNY-2679: the end node passes the session's graph, tenant and RLS
         // scope (every earlier step already did, in the PathIterator).
-        if (!scope.nodeVisibleCached(right_node_ptr)) continue;
+        if (!try scope.nodeVisibleCached(right_node_ptr)) continue;
 
         // CANARY: REQ=REQ-GAP-0912-VARLEN-ENDPOINT-UNIFY; FEATURE="VariableLengthPaths"; ASPECT=EndpointUnification; STATUS=TESTED; TEST=tests/test_gap0912_0913_varlen_semantics.zig; OWNER=execution; UPDATED=2026-07-10
         // GAP-0912: reusing one variable at both pattern endpoints constrains
@@ -7844,7 +7871,7 @@ fn executeSingleHopEdgeTraversal(
                 if (!std.mem.eql(u8, edge.label, rt)) continue;
             }
             // GAP-0509 / SONNY-2679: the edge's graph and tenant.
-            if (!scope.edgeVisible(edge)) continue;
+            if (!try scope.edgeVisible(edge)) continue;
             // Filter by relationship properties if specified
             if (!try matchesEdgeProperties(allocator, edge.*, rel_props_filter)) continue;
 
@@ -7861,7 +7888,7 @@ fn executeSingleHopEdgeTraversal(
             // SONNY-2679: and RLS. The target's label and expression policies
             // were never checked, so `RETURN h.s` read a denied node's
             // properties and `RETURN h` returned it whole.
-            if (!scope.nodeVisible(right_node_ptr)) continue;
+            if (!try scope.nodeVisible(right_node_ptr)) continue;
             // CANARY: REQ=REQ-SONNY-6704-SINGLE-HOP-REPEATED-VAR; FEATURE="RepeatedPatternVariable"; ASPECT=SingleHopEndpointUnify; STATUS=TESTED; TEST=tests/test_sonny6704_single_hop_repeated_variable.zig; OWNER=engine; UPDATED=2026-11-17
             if (endsViolateSharedVariable(left_node_var, right_node_var, left_node.id, right_node_id)) continue;
 
@@ -9691,7 +9718,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                     // Defensive re-check (iterator is already graph-scoped).
                     if (!std.mem.eql(u8, left_node.graph_name, filter_graph)) continue;
                     if (!passesTenantFilter(left_node.*, filter_tenant)) continue;
-                    if (!passesRLSFilter(&rls_row_local, left_node.*)) continue;
+                    if (!try passesRLSFilter(&rls_row_local, left_node.*)) continue;
 
                     // Filter left node by labels if specified
                     if (match_labels.len > 0) {
@@ -9725,7 +9752,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                             if (!std.mem.eql(u8, edge.label, rt)) continue;
                         }
                         // GAP-0509 / SONNY-2679: the edge's graph and tenant.
-                        if (!hop_scope.edgeVisible(edge)) continue;
+                        if (!try hop_scope.edgeVisible(edge)) continue;
                         // Filter by relationship properties
                         if (!try matchesEdgeProperties(allocator, edge.*, rel_props_filter)) continue;
 
@@ -9735,7 +9762,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                         // SONNY-2679: the target's graph, tenant and RLS. This
                         // loop checked none of them, so `count(h)` counted a
                         // denied or foreign node and `collect(h)` returned it.
-                        if (!hop_scope.nodeVisible(right_node_ptr)) continue;
+                        if (!try hop_scope.nodeVisible(right_node_ptr)) continue;
                         // SONNY-6704: one variable at both ends names one node.
                         if (endsViolateSharedVariable(left_node_var, right_node_var, left_node.id, right_node_id)) continue;
 
@@ -9825,7 +9852,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                             if (!std.mem.eql(u8, edge.label, rt)) continue;
                         }
                         // GAP-0509 / SONNY-2679: the edge's graph and tenant.
-                        if (!hop_scope.edgeVisible(edge)) continue;
+                        if (!try hop_scope.edgeVisible(edge)) continue;
                         // Filter by relationship properties
                         if (!try matchesEdgeProperties(allocator, edge.*, rel_props_filter)) continue;
 
@@ -9835,7 +9862,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                         // SONNY-2679: the target's graph, tenant and RLS. This
                         // loop checked none of them, so `count(h)` counted a
                         // denied or foreign node and `collect(h)` returned it.
-                        if (!hop_scope.nodeVisible(right_node_ptr)) continue;
+                        if (!try hop_scope.nodeVisible(right_node_ptr)) continue;
                         // SONNY-6704: one variable at both ends names one node.
                         if (endsViolateSharedVariable(left_node_var, right_node_var, left_node.id, right_node_id)) continue;
 
@@ -9970,7 +9997,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                     // Filter by graph - only include nodes from the current graph
                     if (!std.mem.eql(u8, start_node.graph_name, filter_graph)) continue;
                     if (!passesTenantFilter(start_node.*, filter_tenant)) continue;
-                    if (!passesRLSFilter(&rls_row_local, start_node.*)) continue;
+                    if (!try passesRLSFilter(&rls_row_local, start_node.*)) continue;
 
                     // Filter by left node labels
                     if (match_labels.len > 0) {
@@ -10041,7 +10068,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                         // (nothing on this path was checked, so `count(h)`
                         // counted, and `collect(h)` returned, every node
                         // reachable through a denied one).
-                        if (!hop_scope.nodeVisibleCached(target_node_ptr)) continue;
+                        if (!try hop_scope.nodeVisibleCached(target_node_ptr)) continue;
 
                         // Filter by right node labels (e.g., :Category in MATCH (a)-[*]->(b:Category {name: 'X'}))
                         if (right_labels.len > 0) {
@@ -10228,7 +10255,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                 // Filter by graph - only include nodes from the current graph
                 if (!std.mem.eql(u8, node.graph_name, filter_graph)) continue;
                 if (!passesTenantFilter(node.*, filter_tenant)) continue;
-                if (!passesRLSFilter(&rls_row_local, node.*)) continue;
+                if (!try passesRLSFilter(&rls_row_local, node.*)) continue;
 
                 // Filter by labels if specified
                 if (match_labels.len > 0) {
@@ -10477,7 +10504,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                 // Filter by graph - only include nodes from the current graph
                 if (!std.mem.eql(u8, left_node.graph_name, filter_graph)) continue;
                 if (!passesTenantFilter(left_node.*, filter_tenant)) continue;
-                if (!passesRLSFilter(&rls_row_local, left_node.*)) continue;
+                if (!try passesRLSFilter(&rls_row_local, left_node.*)) continue;
 
                 // Filter left node by labels if specified
                 if (match_labels.len > 0) {
@@ -10692,7 +10719,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                 // Filter by graph - only include nodes from the current graph
                 if (!std.mem.eql(u8, node.graph_name, filter_graph)) continue;
                 if (!passesTenantFilter(node.*, filter_tenant)) continue;
-                if (!passesRLSFilter(&rls_row_local, node.*)) continue;
+                if (!try passesRLSFilter(&rls_row_local, node.*)) continue;
                 if (seek_ids != null) seek_visible += 1;
 
                 // Filter by labels if specified.

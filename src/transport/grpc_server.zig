@@ -71,6 +71,7 @@ const server_flags = geode.server_flags;
 const diagnostics = geode.diagnostics;
 const execution = geode.execution;
 const graph_store = geode.graph_store;
+const read_regime = geode.read_regime;
 const read_budget = geode.read_budget;
 const server_state = geode.server_state;
 const query_runner = geode.query_runner;
@@ -86,6 +87,7 @@ const gql_ast = geode.gql.ast;
 const gql_print = geode.printer;
 const planned_read_runtime = geode.planned_read_runtime;
 const node_scan_stream = geode.node_scan_stream;
+const authorization_epoch = geode.security.authorization_epoch;
 // GAP-0756: SharedQueryOptimizer cross-connection plan cache (parity with QUIC handler).
 const query_plan_cache = geode.query_plan_cache;
 const geode_auth = @import("geode_auth");
@@ -131,6 +133,10 @@ pub const GrpcConfig = struct {
     idle_in_transaction_timeout_ms: u64 = default_idle_in_transaction_timeout_ms,
     session_idle_timeout_ms: u64 = default_session_idle_timeout_ms,
     max_sessions_per_principal: u32 = default_max_sessions_per_principal,
+    /// GEODE_SCAN_QUERY_TIMEOUT_MS, as on QUIC. 0 turns it off.
+    scan_query_timeout_ms: u64 = 300_000,
+    /// GEODE_GRAPH_WRITE_LOCK_TIMEOUT_MS, as on QUIC.
+    graph_write_lock_timeout_ms: u64 = 120_000,
 };
 
 /// SONNY-1560: made `pub` so the flow-control regression suite can drive
@@ -1517,6 +1523,11 @@ fn buildStreamDataPageLocked(state: *server_state.ServerState, allocator: std.me
         defer resp.deinit(allocator);
         return .{ .bytes = try encodeMessage(allocator, resp), .is_final = true };
     };
+    authorization_epoch.check(state.active_result_epoch) catch |err| {
+        var resp = try endStaleResult(state, allocator, err);
+        defer resp.deinit(allocator);
+        return .{ .bytes = try encodeMessage(allocator, resp), .is_final = true };
+    };
 
     const start = state.result_page_index;
 
@@ -1545,18 +1556,27 @@ fn buildStreamDataPageLocked(state: *server_state.ServerState, allocator: std.me
     return .{ .bytes = encoded, .is_final = is_final };
 }
 
+/// SEC-011: a policy or grant changed since the materialised result was
+/// authorized: release it, fail its transaction as any later page's failure
+/// does, and answer `err`.
+fn endStaleResult(state: *server_state.ServerState, allocator: std.mem.Allocator, err: anyerror) !schema.ExecutionResponse {
+    state.resetResult();
+    abortTxnAfterPullFailure(state);
+    const info = proto_util.mapError(err);
+    return buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+}
+
 // CANARY: REQ=REQ-SONNY-2465-GRPC-STREAM-NODE-SCAN; FEATURE="GrpcStreaming"; ASPECT=NodeScanPushedPages; STATUS=TESTED; TEST=tests/test_sonny2465_grpc_stream_node_scan.zig; OWNER=transport; UPDATED=2026-11-13
 /// SONNY-2465: the next pushed page of a node-scan stream (the streamed twin
-/// of handlePull's node-scan branch). A limit a page's WHERE runs into ends
-/// the stream with its SQLSTATE and fails the statement's transaction; the
-/// final page releases the stream. Caller holds `entry.mutex`.
+/// of handlePull's node-scan branch). Any error a page fails with ends the
+/// stream with its SQLSTATE and fails the statement's transaction; the final
+/// page releases the stream. Caller holds `entry.mutex`.
 fn buildNodeScanStreamPage(
     state: *server_state.ServerState,
     active_stream: *node_scan_stream.NodeScanStream,
     allocator: std.mem.Allocator,
 ) !PageResult {
     var page_result = active_stream.buildNextPage(allocator, grpc_stream_page_size) catch |err| {
-        if (!geode.eval.isResourceLimitError(err)) return err;
         state.resetResult();
         abortTxnAfterPullFailure(state);
         const info = proto_util.mapError(err);
@@ -3528,31 +3548,26 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             defer if (failed_in_txn) abortFailedTransaction(state, lock_graph, query_traits.endsTransactionLast(&parse_result.program));
 
             var graph_lock_handle: ?graph_store.GraphLockHandle = null;
-            // GAP-0753: Read path takes the shared graph lock only long
-            // enough to capture a QueryReadSession snapshot; downstream
-            // parse + plan + execute + row materialization runs against the
-            // snapshot without holding the graph lock. Mutations still take
-            // the exclusive writer lock for their full duration.
-            //
-            // GAP-0805 (M1.3): Simple point-reads bypass the deep-clone
-            // snapshot path and use a zero-copy `PointReadView` while
-            // holding the shared read lock across the short execute window.
-            // Falls back cleanly to the snapshot path on init failure or
-            // when the plan isn't flagged as a point read.
-            var read_session: ?graph_store.QueryReadSession = null;
-            var point_read_view: ?graph_store.PointReadView = null;
-            var prev_active_read_store: ?*graph_store.GraphStore = null;
+            // GAP-0959: a read holds its graphs while its whole result is built
+            // (`read_regime`), and lets go before anything is sent. GAP-0753
+            // let go once a copy was taken, but not everything reads the copy.
+            // Mutations take the exclusive writer lock for their full duration.
+            var read_hold_store: read_regime.ReadHold = undefined;
+            var read_hold: ?*read_regime.ReadHold = null;
+            // Set for a node scan that may be streamed, on a snapshot of its
+            // own: begun below when it is not.
+            var read_hold_deferred = false;
             if (needs_store_lock) {
                 if (write_locked) {
                     // Mutations: exclusive writer lock held across execute to
                     // prevent HashMap rehash races (GAP-0001, CWE-362/CWE-416).
-                    // SONNY-2749: the graph the program writes; no deadline.
+                    // SONNY-2749: the graph the program writes.
                     // SONNY-2799: or the graph whose transaction it ends.
-                    graph_lock_handle = graph_store.acquireProgramWriteLockCancelable(lock_graph, query_graph_name, std.math.maxInt(u64)) catch |err| blk: {
+                    graph_lock_handle = graph_store.acquireProgramWriteLockCancelable(lock_graph, query_graph_name, graph_store.monoNanosNowPub() +| store.config.graph_write_lock_timeout_ms *| std.time.ns_per_ms) catch |err| blk: {
                         // SONNY-3028: CREATE GRAPH of a new graph, or DROP
                         // GRAPH IF EXISTS of a missing one: no lock to take.
                         if (err == error.GraphNotFound and stmt_plan.lock_graph_may_be_missing) break :blk null;
-                        const info = proto_util.mapError(err);
+                        const info = proto_util.mapError(if (err == error.Deadline) error.GraphWriteLockTimeout else err);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
@@ -3566,72 +3581,33 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     // No live fallback: it would hold one graph's lock.
                     const read_graphs = try query_traits.programDataGraphList(allocator, &parse_result.program, query_graph_name, homeGraphName(state));
                     defer allocator.free(read_graphs);
-                    if (graph_store.snapshotUnderReadLocks(allocator, read_graphs, &exec_context)) |session| {
-                        read_session = session;
-                        prev_active_read_store = graph_store.pushActiveQueryReadStore(
-                            read_session.?.store(),
-                        );
-                    } else |err| {
+                    read_hold_store.beginSeveral(allocator, read_graphs, &exec_context) catch |err| {
                         const info = proto_util.mapError(err);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
-                    }
-                } else if (stmt_plan.point_read and !execution.wouldEvaluateRLS()) {
-                    // GAP-0805: zero-copy point-read view scoped by the
-                    // shared read lock (handle kept alive until defer).
-                    // NOTE: RLS-evaluating reads bypass this path (wouldEvaluateRLS()
-                    // returns true) and fall through to the snapshot path below, so
-                    // the SHARED rwlock is released before per-node row construction.
-                    graph_lock_handle = graph_store.acquireGraphReadLockTagged(lock_graph, .point_read);
-                    const store_ref = graph_store.getWritableGlobalStore(allocator);
-                    if (graph_store.PointReadView.init(store_ref)) |view| {
-                        point_read_view = view;
-                        prev_active_read_store = graph_store.pushActiveQueryReadStore(
-                            point_read_view.?.store(),
-                        );
-                    } else |_| {
-                        if (graph_lock_handle) |h| graph_store.releaseGraphLock(h);
-                        graph_lock_handle = null;
-                        if (graph_store.snapshotUnderReadLock(allocator, lock_graph)) |session| {
-                            read_session = session;
-                            prev_active_read_store = graph_store.pushActiveQueryReadStore(
-                                read_session.?.store(),
-                            );
-                        } else |_| {
-                            graph_lock_handle = graph_store.acquireGraphReadLockTagged(lock_graph, .fallback);
-                        }
-                    }
-                } else if (readServedEngineDirect(state, &analysis)) {
-                    // GAP-0900 / GAP-0902 (scan/analytical no-clone): the read is
-                    // served ENGINE-DIRECT in the `.rows` arm below — by
-                    // `node_scan_stream` (bounded scan / projection / WHERE /
-                    // count) OR, for single-chain ORDER BY / DISTINCT / aggregate
-                    // / WHERE-count, by the storage-native planned-read + fast
-                    // paths. All read only the needed properties straight from the
-                    // storage adapter (never the cache map) and never consume the
-                    // active read store. Skip the O(all-nodes) QueryReadSession
-                    // deep-clone — under the bounded node cache it materialized
-                    // every evicted node into an O(N)-resident snapshot (the RSS
-                    // balloon). See the same fix + rationale in
-                    // src/server/quic_connection_handler.zig. Snapshot isolation,
-                    // FLE decrypt-on-read, and tenant filtering are preserved; RLS
-                    // reads stay on the snapshot path (excluded by the predicate).
+                    };
+                    read_hold = &read_hold_store;
+                } else if (readServedEngineDirect(state, &analysis) and
+                    analysis.target.?.* == .Query and node_scan_stream.isEligible(&analysis.target.?.Query, sessionTenantId(state)))
+                {
+                    // GAP-0900: `node_scan_stream` reads the engine.
+                    read_hold_deferred = true;
                 } else {
-                    // Reads: snapshot under the shared reader lock, then
-                    // release immediately. Executor reads from the thread-
-                    // local active-snapshot store installed below.
-                    if (graph_store.snapshotUnderReadLock(allocator, lock_graph)) |session| {
-                        read_session = session;
-                        prev_active_read_store = graph_store.pushActiveQueryReadStore(
-                            read_session.?.store(),
-                        );
-                    } else |_| {
-                        // Snapshot path unavailable (e.g. legacy no-adapter
-                        // test path): fall back to the wide-scope shared
-                        // reader lock, same semantics as GAP-0752.
-                        graph_lock_handle = graph_store.acquireGraphReadLockTagged(lock_graph, .fallback);
-                    }
+                    // The graph the program reads (`lock_graph`, SONNY-2749).
+                    // No O(graph) copy for a point read (GAP-0805) nor for a
+                    // read served from the engine (GAP-0900, GAP-0902): with
+                    // the node cache bounded, the copy brought every evicted
+                    // node into memory.
+                    const live = (stmt_plan.point_read and !execution.wouldEvaluateRLS()) or
+                        readServedEngineDirect(state, &analysis);
+                    read_hold_store.begin(allocator, lock_graph, if (live) .live else .copy, if (stmt_plan.point_read) .point_read else .snapshot) catch |err| {
+                        const info = proto_util.mapError(err);
+                        var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+                        defer resp.deinit(allocator);
+                        return encodeMessage(allocator, resp);
+                    };
+                    read_hold = &read_hold_store;
                 }
             }
             var lock_released = false;
@@ -3676,21 +3652,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         rebuildPendingIndexes(allocator, lock_graph, &pending_index_rebuilds, null);
                     }
                 }
-                // GAP-0753: Always pop the active-store thread-local and
-                // deinit the session on every exit path, including early
-                // returns on error.
-                if (read_session) |*session| {
-                    graph_store.popActiveQueryReadStore(prev_active_read_store);
-                    session.deinit();
-                }
-                // GAP-0805 (M1.3): mirror cleanup for the zero-copy point-read
-                // view. The graph_lock_handle above scopes the read lock that
-                // guarantees snapshot consistency; PointReadView.deinit is a
-                // no-op (doesn't own the lock).
-                if (point_read_view) |*view| {
-                    graph_store.popActiveQueryReadStore(prev_active_read_store);
-                    view.deinit();
-                }
+                if (read_hold) |h| h.deinit();
                 // GAP-0755: Always pop scratch allocator + return arena to
                 // pool on every exit path.
                 if (scratch_installed) {
@@ -3758,14 +3720,9 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
 
                     if (target_stmt.* == .Query) {
                         var planned_query = target_stmt.Query;
-                        if (planned_read_runtime.executeProfiledIfSupported(
-                            allocator,
-                            &planned_query,
-                            exec_context,
-                            bindings.names,
-                            bindings.values,
-                            true,
-                        ) catch |err| {
+                        const job: read_regime.ProfileJob = .{ .allocator = allocator, .query = &planned_query, .source = target_stmt.Query, .context = exec_context, .param_names = bindings.names, .param_values = bindings.values, .reads = read_hold != null };
+                        const profiled = if (read_hold) |h| h.run(job, true) else job.run();
+                        if (profiled catch |err| {
                             failed_in_txn = true;
                             const info = proto_util.mapError(err);
                             var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
@@ -3798,11 +3755,11 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                             }
 
                             const store_ptr = graph_store.getGlobalStore(allocator);
-                            const profile_node_count: u64 = @intCast(store_ptr.getNodeCount());
-                            const profile_edge_count: u64 = @intCast(store_ptr.getEdgeCount());
+                            const profile_node_count, const profile_edge_count = planned_read_runtime.profileStoreCounts(store_ptr, &exec_context);
                             const profile_is_dirty = store_ptr.isDirty();
 
                             if (needs_store_lock) {
+                                if (read_hold) |h| h.releaseLocks();
                                 if (graph_lock_handle) |h| {
                                     // GAP-0511: Release lock before index rebuild
                                     graph_store.releaseGraphLock(h);
@@ -3814,7 +3771,10 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                             if (rls_filter.getGlobalRLSFilterEngine()) |rls_engine| {
                                 if (state.authenticated_user) |auth_user| {
                                     const rls_graph = state.sessionGraph(); // SONNY-2776: the graph the rows came from
-                                    _ = rls_filter.applyRLSFilter(allocator, &owned_planned.result, rls_engine, auth_user, rls_graph) catch |err| return postFilterErrorResponse(allocator, err);
+                                    _ = rls_filter.applyRLSFilter(allocator, &owned_planned.result, rls_engine, auth_user, rls_graph) catch |err| {
+                                        failed_in_txn = true;
+                                        return postFilterErrorResponse(allocator, err);
+                                    };
                                 }
                             }
 
@@ -3843,7 +3803,9 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     // SONNY-6596: the version-1 PROFILE reports this measured time.
                     const legacy_start_ns = profile_payload.monotonicNs();
                     _ = execution.takeExactSeek();
-                    var exec_result = execution.executeStatementWithContext(allocator, target_stmt.*, exec_context) catch |err| {
+                    const legacy_job: read_regime.StatementJob = .{ .allocator = allocator, .statement = target_stmt, .context = exec_context, .reads = read_hold != null };
+                    const legacy_run = if (read_hold) |h| h.run(legacy_job, true) else legacy_job.run();
+                    var exec_result = legacy_run catch |err| {
                         failed_in_txn = true;
                         const info = proto_util.mapError(err);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
@@ -3876,12 +3838,16 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     if (rls_filter.getGlobalRLSFilterEngine()) |rls_engine| {
                         if (state.authenticated_user) |auth_user| {
                             const rls_graph = state.sessionGraph(); // SONNY-2776: the graph the rows came from
-                            _ = rls_filter.applyAlgorithmRLSFilter(allocator, &exec_result, rls_engine, store_ptr, auth_user, rls_graph) catch |err| return postFilterErrorResponse(allocator, err);
+                            if (rls_filter.rowsAreProcedureColumns(&parse_result.program)) _ = rls_filter.applyAlgorithmRLSFilter(allocator, &exec_result, rls_engine, store_ptr, auth_user, rls_graph) catch |err| {
+                                failed_in_txn = true;
+                                return postFilterErrorResponse(allocator, err);
+                            };
                         }
                     }
 
                     // #564: Release lock after execution, before serialization/network I/O
                     if (needs_store_lock) {
+                        if (read_hold) |h| h.releaseLocks();
                         if (graph_lock_handle) |h| {
                             // GAP-0511: Release lock before index rebuild
                             graph_store.releaseGraphLock(h);
@@ -3898,16 +3864,20 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     if (rls_filter.getGlobalRLSFilterEngine()) |rls_engine| {
                         if (state.authenticated_user) |auth_user| {
                             const rls_graph = state.sessionGraph(); // SONNY-2776: the graph the rows came from
-                            _ = rls_filter.applyRLSFilter(allocator, &exec_result, rls_engine, auth_user, rls_graph) catch |err| return postFilterErrorResponse(allocator, err);
+                            _ = rls_filter.applyRLSFilter(allocator, &exec_result, rls_engine, auth_user, rls_graph) catch |err| {
+                                failed_in_txn = true;
+                                return postFilterErrorResponse(allocator, err);
+                            };
                         }
                     }
+                    const profile_node_count, const profile_edge_count = planned_read_runtime.profileStoreCounts(store_ptr, &exec_context);
                     const profile_msg = try profile_payload.buildProfilePayload(allocator, traits, exec_result.rows.len, .{
                         .compact = store.config.compact_profile,
                         .include_mem_curve = store.config.memcurve_profile,
                         .disable_estimates = store.config.disable_estimates,
                         .committed_txns = state.global_commit_ts,
-                        .graph_store_nodes = @intCast(store_ptr.getNodeCount()),
-                        .graph_store_edges = @intCast(store_ptr.getEdgeCount()),
+                        .graph_store_nodes = profile_node_count,
+                        .graph_store_edges = profile_edge_count,
                         .graph_store_dirty = store_ptr.isDirty(),
                         .flagger_findings = exec_result.flags.items,
                         .union_part_count = analysis.union_part_count,
@@ -3956,11 +3926,12 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                                     // deadline backstop so a gRPC node scan can
                                     // never linger unboundedly (holding the
                                     // SHARED read lock / burning CPU) if its
-                                    // client goes away. 300 s default mirrors the
-                                    // QUIC path's scan_query_timeout_ms default.
-                                    active_stream.deadline_mono_ns = node_scan_stream.monoNanosNowForDeadline() + 300_000 * std.time.ns_per_ms;
+                                    // client goes away, as on the QUIC path.
+                                    const timeout_ms = store.config.scan_query_timeout_ms;
+                                    active_stream.deadline_mono_ns = if (timeout_ms == 0) 0 else node_scan_stream.monoNanosNowForDeadline() +| timeout_ms *| std.time.ns_per_ms;
 
                                     if (needs_store_lock) {
+                                        if (read_hold) |h| h.releaseLocks();
                                         if (graph_lock_handle) |h| {
                                             // GAP-0511: Release lock before index rebuild
                                             graph_store.releaseGraphLock(h);
@@ -4008,7 +3979,20 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         }
                     }
 
-                    var exec_result = execution.executeProgramWithContext(allocator, &parse_result.program, exec_context) catch |err| {
+                    if (read_hold_deferred) {
+                        read_hold_store.begin(allocator, lock_graph, .live, .snapshot) catch |err| {
+                            const info = proto_util.mapError(err);
+                            var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+                            defer resp.deinit(allocator);
+                            return encodeMessage(allocator, resp);
+                        };
+                        read_hold = &read_hold_store;
+                    }
+                    const job: read_regime.ProgramJob = .{ .allocator = allocator, .program = &parse_result.program, .context = exec_context, .reads = read_hold != null };
+                    // GAP-0959: a program of one statement reads and does
+                    // nothing else, so it can run again.
+                    const executed = if (read_hold) |h| h.run(job, parse_result.program.statements.len == 1) else job.run();
+                    var exec_result = executed catch |err| {
                         failed_in_txn = true;
                         const info = proto_util.mapError(err);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
@@ -4039,13 +4023,17 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         if (rls_filter.getGlobalRLSFilterEngine()) |rls_engine| {
                             if (state.authenticated_user) |auth_user| {
                                 const rls_graph = state.sessionGraph(); // SONNY-2776: the graph the rows came from
-                                _ = rls_filter.applyAlgorithmRLSFilter(allocator, &exec_result, rls_engine, algo_store, auth_user, rls_graph) catch |err| return postFilterErrorResponse(allocator, err);
+                                if (rls_filter.rowsAreProcedureColumns(&parse_result.program)) _ = rls_filter.applyAlgorithmRLSFilter(allocator, &exec_result, rls_engine, algo_store, auth_user, rls_graph) catch |err| {
+                                    failed_in_txn = true;
+                                    return postFilterErrorResponse(allocator, err);
+                                };
                             }
                         }
                     }
 
                     // #564: Release lock after execution, before serialization/network I/O
                     if (needs_store_lock) {
+                        if (read_hold) |h| h.releaseLocks();
                         if (graph_lock_handle) |h| {
                             // GAP-0511: Release lock before index rebuild
                             graph_store.releaseGraphLock(h);
@@ -4062,7 +4050,10 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     if (rls_filter.getGlobalRLSFilterEngine()) |rls_engine| {
                         if (state.authenticated_user) |auth_user| {
                             const rls_graph = state.sessionGraph(); // SONNY-2776: the graph the rows came from
-                            _ = rls_filter.applyRLSFilter(allocator, &exec_result, rls_engine, auth_user, rls_graph) catch |err| return postFilterErrorResponse(allocator, err);
+                            _ = rls_filter.applyRLSFilter(allocator, &exec_result, rls_engine, auth_user, rls_graph) catch |err| {
+                                failed_in_txn = true;
+                                return postFilterErrorResponse(allocator, err);
+                            };
                         }
                     }
 
@@ -4107,6 +4098,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     exec_result.deinit(allocator);
                     store_result = true;
                     state.active_result_values = duped;
+                    state.active_result_epoch = authorization_epoch.ofRequest(); // SEC-011
                     state.active_result = true;
                     state.result_page_index = 0;
                     state.result_ordered = ordered;
@@ -4193,7 +4185,6 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
         // SONNY-3251 (round 15, F6): a limit a page's WHERE ran into ends
         // the stream with its SQLSTATE.
         var page_result = active_stream.buildNextPage(allocator, req.page_size) catch |err| {
-            if (!geode.eval.isResourceLimitError(err)) return err;
             state.resetResult();
             // SONNY-3348 (round 19, m2): a later page's failure fails the
             // transaction the statement ran in, as its first page's would.
@@ -4229,6 +4220,11 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
         defer resp.deinit(allocator);
         const pull_resp = schema.PullResponse{ .response = resp };
         return encodeMessage(allocator, pull_resp);
+    };
+    authorization_epoch.check(state.active_result_epoch) catch |err| {
+        var resp = try endStaleResult(state, allocator, err);
+        defer resp.deinit(allocator);
+        return encodeMessage(allocator, schema.PullResponse{ .response = resp });
     };
 
     const start = state.result_page_index;

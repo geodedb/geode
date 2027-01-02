@@ -362,6 +362,14 @@ pub fn decide(allocator: std.mem.Allocator, req: *const DecisionRequest) !Policy
             .reason_code = "policy_deny",
         });
     }
+    if (view) |v| {
+        if (closedByRefusedPolicy(v.refused(), req.principal, req.action, req.resource)) {
+            return cacheAndReturn(cache_key, PolicyDecision{
+                .kind = .deny,
+                .reason_code = "unusable_policy_record",
+            });
+        }
+    }
 
     // CANARY: REQ=REQ-GPS-METADATA-000; FEATURE="GPS Metadata Isolation"; ASPECT=DecideShowMetadata; STATUS=TESTED; TEST=tests/test_gps_show_metadata.zig; OWNER=security; UPDATED=2026-05-20
     // show_metadata is always allowed at the decision layer for authenticated
@@ -595,6 +603,42 @@ fn denyPolicyIn(policies: []const @import("policy_catalog.zig").Policy, allocato
     return false;
 }
 
+// CANARY: REQ=REQ-AUDIT-ROWSEC-UNUSABLE-POLICIES; FEATURE="GPS Policy Evaluation"; ASPECT=RefusedRecordClosesGraph; STATUS=TESTED; TEST=tests/test_audit_rowsec_unusable_policies.zig; OWNER=security; UPDATED=2026-12-23
+/// A stored policy that could not be loaded closes the graph it belongs to
+/// ("*": every graph) to everyone but an Admin: reads, writes, schema changes
+/// and field decryption. Binding the graph and the metadata listings stay as
+/// they are.
+fn closedByRefusedPolicy(refused: []const @import("policy_catalog.zig").RefusedPolicy, principal: *const principal_mod.Principal, action: Action, resource: ResourceRef) bool {
+    if (refused.len == 0 or !closableAction(action) or isAdmin(principal)) return false;
+    for (refused) |*r| {
+        if (r.enabled and scopeCovers(r.scope_graph, resource)) return true;
+    }
+    return false;
+}
+
+/// As `closedByRefusedPolicy`, for a request that touches every graph.
+fn closedOnAnyGraph(refused: []const @import("policy_catalog.zig").RefusedPolicy, principal: *const principal_mod.Principal) bool {
+    if (refused.len == 0 or isAdmin(principal)) return false;
+    for (refused) |*r| {
+        if (r.enabled) return true;
+    }
+    return false;
+}
+
+fn closableAction(action: Action) bool {
+    return switch (action) {
+        .read, .match_, .write, .create, .update, .delete, .schema, .decrypt_field => true,
+        else => false,
+    };
+}
+
+fn isAdmin(principal: *const principal_mod.Principal) bool {
+    for (principal.roles) |role_name| {
+        if (std.mem.eql(u8, role_name, "Admin")) return true;
+    }
+    return false;
+}
+
 // CANARY: REQ=REQ-SONNY-2753-GRAPH-SCOPED-DENY; FEATURE="GPS Policy Evaluation"; ASPECT=EveryGraphDeny; STATUS=TESTED; TEST=tests/test_sonny2753_graph_scoped_deny.zig; OWNER=security; UPDATED=2026-11-11
 /// SONNY-2753: does an enabled deny-effect policy for `action` (by
 /// `policyMatchesAction`) whose USING expression holds for `principal` apply
@@ -614,7 +658,7 @@ fn denyOnAnyGraph(allocator: std.mem.Allocator, principal: *const principal_mod.
     for (actions) |action| {
         if (denyOnAnyGraphIn(view.policies(), allocator, principal, action)) return true;
     }
-    return false;
+    return closedOnAnyGraph(view.refused(), principal);
 }
 
 fn denyOnAnyGraphIn(policies: []const @import("policy_catalog.zig").Policy, allocator: std.mem.Allocator, principal: *const principal_mod.Principal, action: Action) bool {
@@ -639,7 +683,8 @@ fn denyOnGraph(allocator: std.mem.Allocator, principal: *const principal_mod.Pri
     const view = cat.acquireRead();
     defer view.release();
     const req = DecisionRequest{ .principal = principal, .action = action, .resource = .{ .graph = graph } };
-    return denyPolicyIn(view.policies(), allocator, &req);
+    return denyPolicyIn(view.policies(), allocator, &req) or
+        closedByRefusedPolicy(view.refused(), principal, action, req.resource);
 }
 
 /// Does `policy`'s USING expression hold for `req`? The trivial "true" holds.
@@ -746,12 +791,14 @@ pub const RowSession = struct {
     attributes: []const principal_mod.AttributeMap.Entry = &.{},
 };
 
-/// Does `policy` filter rows: enabled, compiled with a row condition, and for
-/// READ or MATCH (the only actions DDL accepts a row condition for)?
+// CANARY: REQ=REQ-AUDIT-ROWSEC-UNUSABLE-POLICIES; FEATURE="GPS Policy Evaluation"; ASPECT=UncompiledPolicyHidesRows; STATUS=TESTED; TEST=tests/test_audit_rowsec_unusable_policies.zig; OWNER=security; UPDATED=2026-12-23
+/// Does `policy` filter rows: enabled, for READ or MATCH (the only actions
+/// DDL accepts a row condition for), and with a row condition or a USING text
+/// that does not compile (`PolicyCatalog.decidesRows`)? The second kind was
+/// left out, so a row condition that no longer compiled stopped filtering.
 fn isRowPolicy(policy: *const @import("policy_catalog.zig").Policy) bool {
     if (!policy.enabled) return false;
-    const compiled = if (policy.compiled) |*c| c else return false;
-    if (!compiled.reads_row) return false;
+    if (!@import("policy_catalog.zig").PolicyCatalog.decidesRows(policy)) return false;
     for (policy.actions) |a| {
         if (a == .read or a == .match_) return true;
     }
@@ -770,6 +817,9 @@ pub fn rowPoliciesConfigured() bool {
     const cat = pc.getGlobalCatalog() orelse return false;
     const view = cat.acquireRead();
     defer view.release();
+    for (view.refused()) |*r| {
+        if (r.enabled) return true;
+    }
     if (cat.row_condition_policies == 0) return false;
     for (view.policies()) |*policy| {
         if (isRowPolicy(policy)) return true;
@@ -781,8 +831,12 @@ pub fn rowPoliciesConfigured() bool {
 /// May `session` read a row of `graph_name` whose properties `row` reads,
 /// under the policies with row conditions (`owner = current_user()`)?
 ///
-/// The row policies that apply are the enabled READ / MATCH policies with a
-/// row condition whose scope is `*` or `graph_name`. With none, the row is
+/// A policy whose USING text does not compile, and a stored policy record
+/// that could not be loaded, hide every row in their scope: what they were
+/// written to keep back is not known. (The caller lets an Admin past.)
+///
+/// The other row policies that apply are the enabled READ / MATCH policies
+/// with a row condition whose scope is `*` or `graph_name`. With none, the row is
 /// visible (they are an overlay, as other RLS policies are). Otherwise, as in
 /// PostgreSQL, the row is visible only if at least one allow policy's
 /// condition holds for it and no deny policy's condition does.
@@ -794,12 +848,16 @@ pub fn rowPoliciesConfigured() bool {
 /// cannot be read) does not hold for an allow policy and does hold for a deny
 /// policy. AND / OR propagate an unknown comparison with three-valued logic
 /// (`policy_expression.evaluateTruth`) before that decision (SONNY-4878).
-pub fn rowPoliciesAllow(allocator: std.mem.Allocator, session: RowSession, graph_name: []const u8, row: @import("policy_expression.zig").RowAccessor) bool {
+/// Refused memory is an error, not a decision about the row.
+pub fn rowPoliciesAllow(allocator: std.mem.Allocator, session: RowSession, graph_name: []const u8, row: @import("policy_expression.zig").RowAccessor) std.mem.Allocator.Error!bool {
     const policy_expression = @import("policy_expression.zig");
     const pc = @import("policy_catalog.zig");
     const cat = pc.getGlobalCatalog() orelse return true;
     const view = cat.acquireRead();
     defer view.release();
+    for (view.refused()) |*r| {
+        if (r.enabled and rowPolicyScopeMatches(r.scope_graph, graph_name)) return false;
+    }
     if (cat.row_condition_policies == 0) return true;
 
     var attrs: ?SessionAttributes = null;
@@ -811,12 +869,13 @@ pub fn rowPoliciesAllow(allocator: std.mem.Allocator, session: RowSession, graph
     for (view.policies()) |*policy| {
         if (!isRowPolicy(policy)) continue;
         if (!rowPolicyScopeMatches(policy.scope_graph, graph_name)) continue;
-        const cexpr = &policy.compiled.?;
+        const cexpr = if (policy.compiled) |*c| c else return false;
 
         var entries: []const policy_expression.AttributeEntry = &.{};
         if (cexpr.reads_attributes) {
             if (attrs == null and !attrs_failed) {
-                attrs = SessionAttributes.resolve(allocator, session.attributes, session.username) catch blk: {
+                attrs = SessionAttributes.resolve(allocator, session.attributes, session.username) catch |err| blk: {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
                     attrs_failed = true;
                     break :blk null;
                 };
@@ -1065,11 +1124,15 @@ fn policyMatchesAction(policy: @import("policy_catalog.zig").Policy, action: Act
 /// a request changes every graph at once, `denyOnAnyGraph` applies a deny on
 /// any graph explicitly.
 fn policyCovers(policy: @import("policy_catalog.zig").Policy, resource: ResourceRef) bool {
-    if (std.mem.eql(u8, policy.scope_graph, "*")) return true;
+    return scopeCovers(policy.scope_graph, resource);
+}
+
+fn scopeCovers(scope_graph: []const u8, resource: ResourceRef) bool {
+    if (std.mem.eql(u8, scope_graph, "*")) return true;
     return switch (resource) {
-        .graph => |g| std.mem.eql(u8, policy.scope_graph, g),
-        .node => |n| std.mem.eql(u8, policy.scope_graph, n.graph),
-        .edge => |e| std.mem.eql(u8, policy.scope_graph, e.graph),
+        .graph => |g| std.mem.eql(u8, scope_graph, g),
+        .node => |n| std.mem.eql(u8, scope_graph, n.graph),
+        .edge => |e| std.mem.eql(u8, scope_graph, e.graph),
         .database, .tenant, .procedure, .metadata => false,
     };
 }

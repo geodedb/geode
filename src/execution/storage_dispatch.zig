@@ -334,6 +334,7 @@ const tde_table = std.StaticStringMap(TdeHandler).initComptime(.{
     .{ "tde.test_kms_wrap_unwrap", handleTdeTestKmsWrapUnwrap },
     .{ "tde.test_kms_attestation", handleTdeTestKmsAttestation },
 });
+pub const tde_names = tde_table.keys();
 
 // CANARY: REQ=REQ-SONNY-6340-NO-FABRICATED-PROCEDURES; FEATURE="TDEProcedures"; ASPECT=RefuseFabricated; STATUS=TESTED; TEST=tests/test_sonny6340_no_fabricated_procedures.zig; OWNER=security; UPDATED=2026-11-12
 /// SONNY-6340 / SONNY-6342: TDE procedures that reported work they did not
@@ -405,6 +406,7 @@ const tde_refused_set = std.StaticStringMap(void).initComptime(.{
     // and WAL encryption off vs on).
     .{ "tde.measure_overhead", {} },
 });
+pub const tde_refused_names = tde_refused_set.keys();
 
 /// Execute a TDE procedure. Returns null if not recognized.
 pub fn executeTde(
@@ -930,6 +932,7 @@ const cdc_table = std.StaticStringMap(CdcHandler).initComptime(.{
     .{ "cdc.stop", handleCdcStop },
     .{ "cdc.start", handleCdcStart },
 });
+pub const cdc_names = cdc_table.keys();
 
 // CANARY: REQ=REQ-SONNY-6570-CDC-REFUSED-PROCEDURES; FEATURE="CDCProcedures"; ASPECT=RefuseNotImplemented; STATUS=TESTED; TEST=tests/test_sonny6570_cdc_honesty.zig; OWNER=cdc; UPDATED=2026-11-15
 /// SONNY-6570: the procedures that cannot answer truthfully while change
@@ -975,6 +978,7 @@ const cdc_refused = std.StaticStringMap([]const u8).initComptime(.{
     .{ "cdc.set_retention_policy", "the engine retains no change events" },
     .{ "cdc.cleanup_expired_events", "the engine retains no change events to clean up" },
 });
+pub const cdc_refused_names = cdc_refused.keys();
 
 threadlocal var t_cdc_refusal_buf: [512]u8 = undefined;
 threadlocal var t_cdc_refusal_len: usize = 0;
@@ -1012,10 +1016,11 @@ pub fn isAuditedCdcChange(proc_name: []const u8) bool {
 /// the tenant-bound stream (`cdc_capture`) for the session's verified
 /// tenant only, and answer under strict tenancy.
 pub fn isTenantBoundCdcProcedure(proc_name: []const u8) bool {
-    return std.mem.eql(u8, proc_name, "cdc.subscribe") or
-        std.mem.eql(u8, proc_name, "cdc.get_events") or
-        std.mem.eql(u8, proc_name, "cdc.status");
+    return cdc_tenant_bound.has(proc_name);
 }
+
+const cdc_tenant_bound = std.StaticStringMap(void).initComptime(.{ .{"cdc.subscribe"}, .{"cdc.get_events"}, .{"cdc.status"} });
+pub const cdc_tenant_bound_names = cdc_tenant_bound.keys();
 
 /// Execute a CDC procedure. Returns null if not recognized.
 pub fn executeCdc(
@@ -1027,6 +1032,8 @@ pub fn executeCdc(
     // SONNY-7102 / SONNY-7111: under strict tenancy only the tenant-bound
     // procedures answer; the process-wide CDC surface is refused.
     if (isCdcProcedure(proc_name) and !isTenantBoundCdcProcedure(proc_name)) try refuseCdcUnderStrictTenancy();
+    // A name in none of these tables is not registered and does not run.
+    if (!(cdc_tenant_bound.has(proc_name) or cdc_refused.has(proc_name) or cdc_table.has(proc_name))) return null;
     if (std.mem.eql(u8, proc_name, "cdc.subscribe")) return try handleCdcSubscribe(allocator, call_stmt, context);
     if (std.mem.eql(u8, proc_name, "cdc.get_events")) return try handleCdcGetEvents(allocator, call_stmt, context);
     if (std.mem.eql(u8, proc_name, "cdc.status")) return try handleCdcStatus(allocator, call_stmt, context);
@@ -1399,6 +1406,7 @@ const fle_table = std.StaticStringMap(FleHandler).initComptime(.{
     .{ "geode.fle.getfieldconfig", handleGeodeFleGetfieldconfig },
     .{ "geode.fle.listencryptedfields", handleGeodeFleListencryptedfields },
 });
+pub const fle_names = fle_table.keys();
 
 /// Execute a FLE procedure. Returns null if not recognized.
 pub fn executeFle(
@@ -1852,6 +1860,7 @@ const storage_table = std.StaticStringMap(StorageHandler).initComptime(.{
     .{ "geode.storage.stats", handleGeodeStorageStats },
     .{ "geode.storage.integrity", handleGeodeStorageIntegrity },
 });
+pub const storage_names = storage_table.keys();
 
 /// Execute a Storage procedure. Returns null if not recognized.
 pub fn executeStorage(
@@ -1866,9 +1875,15 @@ pub fn executeStorage(
     return null;
 }
 
+// CANARY: REQ=REQ-AUDIT-ROWSEC-COUNTS; FEATURE="RLS Query Enforcement"; ASPECT=StorageNumbersAdminOnly; STATUS=TESTED; TEST=tests/test_audit_rowsec_counts_wire.zig; OWNER=security; UPDATED=2026-12-24
 /// SONNY-6700: storage administration, Admin only (`fle_admin.requireAdminFor`)
-/// and audited. `proc_name` is lowercase.
+/// and audited. `proc_name` is lowercase. geode.storage.stats and .integrity
+/// too: the engine counts every row, those a policy hides as well.
 pub fn isStorageAdministrationProcedure(proc_name: []const u8) bool {
+    return isStorageScrub(proc_name) or storage_table.has(proc_name);
+}
+
+pub fn isStorageScrub(proc_name: []const u8) bool {
     return std.mem.eql(u8, proc_name, "geode.storage.scrub");
 }
 

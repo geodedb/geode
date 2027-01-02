@@ -18,6 +18,53 @@ Before this, every backup was written unencrypted, whatever the key.
 - The key must be a 64-character hexadecimal string.
 - Example: `export GEODE_TDE_KEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f`
 
+### Stored Policies That Cannot Be Used
+
+**Breaking Change:** a stored policy that cannot be used now withholds data
+instead of being left out. Before this, a row policy whose USING expression no
+longer compiled stopped filtering, so every user could read every row, and a
+damaged policy record was skipped with a warning.
+
+- A READ or MATCH policy whose USING expression does not compile hides every
+  row in its graph from everyone but an Admin.
+- A damaged policy record closes its graph to everyone but an Admin. If its
+  graph cannot be read, every graph is closed.
+
+This can also affect an old grant that never had a row condition. If users
+suddenly see no rows, or get 42501, after the upgrade, check this first.
+
+**Action Required:**
+
+- After the first start, look in the server log for `a stored policy cannot be
+  used`. Each of these ERROR lines names the policy, its graph and the cause.
+- As an Admin, run `SHOW POLICIES`. The rows with `valid = false` are the
+  affected policies, and `reason` says why. Copy the row, including `using`,
+  before you change anything.
+- Repair each one: `DROP POLICY <name>`, then write it again with
+  `CREATE POLICY`, using an expression that this version accepts. Between the
+  two statements the restriction is not in force, so do this while users
+  cannot connect. For a policy that is no longer needed, the `DROP` is enough.
+- For a name that is not an identifier, use
+  `CALL geode.auth.policy_delete('<name>')`.
+- If a damaged record no longer matches its signature, the server does not start
+  (`AuthChainTampered`). Find out first how the record was changed. Then run
+  `geode auth reseal --data-dir <dir>`, start the server, and repair the policy
+  as above.
+- A damaged record shows NULL in `actions` and `using`, because its contents
+  are not known. Take them from your own records or from a backup.
+- A damaged `geode.rls.*` restriction is listed as `policy_record_<number>`.
+  Drop it, then add it again with `CALL geode.rls.add_deny_policy(...)` or
+  `CALL geode.rls.add_attribute_policy(...)`.
+
+`ALTER POLICY <name> SET ENABLED false` takes a policy with a bad expression out
+of force. It then restricts nothing.
+
+`SHOW POLICIES` and `CALL geode.auth.policy_list()` have a new last column,
+`reason`. A client that expects a fixed number of columns must be changed.
+
+See [GPS Policy DDL](security/gps-policy-ddl.md), "Policies that cannot be
+used".
+
 ### Encrypted Stores Written by graph_storage 0.4.11 or Older
 
 **Breaking Change (SONNY-6441, SONNY-6452):** with `GEODE_TDE_KEY` set,

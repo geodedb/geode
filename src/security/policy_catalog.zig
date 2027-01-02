@@ -52,6 +52,20 @@ pub const Policy = struct {
     compiled: ?policy_expression.CompiledExpression = null,
 };
 
+// CANARY: REQ=REQ-AUDIT-ROWSEC-UNUSABLE-POLICIES; FEATURE="GPS Policy Persistence"; ASPECT=RefusedRecord; STATUS=TESTED; TEST=tests/test_audit_rowsec_unusable_policies.zig; OWNER=security; UPDATED=2026-12-23
+/// A stored policy that could not be loaded. While `enabled` it closes
+/// `scope_graph` ("*": every graph) to everyone but an Admin
+/// (`gps.closedByRefusedPolicy`, `gps.rowPoliciesAllow`): what it was written
+/// to restrict is not known. The listings show it with `reason`; DROP POLICY
+/// by `name` takes it away.
+pub const RefusedPolicy = struct {
+    name: []const u8,
+    scope_graph: []const u8,
+    enabled: bool,
+    /// Static text: the cause and the property, never a stored value.
+    reason: []const u8,
+};
+
 /// Arguments for adding a new policy.  Separate from Policy so that callers
 /// do not need to pre-allocate slices before calling addPolicy.
 pub const PolicySpec = struct {
@@ -94,6 +108,9 @@ pub const PolicyCatalog = struct {
     // Use ArrayList which in Zig 0.16 is the unmanaged form: allocator passed
     // per-operation rather than stored inside the list.
     policies: std.ArrayList(Policy),
+    /// Guarded by `rwlock` as `policies` is. Not in `listPolicies`: there is
+    /// no policy to evaluate.
+    refused: std.ArrayList(RefusedPolicy) = .empty,
     // CANARY: REQ=REQ-SONNY-2756-POLICY-CATALOG-LOCK; FEATURE="GPS Policy Evaluation"; ASPECT=CatalogRwLock; STATUS=TESTED; TEST=tests/test_sonny2756_policy_catalog_concurrency.zig; OWNER=security; UPDATED=2026-11-11
     /// SONNY-2756: guards `policies` and every policy's fields. `gps.decide`
     /// (and its helpers), SHOW POLICIES, SHOW GRANTS FOR,
@@ -117,8 +134,8 @@ pub const PolicyCatalog = struct {
     /// again (a waiting writer would deadlock both), so `decide` takes it
     /// once and its helpers never nest.
     rwlock: std.Io.RwLock = .init,
-    /// How many policies have a compiled row condition (enabled or not), so
-    /// the read path can skip the row-policy scan in O(1) when there are none.
+    /// How many policies decide rows (`decidesRows`; enabled or not), so the
+    /// read path can skip the row-policy scan in O(1) when there are none.
     row_condition_policies: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) PolicyCatalog {
@@ -139,6 +156,10 @@ pub const PolicyCatalog = struct {
             return self.cat.policies.items;
         }
 
+        pub fn refused(self: ReadView) []const RefusedPolicy {
+            return self.cat.refused.items;
+        }
+
         pub fn release(self: ReadView) void {
             self.cat.rwlock.unlockShared(lock_io);
         }
@@ -150,13 +171,16 @@ pub const PolicyCatalog = struct {
         return .{ .cat = self };
     }
 
-    /// SONNY-2756: is there a policy named `name`?
+    /// SONNY-2756: is there a policy named `name`, usable or not?
     pub fn contains(self: *PolicyCatalog, name: []const u8) bool {
-        return self.enabledOf(name) != null;
+        const view = self.acquireRead();
+        defer view.release();
+        return self.nameTakenLocked(name);
     }
 
     /// SONNY-2756: the enabled flag of the policy named `name`, or null when
-    /// there is none.
+    /// there is none that ALTER POLICY can change (a refused one has no
+    /// contents to change).
     pub fn enabledOf(self: *PolicyCatalog, name: []const u8) ?bool {
         const view = self.acquireRead();
         defer view.release();
@@ -177,11 +201,17 @@ pub const PolicyCatalog = struct {
         for (self.policies.items) |*existing| {
             if (std.mem.eql(u8, existing.name, name)) return true;
         }
+        for (self.refused.items) |*existing| {
+            if (std.mem.eql(u8, existing.name, name)) return true;
+        }
         return false;
     }
 
-    fn hasRowCondition(compiled: ?policy_expression.CompiledExpression) bool {
-        return if (compiled) |c| c.reads_row else false;
+    // CANARY: REQ=REQ-AUDIT-ROWSEC-UNUSABLE-POLICIES; FEATURE="GPS Policy Persistence"; ASPECT=UncompiledDecidesRows; STATUS=TESTED; TEST=tests/test_audit_rowsec_unusable_policies.zig; OWNER=security; UPDATED=2026-12-23
+    /// Does `p` decide rows: does it compare a row's property, or is it not
+    /// usable (`policyIsValid`), so that no row it covers may be shown?
+    pub fn decidesRows(p: *const Policy) bool {
+        return if (p.compiled) |c| c.reads_row else !policyIsValid(p);
     }
 
     pub fn deinit(self: *PolicyCatalog) void {
@@ -194,6 +224,28 @@ pub const PolicyCatalog = struct {
             if (p.compiled) |*c| c.deinit();
         }
         self.policies.deinit(self.allocator);
+        for (self.refused.items) |r| self.freeRefused(r);
+        self.refused.deinit(self.allocator);
+    }
+
+    fn freeRefused(self: *PolicyCatalog, r: RefusedPolicy) void {
+        self.allocator.free(r.name);
+        self.allocator.free(r.scope_graph);
+    }
+
+    /// Add a stored policy that could not be loaded; its name and scope are
+    /// copied.
+    pub fn addRefused(self: *PolicyCatalog, r: RefusedPolicy) !void {
+        const name = try self.allocator.dupe(u8, r.name);
+        errdefer self.allocator.free(name);
+        const scope = try self.allocator.dupe(u8, r.scope_graph);
+        errdefer self.allocator.free(scope);
+        self.rwlock.lockUncancelable(lock_io);
+        defer self.rwlock.unlock(lock_io);
+        if (self.nameTakenLocked(name)) return error.PolicyAlreadyExists;
+        try self.refused.append(self.allocator, .{ .name = name, .scope_graph = scope, .enabled = r.enabled, .reason = r.reason });
+        _ = policy_version.incrementPolicyVersion();
+        if (decision_cache.getGlobalCache()) |c| c.invalidateAll();
     }
 
     // CANARY: REQ=REQ-RLS-POLICY-COMPILE-ERROR-AT-DDL; FEATURE="GPS Policy DDL"; ASPECT=CompileFailureMode; STATUS=TESTED; TEST=tests/test_rls_policy_ddl.zig; OWNER=security; UPDATED=2026-08-25
@@ -352,7 +404,7 @@ pub const PolicyCatalog = struct {
             .enabled = args.enabled,
             .compiled = compiled,
         });
-        if (hasRowCondition(compiled)) self.row_condition_policies += 1;
+        if (decidesRows(&self.policies.items[self.policies.items.len - 1])) self.row_condition_policies += 1;
         // CANARY: REQ=REQ-GPS-DIST-001; FEATURE="GPS PolicyVersion"; ASPECT=PolicyCatalogAddBump; STATUS=TESTED; TEST=tests/test_gps_policy_version.zig; OWNER=security; UPDATED=2026-05-20
         _ = policy_version.incrementPolicyVersion();
         // CANARY: REQ=REQ-GPS-CACHE-001; FEATURE="GPS Decision Cache"; ASPECT=PolicyCatalogAddInvalidate; STATUS=TESTED; TEST=tests/test_gps_decision_cache.zig; OWNER=security; UPDATED=2026-05-20
@@ -369,7 +421,7 @@ pub const PolicyCatalog = struct {
         while (i < self.policies.items.len) : (i += 1) {
             if (std.mem.eql(u8, self.policies.items[i].name, name)) {
                 var removed = self.policies.orderedRemove(i);
-                if (hasRowCondition(removed.compiled)) self.row_condition_policies -= 1;
+                if (decidesRows(&removed)) self.row_condition_policies -= 1;
                 self.allocator.free(removed.name);
                 self.allocator.free(removed.scope_graph);
                 self.allocator.free(removed.expression_source);
@@ -382,6 +434,14 @@ pub const PolicyCatalog = struct {
                 if (decision_cache.getGlobalCache()) |c| c.invalidateAll();
                 return;
             }
+        }
+        for (self.refused.items, 0..) |r, at| {
+            if (!std.mem.eql(u8, r.name, name)) continue;
+            _ = self.refused.orderedRemove(at);
+            self.freeRefused(r);
+            _ = policy_version.incrementPolicyVersion();
+            if (decision_cache.getGlobalCache()) |c| c.invalidateAll();
+            return;
         }
         return error.PolicyNotFound;
     }
@@ -417,6 +477,11 @@ pub const PolicyCatalog = struct {
     /// and `geode.auth.policy_list` report this as `valid`.
     pub fn policyIsValid(p: *const Policy) bool {
         return p.compiled != null or std.mem.eql(u8, p.expression_source, "true");
+    }
+
+    /// Why `p` is not usable, for the listings' `reason`; null when it is.
+    pub fn invalidReason(p: *const Policy) ?[]const u8 {
+        return if (policyIsValid(p)) null else "the USING expression does not compile";
     }
 
     /// SONNY-2732: how many policies are not `policyIsValid` (logged at
@@ -465,6 +530,9 @@ pub const PolicyCatalog = struct {
         if (rename_to) |new_name| {
             if (!std.mem.eql(u8, new_name, name)) {
                 for (self.policies.items) |*other| {
+                    if (std.mem.eql(u8, other.name, new_name)) return error.PolicyAlreadyExists;
+                }
+                for (self.refused.items) |*other| {
                     if (std.mem.eql(u8, other.name, new_name)) return error.PolicyAlreadyExists;
                 }
             }

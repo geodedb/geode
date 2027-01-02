@@ -334,14 +334,12 @@ pub const EnvironmentConfig = struct {
     // GEODE_QUIC_HELLO_READ_TIMEOUT_MS when slower clients require a wider
     // post-handshake application-auth window.
     quic_hello_read_timeout_ms: u64 = 1_000,
-    // FIX #1 (scan cancellation): per-query wall-clock budget for a streaming
-    // node scan (`NodeScanStream`). When non-zero, a scan whose total wall-clock
-    // exceeds this is canceled at the next batch boundary (releases its per-graph
-    // SHARED read lock and ends the stream) — a backstop against lingering scans
-    // that keep burning CPU + lock churn after their client has disconnected but
-    // the close was not (yet) observed. Generous by default so legitimate large
-    // analytical scans complete; 0 disables the deadline. Override via
-    // GEODE_SCAN_QUERY_TIMEOUT_MS.
+    // FIX #1 (scan cancellation), GAP-0959: how long a read may take, the
+    // waits before it and, for a node scan (`NodeScanStream`), the fetching of
+    // its pages included. After it the read ends with 57014, so a lingering
+    // read cannot hold its graph's writers back for good. Generous by default
+    // so legitimate large analytical reads complete; 0 disables the deadline.
+    // Override via GEODE_SCAN_QUERY_TIMEOUT_MS.
     scan_query_timeout_ms: u64 = 300_000,
 };
 
@@ -602,6 +600,9 @@ pub fn initialize(
 
     // Process environment variables
     const env_config = try processEnvironmentVariables(allocator, memcurve_profile_ref);
+    // GAP-0959: for every read and every bulk write, on QUIC and gRPC.
+    geode.read_budget.read_timeout_ns.store(env_config.scan_query_timeout_ms *| std.time.ns_per_ms, .monotonic);
+    geode.read_gate.writer_timeout_ns.store(env_config.graph_write_lock_timeout_ms *| std.time.ns_per_ms, .monotonic);
 
     // Apply ORDER BY key policy
     const order_expr = if (order_keys_mode_expr) true else env_config.order_keys_expr;

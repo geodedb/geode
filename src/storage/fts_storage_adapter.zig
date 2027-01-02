@@ -811,6 +811,23 @@ pub const FtsStorageAdapter = struct {
         term: []const u8,
         max_results: usize,
     ) ![]Hit {
+        return self.searchPolled(name, allocator, term, max_results, null);
+    }
+
+    /// Asked every `poll_every` postings of a search; its error ends the
+    /// search, and the index is let go of as on every other way out.
+    pub const Poll = *const fn () error{ ReadQueryBudgetExceeded, ReadQueryCancelled }!void;
+    pub const poll_every = 256;
+
+    /// `search` that a cancelled statement, or one over its budget, ends.
+    pub fn searchPolled(
+        self: *FtsStorageAdapter,
+        name: []const u8,
+        allocator: std.mem.Allocator,
+        term: []const u8,
+        max_results: usize,
+        poll: ?Poll,
+    ) ![]Hit {
         const ie = try self.requireIndex(name);
         defer self.releaseIndex(ie);
 
@@ -821,6 +838,7 @@ pub const FtsStorageAdapter = struct {
             var it = try fts.TermIterator.init(allocator, ie.engine, term);
             defer it.deinit();
             while (try it.next()) |m| {
+                if (poll) |p| if (hits.items.len % poll_every == 0) try p();
                 try hits.append(allocator, .{ .node_id = m.doc_id, .score = m.score });
             }
         }
@@ -828,14 +846,8 @@ pub const FtsStorageAdapter = struct {
         // Sort by score DESC; tie-break on node_id ASC for deterministic order.
         std.mem.sort(Hit, hits.items, {}, lessByScoreDesc);
 
-        const n = if (max_results == 0)
-            hits.items.len
-        else
-            @min(max_results, hits.items.len);
-
-        const out = try allocator.alloc(Hit, n);
-        @memcpy(out, hits.items[0..n]);
-        return out;
+        if (max_results != 0 and max_results < hits.items.len) return allocator.dupe(Hit, hits.items[0..max_results]);
+        return hits.toOwnedSlice(allocator);
     }
 
     fn lessByScoreDesc(_: void, a: Hit, b: Hit) bool {
@@ -861,6 +873,7 @@ pub const FtsStorageAdapter = struct {
         name: []const u8,
         allocator: std.mem.Allocator,
         term: []const u8,
+        poll: ?Poll,
     ) ![]PositionalHit {
         const ie = try self.requireIndex(name);
         defer self.releaseIndex(ie);
@@ -875,6 +888,7 @@ pub const FtsStorageAdapter = struct {
             var it = try fts.TermIterator.init(allocator, ie.engine, term);
             defer it.deinit();
             while (try it.next()) |m| {
+                if (poll) |p| if (hits.items.len % poll_every == 0) try p();
                 const pos_copy = try allocator.dupe(u32, m.positions);
                 errdefer allocator.free(pos_copy);
                 try hits.append(allocator, .{

@@ -501,8 +501,8 @@ test "row verdicts are decided per session, never served from an earlier session
     const alice: gps.RowSession = .{ .username = "alice", .tenant_id = null, .active_graph = null };
     const bob: gps.RowSession = .{ .username = "bob", .tenant_id = null, .active_graph = null };
     for (0..3) |_| {
-        try testing.expect(gps.rowPoliciesAllow(testing.allocator, alice, "g", alice_row.accessor()));
-        try testing.expect(!gps.rowPoliciesAllow(testing.allocator, bob, "g", alice_row.accessor()));
+        try testing.expect(try gps.rowPoliciesAllow(testing.allocator, alice, "g", alice_row.accessor()));
+        try testing.expect(!try gps.rowPoliciesAllow(testing.allocator, bob, "g", alice_row.accessor()));
     }
 }
 
@@ -565,8 +565,8 @@ test "a row-condition policy survives a restart and still filters rows" {
     policy_catalog.setGlobalCatalog(&cat);
     defer policy_catalog.clearGlobalCatalog();
     const bob_row = TestRow{ .entries = &.{.{ "owner", .{ .string = "bob" } }} };
-    try testing.expect(gps.rowPoliciesAllow(allocator, .{ .username = "bob", .tenant_id = null, .active_graph = null }, "g", bob_row.accessor()));
-    try testing.expect(!gps.rowPoliciesAllow(allocator, .{ .username = "alice", .tenant_id = null, .active_graph = null }, "g", bob_row.accessor()));
+    try testing.expect(try gps.rowPoliciesAllow(allocator, .{ .username = "bob", .tenant_id = null, .active_graph = null }, "g", bob_row.accessor()));
+    try testing.expect(!try gps.rowPoliciesAllow(allocator, .{ .username = "alice", .tenant_id = null, .active_graph = null }, "g", bob_row.accessor()));
 }
 
 // ---------------------------------------------------------------------------

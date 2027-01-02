@@ -89,6 +89,15 @@ pub fn retireMigratedGrantPolicies(
                 return err;
             };
         }
+        // A damaged one restricts nothing either.
+        for (view.refused()) |r| {
+            if (!std.mem.startsWith(u8, r.name, migrated_policy_prefix)) continue;
+            const name = try allocator.dupe(u8, r.name);
+            names.append(allocator, name) catch |err| {
+                allocator.free(name);
+                return err;
+            };
+        }
     }
 
     var retired: u32 = 0;

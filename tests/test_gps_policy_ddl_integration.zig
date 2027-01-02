@@ -113,7 +113,9 @@ test "E2E: CREATE POLICY then SHOW POLICIES returns it; DROP removes it" {
     // SHOW POLICIES -- should list p1
     var show_res = try h.exec("SHOW POLICIES;");
     defer show_res.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 6), show_res.columns.len);
+    try std.testing.expectEqual(@as(usize, 7), show_res.columns.len);
+    try std.testing.expectEqualStrings("reason", show_res.columns[6]);
+    try std.testing.expect(show_res.rows[0][6] == .Null);
     try std.testing.expectEqual(@as(usize, 1), show_res.rows.len);
     try std.testing.expectEqualStrings("name", show_res.columns[0]);
     try std.testing.expectEqualStrings("graph", show_res.columns[1]);
@@ -226,6 +228,6 @@ test "SHOW POLICIES on empty catalog returns no rows" {
 
     var res = try h.exec("SHOW POLICIES;");
     defer res.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 6), res.columns.len);
+    try std.testing.expectEqual(@as(usize, 7), res.columns.len);
     try std.testing.expectEqual(@as(usize, 0), res.rows.len);
 }

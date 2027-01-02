@@ -56,6 +56,8 @@ const dispatch_table = std.StaticStringMap(MetaHandler).initComptime(.{
     .{ "dbms.procedures", handleDbmsProcedures },
     .{ "dbms.functions", handleDbmsFunctions },
 });
+/// The procedures registered here.
+pub const names = dispatch_table.keys();
 
 // ---- Uniform-signature wrappers ----
 
@@ -120,7 +122,7 @@ pub fn executeDbLabelsForTest(allocator: std.mem.Allocator, store: *graph_store.
 /// session has no user (no policy applies, as for a MATCH: `passesRLSFilter`).
 /// The user is the forwarded principal's when one is attached (GPS Phase 7),
 /// else the connection's.
-fn sessionLabelPolicies(allocator: std.mem.Allocator, ctx: ExecutionContext) !?rls_types.RLSFilterEngine.LabelPolicySnapshot {
+pub fn sessionLabelPolicies(allocator: std.mem.Allocator, ctx: ExecutionContext) !?rls_types.RLSFilterEngine.LabelPolicySnapshot {
     const engine = rls_types.getGlobalRLSFilterEngine() orelse return null;
     const principal_user: ?[]const u8 = if (ctx.principal) |p| p.username else null;
     const username = principal_user orelse ctx.user orelse return null;

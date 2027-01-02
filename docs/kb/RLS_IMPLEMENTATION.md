@@ -107,7 +107,7 @@ This document describes the comprehensive Row-Level Security (RLS) implementatio
   `invalid`, and logs a warning, so that a grammar change cannot brick
   startup. The GPS catalog (`CREATE POLICY`) has the same split. SHOW
   POLICIES and `CALL geode.auth.policy_list()` show a policy kept that way
-  with `valid = false`, and startup logs how many there are.
+  with `valid = false` and the `reason`, and startup logs an ERROR for each.
   `CALL geode.rls.add_attribute_policy` accepts only identifiers
   (`[A-Za-z_][A-Za-z0-9_]*`) for its row property and attribute key, because
   both are pasted into the policy text.
@@ -170,6 +170,9 @@ This document describes the comprehensive Row-Level Security (RLS) implementatio
   ```
 
   `row.cls = NULL` is UNKNOWN for every row, as in SQL. Use `IS NULL`.
+
+  A policy cannot compare a date, a list, a vector or another structured value.
+  Such a field is not NULL, and every comparison with it is UNKNOWN.
 
   A principal attribute is stored as a string. Compared with an integer
   field, it must be an optional `-` followed by ASCII digits, within the

@@ -151,15 +151,25 @@ fn readSource(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 }
 
 /// Every call of a post-filter in `src` answers its error with `answer`, and
-/// there are `want` of them.
+/// there are `want` of them. A materialized read (GAP-0959) lets go of its
+/// graph locks first: then the handler is a block of exactly these two
+/// statements.
 fn expectEveryCallAnswers(src: []const u8, answer: []const u8, want: usize) !void {
+    const prefix = "catch |err| ";
+    try testing.expect(std.mem.startsWith(u8, answer, prefix));
+    const block = [_][]const u8{ "if (read_hold) |h| h.releaseLocks();", answer[prefix.len..], "};" };
     var calls: usize = 0;
     var lines = std.mem.splitScalar(u8, src, '\n');
     while (lines.next()) |line| {
         const at = std.mem.indexOf(u8, line, "rls_filter.apply") orelse continue;
         if (std.mem.indexOf(u8, line[0..at], "//") != null) continue;
         calls += 1;
-        if (std.mem.indexOf(u8, line, answer) == null) {
+        const in_block = std.mem.endsWith(u8, line, prefix ++ "{");
+        const answered = if (in_block) for (block) |statement| {
+            const next = lines.next() orelse break false;
+            if (!std.mem.eql(u8, std.mem.trim(u8, next, " "), statement)) break false;
+        } else true else std.mem.indexOf(u8, line, answer) != null;
+        if (!answered) {
             std.debug.print("a post-filter result is not answered: {s}\n", .{std.mem.trim(u8, line, " ")});
             return error.PostFilterFailsOpen;
         }

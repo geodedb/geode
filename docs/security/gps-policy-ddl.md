@@ -119,13 +119,59 @@ and the statement fails.
 
 At startup, a stored value longer than its field could only have come from
 an older or foreign writer. It used to be cut to fit, and the cut text was
-compiled as a different policy. Now it is loaded fail-closed: the policy is
-kept, grants nothing, and lists as invalid.
+compiled as a different policy. Now a USING text that is too long never
+compiles, and a name or graph that is too long makes the record damaged (see
+below).
 
 `SHOW POLICIES` (fifth column) and `CALL geode.auth.policy_list()` (third
-column) show `valid`. It is false for a stored policy whose USING expression
-no longer compiles, which is kept fail-closed until it is rewritten. Startup
-logs how many stored policies are invalid.
+column) show `valid`, and both show `reason` in their last column. `valid` is
+false for a stored policy that cannot be used, and `reason` then says why. For
+a usable policy `reason` is NULL.
+
+| Listing | Columns |
+|---|---|
+| `SHOW POLICIES` | `name`, `graph`, `actions`, `enabled`, `valid`, `using`, `reason` |
+| `CALL geode.auth.policy_list()` | `name`, `scope_graph`, `valid`, `condition`, `reason` |
+
+## Policies that cannot be used
+
+A policy that cannot be used must not make more visible than it would if it
+worked. What it was written to restrict is not known, so it withholds
+everything in its scope from everyone but an Admin:
+
+| What is stored | Effect while it is enabled |
+|---|---|
+| A READ or MATCH policy, allow or deny, whose USING expression does not compile | Every row of its graph (`*`: of every graph) is hidden, also when another policy would show the row. |
+| A policy for other actions only, whose USING expression does not compile | As before: an allow grants nothing, a deny refuses. |
+| A damaged record: a property is missing, has the wrong type or is out of range, the kind is unknown, the name or graph is too long, or another record has the same id, or the same name with different contents | Its graph is closed: reads, writes and schema changes are refused (42501). If the graph is not known, every graph is closed. |
+| A damaged `geode.rls.*` restriction, or one that could not be put in force at startup | As for a damaged record. |
+
+A deny whose USING expression does not compile also refuses the statement
+itself, for an Admin too, as every deny does.
+
+Startup logs an ERROR for each such policy, with its name, graph and cause, and
+writes an `UNUSABLE_POLICY` audit event. In `SHOW POLICIES` a damaged record has
+NULL in `actions` and `using`. One without a usable name of its own is listed as
+`policy_record_<number>`. `DROP POLICY` with the listed name removes the record,
+and its graph is open again. `ALTER POLICY` does not change a damaged record.
+
+A record that says `enabled = false` withholds nothing. Without a readable
+`enabled` it counts as enabled.
+
+## What a user can still learn about hidden rows
+
+A row policy or a label deny hides rows. It does not hide that something is
+there in these cases:
+
+- **`DELETE` of a node with a hidden edge.** `DELETE n` fails with G1001 while
+  the node has any edge, also one the user cannot see; otherwise the edge would
+  be left without its node. The message names neither the edge nor the node at
+  its other end. `DETACH DELETE n` removes the hidden edges with the node.
+- **A UNIQUE constraint.** Writing a value that a hidden node already has fails
+  with 23505, so the user learns that the value exists.
+- **Names.** Under a row policy, `db.labels()`, `db.relationshipTypes()`,
+  `db.propertyKeys()` and `SHOW TABLES` list the names in use in the graph, also
+  a name that only hidden rows use. A label denied to the user is left out.
 
 ## Record kinds (SONNY-2750)
 
@@ -153,18 +199,19 @@ of kind `gps`. It refuses these records and grants nothing through them:
   `graph`, `operation`, `permissive`, `enabled`, and, for a `gps` record,
   its USING text, which is now stored even when it is `true`.
 
-It never reads a refused record as something else. For each refusal it logs
-a warning and writes a `REFUSE_POLICY_RECORD` audit event. `ALTER POLICY`
-does not rewrite a GPS record that was refused for a missing property, and
-`DROP POLICY IF EXISTS` removes it.
+It never reads a refused record as something else. For an RLS record it logs
+a warning and writes a `REFUSE_POLICY_RECORD` audit event. Any other refused
+record is damaged: it closes its graph to non-Admins (see "Policies that
+cannot be used"). `ALTER POLICY` does not rewrite it, and `DROP POLICY` removes
+it.
 
 Records written before SONNY-2750 have no `kind`. GPS still loads one if it
 has the properties GPS wrote: a scope graph, an empty description and table,
 no CHECK clause, and a zero audit level and creator. Such a record stored no
 USING text for `true`. The RLS writers always stored a description or a
 table, and `geode auth policy create` also stored an empty graph. A record
-without a `kind` that has any other shape, or that is missing a property
-this check reads, is not loaded. The HMAC of a record without a `kind` is
+without a `kind` that has any other shape is not loaded, and one that is
+missing a property this check reads is damaged. The HMAC of a record without a `kind` is
 computed as before, so a chain sealed before the upgrade still verifies. The
 next `ALTER POLICY` on such a record stores its kind and USING text.
 

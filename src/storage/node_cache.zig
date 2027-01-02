@@ -44,6 +44,7 @@
 //! CANARY: REQ=REQ-NODE-CACHE-001; FEATURE="BoundedNodeMirror"; ASPECT=Eviction; STATUS=TESTED; TEST=tests/test_bounded_node_cache.zig; OWNER=storage; UPDATED=2026-06-22
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sharded_store = @import("graph_storage").sharded_store;
 
 pub const SHARD_COUNT = sharded_store.SHARD_COUNT;
@@ -56,13 +57,22 @@ pub fn shardOf(key: u64) usize {
 /// Default resident cap when `GEODE_NODE_CACHE_ENTRIES` is unset.
 pub const DEFAULT_CAP: usize = 1_000_000;
 
+/// Test builds only, called with no lock of the cache held: after every lookup
+/// and `put` of a key, and between a rebuild from the engine and its insert.
+pub var test_after_lookup: ?*const fn (key: u64) void = null;
+pub var test_after_build: ?*const fn (key: u64) void = null;
+
+inline fn testHook(hook: *const ?*const fn (key: u64) void, key: u64) void {
+    if (builtin.is_test) if (hook.*) |f| f(key);
+}
+
 // ───────────────────────────────────────────────────────────────────────────
 // SONNY-1330: READ-ONLY HYDRATION MODE (parallel UNION arm threads)
 //
 // `getOrHydratePtr` / `getOrHydrate` MUTATE this cache on a miss: they insert
 // the freshly-built value into the shard's AutoHashMap and, past the cap,
 // evict (UNLINK + RETIRE) cold entries from that shard. Both are correct for a
-// single reader — the per-shard `hydrate_mutex` + `map_lock` make the map op
+// single reader — the per-shard `map_lock` makes the map op
 // itself atomic — but they are NOT safe to run from a `set_operations
 // .tryParallelUnion` ARM THREAD, for a reason the locks cannot fix:
 //
@@ -194,10 +204,25 @@ pub inline fn noteHydrationDeclined() void {
 pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
     return struct {
         const Self = @This();
-        pub const Store = sharded_store.ShardedStore(K, V);
-        pub const GetOrPutResult = Store.GetOrPutResult;
-        pub const KV = Store.KV;
-        pub const Iterator = Store.Iterator;
+        // CANARY: REQ=REQ-RD-5-STABLE-CACHE-POINTERS; FEATURE="BoundedNodeCache"; ASPECT=BoxedValues; STATUS=TESTED; TEST=tests/test_bounded_node_cache.zig; OWNER=storage; UPDATED=2026-12-22
+        /// RD-5: each value has an allocation of its own, so that a `*V` handed
+        /// out stays what it was until the grace boundary. With the values in
+        /// the map, an insert that grew the shard (it is every graph's) freed
+        /// them under a reader, and an eviction gave their place to another
+        /// value: a row then had another relationship in it.
+        pub const Store = sharded_store.ShardedStore(K, *V);
+        pub const GetOrPutResult = struct { value_ptr: *V, found_existing: bool };
+        pub const KV = struct { key: K, value: V };
+        pub const Iterator = struct {
+            pub const Entry = struct { key_ptr: *K, value_ptr: *V };
+
+            inner: Store.Iterator,
+
+            pub fn next(self: *Iterator) ?Entry {
+                const entry = self.inner.next() orelse return null;
+                return .{ .key_ptr = entry.key_ptr, .value_ptr = entry.value_ptr.* };
+            }
+        };
         pub const KeyIterator = Store.KeyIterator;
 
         /// Caller-supplied per-value free function (custom for `Node`).
@@ -230,14 +255,11 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
             /// before unlinking, so stale entries are skipped cheaply.
             fifo: std.Deque(K) = .empty,
             /// Values unlinked from the map but not yet freed (reclaim phase).
-            retired: std.ArrayList(V) = .empty,
-            /// Serialises hydrate-on-miss INSERTS for this shard so two readers
-            /// missing the same (or same-shard) key cannot race on the backing
-            /// AutoHashMap. Hits do not take it (they rely, as before, on the
-            /// caller's per-graph rwlock excluding per-graph-exclusive evict/
-            /// reclaim). Leaf lock: held only across getOrPut+insert, never
-            /// across the engine read or another cache call.
-            hydrate_mutex: std.Io.Mutex = std.Io.Mutex.init,
+            retired: std.ArrayList(*V) = .empty,
+            /// Keys a write works on, with how many pins each has.
+            pins: std.AutoHashMapUnmanaged(K, u32) = .empty,
+            /// Keys being rebuilt from the engine, with the writes since.
+            hydrating: std.AutoHashMapUnmanaged(K, struct { running: u32 = 0, writes: u32 = 0 }) = .empty,
             /// PHASE 4 (edge-engine-direct): per-shard structural RwLock guarding
             /// the backing AutoHashMap partition against the resize/move race.
             ///
@@ -312,14 +334,35 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
             // Free retired values first, then every resident value.
             self.reclaimRetired();
             var it = self.store.iterator();
-            while (it.next()) |entry| {
-                self.free_fn(self.allocator, entry.value_ptr);
-            }
+            while (it.next()) |entry| self.freeBox(entry.value_ptr.*);
             self.store.deinit();
             for (&self.shards) |*sh| {
                 sh.fifo.deinit(self.allocator);
                 sh.retired.deinit(self.allocator);
+                sh.pins.deinit(self.allocator);
+                sh.hydrating.deinit(self.allocator);
             }
+        }
+
+        fn freeBox(self: *Self, box: *V) void {
+            self.free_fn(self.allocator, box);
+            self.allocator.destroy(box);
+        }
+
+        /// Take `key` out of the map, and the value out of its box.
+        fn takeOut(self: *Self, key: K) ?KV {
+            self.noteWrittenLocked(key);
+            const kv = self.store.fetchRemove(key) orelse return null;
+            defer self.allocator.destroy(kv.value);
+            return .{ .key = key, .value = kv.value.* };
+        }
+
+        fn getOrPutBox(self: *Self, key: K) !GetOrPutResult {
+            if (self.store.getPtr(key)) |p| return .{ .value_ptr = p.*, .found_existing = true };
+            const box = try self.allocator.create(V);
+            errdefer self.allocator.destroy(box);
+            try self.store.put(key, box);
+            return .{ .value_ptr = box, .found_existing = false };
         }
 
         /// Number of entries currently resident in the map.
@@ -357,6 +400,16 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
         // ---- Read API (pure cache; no hydration) ----------------------------
 
         pub fn get(self: *const Self, key: K) ?V {
+            defer testHook(&test_after_lookup, key);
+            const idx = sharded_store.shardIndex(@as(u64, key));
+            const sh: *Shard = @constCast(&self.shards[idx]);
+            sh.map_lock.lockSharedUncancelable(io());
+            defer sh.map_lock.unlockShared(io());
+            return if (self.store.get(key)) |box| box.* else null;
+        }
+
+        pub fn getPtr(self: *const Self, key: K) ?*V {
+            defer testHook(&test_after_lookup, key);
             const idx = sharded_store.shardIndex(@as(u64, key));
             const sh: *Shard = @constCast(&self.shards[idx]);
             sh.map_lock.lockSharedUncancelable(io());
@@ -364,15 +417,8 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
             return self.store.get(key);
         }
 
-        pub fn getPtr(self: *const Self, key: K) ?*V {
-            const idx = sharded_store.shardIndex(@as(u64, key));
-            const sh: *Shard = @constCast(&self.shards[idx]);
-            sh.map_lock.lockSharedUncancelable(io());
-            defer sh.map_lock.unlockShared(io());
-            return self.store.getPtr(key);
-        }
-
         pub fn contains(self: *const Self, key: K) bool {
+            defer testHook(&test_after_lookup, key);
             const idx = sharded_store.shardIndex(@as(u64, key));
             const sh: *Shard = @constCast(&self.shards[idx]);
             sh.map_lock.lockSharedUncancelable(io());
@@ -393,6 +439,7 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
         /// guarantee; pure shared readers use `getPtr` and tolerate a null on a
         /// not-yet-hydrated id (then retry under the write path).
         pub fn getOrHydratePtr(self: *Self, key: K) !?*V {
+            defer testHook(&test_after_lookup, key);
             const idx = sharded_store.shardIndex(@as(u64, key));
             // Fast path: resident hit. Take the per-shard map lock SHARED so the
             // AutoHashMap lookup cannot race a concurrent insert-resize on this
@@ -400,39 +447,12 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
             {
                 self.shards[idx].map_lock.lockSharedUncancelable(io());
                 defer self.shards[idx].map_lock.unlockShared(io());
-                if (self.store.getPtr(key)) |p| return p;
+                if (self.store.get(key)) |p| return p;
             }
             // SONNY-1330: a miss from a parallel-UNION arm thread must NOT
             // insert/evict — see the READ-ONLY HYDRATION MODE note above.
             if (t_read_only_depth > 0) return declineHydration();
-            const hydrate = self.hydrate_fn orelse return null;
-            const ctx = self.hydrate_ctx orelse return null;
-
-            // Build the node from the engine OUTSIDE every lock (slow I/O, and
-            // the callback must not re-enter this cache).
-            var value = (try hydrate(ctx, self.allocator, key)) orelse return null;
-
-            // Insert under the shard's hydrate mutex so concurrent hydrations of
-            // the same shard cannot race on building, then under the map_lock
-            // EXCLUSIVE so the insert (and any resize) excludes concurrent SHARED
-            // readers of this shard. Re-check residence under the locks (another
-            // thread may have hydrated the same key meanwhile) and, if so, drop
-            // our duplicate build.
-            self.shards[idx].hydrate_mutex.lockUncancelable(io());
-            defer self.shards[idx].hydrate_mutex.unlock(io());
-            self.shards[idx].map_lock.lockUncancelable(io());
-            defer self.shards[idx].map_lock.unlock(io());
-            if (self.store.getPtr(key)) |p| {
-                self.free_fn(self.allocator, &value);
-                return p;
-            }
-            // SONNY-6268: a failed insert leaves `value` ours (see `put`).
-            self.insertEvicting(key, value) catch |err| {
-                self.free_fn(self.allocator, &value);
-                return err;
-            };
-            self.hydrations_total += 1;
-            return self.store.getPtr(key);
+            return self.hydrateMiss(key, false);
         }
 
         /// By-value variant of `getOrHydratePtr`. CONCURRENCY-SAFE for readers
@@ -444,33 +464,131 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
         /// the caller's read span.) Use this — not `getOrHydratePtr` — on any read
         /// path that runs concurrently with shard-locked writers.
         pub fn getOrHydrate(self: *Self, key: K) !?V {
+            defer testHook(&test_after_lookup, key);
             const idx = sharded_store.shardIndex(@as(u64, key));
             {
                 self.shards[idx].map_lock.lockSharedUncancelable(io());
                 defer self.shards[idx].map_lock.unlockShared(io());
-                if (self.store.getPtr(key)) |p| return p.*; // copy under SHARED
+                if (self.store.get(key)) |p| return p.*; // copy under SHARED
             }
             // SONNY-1330: same rule for the by-value variant — its miss path
             // inserts into the shard map exactly like `getOrHydratePtr`.
             if (t_read_only_depth > 0) return declineHydration();
+            return ((try self.hydrateMiss(key, false)) orelse return null).*;
+        }
+
+        /// Rebuild `key` from the engine, outside every lock (slow, and the
+        /// callback must not re-enter this cache), and insert it. A value that
+        /// a write may have overtaken since is not kept as the key's: the
+        /// caller gets it, and the retire list owns it. `writer`: the caller
+        /// holds the pin itself, before its first engine write.
+        fn hydrateMiss(self: *Self, key: K, writer: bool) !?*V {
             const hydrate = self.hydrate_fn orelse return null;
             const ctx = self.hydrate_ctx orelse return null;
-            var value = (try hydrate(ctx, self.allocator, key)) orelse return null;
+            const sh = &self.shards[sharded_store.shardIndex(@as(u64, key))];
+            while (true) {
+                const writes_before = before: {
+                    sh.map_lock.lockUncancelable(io());
+                    defer sh.map_lock.unlock(io());
+                    if (self.store.get(key)) |p| return p;
+                    const gop = try sh.hydrating.getOrPut(self.allocator, key);
+                    if (!gop.found_existing) gop.value_ptr.* = .{};
+                    gop.value_ptr.running += 1;
+                    break :before gop.value_ptr.writes;
+                };
+                const built = hydrate(ctx, self.allocator, key);
+                testHook(&test_after_build, key);
 
-            self.shards[idx].hydrate_mutex.lockUncancelable(io());
-            defer self.shards[idx].hydrate_mutex.unlock(io());
-            self.shards[idx].map_lock.lockUncancelable(io());
-            defer self.shards[idx].map_lock.unlock(io());
-            if (self.store.getPtr(key)) |p| {
-                self.free_fn(self.allocator, &value);
-                return p.*;
+                sh.map_lock.lockUncancelable(io());
+                defer sh.map_lock.unlock(io());
+                const state = sh.hydrating.getPtr(key).?;
+                const overtaken = state.writes != writes_before;
+                state.running -= 1;
+                if (state.running == 0) _ = sh.hydrating.remove(key);
+
+                var value = (try built) orelse return null;
+                errdefer self.free_fn(self.allocator, &value);
+                if (self.store.get(key)) |p| {
+                    self.free_fn(self.allocator, &value);
+                    return p;
+                }
+                if (writer and overtaken) {
+                    self.free_fn(self.allocator, &value);
+                    continue;
+                }
+                if (overtaken or (!writer and sh.pins.contains(key))) {
+                    try sh.retired.ensureUnusedCapacity(self.allocator, 1);
+                    const box = try self.allocator.create(V);
+                    box.* = value;
+                    sh.retired.appendAssumeCapacity(box);
+                    return box;
+                }
+                try self.insertEvicting(key, value);
+                self.hydrations_total += 1;
+                return self.store.get(key);
             }
-            self.insertEvicting(key, value) catch |err| {
-                self.free_fn(self.allocator, &value);
-                return err;
-            };
-            self.hydrations_total += 1;
-            return self.store.getPtr(key).?.*;
+        }
+
+        // ---- Pins -----------------------------------------------------------
+
+        // CANARY: REQ=REQ-NODE-CACHE-WRITE-PIN; FEATURE="BoundedNodeMirror"; ASPECT=WritePins; STATUS=TESTED; TEST=tests/test_audit_node_cache_eviction.zig; OWNER=storage; UPDATED=2026-12-23
+        /// A write's hold on the entry it changes: from before its first
+        /// engine write to after its last in-memory one. The entry is resident
+        /// and is not evicted: a graph's lock keeps out that graph's writers,
+        /// not the inserts of others, which share the shard.
+        pub const Pin = struct {
+            cache: *Self,
+            key: K,
+            ptr: *V,
+
+            pub fn release(self: Pin) void {
+                self.cache.unpinKey(self.key);
+            }
+        };
+
+        /// Null when `key` exists in neither the cache nor the engine.
+        pub fn pin(self: *Self, key: K) !?Pin {
+            defer testHook(&test_after_lookup, key);
+            if (t_read_only_depth > 0) return declineHydration();
+            {
+                self.lockShardExclusive(key);
+                defer self.unlockShardExclusive(key);
+                try self.pinLocked(key);
+                if (self.store.get(key)) |ptr| return .{ .cache = self, .key = key, .ptr = ptr };
+            }
+            errdefer self.unpinKey(key);
+            if (try self.hydrateMiss(key, true)) |ptr| return .{ .cache = self, .key = key, .ptr = ptr };
+            self.unpinKey(key);
+            return null;
+        }
+
+        /// `pin` without the entry: for a key about to be inserted, or one
+        /// that is changed only if it is resident.
+        pub fn pinKey(self: *Self, key: K) !void {
+            self.lockShardExclusive(key);
+            defer self.unlockShardExclusive(key);
+            try self.pinLocked(key);
+        }
+
+        fn pinLocked(self: *Self, key: K) !void {
+            const gop = try self.shards[sharded_store.shardIndex(@as(u64, key))].pins.getOrPut(self.allocator, key);
+            gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+        }
+
+        pub fn unpinKey(self: *Self, key: K) void {
+            self.lockShardExclusive(key);
+            defer self.unlockShardExclusive(key);
+            const pins = &self.shards[sharded_store.shardIndex(@as(u64, key))].pins;
+            const count_ptr = pins.getPtr(key).?;
+            count_ptr.* -= 1;
+            if (count_ptr.* == 0) _ = pins.remove(key);
+            self.noteWrittenLocked(key);
+        }
+
+        /// The engine's `key` changed: a rebuild that began before is not to
+        /// be cached. The caller holds `key`'s shard lock exclusively.
+        pub fn noteWrittenLocked(self: *Self, key: K) void {
+            if (self.shards[sharded_store.shardIndex(@as(u64, key))].hydrating.getPtr(key)) |state| state.writes +%= 1;
         }
 
         // ---- Write API ------------------------------------------------------
@@ -491,10 +609,12 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
         ///     and never touch `key`'s new entry; a pointer the caller holds
         ///     into another resident value stays valid until that reclaim.
         pub fn put(self: *Self, key: K, value: V) !void {
+            defer testHook(&test_after_lookup, key);
             const idx = sharded_store.shardIndex(@as(u64, key));
             self.shards[idx].map_lock.lockUncancelable(io());
             defer self.shards[idx].map_lock.unlock(io());
             try self.insertEvicting(key, value);
+            self.noteWrittenLocked(key);
         }
 
         /// Mirror of `ShardedStore.getOrPut`. The caller writes
@@ -502,7 +622,7 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
         /// responsible for recording it for eviction via `noteInserted(key)`
         /// (we cannot evict mid-getOrPut because the value isn't written yet).
         pub fn getOrPut(self: *Self, key: K) !GetOrPutResult {
-            return self.store.getOrPut(key);
+            return self.getOrPutBox(key);
         }
 
         /// Record that `key` was just inserted via `getOrPut` so it participates
@@ -532,14 +652,14 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
             const idx = sharded_store.shardIndex(@as(u64, key));
             self.shards[idx].map_lock.lockUncancelable(io());
             defer self.shards[idx].map_lock.unlock(io());
+            self.noteWrittenLocked(key);
             if (self.store.fetchRemove(key)) |kv| {
                 self.shards[idx].retired.append(self.allocator, kv.value) catch {
                     // OOM on the retire list: fall back to inline free. This is
                     // only reached under memory pressure; the caller holds the
                     // exclusive write path for `remove`, so no shared reader is
                     // mid-use of this specific entry on THIS thread's op.
-                    var v = kv.value;
-                    self.free_fn(self.allocator, &v);
+                    self.freeBox(kv.value);
                 };
             }
         }
@@ -548,10 +668,10 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
         /// `key`'s shard lock exclusively (`lockShardExclusive`).
         pub fn removeLocked(self: *Self, key: K) void {
             const idx = sharded_store.shardIndex(@as(u64, key));
+            self.noteWrittenLocked(key);
             if (self.store.fetchRemove(key)) |kv| {
                 self.shards[idx].retired.append(self.allocator, kv.value) catch {
-                    var v = kv.value;
-                    self.free_fn(self.allocator, &v);
+                    self.freeBox(kv.value);
                 };
             }
         }
@@ -559,7 +679,7 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
         /// SONNY-3233 (round 15, F5): `getOrPut` and `noteInserted` for a
         /// caller that holds `key`'s shard lock exclusively.
         pub fn getOrPutLocked(self: *Self, key: K) !GetOrPutResult {
-            return self.store.getOrPut(key);
+            return self.getOrPutBox(key);
         }
 
         /// Mirror of `ShardedStore.fetchRemove` for callers that must inspect
@@ -569,7 +689,12 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
             const idx = sharded_store.shardIndex(@as(u64, key));
             self.shards[idx].map_lock.lockUncancelable(io());
             defer self.shards[idx].map_lock.unlock(io());
-            return self.store.fetchRemove(key);
+            return self.takeOut(key);
+        }
+
+        /// `fetchRemove` for a caller that holds `key`'s shard lock exclusively.
+        pub fn fetchRemoveLocked(self: *Self, key: K) ?KV {
+            return self.takeOut(key);
         }
 
         /// Unlink `key` from the map WITHOUT retiring or freeing its value. For
@@ -583,7 +708,7 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
             const idx = sharded_store.shardIndex(@as(u64, key));
             self.shards[idx].map_lock.lockUncancelable(io());
             defer self.shards[idx].map_lock.unlock(io());
-            return self.store.remove(key) != null;
+            return self.takeOut(key) != null;
         }
 
         // CANARY: REQ=REQ-SONNY-3233-CACHE-LOCKING; FEATURE="BoundedNodeCache"; ASPECT=ShardLockedReservation; STATUS=TESTED; TEST=tests/test_sonny3233_cache_graph_locking.zig; OWNER=storage; UPDATED=2026-09-28
@@ -635,7 +760,7 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
             defer for (&self.shards) |*sh| sh.map_lock.unlock(io());
             self.reclaimRetired();
             var it = self.store.iterator();
-            while (it.next()) |entry| self.free_fn(self.allocator, entry.value_ptr);
+            while (it.next()) |entry| self.freeBox(entry.value_ptr.*);
             self.store.clearRetainingCapacity();
             for (&self.shards) |*sh| {
                 while (sh.fifo.popFront()) |_| {}
@@ -648,7 +773,7 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
         /// resident — NOT every node in the engine. Callers that need every
         /// node must stream from the engine instead.
         pub fn iterator(self: *const Self) Iterator {
-            return self.store.iterator();
+            return .{ .inner = self.store.iterator() };
         }
 
         pub fn keyIterator(self: *const Self) KeyIterator {
@@ -668,7 +793,7 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
                 sh.map_lock.lockSharedUncancelable(io());
                 defer sh.map_lock.unlockShared(io());
                 var it = self.store.shards[idx].iterator();
-                while (it.next()) |entry| try visit(context, entry.key_ptr.*, entry.value_ptr);
+                while (it.next()) |entry| try visit(context, entry.key_ptr.*, entry.value_ptr.*);
             }
         }
 
@@ -713,7 +838,7 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
         pub fn reclaimRetired(self: *Self) void {
             for (&self.shards) |*sh| {
                 if (sh.retired.items.len == 0) continue;
-                for (sh.retired.items) |*v| self.free_fn(self.allocator, v);
+                for (sh.retired.items) |v| self.freeBox(v);
                 self.reclaimed_total += sh.retired.items.len;
                 sh.retired.clearRetainingCapacity();
             }
@@ -741,13 +866,13 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
                 defer sh.map_lock.unlock(io());
                 if (sh.retired.items.len == 0) continue;
                 var w: usize = 0;
-                for (sh.retired.items) |*v| {
+                for (sh.retired.items) |v| {
                     if (pred(ctx, v)) {
-                        self.free_fn(self.allocator, v);
+                        self.freeBox(v);
                         self.reclaimed_total += 1;
                     } else {
                         // keep: compact toward the front
-                        sh.retired.items[w] = v.*;
+                        sh.retired.items[w] = v;
                         w += 1;
                     }
                 }
@@ -768,7 +893,10 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
         /// error so the caller can fall back to NOT growing (keep the old buffer).
         pub fn retireValue(self: *Self, idx_key: K, value: V) !void {
             const idx = sharded_store.shardIndex(@as(u64, idx_key));
-            try self.shards[idx].retired.append(self.allocator, value);
+            const box = try self.allocator.create(V);
+            errdefer self.allocator.destroy(box);
+            box.* = value;
+            try self.shards[idx].retired.append(self.allocator, box);
         }
 
         /// Take the per-shard map lock EXCLUSIVE for `key`'s shard. For callers
@@ -814,7 +942,7 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
         /// Bare resident lookup WITHOUT taking the map lock — for callers that
         /// already hold the shard lock (via `lockShardExclusive`).
         pub fn getPtrUnlocked(self: *const Self, key: K) ?*V {
-            return self.store.getPtr(key);
+            return self.store.get(key);
         }
 
         // ---- Internals ------------------------------------------------------
@@ -833,14 +961,15 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
             const map = &self.store.shards[idx];
             // Room for: the slot, its FIFO entry, and on the retire list the
             // overwritten value or every eviction this insert triggers. All
-            // amortised (the containers keep their capacity), so this adds no
-            // per-insert allocation.
+            // amortised (the containers keep their capacity).
             try map.ensureUnusedCapacity(1);
             try sh.fifo.ensureUnusedCapacity(self.allocator, 1);
             const per_shard = self.perShardCap();
             const len_after = map.count() + 1;
             const evictions = if (per_shard != 0 and len_after > per_shard) len_after - per_shard else 0;
             try sh.retired.ensureUnusedCapacity(self.allocator, @max(evictions, 1));
+            const box = try self.allocator.create(V);
+            box.* = value;
             // Commit: nothing below can fail.
             const gop = map.getOrPutAssumeCapacity(key);
             if (gop.found_existing) {
@@ -848,10 +977,10 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
                 // to it) and store the new one. Don't re-queue in FIFO — the key
                 // is already tracked.
                 sh.retired.appendAssumeCapacity(gop.value_ptr.*);
-                gop.value_ptr.* = value;
+                gop.value_ptr.* = box;
                 return;
             }
-            gop.value_ptr.* = value;
+            gop.value_ptr.* = box;
             sh.fifo.pushBackAssumeCapacity(key);
             self.evictShardToCapAssumeCapacity(idx, key);
         }
@@ -866,6 +995,9 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
         /// so nothing here can fail. (An unreserved append that failed after
         /// `fetchRemove` lost the victim: unlinked, never retired, never freed.)
         ///
+        /// A pinned key stays, so a shard can be over its cap until the next
+        /// insert after the pin.
+        ///
         /// SONNY-6567 (2): `keep` (the key just inserted) is never evicted. A
         /// key `remove`d and inserted again (an undo restoring a deleted
         /// node) leaves a stale FIFO entry ahead of its new one; popping it
@@ -879,7 +1011,7 @@ pub fn BoundedNodeCache(comptime K: type, comptime V: type) type {
             var budget = self.shards[idx].fifo.len;
             while (self.store.shardLen(idx) > per_shard and budget > 0) : (budget -= 1) {
                 const victim_key = self.shards[idx].fifo.popFront() orelse return;
-                if (victim_key == keep) {
+                if (victim_key == keep or self.shards[idx].pins.contains(victim_key)) {
                     self.shards[idx].fifo.pushBackAssumeCapacity(victim_key);
                     continue;
                 }

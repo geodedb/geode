@@ -183,6 +183,22 @@ fn testKillPoint(entry: UndoEntry) void {
         .SetNodeProperty => |e| e.key,
         else => return,
     };
+    killAtChange(key, after);
+}
+
+/// Called right after an edge was deleted in the engine (tests only).
+pub var test_after_edge_delete: ?*const fn (edge_id: u64) void = null;
+
+/// The same crash point right after an edge of the type `label` was deleted in
+/// the engine: armed with a type and `n`, it kills after `n` + 1 of them.
+pub fn testKillAfterEdgeDelete(label: []const u8, edge_id: u64) void {
+    if (builtin.is_test) if (test_after_edge_delete) |f| f(edge_id);
+    if (comptime !kill_hook_available) return;
+    const after = kill_after.load(.acquire);
+    if (after != 0) killAtChange(label, after);
+}
+
+fn killAtChange(key: []const u8, after: u32) void {
     if (!std.mem.eql(u8, key, kill_key_buf[0..kill_key_len])) return;
     if (kill_seen.fetchAdd(1, .acq_rel) < after) return;
     log.warn("TEST HOOK: killing the process at a statement's change (Debug build only)", &.{Attr.uint("changes_made", after)});

@@ -157,9 +157,15 @@ pub fn isResourceLimitError(err: anyerror) bool {
         error.ExpressionTooDeep,
         error.ReadQueryBudgetExceeded,
         error.ReadQueryCancelled,
+        error.ReadQueryTimeout,
         error.WriteQueryBudgetExceeded,
         error.WriteQueryCancelled,
         error.OutOfMemory,
+        // GAP-0959, SEC-011: a scan's cursor that can no longer answer.
+        error.ReadSnapshotTooOld,
+        error.ReadSnapshotLost,
+        error.ReadCursorExpired,
+        error.CursorAuthorizationChanged,
         => true,
         else => false,
     };
@@ -350,10 +356,10 @@ const RowScope = struct {
     const VTable = struct {
         rlsMayDeny: *const fn (ptr: *anyopaque) bool,
         restrictsNodes: *const fn (ptr: *anyopaque) bool,
-        nodeVisible: *const fn (ptr: *anyopaque, node: *const graph_store.Node) bool,
-        nodeVisibleOnCopy: *const fn (ptr: *anyopaque, node: *const graph_store.Node) bool,
-        stepAllowed: *const fn (ptr: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) bool,
-        edgeVisible: *const fn (ptr: *anyopaque, edge: *const graph_store.Edge) bool,
+        nodeVisible: *const fn (ptr: *anyopaque, node: *const graph_store.Node) std.mem.Allocator.Error!bool,
+        nodeVisibleOnCopy: *const fn (ptr: *anyopaque, node: *const graph_store.Node) std.mem.Allocator.Error!bool,
+        stepAllowed: *const fn (ptr: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool,
+        edgeVisible: *const fn (ptr: *anyopaque, edge: *const graph_store.Edge) std.mem.Allocator.Error!bool,
         tenantVisible: *const fn (ptr: *anyopaque, tag: []const u8) bool,
         storageTenant: *const fn (ptr: *anyopaque) ?[]const u8,
         deinit: *const fn (ptr: *anyopaque) void,
@@ -372,34 +378,34 @@ const RowScope = struct {
     }
 
     /// `HopScope.nodeVisible`: may the session see `node`?
-    fn nodeVisible(self: RowScope, node: *const graph_store.Node) bool {
+    fn nodeVisible(self: RowScope, node: *const graph_store.Node) std.mem.Allocator.Error!bool {
         return self.vtable.nodeVisible(self.ptr, node);
     }
 
     /// `nodeVisible` for a transient copy the caller frees as soon as this
     /// returns (`GraphStore.decideOnTransientNode`): the RLS scratch row,
     /// which borrows the node's properties, is emptied before it returns.
-    fn nodeVisibleOnCopy(self: RowScope, node: *const graph_store.Node) bool {
+    fn nodeVisibleOnCopy(self: RowScope, node: *const graph_store.Node) std.mem.Allocator.Error!bool {
         return self.vtable.nodeVisibleOnCopy(self.ptr, node);
     }
 
     /// May the session see the node `id`? Decided on a transient copy of it
     /// that is freed before this returns and never enters the node cache, so
     /// the call retains nothing. False when no node has the id.
-    fn nodeIdVisible(self: RowScope, store: *graph_store.GraphStore, id: u64) bool {
-        return store.decideOnTransientNode(id, self, nodeVisibleOnCopy) orelse false;
+    fn nodeIdVisible(self: RowScope, store: *graph_store.GraphStore, id: u64) EvalError!bool {
+        return (store.decideOnTransientNode(id, self, nodeVisibleOnCopy) catch |err| return value_types.storageReadFailed(err)) orelse false;
     }
 
     /// `HopScope.stepAllowed`: may a traversal walk `edge` onto `next_node_id`?
-    fn stepAllowed(self: RowScope, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) bool {
-        return self.vtable.stepAllowed(self.ptr, store, edge, next_node_id);
+    fn stepAllowed(self: RowScope, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) EvalError!bool {
+        return self.vtable.stepAllowed(self.ptr, store, edge, next_node_id) catch |err| return value_types.storageReadFailed(err);
     }
 
     /// `HopScope.edgeVisible`: may the session see `edge` itself? Its graph,
     /// its tenant tag and the RLS policies on its type (the label-deny policy
     /// on the type, and expression policies over the edge's properties). Its
     /// endpoints are the caller's to check.
-    fn edgeVisible(self: RowScope, edge: *const graph_store.Edge) bool {
+    fn edgeVisible(self: RowScope, edge: *const graph_store.Edge) std.mem.Allocator.Error!bool {
         return self.vtable.edgeVisible(self.ptr, edge);
     }
 
@@ -475,20 +481,20 @@ fn beginHopRowScope(allocator: std.mem.Allocator, graph: []const u8, tenant: ?[]
         fn restrictsNodes(ptr: *anyopaque) bool {
             return from(ptr).hop.restrictsNodes();
         }
-        fn nodeVisible(ptr: *anyopaque, node: *const graph_store.Node) bool {
+        fn nodeVisible(ptr: *anyopaque, node: *const graph_store.Node) std.mem.Allocator.Error!bool {
             return from(ptr).hop.nodeVisible(node);
         }
-        fn nodeVisibleOnCopy(ptr: *anyopaque, node: *const graph_store.Node) bool {
+        fn nodeVisibleOnCopy(ptr: *anyopaque, node: *const graph_store.Node) std.mem.Allocator.Error!bool {
             const self = from(ptr);
             // The RLS row borrows the copy's properties: empty it before the
             // caller frees the copy (as `HopScope.stepAllowed` does).
             defer self.rls_row.clearRetainingCapacity();
             return self.hop.nodeVisible(node);
         }
-        fn stepAllowed(ptr: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) bool {
+        fn stepAllowed(ptr: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool {
             return from(ptr).hop.stepAllowed(store, edge, next_node_id);
         }
-        fn edgeVisible(ptr: *anyopaque, edge: *const graph_store.Edge) bool {
+        fn edgeVisible(ptr: *anyopaque, edge: *const graph_store.Edge) std.mem.Allocator.Error!bool {
             const self = from(ptr);
             // The RLS row borrows the edge's properties: empty it before the
             // caller lets the edge go (the knn scan reads it under its shard
@@ -2844,7 +2850,7 @@ fn vectorCandidatesToList(allocator: std.mem.Allocator, candidates: []const Vect
 /// a second, independent invalidation of the same unlocked iterator.
 ///
 /// The read is now bracketed by the SAME leaf lock the property writers take:
-///   * ids come from the shard-locked `snapshotKeys` (no iterator escapes), and
+///   * ids are copied out first (no iterator escapes), and
 ///   * every dereference of an entry happens while that id's shard `map_lock` is
 ///     held SHARED, which the mutation sites now hold EXCLUSIVE.
 /// The per-shard lock is the right level here: it is what makes the access
@@ -2852,15 +2858,13 @@ fn vectorCandidatesToList(allocator: std.mem.Allocator, candidates: []const Vect
 /// the store's mutators run with no per-graph rwlock of their own (the transports
 /// take it, and this scan can be reached without them).
 ///
-/// Result-set semantics are unchanged: the scan still visits exactly the
-/// RESIDENT entries of the bounded caches (the deliberate, separately-tracked
-/// incompleteness noted at the edge loop), scoring them identically.
+/// The scan visits every node and edge of the session's graph, those that are
+/// not in the bounded caches too.
 /// CANARY: REQ=REQ-CONCURRENCY-KNN-SCAN-RACE; FEATURE="KnnScanRaceSafety"; ASPECT=ScanVectorKnn; STATUS=TESTED; TEST=tests/test_knn_scan_race.zig; OWNER=eval; UPDATED=2026-08-28
 // CANARY: REQ=REQ-GEODE-877-KNN-GRAPH-ISOLATION; FEATURE="VectorKnn"; ASPECT=ScanRespectsSessionGraph; STATUS=TESTED; TEST=tests/test_vector_knn_silent_failures.zig; OWNER=eval; UPDATED=2026-08-29
 // CANARY: REQ=REQ-GEODE-875-KNN-SCAN-CANCELLABLE; FEATURE="VectorKnn"; ASPECT=ReadBudgetPoll; STATUS=TESTED; TEST=tests/test_vector_knn_silent_failures.zig; OWNER=eval; UPDATED=2026-08-29
 fn scanVectorKnnBatched(
     comptime Cache: type,
-    comptime hydrate: bool,
     allocator: std.mem.Allocator,
     cache: *Cache,
     ids: []const u64,
@@ -2883,27 +2887,19 @@ fn scanVectorKnnBatched(
         // lock held.
         try read_budget.check();
 
-        // geode#875 RC-3 (bounded-cache-safe node scan): pull an evicted / cold
-        // body from the durable engine BEFORE taking the shard guard, so the scan
-        // is not blind to non-resident nodes (the resident cache is EMPTY after a
-        // restart until first access). getOrHydratePtr manages its own shard
-        // locking, so it must run OUTSIDE the SHARED guard below; the score/filter
-        // then read the now-resident entry under the shard lock, preserving the
-        // ENG-3954/#874 race discipline. Only enabled for the node cache — the
-        // edge scan stays resident-only (documented Phase-1 asymmetry below).
-        if (comptime hydrate) {
-            _ = cache.getOrHydratePtr(id) catch |err| return value_types.storageReadFailed(err); // SONNY-6621
-        }
+        // geode#875 RC-3: an evicted / cold body is read from the durable
+        // engine BEFORE the shard guard (getOrHydratePtr takes the shard's lock
+        // itself). A node or edge evicted again before the guard is ranked as
+        // it was read, not left out.
+        const read = (cache.getOrHydratePtr(id) catch |err| return value_types.storageReadFailed(err)) orelse continue; // SONNY-6621
 
         // EVERYTHING that touches the entry's interior stays inside the guard:
         // for a VECTORF32 property `propertyVectorCandidate` BORROWS the stored
         // `data` slice rather than copying it, so the metric must be computed
-        // before the guard drops. An id removed since the snapshot resolves to
-        // null and is skipped, exactly as it would have been had the scan
-        // reached it a moment later.
+        // before the guard drops.
         cache.lockShardShared(id);
         defer cache.unlockShardShared(id);
-        const entry = cache.getPtrUnlocked(id) orelse continue;
+        const entry = cache.getPtrUnlocked(id) orelse read;
         // geode#877 F6 (cross-graph data leak): the scan walked the GLOBAL
         // store, so a session on one graph received another graph's node ids —
         // and, with no tenant predicate, another tenant's. Both tags live on
@@ -2921,7 +2917,7 @@ fn scanVectorKnnBatched(
         // engine's policy mutex and the metrics', and neither is ever held
         // while a graph lock is taken, so holding the guard cannot deadlock.
         if (comptime Cache == graph_store.NodeCache) {
-            if (!scope.nodeVisible(entry)) continue;
+            if (!try scope.nodeVisible(entry)) continue;
         }
         // P13: nor may an edge the RLS policies on its type hide. Like a
         // hidden node, it is dropped before it can be ranked or make the
@@ -2929,7 +2925,7 @@ fn scanVectorKnnBatched(
         // edge's properties are stable (the same lock analysis as the node
         // check above).
         if (comptime Cache == graph_store.EdgeCache) {
-            if (!scope.edgeVisible(entry)) continue;
+            if (!try scope.edgeVisible(entry)) continue;
         }
         const prop = entry.properties.get(property_name) orelse continue;
         if (comptime Cache == graph_store.EdgeCache) {
@@ -2992,13 +2988,13 @@ const KnnScanScope = struct {
         return row.tenantVisible(entry_tenant);
     }
 
-    fn admitsNode(self: KnnScanScope, node: *const graph_store.Node) bool {
+    fn admitsNode(self: KnnScanScope, node: *const graph_store.Node) std.mem.Allocator.Error!bool {
         return self.admits(node.graph_name, node.tenant_id);
     }
 
     /// `admits` and then `nodeVisible`, for a transient copy the caller frees
     /// as soon as this returns (`knnNodeIdVisible`).
-    fn visibleOnCopy(self: KnnScanScope, node: *const graph_store.Node) bool {
+    fn visibleOnCopy(self: KnnScanScope, node: *const graph_store.Node) std.mem.Allocator.Error!bool {
         if (!self.admits(node.graph_name, node.tenant_id)) return false;
         if (!self.rls_may_deny) return true;
         const row = self.row orelse return true;
@@ -3008,8 +3004,8 @@ const KnnScanScope = struct {
     /// `admits` for the node `id`, decided on a transient copy that is freed
     /// before this returns (nothing retained, the cache untouched). False
     /// when no node has the id.
-    fn nodeIdAdmitted(self: KnnScanScope, store: *graph_store.GraphStore, id: u64) bool {
-        return store.decideOnTransientNode(id, self, admitsNode) orelse false;
+    fn nodeIdAdmitted(self: KnnScanScope, store: *graph_store.GraphStore, id: u64) EvalError!bool {
+        return (store.decideOnTransientNode(id, self, admitsNode) catch |err| return value_types.storageReadFailed(err)) orelse false;
     }
 
     // CANARY: REQ=REQ-SONNY-2692-KNN-ROW-VISIBILITY; FEATURE="VectorKnn"; ASPECT=CandidateRowVisibility; STATUS=TESTED; TEST=tests/test_sonny2692_knn_rls.zig; OWNER=security; UPDATED=2026-09-25
@@ -3018,7 +3014,7 @@ const KnnScanScope = struct {
     /// `passesRowVisibilityFilters`' tenant and RLS halves). knn() applied the
     /// graph and the tenant only, so it ranked the rows a policy hides against
     /// the caller's vector and returned their ids.
-    fn nodeVisible(self: KnnScanScope, node: *const graph_store.Node) bool {
+    fn nodeVisible(self: KnnScanScope, node: *const graph_store.Node) std.mem.Allocator.Error!bool {
         if (!self.rls_may_deny) return true;
         const row = self.row orelse return true;
         return row.nodeVisible(node);
@@ -3030,7 +3026,7 @@ const KnnScanScope = struct {
     /// applies them (`HopScope.edgeVisible`). knn() checked only an edge's
     /// endpoints, so it ranked, and returned the id of, an edge every MATCH
     /// hides.
-    fn edgeVisible(self: KnnScanScope, edge: *const graph_store.Edge) bool {
+    fn edgeVisible(self: KnnScanScope, edge: *const graph_store.Edge) std.mem.Allocator.Error!bool {
         if (!self.rls_may_deny) return true;
         const row = self.row orelse return true;
         return row.edgeVisible(edge);
@@ -3064,8 +3060,8 @@ fn currentKnnRowScope(allocator: std.mem.Allocator) EvalError!KnnScanScope {
 /// freed before this returns: nothing is retained, and the node cache is not
 /// touched (it used to hydrate the node into it, which a read-only scope
 /// declines). False when no node has the id.
-fn knnNodeIdVisible(store: *graph_store.GraphStore, scope: KnnScanScope, id: u64) bool {
-    return store.decideOnTransientNode(id, scope, KnnScanScope.visibleOnCopy) orelse false;
+fn knnNodeIdVisible(store: *graph_store.GraphStore, scope: KnnScanScope, id: u64) EvalError!bool {
+    return (store.decideOnTransientNode(id, scope, KnnScanScope.visibleOnCopy) catch |err| return value_types.storageReadFailed(err)) orelse false;
 }
 
 /// SONNY-2692: an edge that carries the knn() property, recorded by the edge
@@ -3215,12 +3211,11 @@ fn scanVectorKnn(
     // After a cold restart the resident node cache is EMPTY, so a resident-only
     // snapshot answers [] (a silent wrong answer / spurious UnknownProperty).
     // getAllNodes reads the fully-resident per-graph IdMaps; the scan then
-    // hydrates each id on demand (hydrate=true).
+    // hydrates each id on demand.
     const node_ids = store.getAllNodes(allocator) catch return error.OutOfMemory;
     defer allocator.free(node_ids);
     try scanVectorKnnBatched(
         graph_store.NodeCache,
-        true,
         allocator,
         &store.nodes,
         node_ids,
@@ -3233,14 +3228,6 @@ fn scanVectorKnn(
         null,
     );
 
-    // PHASE 1 note (edge-engine-direct): this brute-force vector scan over edge
-    // property vectors visits only RESIDENT edges under a bounded edge cache —
-    // SYMMETRIC with the node brute-force scan above (which likewise visits only
-    // resident nodes under the bounded node cache). Vector KNN is an approximate
-    // best-effort operation; making it scan the full edge set via the engine is
-    // a future enhancement tracked alongside the node-side scan, not a Phase-1
-    // regression (the node side already had this behavior).
-    //
     // SONNY-2692: when the scope may hide a node (an RLS policy that may deny
     // a row, or a tenant scope), the session sees an edge's vector only where
     // a traversal could return the edge: between two nodes it may see
@@ -3251,11 +3238,10 @@ fn scanVectorKnn(
     // or makes the property known.
     var edge_carriers = std.ArrayList(KnnEdgeCarrier).empty;
     defer edge_carriers.deinit(allocator);
-    const edge_ids = store.edges.snapshotKeys(allocator) catch return error.OutOfMemory;
+    const edge_ids = store.edgeIdsInGraph(allocator, scope.graph) catch return error.OutOfMemory;
     defer allocator.free(edge_ids);
     try scanVectorKnnBatched(
         graph_store.EdgeCache,
-        false,
         allocator,
         &store.edges,
         edge_ids,
@@ -3268,8 +3254,8 @@ fn scanVectorKnn(
         if (scope.restrictsNodes()) &edge_carriers else null,
     );
     for (edge_carriers.items) |carrier| {
-        if (!knnNodeIdVisible(store, scope, carrier.from_id)) continue;
-        if (!knnNodeIdVisible(store, scope, carrier.to_id)) continue;
+        if (!try knnNodeIdVisible(store, scope, carrier.from_id)) continue;
+        if (!try knnNodeIdVisible(store, scope, carrier.to_id)) continue;
         property_seen = true;
         const score = carrier.score orelse continue;
         try candidates.append(allocator, .{ .id = carrier.id, .score = score });
@@ -3590,7 +3576,7 @@ fn knnFromVectorIndex(
                 .query_vec = query_vec,
                 .metric = metric,
             };
-            const keep = store.decideOnTransientNode(result.node_id, &live, KnnLiveHit.decide) orelse false;
+            const keep = (store.decideOnTransientNode(result.node_id, &live, KnnLiveHit.decide) catch |err| return value_types.storageReadFailed(err)) orelse false;
             if (live.failed) |err| return err;
             if (!keep) continue;
             try candidates.append(allocator, .{ .id = result.node_id, .score = live.score });
@@ -3632,8 +3618,8 @@ const KnnLiveHit = struct {
     score: f64 = 0,
     failed: ?EvalError = null,
 
-    fn decide(self: *KnnLiveHit, node: *const graph_store.Node) bool {
-        if (!self.scope.visibleOnCopy(node)) return false;
+    fn decide(self: *KnnLiveHit, node: *const graph_store.Node) std.mem.Allocator.Error!bool {
+        if (!try self.scope.visibleOnCopy(node)) return false;
         const carries_label = for (node.labels) |l| {
             if (std.mem.eql(u8, l, self.label)) break true;
         } else false;
@@ -3731,7 +3717,7 @@ fn visibleNodeDegree(allocator: std.mem.Allocator, arg: Value, direction: Degree
     defer if (row) |r| r.deinit();
     const node_id: u64 = switch (arg) {
         .Node => |n| blk: {
-            const visible = if (row) |r| r.nodeVisible(n) else scope.admits(n.graph_name, n.tenant_id);
+            const visible = if (row) |r| try r.nodeVisible(n) else scope.admits(n.graph_name, n.tenant_id);
             if (!visible) return absent;
             break :blk n.id;
         },
@@ -3740,7 +3726,7 @@ fn visibleNodeDegree(allocator: std.mem.Allocator, arg: Value, direction: Degree
             // this returns. `getNodePtrForScan` boxed a copy per call into the
             // store until the next checkpoint, charged to no budget.
             const id = std.math.cast(u64, raw_id).?;
-            const visible = if (row) |r| r.nodeIdVisible(store, id) else scope.nodeIdAdmitted(store, id);
+            const visible = if (row) |r| try r.nodeIdVisible(store, id) else try scope.nodeIdAdmitted(store, id);
             if (!visible) return absent;
             break :blk id;
         },
@@ -3768,7 +3754,7 @@ fn visibleNodeDegree(allocator: std.mem.Allocator, arg: Value, direction: Degree
             .incoming => edge.from_id,
             .outgoing => edge.to_id,
         };
-        if (hop.stepAllowed(store, &edge, neighbour)) degree += 1;
+        if (try hop.stepAllowed(store, &edge, neighbour)) degree += 1;
     }
     return .{ .Int = degree };
 }

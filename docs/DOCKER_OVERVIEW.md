@@ -127,6 +127,12 @@ library's own logger does). Corrected 2026-11-12, SONNY-6435.
 | `GEODE_ENABLE_QUERY_OPTIMIZER` | `1` | Enable cost-based query optimization |
 | `GEODE_INLINE_RESULTS` | `1` | Enable inline result streaming |
 | `GEODE_INLINE_RESULTS_MAX_ROWS` | - | Maximum rows for inline results |
+| `GEODE_SCAN_SNAPSHOT_MAX_BYTES` | `67108864` | Bytes of changed nodes kept for one running read (four times that for all reads, a node kept for several counted once) |
+| `GEODE_SCAN_CURSOR_IDLE_SECONDS` | `60` | How long a streamed read may wait for its next page to be fetched before it ends |
+| `GEODE_SCAN_CURSORS_PER_USER` | `256` | Streamed reads of one user that may wait for a fetch; one more ends the one that waited longest |
+| `GEODE_SCAN_CURSORS_PER_GRAPH` | `1024` | The same for one graph; one more ends the oldest of the user who has the most there |
+| `GEODE_SCAN_QUERY_TIMEOUT_MS` | `300000` | How long a read may take, over QUIC or gRPC, its waits and the fetching of a streamed result's pages included, before it fails with 57014 (`0` turns it off) |
+| `GEODE_GRAPH_WRITE_LOCK_TIMEOUT_MS` | `120000` | How long a write waits for the statements running on its graph before it fails with 40001, nothing written |
 | `GEODE_NULLS_LAST` | - | Sort NULLs last in ORDER BY |
 
 ### Storage & WAL

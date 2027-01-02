@@ -24,6 +24,13 @@ pub const FullTextIndex = struct {
     adapter: *adapter_mod.FtsStorageAdapter,
     /// Owned dupe of the backing adapter index name.
     index_name: []const u8,
+    /// Asked during a search; its error ends it. A statement sets it, and an
+    /// `allocator` that counts against its budget, in its own copy of this.
+    poll: ?adapter_mod.FtsStorageAdapter.Poll = null,
+
+    fn pollAt(self: *const FullTextIndex, i: usize) !void {
+        if (self.poll) |p| if (i % adapter_mod.FtsStorageAdapter.poll_every == 0) try p();
+    }
 
     /// A single search hit. `doc_id == node_id`. `score` is kept as `f64` to
     /// preserve the historical public shape; the adapter Hit carries `f32`.
@@ -102,9 +109,10 @@ pub const FullTextIndex = struct {
         for (query_terms) |posting| {
             // 0 = unlimited at the per-term level; the cap is applied after the
             // cross-term merge below so a node strong on a later term is not lost.
-            const hits = try self.adapter.search(self.index_name, self.allocator, posting.term, 0);
+            const hits = try self.adapter.searchPolled(self.index_name, self.allocator, posting.term, 0, self.poll);
             defer self.allocator.free(hits);
-            for (hits) |hit| {
+            for (hits, 0..) |hit, i| {
+                try self.pollAt(i);
                 const current = scores.get(hit.node_id) orelse 0;
                 try scores.put(hit.node_id, current + @as(f64, hit.score));
             }
@@ -112,9 +120,10 @@ pub const FullTextIndex = struct {
 
         var results = std.ArrayList(SearchResult).empty;
         defer results.deinit(self.allocator);
+        try results.ensureTotalCapacityPrecise(self.allocator, scores.count());
         var it = scores.iterator();
         while (it.next()) |entry| {
-            try results.append(self.allocator, .{
+            results.appendAssumeCapacity(.{
                 .doc_id = entry.key_ptr.*,
                 .score = entry.value_ptr.*,
                 .highlights = &[_]Highlight{},
@@ -130,14 +139,8 @@ pub const FullTextIndex = struct {
             }
         }.lessThan);
 
-        const n = if (max_results == 0)
-            results.items.len
-        else
-            @min(max_results, results.items.len);
-
-        const out = try self.allocator.alloc(SearchResult, n);
-        @memcpy(out, results.items[0..n]);
-        return out;
+        if (max_results != 0 and max_results < results.items.len) return self.allocator.dupe(SearchResult, results.items[0..max_results]);
+        return results.toOwnedSlice(self.allocator);
     }
 
     // ------------------------------------------------------------------
@@ -251,7 +254,7 @@ pub const FullTextIndex = struct {
         }
         for (q_tokens) |t| {
             if (term_docs.contains(t.term)) continue;
-            const hits = try self.adapter.searchPositions(self.index_name, a, t.term);
+            const hits = try self.adapter.searchPositions(self.index_name, a, t.term, self.poll);
             errdefer adapter_mod.freePositionalHits(a, hits);
             try term_docs.put(t.term, .{ .hits = hits });
         }
@@ -264,7 +267,8 @@ pub const FullTextIndex = struct {
         var results = std.ArrayList(SearchResult).empty;
         defer results.deinit(a);
 
-        candidate: for (lead.hits) |cand| {
+        candidate: for (lead.hits, 0..) |cand, c| {
+            try self.pollAt(c);
             // Every term must be present in this doc; accumulate the score.
             var score: f64 = 0;
             for (q_tokens, 0..) |t, i| {
@@ -302,14 +306,8 @@ pub const FullTextIndex = struct {
             }
         }.lessThan);
 
-        const n = if (max_results == 0)
-            results.items.len
-        else
-            @min(max_results, results.items.len);
-
-        const out = try a.alloc(SearchResult, n);
-        @memcpy(out, results.items[0..n]);
-        return out;
+        if (max_results != 0 and max_results < results.items.len) return a.dupe(SearchResult, results.items[0..max_results]);
+        return results.toOwnedSlice(a);
     }
 
     /// True iff `cand.node_id` contains the query tokens at relative offsets

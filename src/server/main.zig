@@ -171,6 +171,7 @@ const data_dir_lock_mod = @import("data_dir_lock");
 const fd_limit = @import("geode").fd_limit;
 // Import QUIC connection handlers (M3.3 Phase 3 QUIC handlers extraction)
 const quic_connection_handler = @import("quic_connection_handler.zig");
+const rls_filter = @import("rls_filter.zig");
 // Import QUIC connection-state aggregation for runtime_metrics gauges
 // (Task 4 of docs/superpowers/plans/2026-04-25-quic-cascade-investigation.md)
 const quic_metrics = @import("quic_connection_metrics.zig");
@@ -2535,6 +2536,15 @@ pub fn main() !void {
         } else |_| {}
     }
 
+    // Test hook, Debug builds only (see rls_filter.armTestFault).
+    if (comptime rls_filter.fault_hook_available) {
+        const fail_over = envUsize(gpa, "GEODE_TEST_POSTFILTER_FAIL_OVER", 0, 0, 1_000_000);
+        if (fail_over > 0) {
+            rls_filter.armTestFault(fail_over);
+            log.warn("TEST HOOK: a row post-filter fails on a result of more than this many rows (Debug build only)", &.{Attr.int("rows", @intCast(fail_over))});
+        }
+    }
+
     // Task 1 (throughput plan): initialise per-mutation timing instrumentation.
     const mutation_timing = geode.mutation_timing;
     mutation_timing.init(null);
@@ -2660,31 +2670,19 @@ pub fn main() !void {
 
     // CANARY: REQ=REQ-SONNY-3034-RLS-RESTRICTIONS-DURABLE; FEATURE="RLS deny-policy procedure"; ASPECT=ServerHydration; STATUS=TESTED; TEST=tests/test_sonny3034_rls_restrictions_durable.zig; OWNER=security; UPDATED=2026-11-12
     // SONNY-3034: put the stored geode.rls.* restrictions back in force
-    // before any listener starts. One that cannot be applied is logged
-    // loudly; the rest still load.
-    if (RlsAgm.getGlobal()) |rls_agm| load: {
-        const stored = rls_agm.listRlsRestrictions(gpa) catch |err| {
-            log.err("SONNY-3034: the stored geode.rls restrictions could not be read; none are in force", &.{Attr.string("error", @errorName(err))});
-            std.debug.print("[startup] ERROR: the stored geode.rls restrictions could not be read ({s}); none are in force\n", .{@errorName(err)});
-            break :load;
+    // before any listener starts. One that cannot be applied closes its
+    // graph to non-Admins; if they cannot be read, startup stops.
+    if (RlsAgm.getGlobal()) |rls_agm| {
+        const Apply = struct {
+            fn restriction(r: RlsAgm.RlsRestriction) anyerror!void {
+                return rls_dispatch_mod.applyStoredRestriction(if (r.kind == .rls_deny) .deny else .attribute, r.graph, r.label, r.subject, r.attribute);
+            }
         };
-        defer RlsAgm.freeRlsRestrictions(gpa, stored);
-        var loaded: usize = 0;
-        for (stored) |r| {
-            const kind: rls_dispatch_mod.RestrictionKind = if (r.kind == .rls_deny) .deny else .attribute;
-            rls_dispatch_mod.applyStoredRestriction(kind, r.graph, r.label, r.subject, r.attribute) catch |err| {
-                log.err("SONNY-3034: a stored geode.rls restriction could not be put back in force", &.{
-                    Attr.string("kind", @tagName(kind)),
-                    Attr.string("graph", r.graph),
-                    Attr.string("label", r.label),
-                    Attr.string("error", @errorName(err)),
-                });
-                std.debug.print("[startup] ERROR: stored geode.rls {s} restriction on {s}:{s} NOT in force ({s})\n", .{ @tagName(kind), r.graph, r.label, @errorName(err) });
-                continue;
-            };
-            loaded += 1;
-        }
-        if (stored.len > 0) std.debug.print("[startup] geode.rls restrictions loaded: {d} of {d}\n", .{ loaded, stored.len });
+        const in_force = @import("policy_persistence").hydrateRlsRestrictions(gpa, rls_agm, &global_policy_catalog, Apply.restriction) catch |err| {
+            log.err("SONNY-3034: the stored geode.rls restrictions could not be put in force; refusing to start", &.{Attr.string("error", @errorName(err))});
+            return err;
+        };
+        if (in_force > 0) std.debug.print("[startup] geode.rls restrictions loaded: {d}\n", .{in_force});
     }
 
     // gRPC server (optional)
@@ -2731,6 +2729,8 @@ pub fn main() !void {
             // GAP-0756: Parity with QUIC — gRPC handlers hit the same
             // cross-connection SharedQueryOptimizer plan cache.
             .shared_optimizer = init_ctx.shared_optimizer,
+            .scan_query_timeout_ms = init_ctx.env_config.scan_query_timeout_ms,
+            .graph_write_lock_timeout_ms = init_ctx.env_config.graph_write_lock_timeout_ms,
             // SONNY-3032: session lifetimes (the reaper `start` runs).
             .idle_in_transaction_timeout_ms = config.grpc_idle_in_transaction_timeout_ms,
             .session_idle_timeout_ms = config.grpc_session_idle_timeout_ms,

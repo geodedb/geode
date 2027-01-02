@@ -43,6 +43,40 @@ const fts_dispatch = @import("fts_dispatch.zig");
 const ts_dispatch = @import("ts_dispatch.zig");
 const tenant_dispatch = @import("tenant_dispatch.zig");
 const fle_admin = @import("fle_admin.zig");
+const procedure_ids = @import("procedure_ids.zig");
+
+/// Every procedure a CALL reaches, by dispatcher. The two last names are
+/// dispatched in `executeCallProcedure` itself.
+pub const registered = [_][]const []const u8{
+    algo_dispatch.names,
+    meta_dispatch.names,
+    audit_dispatch.names,
+    storage_dispatch.tde_names,
+    storage_dispatch.cdc_names,
+    storage_dispatch.cdc_tenant_bound_names,
+    storage_dispatch.fle_names,
+    storage_dispatch.storage_names,
+    auth_dispatch.procedure_names,
+    rls_dispatch.names,
+    fts_dispatch.names,
+    ts_dispatch.names,
+    tenant_dispatch.names,
+    &.{ "geode.fle.migrateencrypt", "geode.storage.scrub" },
+};
+
+/// The registered procedures that are always refused, and return nothing.
+pub const registered_refused = [_][]const []const u8{
+    audit_dispatch.refused_names,
+    storage_dispatch.tde_refused_names,
+    storage_dispatch.cdc_refused_names,
+};
+
+fn isRegistered(name: []const u8) bool {
+    for (registered ++ registered_refused) |group| {
+        for (group) |n| if (std.mem.eql(u8, n, name)) return true;
+    }
+    return false;
+}
 
 // ==================== Re-exported Public Accessors ====================
 // These must remain on procedure_registry since external code imports them.
@@ -128,7 +162,7 @@ pub fn executeCallProcedure(allocator: std.mem.Allocator, call_stmt: ast.CallPro
     // the CDC_DIAGNOSTICS / CDC_CONTROL frames are (a readwrite or readonly
     // user read cdc.status() and ran cdc.enable() / cdc.disable()).
     if (storage_dispatch.isCdcProcedure(proc_name)) try fle_admin.requireAdminFor(allocator, proc_name, context, "CDC administration");
-    // SONNY-6700: storage administration (geode.storage.scrub) likewise.
+    // SONNY-6700: storage administration (geode.storage.*) likewise.
     if (storage_dispatch.isStorageAdministrationProcedure(proc_name)) try fle_admin.requireAdminFor(allocator, proc_name, context, "storage administration");
 
     if (context.principal) |princ| {
@@ -144,6 +178,14 @@ pub fn executeCallProcedure(allocator: std.mem.Allocator, call_stmt: ast.CallPro
         const proc_graph = session_graph.current(context);
         if (!try gps.procedurePermitted(allocator, princ, action_for_gate, proc_name, proc_graph)) return error.Unauthorized;
     }
+
+    // The rows a procedure returns are not checked again: one that returns
+    // ids it did not check does not run for a session under row policies.
+    try procedure_ids.requireChecked(proc_name, isRegistered(proc_name), &context);
+
+    // The policies a procedure applies are its statement's, whoever calls.
+    const previous_context = execution.pushActiveContext(&context);
+    defer execution.popActiveContext(previous_context);
 
     // Get the graph store
     const store = graph_store.getGlobalStore(allocator);
@@ -236,7 +278,7 @@ pub fn executeCallProcedure(allocator: std.mem.Allocator, call_stmt: ast.CallPro
     // ---- geode.storage.* procedures (storage inspection) ----
     if (std.mem.startsWith(u8, proc_name, "geode.storage.")) {
         // SONNY-6700: a scrub is an audit event, whether it succeeds or fails.
-        if (storage_dispatch.isStorageAdministrationProcedure(proc_name)) {
+        if (storage_dispatch.isStorageScrub(proc_name)) {
             var details_buf: [256]u8 = undefined;
             var details: std.Io.Writer = .fixed(&details_buf);
             const scrubbed = storage_dispatch.executeStorageScrub(allocator, call_stmt, context, &details) catch |err| {

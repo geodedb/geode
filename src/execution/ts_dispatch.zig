@@ -52,6 +52,17 @@ const ExecutionContext = execution.ExecutionContext;
 const Value = value_types.Value;
 const Aggregation = ts.lib.store.Aggregation;
 
+/// The procedures registered here: a name that is not in it does not run.
+const registered = std.StaticStringMap(void).initComptime(.{
+    .{"geode.ts.insert"},
+    .{"geode.ts.insert_many"},
+    .{"geode.ts.range"},
+    .{"geode.ts.last"},
+    .{"geode.ts.bucket_avg"},
+    .{"geode.ts.sample_by"},
+});
+pub const names = registered.keys();
+
 /// Execute a `geode.ts.*` procedure. Returns null if the procedure name is not
 /// recognized by this dispatcher (the router falls through to UnknownProcedure).
 ///
@@ -64,6 +75,7 @@ pub fn execute(
     context: ExecutionContext,
 ) !?ExecutionResult {
     _ = context;
+    if (!registered.has(proc_name)) return null;
     if (std.mem.eql(u8, proc_name, "geode.ts.insert")) return try handleInsert(allocator, call_stmt);
     if (std.mem.eql(u8, proc_name, "geode.ts.insert_many")) return try handleInsertMany(allocator, call_stmt);
     if (std.mem.eql(u8, proc_name, "geode.ts.range")) return try handleRange(allocator, call_stmt);

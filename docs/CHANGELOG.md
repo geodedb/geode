@@ -4,6 +4,187 @@
 
 ### Fixed
 
+- **A DELETE statement can be cancelled, and DETACH DELETE takes a stale edge.**
+  `MATCH ... DELETE` and `MATCH ... DETACH DELETE` ignored a CANCEL and the
+  stall watchdog, and ran to their end under the graph's write lock (minutes
+  for a node with very many edges in a Debug build). They stop between two
+  edges now, with 57014, and leave the graph as it was. DROP USER and a
+  tenant's drop are not cancelled halfway. Earlier versions left the edges of
+  a node that they deleted; a DETACH DELETE of the node at the other end of
+  such an edge failed with `IncidentEdgeUnresolvable`. It deletes the edge
+  when the store proves that the other end was deleted, and still refuses when
+  that end's record is missing or cannot be read. Regressions:
+  `zig build test-audit-node-cache-eviction`, `test-audit-delete-crash`.
+- **A graph algorithm's answer no longer changes when an unrelated node is
+  added.** The direction of an edge in `algo.bridges.stream` and the component
+  an articulation point is counted in depended on the order of a hash table.
+  The algorithms now start at the lowest node id.
+- **BREAKING: a stored policy that cannot be used withholds data instead of
+  being left out.** A READ or MATCH policy whose USING expression no longer
+  compiled stopped filtering rows, and a damaged policy record or `geode.rls.*`
+  restriction was skipped with a warning, so users saw what it had kept back.
+  The first now hides every row in its graph, the second closes its graph (every
+  graph if its own is not known), for everyone but an Admin. Startup reports each
+  one as an ERROR and in the audit log, and `DROP POLICY` removes it. If the
+  stored `geode.rls.*` restrictions cannot be read, the server does not start.
+  See the Migration Guide, "Stored Policies That Cannot Be Used".
+- **`SHOW POLICIES` and `CALL geode.auth.policy_list()` say why a policy is not
+  valid**, in a new last column `reason` (NULL for a valid policy).
+- **Under a row policy, a statement that cannot read a node fails.** A
+  variable-length MATCH, `shortestPath`, a `CALL algo.*` procedure,
+  `indegree()` / `outdegree()` of an id and `knn()` took a node they could not
+  read for a hidden one and answered without it: fewer rows, a longer or no
+  path, a smaller degree. They now fail with `StorageReadFailed` (58000), or
+  53200 when memory ran out.
+- **`CALL algo.*` checks every node id it returns against denied labels.** The
+  check behind the algorithms ran after `YIELD` and `RETURN` and read only
+  `nodeId`, `sourceId` and `targetId`: a `path` was not checked, nor an id
+  column that was renamed or not returned. It now runs on the procedure's own
+  columns, drops a row whose id is no node id, and takes a node for deleted
+  only once its graph is loaded.
+- **`CALL cdc.get_events()` and `CALL geode.tenant.backfill_edge_tags()` are
+  refused to an Admin whom a label deny restricts** (42501,
+  `ProcedureIdsNotChecked`). They return node or edge ids of every graph and do
+  not check them. Any later procedure that returns ids without a check is
+  refused to every user under a row policy.
+- **`RETURN ... AS nodeId` keeps its rows.** A number in a column that the query
+  itself named `nodeId`, `sourceId` or `targetId` was taken for a node id, and
+  the row was missing when a hidden node has that id.
+- **A row policy no longer takes a date, a list or a vector for NULL.**
+  `row.p IS NULL` admitted a row whose `p` holds one. It is now not NULL, and a
+  comparison with it is UNKNOWN, which admits no row.
+- **A row policy replaced while a query runs is not evaluated on an empty row.**
+  A new policy such as `row.secret IS NULL` could admit rows it hides.
+- **A cluster leader's `MATCH ... CREATE` keeps to the row policies.** It matched
+  every node of a label, also those hidden from the user, so
+  `MATCH (a:Doc {k: 1}) CREATE (a)-[:R]->(:X)` could attach an edge to a hidden
+  node.
+- **The limit of `geode.fts.search`, `phrase` and `proximity` counts the hits the
+  user may see.** Hidden hits took places in it, so the answer was short and told
+  that they exist.
+- **A `DETACH DELETE` that is cancelled or fails leaves the node in its full-text
+  indexes.** The entry was removed before the node, and stayed away. The same
+  holds for a delete that fails while a cluster member applies it.
+- **`EXPLAIN` and `PROFILE` show a user under a row policy or a label deny no
+  numbers taken from hidden rows.** `EXPLAIN` showed the size of a denied label,
+  and `PROFILE` the store's node and edge counts. `graph_store_nodes` and
+  `graph_store_edges` are now 0 for such a user and for a session of one tenant.
+- **`SHOW TABLES` leaves out the labels denied to the user**, as `db.labels()`
+  does.
+- **BREAKING: `CALL geode.storage.stats()` and `CALL geode.storage.integrity()`
+  are for an Admin** (42501 otherwise). Their counts include every row, also
+  hidden ones.
+- **A statement whose rows the row check could not decide fails its explicit
+  transaction.** The client got the error, but the transaction stayed open with
+  the statement's writes in it, and a COMMIT stored them. It is rolled back now,
+  as after any other error.
+- **A row check that runs out of memory fails the statement.** The row was
+  hidden, and the statement answered without it. It now fails with 53200.
+- **`CALL algo.*`, label-less `MERGE` and `knn()` read what is not in the
+  caches.** The node and edge caches are bounded (`GEODE_NODE_CACHE_ENTRIES`,
+  `GEODE_EDGE_CACHE_ENTRIES`). In a transaction body
+  (`START TRANSACTION { CALL algo.... }`) the algorithm and graph-statistics
+  procedures left out every node that was not in the cache. `MERGE (n {key:
+  ...})` created a second node for one that was not, also on a small graph after
+  a restart, which starts with an empty cache. In cluster mode `MATCH (n) SET ...`
+  without a label did not update it, and `knn()` without an index left out
+  edges.
+- **Reading a node that is not in the node cache no longer leaks memory** for
+  each vector or other extended value the node holds.
+- **A write no longer loses the node it works on to the node cache.** The cache
+  is one for all graphs, and a write to one graph could evict the node or edge
+  that a write to another had just read. The write then failed with
+  `NodeNotFound` (`CREATE USER`: 58030), or part of it was skipped behind a
+  success: a `REMOVE` did nothing, a bulk insert dropped the edge of an evicted
+  endpoint, a later `MERGE` created a second node with the same key, and a
+  replicated `DELETE` skipped the node on that member. A write now holds its
+  entries in the cache until it is done, and what a read builds while a write
+  changes it is not cached. Likely only with a small `GEODE_NODE_CACHE_ENTRIES`
+  or `GEODE_EDGE_CACHE_ENTRIES`, or more data than the default of 1,000,000.
+- **A replayed edge create makes no second edge.** A create with a given id
+  (Raft apply, the undo of a `DELETE`) looked for the edge in the bounded edge
+  cache only. When the cache had evicted it, or after a restart, the edge was
+  stored a second time under the same id: `MATCH` returned it twice, and
+  `DELETE` removed one copy. The durable id map is asked too now, as for nodes.
+- **Refused memory while a graph loads no longer crashes a later shutdown.** A
+  label, edge type or property counter whose name could not be copied stayed in
+  its map without a name, and closing the store freed it.
+- **Deleting a node deletes its edges from the store.** `DROP USER`, a tenant's
+  drop and other deletes that take a node's edges with it left the edges in the
+  storage engine and the id map, unreadable. The id of such an edge can be
+  created again now (the undo of the delete does), also in a store that has
+  edges left over from an earlier version.
+- **A tenant's read that cannot read a node's tenant fails.** When memory was
+  refused, or the tag could not be read, the node or path was left out and the
+  statement succeeded with fewer rows, a smaller `count`, or no
+  `shortestPath`. It answers the error now (53200 for memory).
+  `CALL geode.tenant.backfill_edge_tags()` fails in the same case instead of
+  taking the endpoint for a missing node.
+- **An edge whose stored id cannot be read is no longer skipped.** For edges
+  written before ids were kept in the adjacency records, a failed read dropped
+  the edge from its node's list, which was then cached, and from the list by
+  type, and an edge `MERGE` on the fast path created the edge a second time.
+  The statement fails with the read's error now, and nothing is cached.
+- **`SET n:L` on a node that already has `L` no longer duplicates it.** A
+  `MATCH` that seeks the node by a property returned it twice, also after a
+  clean restart, which loads the saved index. A saved index that holds such
+  entries is cleaned when it is loaded.
+- **A node whose load runs out of memory is no longer taken for absent.** When
+  the last step of loading it for a read was refused memory, the store answered
+  that the node does not exist, so a statement could leave it out. It now
+  reports that memory ran out (53200).
+- **A checkpoint during a read no longer stops the server (RD-5).** A read of a
+  session with a tenant, or under row-level security, ran on the live graph
+  with no lock, and a checkpoint freed the nodes in its rows: the server died,
+  and could have returned other data. Rows also pointed into the graph while
+  they were sent. They are copied before the graph is let go of, those of a
+  `UNION` arm that ran on a thread of its own and stored lists included, and a
+  relationship held by a read stays what it was when the cache evicts it.
+- **A checkpoint cannot free an auth record that a login reads (RD-6).** The
+  lookup of a user held the lock of the store, not that of the security graph
+  whose records it reads. It waits up to 10 s for that one and then answers
+  that the store is unavailable.
+- **A read returns one version of the data (GAP-0959).** A read could return
+  some rows from before a concurrent write and some from after it, over QUIC
+  and gRPC. A result built whole is now built under the graph's shared lock:
+  a write to that graph waits until it is built, not until it is sent; so is
+  what `PROFILE` runs. Raft applies wait at most 400 ms for a read, which
+  answers 40001 when it needs longer and they changed what it reads. The copy
+  of a result that is sent counts against `GEODE_READ_EXECUTOR_BUDGET_MB`
+  (53200) and ends when the client is gone. A
+  streamed node scan does not hold up writes; changed nodes are kept for it up
+  to `GEODE_SCAN_SNAPSHOT_MAX_BYTES` (default 64 MiB), past which it fails
+  with 53200. A write copies a node it changes once, however many cursors are
+  open: those that need the same version share the copy. A streamed cursor idle for `GEODE_SCAN_CURSOR_IDLE_SECONDS` (new,
+  default 60) ends with 24000, and so does the one that waited longest when a
+  user has more than `GEODE_SCAN_CURSORS_PER_USER` (new, default 256) waiting
+  for a fetch, or a graph more than `GEODE_SCAN_CURSORS_PER_GRAPH` (new,
+  default 1024).
+- **BREAKING: every read has a time limit, on QUIC and gRPC (GAP-0959).**
+  `GEODE_SCAN_QUERY_TIMEOUT_MS` (default 300000, 0 turns it off) applied to
+  streamed node scans over QUIC only. It now applies to every read on both
+  transports, new for gRPC, and counts the read's waits and, for a streamed
+  result, the time the client takes to fetch all pages. A read past it answers
+  57014 and never a short result. Raise it for slow consumers and for long
+  analytical reads.
+- **BREAKING: every write that waits too long for its graph is refused
+  (GAP-0959).** `GEODE_GRAPH_WRITE_LOCK_TIMEOUT_MS` (default 120000) now also
+  limits the bulk `CREATE` and `MERGE` paths and gRPC, which waited without
+  limit: 40001, nothing written; run the statement again.
+- **A long read and one write no longer hold up the other reads of the graph
+  (GAP-0959).** New reads queue behind a waiting write for 1 s, not until the
+  long read ends, and a long read no longer holds the lock that every graph
+  shares. That lock also let overlapping reads make the periodic check of the
+  auth HMAC chain skip its rounds; no read can now.
+- **A node scan that cannot be finished is an error (GAP-0959).** A streamed
+  scan that passed its 300 s deadline, was cancelled, met a record it could not
+  read or a graph being dropped could end with a short last page and status
+  00000. It now answers 57014, 58000 or 40001 and its transaction is rolled
+  back.
+- **A change of rights ends open results (SEC-011).** Later pages were served
+  under the rights the statement started with. After a policy, grant, field
+  encryption or tenant hierarchy change, or when a policy's time window opens
+  or passes, the next page now answers 42501; run the statement again.
 - **Document imports with combining marks (SONNY-3055).** Hash canonical
   strings directly after normalization. Repeating normalization on an
   already normalized combining sequence could exhaust the stack.

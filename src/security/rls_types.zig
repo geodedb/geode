@@ -75,6 +75,17 @@ pub const LabelEntries = struct {
     allowed: bool = false,
 };
 
+/// SEC-011: counts every change to a filter engine's policies
+/// (`security/authorization_epoch.zig`).
+pub var changes: std.atomic.Value(u64) = .init(0);
+/// How many of them this thread made (`authorization_epoch.ofRequest`).
+pub threadlocal var own_changes: u64 = 0;
+
+fn changed() void {
+    own_changes +%= 1;
+    _ = changes.fetchAdd(1, .acq_rel);
+}
+
 /// Thread-safe, server-lifetime collection of label-level and property-level RLS policies.
 /// Designed as a singleton that lives for the duration of the server process.
 pub const RLSFilterEngine = struct {
@@ -122,6 +133,7 @@ pub const RLSFilterEngine = struct {
     pub fn addDenyPolicy(self: *Self, graph: []const u8, label: []const u8, username: []const u8) !void {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         // SONNY-3038: nothing kept (or leaked) when an allocation fails.
         const g = try self.allocator.dupe(u8, graph);
@@ -139,6 +151,7 @@ pub const RLSFilterEngine = struct {
     pub fn addAllowPolicy(self: *Self, graph: []const u8, label: []const u8, username: []const u8) !void {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         const g = try self.allocator.dupe(u8, graph);
         errdefer self.allocator.free(g);
@@ -164,6 +177,7 @@ pub const RLSFilterEngine = struct {
     fn removeEntries(self: *Self, graph: []const u8, label: []const u8, username: []const u8, deny: bool) void {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         var i: usize = 0;
         while (i < self.policies.items.len) {
@@ -291,6 +305,7 @@ pub const RLSFilterEngine = struct {
     pub fn removeOneDenyPolicy(self: *Self, graph: []const u8, label: []const u8, username: []const u8) void {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         var i = self.policies.items.len;
         while (i > 0) {
@@ -324,6 +339,16 @@ pub const RLSFilterEngine = struct {
         return false;
     }
 
+    /// Does a deny entry of any graph apply to `username`?
+    pub fn deniesUser(self: *Self, username: []const u8) bool {
+        self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        for (self.policies.items) |p| {
+            if (p.deny and (p.username.len == 0 or std.mem.eql(u8, p.username, username))) return true;
+        }
+        return false;
+    }
+
     // ---- Property policy management ----
 
     /// Add a property-level policy: deny (or allow-only) rows where a node/edge property
@@ -332,6 +357,7 @@ pub const RLSFilterEngine = struct {
     pub fn addPropertyPolicy(self: *Self, user: []const u8, graph_name: ?[]const u8, property_name: []const u8, op: ComparisonOp, expected_value: []const u8, deny: bool) !void {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         const pred = PropertyPredicate{
             .property_name = try self.allocator.dupe(u8, property_name),
@@ -354,6 +380,7 @@ pub const RLSFilterEngine = struct {
     pub fn removePropertyPolicy(self: *Self, user: []const u8, graph_name: ?[]const u8, property_name: []const u8) void {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer changed();
 
         var i: usize = 0;
         while (i < self.property_policies.items.len) {

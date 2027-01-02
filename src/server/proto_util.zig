@@ -365,6 +365,8 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // constraint was just created in; a retry runs through the executor,
         // which checks it.
         error.UniqueConstraintFastPathConflict => .{ .code = "40001", .message = "UniqueConstraintFastPathConflict: a constraint (UNIQUE, NODE KEY, NOT NULL or EXISTS) now applies in this graph; the write was not applied, retry it" },
+        // GAP-0959: a write that waited for the reads or writes of its graph.
+        error.GraphWriteLockTimeout => .{ .code = "40001", .message = "GraphWriteLockTimeout: this write waited longer than GEODE_GRAPH_WRITE_LOCK_TIMEOUT_MS (default 120000) for the statements running on its graph and was not applied. Run it again" },
         // CANARY: REQ=REQ-SONNY-6659-SINGLE-WRITER; FEATURE="TransactionManagement"; ASPECT=WriteConflictSqlstate; STATUS=TESTED; TEST=tests/test_sonny6659_geode_single_writer.zig; OWNER=storage; UPDATED=2026-11-16
         // SONNY-6659: graph-storage (from v0.4.25) refused a write to a page
         // another open engine transaction had written: a concurrent writer
@@ -746,11 +748,22 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // clean refusal instead of the OOM killer taking the server.
         // 53200 = SQLSTATE out_of_memory (class 53, insufficient resources).
         error.ReadQueryBudgetExceeded => .{ .code = "53200", .message = "ReadQueryBudgetExceeded: this read query's working set exceeded GEODE_READ_EXECUTOR_BUDGET_MB (default 8192; 0 disables) and was aborted before exhausting server memory. No data was modified. Narrow the query (indexed GROUP BY/DISTINCT/count shapes are served O(distinct) from the index), add a LIMIT, or raise the budget" },
+        // GAP-0959: a node scan reads one version of the data, and could no
+        // longer. Both are safe to run again.
+        error.ReadSnapshotTooOld => .{ .code = "53200", .message = "ReadSnapshotTooOld: more data changed while this read was running than GEODE_SCAN_SNAPSHOT_MAX_BYTES (default 64 MiB per read; four times that for all reads together, where the user whose reads keep the most gives way first) keeps for it. No data was modified. Run the read again, fetch its pages sooner, narrow it, or raise the limit" },
+        error.ReadSnapshotLost => .{ .code = "40001", .message = "ReadSnapshotLost: this read could not finish on one version of the data: the graph was dropped, restored or rolled back while it ran, or replicated writes kept changing it. No data was modified. Run the read again, or narrow it" },
+        // 24000 = SQLSTATE invalid_cursor_state.
+        error.ReadCursorExpired => .{ .code = "24000", .message = "ReadCursorExpired: the next page of this result was not fetched within GEODE_SCAN_CURSOR_IDLE_SECONDS (default 60), or its user or graph had more open results than GEODE_SCAN_CURSORS_PER_USER (default 256) or GEODE_SCAN_CURSORS_PER_GRAPH (default 1024). No data was modified. Run the read again and fetch its pages sooner, or raise the limit" },
+        // SEC-011: the rows left were read under the old rights.
+        error.CursorAuthorizationChanged => .{ .code = "42501", .message = "CursorAuthorizationChanged: a policy, grant or field encryption right changed while this result was being fetched, so its remaining rows are withheld. Run the statement again" },
         // GAP-ENT-0045 (T5): the client's connection closed / timed out (or the
         // stall watchdog aborted a wedged handler) while the read was running;
         // the executor stopped at the next row/batch boundary instead of
         // burning CPU+RSS for an abandoned result.
         // 57014 = SQLSTATE query_canceled (class 57, operator intervention).
+        // GAP-0959: a read past its deadline (`NodeScanStream.checkStopped`,
+        // `read_regime.ReadHold`).
+        error.ReadQueryTimeout => .{ .code = "57014", .message = "ReadQueryTimeout: this read did not finish, its waits and pages included, within GEODE_SCAN_QUERY_TIMEOUT_MS (default 300000; 0 disables), so any rows already returned are not the whole result. No data was modified. Narrow the read, fetch its pages sooner, or raise the limit" },
         error.ReadQueryCancelled => .{ .code = "57014", .message = "ReadQueryCancelled: the client disconnected or the server canceled this read (stall watchdog); execution aborted at a row/batch boundary. No data was modified" },
         // SONNY-1841: a per-stream QUIC CANCEL (or connection close / stall
         // watchdog) reached the write executor; the write-carrying mutation
@@ -817,6 +830,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // SONNY-7111: CDC is tenant-bound; what stays refused under strict
         // tenancy is the process-wide surface, and a session with no tenant.
         error.CdcRefusedStrictTenancy => .{ .code = "42501", .message = "CdcRefusedStrictTenancy: under strict tenancy a CDC consumer must be bound to a tenant (this session has none), and the process-wide CDC control and diagnostics (every tenant's) are refused. A tenant-bound session reads its own change events with CALL cdc.subscribe() / CALL cdc.get_events() (SONNY-7111)" },
+        error.ProcedureIdsNotChecked => .{ .code = "42501", .message = "ProcedureIdsNotChecked: this procedure returns node or edge ids that it does not check against row policies, so a user whom a row policy restricts may not call it" },
         error.CdcCrossTenant => .{ .code = "42501", .message = "CdcCrossTenant: a CDC consumer reads only its own session's tenant's change events; the call named another tenant's stream (SONNY-7111)" },
         error.TenantNotRegistered => .{ .code = "42501", .message = "TenantNotRegistered: this session's tenant is not in the tenant registry, so its statements are refused. Register it (CALL geode.tenant.create) or connect with a registered tenant" },
         error.TenantRegistryOrphanParent => .{ .code = "58000", .message = "TenantRegistryOrphanParent: the tenant registry holds a tenant whose parent tenant is not registered, so the tenant hierarchy cannot be rebuilt and the server refuses to start. Restore the registry from a backup, or re-parent or remove the tenant; the server log names it" },
@@ -901,6 +915,7 @@ pub fn statementErrorInfo(err: anyerror) ?ErrorInfo {
         error.DeviceBusy,
         // SONNY-6659: retryable (40001), not an internal error.
         error.WriteConflict,
+        error.GraphWriteLockTimeout,
         => mapError(err),
         else => null,
     };

@@ -71,7 +71,7 @@ pub fn executeBFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, 
     // SONNY-1318: a start node the caller cannot see reads as NOT FOUND — zero
     // rows, no error. An error here would confirm the id exists, which is
     // itself a cross-tenant disclosure.
-    if (!scope.nodeIdVisible(store, start_node_id)) {
+    if (!try scope.nodeIdVisible(store, start_node_id)) {
         return ExecutionResult{
             .columns = columns,
             .rows = try allocator.alloc([]Value, 0),
@@ -130,14 +130,14 @@ pub fn executeBFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, 
                 const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
                 // SONNY-1318: the edge AND both its endpoints must be visible —
                 // never traverse THROUGH an invisible node.
-                if (!scope.edgeTraversable(store, edge.*)) continue;
+                if (!try scope.edgeTraversable(store, edge.*)) continue;
                 try ExpandBFS.pushNeighbor(allocator, &queue, current_path, edge.to_id, current_depth + 1);
             }
         }
         if ((try store.getIncomingEdgeIdsOrError(current_id))) |in_ids| {
             for (in_ids) |eid| {
                 const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                if (!scope.edgeTraversable(store, edge.*)) continue;
+                if (!try scope.edgeTraversable(store, edge.*)) continue;
                 try ExpandBFS.pushNeighbor(allocator, &queue, current_path, edge.from_id, current_depth + 1);
             }
         }
@@ -175,7 +175,7 @@ pub fn executeBFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, 
 /// `scope`: see `executeBFS`.
 pub fn executeDFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, columns: [][]const u8, start_node_id: u64, max_depth: u32, scope: *AlgoScope) !ExecutionResult {
     // SONNY-1318: invisible start node -> not found (zero rows), not an error.
-    if (!scope.nodeIdVisible(store, start_node_id)) {
+    if (!try scope.nodeIdVisible(store, start_node_id)) {
         return ExecutionResult{
             .columns = columns,
             .rows = try allocator.alloc([]Value, 0),
@@ -232,14 +232,14 @@ pub fn executeDFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, 
             for (out_ids) |eid| {
                 const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
                 // SONNY-1318: edge + both endpoints must be visible.
-                if (!scope.edgeTraversable(store, edge.*)) continue;
+                if (!try scope.edgeTraversable(store, edge.*)) continue;
                 try PushDfs.push(allocator, &stack, current_path, edge.to_id, current_depth + 1);
             }
         }
         if ((try store.getIncomingEdgeIdsOrError(current_id))) |in_ids| {
             for (in_ids) |eid| {
                 const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                if (!scope.edgeTraversable(store, edge.*)) continue;
+                if (!try scope.edgeTraversable(store, edge.*)) continue;
                 try PushDfs.push(allocator, &stack, current_path, edge.from_id, current_depth + 1);
             }
         }
@@ -279,7 +279,7 @@ pub fn executeDFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, 
 /// that the id exists.
 pub fn executeDijkstra(allocator: std.mem.Allocator, store: *graph_store.GraphStore, columns: [][]const u8, start_id: u64, end_id: u64, weight_property: []const u8, scope: *AlgoScope) !ExecutionResult {
     // SONNY-1318: invisible start node -> not found (zero rows), not an error.
-    if (!scope.nodeIdVisible(store, start_id)) {
+    if (!try scope.nodeIdVisible(store, start_id)) {
         return ExecutionResult{
             .columns = columns,
             .rows = try allocator.alloc([]Value, 0),
@@ -382,14 +382,14 @@ pub fn executeDijkstra(allocator: std.mem.Allocator, store: *graph_store.GraphSt
                     const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
                     // SONNY-1318: never relax across an edge, or into a node,
                     // the session's tenant scope cannot see.
-                    if (!scope.edgeTraversable(store, edge.*)) continue;
+                    if (!try scope.edgeTraversable(store, edge.*)) continue;
                     try nbrs.append(allocator, edge.to_id);
                 }
             }
             if ((try store.getIncomingEdgeIdsOrError(current_id))) |in_ids| {
                 for (in_ids) |eid| {
                     const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                    if (!scope.edgeTraversable(store, edge.*)) continue;
+                    if (!try scope.edgeTraversable(store, edge.*)) continue;
                     try nbrs.append(allocator, edge.from_id);
                 }
             }
@@ -472,14 +472,14 @@ pub fn executeDijkstra(allocator: std.mem.Allocator, store: *graph_store.GraphSt
                 if ((try gs.getOutgoingEdgeIdsOrError(a))) |out_ids| {
                     for (out_ids) |eid| {
                         const e = (try gs.getEdgePtrHydratedChecked(eid)) orelse continue;
-                        if (!filter.edgeTraversable(gs, e.*)) continue;
+                        if (!try filter.edgeTraversable(gs, e.*)) continue;
                         if (e.to_id == b) return try getEdgeWeight(gs, a, b, weight_prop, filter);
                     }
                 }
                 if ((try gs.getIncomingEdgeIdsOrError(a))) |in_ids| {
                     for (in_ids) |eid| {
                         const e = (try gs.getEdgePtrHydratedChecked(eid)) orelse continue;
-                        if (!filter.edgeTraversable(gs, e.*)) continue;
+                        if (!try filter.edgeTraversable(gs, e.*)) continue;
                         if (e.from_id == b) return try getEdgeWeight(gs, a, b, weight_prop, filter);
                     }
                 }
@@ -501,14 +501,14 @@ pub fn executeDijkstra(allocator: std.mem.Allocator, store: *graph_store.GraphSt
         if ((try store.getOutgoingEdgeIdsOrError(start_id))) |out_ids| {
             for (out_ids) |eid| {
                 const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                if (!scope.edgeTraversable(store, edge.*)) continue;
+                if (!try scope.edgeTraversable(store, edge.*)) continue;
                 try mids.append(allocator, edge.to_id);
             }
         }
         if ((try store.getIncomingEdgeIdsOrError(start_id))) |in_ids| {
             for (in_ids) |eid| {
                 const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-                if (!scope.edgeTraversable(store, edge.*)) continue;
+                if (!try scope.edgeTraversable(store, edge.*)) continue;
                 try mids.append(allocator, edge.from_id);
             }
         }
@@ -589,14 +589,14 @@ pub fn getEdgeWeight(store: *graph_store.GraphStore, from_id: u64, to_id: u64, w
     if ((try store.getOutgoingEdgeIdsOrError(from_id))) |out_ids| {
         for (out_ids) |eid| {
             const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-            if (edge.to_id != to_id or !scope.edgeTraversable(store, edge.*)) continue;
+            if (edge.to_id != to_id or !try scope.edgeTraversable(store, edge.*)) continue;
             return matchWeight(edge, weight_prop);
         }
     }
     if ((try store.getIncomingEdgeIdsOrError(from_id))) |in_ids| {
         for (in_ids) |eid| {
             const edge = (try store.getEdgePtrHydratedChecked(eid)) orelse continue;
-            if (edge.from_id != to_id or !scope.edgeTraversable(store, edge.*)) continue;
+            if (edge.from_id != to_id or !try scope.edgeTraversable(store, edge.*)) continue;
             return matchWeight(edge, weight_prop);
         }
     }

@@ -65,8 +65,9 @@ pub const MAGIC = [4]u8{ 'G', 'N', 'C', '1' };
 //     string) queues the covering indexes for a rebuild at the end of the
 //     entry, as the executor does at a statement's end (SONNY-6433,
 //     `FtsApplyTextHooks`).
-//   * `.delete` ↔ executor `.delete` — fired BEFORE the store node delete
-//     (mirroring crud_operations.zig:4161) so labels are still resolvable.
+//   * `.delete` ↔ executor `.delete` — fired AFTER the store node delete
+//     succeeded, with the labels the node had: a tombstone is permanent, so a
+//     node whose delete failed would never be found again.
 // Edges carry no FTS content (the executor maintains FTS only on node paths),
 // so edge creates/deletes never fire the hook.
 //
@@ -83,10 +84,10 @@ pub const FtsApplyOp = enum { create, upsert, delete };
 /// Registered hook. `store` is the store the apply mutated (the wrapper
 /// no-ops unless it is the process-global store — only that store has FTS
 /// adapter state). `graph` is the payload's target graph. The wrapper
-/// resolves the node's labels from the store by `node_id`; for `.delete` the
-/// hook fires pre-delete so labels are still resolvable. Must not fail the
+/// resolves the node's labels from the store by `node_id`; `.delete` fires
+/// when the node is gone and passes them (`labels`). Must not fail the
 /// apply: the hook returns void and logs internally.
-pub const FtsApplyHook = *const fn (store: *GraphStore, graph: []const u8, node_id: u64, op: FtsApplyOp) void;
+pub const FtsApplyHook = *const fn (store: *GraphStore, graph: []const u8, node_id: u64, op: FtsApplyOp, labels: ?[]const []const u8) void;
 
 var g_fts_apply_hook: ?FtsApplyHook = null;
 
@@ -98,7 +99,21 @@ pub fn setFtsApplyHook(hook: ?FtsApplyHook) void {
 }
 
 inline fn fireFtsApplyHook(store: *GraphStore, graph: []const u8, node_id: u64, op: FtsApplyOp) void {
-    if (g_fts_apply_hook) |hook| hook(store, graph, node_id, op);
+    if (g_fts_apply_hook) |hook| hook(store, graph, node_id, op, null);
+}
+
+fn dupeLabels(allocator: std.mem.Allocator, labels: []const []const u8) ![]const []const u8 {
+    const copy = try allocator.alloc([]const u8, labels.len);
+    var n: usize = 0;
+    errdefer {
+        for (copy[0..n]) |l| allocator.free(l);
+        allocator.free(copy);
+    }
+    for (labels) |l| {
+        copy[n] = try allocator.dupe(u8, l);
+        n += 1;
+    }
+    return copy;
 }
 
 // CANARY: REQ=REQ-SONNY-6433-FOLLOWER-FTS-REBUILD; FEATURE="DistributedCluster"; ASPECT=ApplyQueuesRemovedText; STATUS=TESTED; TEST=tests/test_sonny6433_follower_fts_rebuild.zig; OWNER=distributed; UPDATED=2026-11-12
@@ -734,7 +749,6 @@ pub fn serializeDelete(
 /// the graph unchanged. Returns the number of distinct edge+node ids that were
 /// present (and thus actually removed) by this apply.
 pub fn applyDeletePayload(allocator: std.mem.Allocator, store: *GraphStore, data: []const u8) !usize {
-    _ = allocator;
     if (!isDeletePayload(data)) return CodecError.CorruptPayload;
     var r = Reader{ .data = data, .pos = MAGIC_DEL.len };
 
@@ -780,13 +794,16 @@ pub fn applyDeletePayload(allocator: std.mem.Allocator, store: *GraphStore, data
     var ni: usize = 0;
     while (ni < node_count) : (ni += 1) {
         const node_id = try r.readU64();
-        if (store.getNodePtr(node_id) != null) {
-            // FTS symmetry: fired BEFORE the store delete (mirroring
-            // crud_operations.zig:4161) so the wrapper can still resolve the
-            // node's labels to find its covering indexes.
-            fireFtsApplyHook(store, graph, node_id, .delete);
+        if (try store.getNodePtrHydratedChecked(node_id)) |node| {
+            const labels = try dupeLabels(allocator, node.labels);
+            defer {
+                for (labels) |l| allocator.free(l);
+                allocator.free(labels);
+            }
             if (store.deleteNodeChecked(node_id)) |_| {
                 removed += 1;
+                // CANARY: REQ=REQ-AUDIT-ROWSEC-FULLTEXT; FEATURE="DistributedCluster"; ASPECT=FailedApplyDeleteKeepsFulltext; STATUS=TESTED; TEST=tests/test_fts_apply_symmetry.zig; OWNER=distributed; UPDATED=2026-12-24
+                if (g_fts_apply_hook) |hook| hook(store, graph, node_id, .delete, labels);
             } else |err| {
                 log.err("replicated delete: node delete failed; the node remains", &.{
                     Attr.uint("node_id", node_id),

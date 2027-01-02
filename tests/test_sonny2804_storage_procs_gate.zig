@@ -139,9 +139,14 @@ test "SONNY-2804: a user refused a graph reads none of its storage metadata, and
     // Permission before existence: no oracle.
     try expectCode(ga, f.rw, "CALL geode.storage.stats('nosuch2804')", "42501");
     try expectCode(ga, f.rw, "CALL geode.storage.integrity('nosuch2804')", "42501");
-    // The default graph is every session's.
-    try expectRuns(ga, f.rw, "CALL geode.storage.stats()");
-    try expectRuns(ga, f.rw, "CALL geode.storage.stats('default')");
+    // Audit 2026-12-22: both are Admin only, on the default graph too: the
+    // engine's counters count the rows a policy hides.
+    try expectCode(ga, f.rw, "CALL geode.storage.stats()", "42501");
+    try expectCode(ga, f.rw, "CALL geode.storage.stats('default')", "42501");
+    try expectCode(ga, f.rw, "CALL geode.storage.integrity()", "42501");
+    try expectCode(ga, f.rw, "CALL geode.storage.integrity('default')", "42501");
+    try expectRuns(ga, f.admin, "CALL geode.storage.stats()");
+    try expectRuns(ga, f.admin, "CALL geode.storage.integrity()");
 
     // The Admin reads g1, and gets 3F000 for a graph that does not exist.
     try expectRuns(ga, f.admin, "CALL geode.storage.stats('g1')");
@@ -149,7 +154,7 @@ test "SONNY-2804: a user refused a graph reads none of its storage metadata, and
     try expectCode(ga, f.admin, "CALL geode.storage.stats('nosuch2804')", "3F000");
 }
 
-test "SONNY-2804: no one reads an internal graph's storage metadata (R8-F), and a user who may bind a graph reads its own" {
+test "SONNY-2804: no one reads an internal graph's storage metadata (R8-F), and only an Admin a graph's" {
     var f: Fixture = undefined;
     try f.init(false);
     defer f.deinit();
@@ -160,7 +165,8 @@ test "SONNY-2804: no one reads an internal graph's storage metadata (R8-F), and 
         try expectCode(ga, s, "CALL geode.storage.integrity('__geode_probe')", "42501");
         try expectCode(ga, s, "CALL geode.storage.stats('__geode_security')", "42501");
     }
-    // Single-tenant: ReadWrite may bind g1, so it may read g1's metadata.
-    try expectRuns(ga, f.rw, "CALL geode.storage.stats('g1')");
-    try expectRuns(ga, f.rw, "CALL geode.storage.integrity('g1')");
+    // Single-tenant: ReadWrite may bind g1, and still not read its metadata.
+    try expectCode(ga, f.rw, "CALL geode.storage.stats('g1')", "42501");
+    try expectCode(ga, f.rw, "CALL geode.storage.integrity('g1')", "42501");
+    try expectRuns(ga, f.admin, "CALL geode.storage.integrity('g1')");
 }

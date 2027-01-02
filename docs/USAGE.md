@@ -283,6 +283,9 @@ geode query "PROFILE <your-query>"
 geode query "CALL geode.storage.stats()"
 ```
 
+`geode.storage.stats()` and `geode.storage.integrity()` are for an Admin (42501
+otherwise): they count every row, also those that a policy hides.
+
 There is no `system.resources()` procedure; process memory is the
 `geode_memory_bytes` metric.
 

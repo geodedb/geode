@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const geode = @import("geode");
 const execution = geode.execution;
 const value_types = geode.value_types;
@@ -42,67 +43,39 @@ pub fn getGlobalRLSFilterEngine() ?*RLSFilterEngine {
     return rls_types.getGlobalRLSFilterEngine();
 }
 
-// CANARY: REQ=REQ-SONNY-2729-POSTFILTER-FAIL-CLOSED; FEATURE="RLS Query Enforcement"; ASPECT=FailClosed; STATUS=TESTED; TEST=tests/test_sonny2729_postfilter_fail_closed.zig; OWNER=security; UPDATED=2026-09-26
-/// SONNY-2729: a post-filter could not run: it could not allocate its policy
-/// snapshot, or the result's shorter row list. It has withheld every row of
-/// the result, so no row it did not check is returned, and the caller
-/// answers with this error (`proto_util.mapError`: 53200). The filters used
-/// to return the rows unfiltered when the snapshot failed.
-pub const FilterError = error{RowSecurityFilterUnavailable};
+const algo_row_filter = execution.algo_row_filter;
+pub const FilterError = algo_row_filter.FilterError;
+const retainRows = algo_row_filter.retainRows;
 
-/// Free every row of `result` and leave it with none (SONNY-2729).
+/// A read error for tests, compiled only into test and Debug builds (release
+/// builds have none of it): a post-filter with a label to deny fails on a
+/// result of more than this many rows, as when it cannot read a node. A
+/// spawned Debug `geode serve` takes it from GEODE_TEST_POSTFILTER_FAIL_OVER.
+pub const fault_hook_available = builtin.is_test or builtin.mode == .Debug;
+var test_fail_over: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
+
+pub fn armTestFault(rows: usize) void {
+    if (comptime fault_hook_available) test_fail_over.store(rows, .release);
+}
+
+fn testFault(allocator: std.mem.Allocator, result: *execution.ExecutionResult) FilterError!void {
+    if (comptime !fault_hook_available) return;
+    if (result.rows.len <= test_fail_over.load(.acquire)) return;
+    algo_row_filter.withholdAllRows(allocator, result);
+    return error.StorageReadFailed;
+}
+
+/// SONNY-2729: without its policy snapshot a filter returns no row.
 fn withholdAllRows(allocator: std.mem.Allocator, result: *execution.ExecutionResult) FilterError {
-    const rows = result.rows;
-    result.rows = rows[0..0];
-    for (rows) |row| freeResultRow(allocator, result, row);
-    allocator.free(rows);
+    algo_row_filter.withholdAllRows(allocator, result);
     return error.RowSecurityFilterUnavailable;
-}
-
-/// Free one row of `result`: its values when the result owns them (with the
-/// result's own free function, as `ExecutionResult.deinit` does), then the row.
-fn freeResultRow(allocator: std.mem.Allocator, result: *const execution.ExecutionResult, row: []Value) void {
-    if (result.owns_value_memory) {
-        const free_value = result.free_value orelse &execution.freeValue;
-        for (row) |val| free_value(allocator, val);
-    }
-    allocator.free(row);
-}
-
-/// Keep the rows of `result` that `check.keeps(row)` accepts, in their order,
-/// and free the rest. The row list is reallocated to the rows kept: it used
-/// to be shortened in place (a swap-remove that also reordered the rows), so
-/// `ExecutionResult.deinit` freed it with the wrong length. If that
-/// reallocation fails, every row is withheld (SONNY-2729). Returns the
-/// number of rows removed.
-fn retainRows(allocator: std.mem.Allocator, result: *execution.ExecutionResult, check: anytype) FilterError!usize {
-    const rows = result.rows;
-    var kept: usize = 0;
-    for (rows) |row| {
-        if (check.keeps(row)) {
-            rows[kept] = row;
-            kept += 1;
-        } else {
-            freeResultRow(allocator, result, row);
-        }
-    }
-    const removed = rows.len - kept;
-    if (removed == 0) return 0;
-    result.rows = allocator.realloc(rows, kept) catch {
-        // SONNY-2729: withhold the rows kept too, and free the full list.
-        for (rows[0..kept]) |row| freeResultRow(allocator, result, row);
-        allocator.free(rows);
-        result.rows = rows[0..0];
-        return error.RowSecurityFilterUnavailable;
-    };
-    return removed;
 }
 
 /// The row check of `applyRLSFilter`.
 const LabelRowCheck = struct {
     denied: *const std.StringHashMap(void),
 
-    fn keeps(self: LabelRowCheck, row: []const Value) bool {
+    pub fn keeps(self: LabelRowCheck, row: []const Value) FilterError!bool {
         return !rowContainsDeniedLabel(self.denied, row);
     }
 };
@@ -145,6 +118,7 @@ pub fn applyRLSFilter(
     // If no labels are denied for this user+graph, skip the row scan.
     if (denied.count() == 0) return 0;
 
+    try testFault(allocator, result);
     const removed = try retainRows(allocator, result, LabelRowCheck{ .denied = &denied });
 
     if (removed > 0) {
@@ -167,38 +141,47 @@ pub fn applyRLSFilter(
 // through unchanged because they carry no per-node information.
 
 /// The row check of `applyAlgorithmRLSFilter`: the row's node-id columns
-/// must name no node that carries a denied label.
+/// must name no node that carries a denied label. By now a RETURN may have
+/// given any value one of their names, so what is no node id is no reason to
+/// drop a row (the procedure's own columns are checked where they are made,
+/// `algo_row_filter.filterProcedureRows`).
 const AlgorithmRowCheck = struct {
-    denied: *const std.StringHashMap(void),
-    store: *graph_store.GraphStore,
-    node_id_cols: []const usize,
+    nodes: algo_row_filter.NodeCheck,
+    columns: []const []const u8,
 
-    fn keeps(self: AlgorithmRowCheck, row: []const Value) bool {
-        for (self.node_id_cols) |col_idx| {
-            if (col_idx >= row.len) continue;
-            const node_id: u64 = switch (row[col_idx]) {
-                .Int => |v| std.math.cast(u64, v) orelse continue,
-                else => continue,
-            };
-            // CANARY: REQ=REQ-SONNY-3038-ALGO-EVICTED-NODE; FEATURE="RLS Algorithm Filtering"; ASPECT=EvictedNode; STATUS=TESTED; TEST=tests/test_sonny3038_auth_rls_low_findings.zig; OWNER=security; UPDATED=2026-11-11
-            // SONNY-3038: a node evicted from the bounded resident cache is
-            // read from the engine, from a transient copy that touches no
-            // cache (`decideOnTransientNode`). The raw cache lookup missed it,
-            // and the row was kept as if the node had been deleted. Only a
-            // node in neither (deleted) has no label to deny.
-            const denied = self.store.decideOnTransientNode(node_id, self.denied, carriesDeniedLabel) orelse continue;
-            if (denied) return false;
+    pub fn keeps(self: AlgorithmRowCheck, row: []const Value) FilterError!bool {
+        for (self.columns, 0..) |name, i| {
+            if (i >= row.len or row[i] != .Int or !isNodeIdColumn(name)) continue;
+            const id = std.math.cast(u64, row[i].Int) orelse continue;
+            if (try self.nodes.hides(id)) return false;
         }
         return true;
     }
-
-    fn carriesDeniedLabel(denied: *const std.StringHashMap(void), node: *const graph_store.Node) bool {
-        for (node.labels) |label| {
-            if (denied.contains(label)) return true;
-        }
-        return false;
-    }
 };
+
+/// Are the rows of `program`'s answer a procedure's own columns (a CALL with
+/// no YIELD and no RETURN)? Only then does a column named `nodeId` hold node
+/// ids. `RETURN count(*) AS nodeId` is a number, and its row was dropped when
+/// a hidden node has that number as its id.
+pub fn rowsAreProcedureColumns(program: *const geode.ast.Program) bool {
+    var i = program.statements.len;
+    while (i > 0) {
+        i -= 1;
+        switch (program.statements[i]) {
+            .StartTransaction, .Commit, .Rollback => {},
+            .Call => |call| return switch (call) {
+                .Procedure => |c| c.yield_items == null and c.return_clause == null,
+                .Subquery => false,
+            },
+            else => return false,
+        }
+    }
+    return false;
+}
+
+fn isNodeIdColumn(name: []const u8) bool {
+    return std.mem.eql(u8, name, "nodeId") or std.mem.eql(u8, name, "sourceId") or std.mem.eql(u8, name, "targetId");
+}
 
 /// Apply RLS filtering to algorithm results that contain integer nodeIds instead of
 /// full Node/Edge values.  This complements `applyRLSFilter` which handles structured
@@ -212,8 +195,9 @@ const AlgorithmRowCheck = struct {
 /// `CALL algo.pagerank.stream()` and see centrality scores for ALL nodes — including
 /// nodes whose labels are denied by RLS policy.
 ///
-/// Returns the number of rows removed. SONNY-2729: when it cannot run, it
-/// withholds every row and returns `error.RowSecurityFilterUnavailable`.
+/// Returns the number of rows removed. SONNY-2729: when it cannot run, or
+/// cannot read a node a row names, it withholds every row and returns an
+/// error.
 pub fn applyAlgorithmRLSFilter(
     allocator: std.mem.Allocator,
     result: *execution.ExecutionResult,
@@ -234,25 +218,10 @@ pub fn applyAlgorithmRLSFilter(
     // where most graphs have zero RLS config.
     if (!engine.hasPoliciesForGraph(graph_name)) return 0;
 
-    // Determine which column indices contain nodeIds that must be checked.
-    // Algorithm results use "nodeId" in column 0; bridges use "sourceId"/"targetId".
-    var node_id_col_indices: [2]usize = undefined;
-    var node_id_col_count: usize = 0;
-
-    for (result.columns, 0..) |col_name, idx| {
-        if (std.mem.eql(u8, col_name, "nodeId") or
-            std.mem.eql(u8, col_name, "sourceId") or
-            std.mem.eql(u8, col_name, "targetId"))
-        {
-            if (node_id_col_count < 2) {
-                node_id_col_indices[node_id_col_count] = idx;
-                node_id_col_count += 1;
-            }
-        }
-    }
-
     // If no nodeId columns found, this is a graph-level aggregate — nothing to filter.
-    if (node_id_col_count == 0) return 0;
+    for (result.columns) |name| {
+        if (isNodeIdColumn(name)) break;
+    } else return 0;
 
     // Snapshot denied labels (single lock acquisition). SONNY-2729: without
     // it no row is checked, so none is returned.
@@ -262,10 +231,10 @@ pub fn applyAlgorithmRLSFilter(
 
     if (denied.count() == 0) return 0;
 
+    try testFault(allocator, result);
     const removed = try retainRows(allocator, result, AlgorithmRowCheck{
-        .denied = &denied,
-        .store = store,
-        .node_id_cols = node_id_col_indices[0..node_id_col_count],
+        .nodes = .{ .denied = &denied, .store = store, .graph = graph_name },
+        .columns = result.columns,
     });
 
     if (removed > 0) {

@@ -98,7 +98,7 @@ test "SONNY-6646 (3): a label or type count of a long key is exact whichever all
     while (k < 64) : (k += 1) {
         fault.arm(k);
         const by_label = store.countNodesByLabel(G, long_label, null);
-        const by_tenant = store.countNodesByLabel(G, long_label, tenant);
+        const by_tenant = store.countNodesByLabelForTenant(G, long_label, tenant) catch 0;
         const by_type = store.countEdgesByTypeForGraph(G, long_type);
         const induced = fault.disarm();
         if (by_label != 2 or by_tenant != 2 or by_type != 1) {

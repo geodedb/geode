@@ -38,6 +38,11 @@ const std = @import("std");
 const graph_store = @import("../graph_store.zig");
 const match_operations = @import("match_operations.zig");
 const rls = @import("rls");
+const builtin = @import("builtin");
+
+/// Tests only: the walk hides nothing a row policy hides, so that only the
+/// check of the rows is left (`algo_row_filter.filterProcedureRows`).
+pub threadlocal var test_walk_sees_all: bool = false;
 
 pub const AlgoScope = struct {
     allocator: std.mem.Allocator,
@@ -56,6 +61,9 @@ pub const AlgoScope = struct {
             .hop = undefined,
         };
         self.hop = match_operations.HopScope.init(allocator, graph_name, tenant_scope, &self.rls_row);
+        if (comptime builtin.is_test) {
+            if (test_walk_sees_all) self.hop.rls_may_deny = false;
+        }
         return self;
     }
 
@@ -83,24 +91,19 @@ pub const AlgoScope = struct {
         return self.hop.restrictsNodes();
     }
 
-    /// May the procedure visit or return `node`, a node in hand? Decided once
-    /// per node and call.
-    pub fn nodeVisible(self: *AlgoScope, node: *const graph_store.Node) bool {
-        return self.hop.nodeVisibleCached(node);
-    }
-
     /// May the procedure visit or return the node `id`? Decided once per node
     /// and call, on a transient copy that is freed at once (nothing enters the
-    /// node cache). A node that resolves nowhere is not visible.
-    pub fn nodeIdVisible(self: *AlgoScope, store: *graph_store.GraphStore, id: u64) bool {
+    /// node cache). A node that resolves nowhere is not visible; one that
+    /// cannot be read fails the procedure.
+    pub fn nodeIdVisible(self: *AlgoScope, store: *graph_store.GraphStore, id: u64) anyerror!bool {
         if (self.hop.verdicts.get(id)) |visible| return visible;
-        const visible = store.decideOnTransientNode(id, self, decideTransientNode) orelse false;
+        const visible = (try store.decideOnTransientNode(id, self, decideTransientNode)) orelse false;
         // The cache only saves work: a failed insert re-decides next time.
         self.hop.verdicts.put(self.allocator, id, visible) catch {};
         return visible;
     }
 
-    fn decideTransientNode(self: *AlgoScope, node: *const graph_store.Node) bool {
+    fn decideTransientNode(self: *AlgoScope, node: *const graph_store.Node) std.mem.Allocator.Error!bool {
         // The RLS row borrows the transient node's properties: empty it
         // before the node is freed.
         defer self.rls_row.clearRetainingCapacity();
@@ -109,10 +112,10 @@ pub const AlgoScope = struct {
 
     /// May the procedure walk `edge`? Its graph, its tenant tag and the RLS
     /// policies on its type, and both endpoints visible.
-    pub fn edgeTraversable(self: *AlgoScope, store: *graph_store.GraphStore, edge: graph_store.Edge) bool {
-        if (!self.hop.edgeVisible(&edge)) return false;
+    pub fn edgeTraversable(self: *AlgoScope, store: *graph_store.GraphStore, edge: graph_store.Edge) anyerror!bool {
+        if (!try self.hop.edgeVisible(&edge)) return false;
         if (!self.restricts()) return true;
-        return self.nodeIdVisible(store, edge.from_id) and self.nodeIdVisible(store, edge.to_id);
+        return try self.nodeIdVisible(store, edge.from_id) and try self.nodeIdVisible(store, edge.to_id);
     }
 
     /// `edgeTraversable` for an edge id, read by value (`getEdgeHydrated`

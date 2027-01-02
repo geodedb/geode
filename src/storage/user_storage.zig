@@ -152,6 +152,8 @@ pub const UserStorageBackend = struct {
     role_nodes: std.AutoHashMap(u64, u64),
     permission_nodes: std.AutoHashMap(u64, u64),
     policy_nodes: std.AutoHashMap(u64, u64),
+    /// The stored policy records no loader may use (`RefusedPolicy`).
+    refused_policies: std.ArrayList(RefusedPolicy) = .empty,
     graph_grant_nodes: std.AutoHashMap(u64, u64),
     /// SONNY-6341: FLE role grant id (`fleRoleGrantId`) -> node id.
     fle_role_grant_nodes: std.AutoHashMap(u64, u64),
@@ -331,6 +333,31 @@ pub const UserStorageBackend = struct {
         }
     };
 
+    // CANARY: REQ=REQ-AUDIT-ROWSEC-UNUSABLE-POLICIES; FEATURE="GPS Policy Persistence"; ASPECT=RefusedRecords; STATUS=TESTED; TEST=tests/test_audit_rowsec_unusable_policies.zig; OWNER=security; UPDATED=2026-12-23
+    /// A stored :Policy record that cannot be used as it stands. What it was
+    /// written to restrict is not known, so it is not skipped: startup puts
+    /// it into the policy catalog, which closes `graph` to non-Admins.
+    pub const RefusedPolicy = struct {
+        node_id: u64,
+        /// The id it is kept under in `policy_cache` and in the HMAC chain,
+        /// or null when it is in neither.
+        cached_id: ?u64,
+        /// What the listings call it and DROP POLICY takes: the stored name,
+        /// or `policy_record_<node id>` when it has none of its own.
+        name: []u8,
+        /// The stored graph, or "*" when it is not known.
+        graph: []u8,
+        /// False only when the record says so.
+        enabled: bool,
+        /// The cause and the property, never a stored value.
+        reason: []const u8,
+
+        fn deinit(self: RefusedPolicy, allocator: Allocator) void {
+            allocator.free(self.name);
+            allocator.free(self.graph);
+        }
+    };
+
     pub const PolicyRecord = extern struct {
         id: u64,
         name: [64]u8,
@@ -359,8 +386,10 @@ pub const UserStorageBackend = struct {
         /// loaded; `.invalid` otherwise.
         legacy_shape: PolicyKind,
         /// SONNY-2750: a property a policy needs was missing or of the wrong
-        /// type when the record was loaded (`loadPoliciesFromGraph`). The
-        /// defaults stand in for it, so no loader may use the record.
+        /// type when the record was loaded (`policyDefect`), or it conflicts
+        /// with another record (`refuseConflictingNames`). The defaults stand
+        /// in for what is missing, so no loader may use the record; it is in
+        /// `refused_policies`.
         malformed: bool,
 
         pub fn getName(self: *const PolicyRecord) []const u8 {
@@ -433,6 +462,7 @@ pub const UserStorageBackend = struct {
             .mfa_attempt_nodes = std.AutoHashMap(u64, u64).init(allocator),
             .chain_root_node = null,
         };
+        errdefer self.deinit();
 
         try self.loadCache();
         return self;
@@ -447,6 +477,8 @@ pub const UserStorageBackend = struct {
         self.role_nodes.deinit();
         self.permission_nodes.deinit();
         self.policy_nodes.deinit();
+        for (self.refused_policies.items) |r| r.deinit(self.allocator);
+        self.refused_policies.deinit(self.allocator);
         self.graph_grant_nodes.deinit();
         self.fle_role_grant_nodes.deinit();
         self.mfa_recovery_nodes.deinit();
@@ -844,8 +876,7 @@ pub const UserStorageBackend = struct {
             if (!std.mem.eql(u8, node.graph_name, SECURITY_GRAPH_NAME)) continue;
 
             const id_val = (try getIntProp(self.store, node_id, "id", -1));
-            if (id_val < 0) continue;
-            const policy_id: u64 = @intCast(id_val);
+            const policy_id: u64 = @intCast(@max(id_val, 0));
 
             var record = blankPolicyRecord(policy_id);
             const stored_name = (try getStringProp(self.store, node_id, "name", ""));
@@ -855,7 +886,8 @@ pub const UserStorageBackend = struct {
             record.name_len = copyIntoField(&record.name, stored_name);
             record.description_len = copyIntoField(&record.description, (try getStringProp(self.store, node_id, "description", "")));
             record.graph_len = copyIntoField(&record.graph, stored_graph);
-            record.table_len = copyIntoField(&record.table, (try getStringProp(self.store, node_id, "table", "")));
+            const stored_table = (try getStringProp(self.store, node_id, "table", ""));
+            record.table_len = copyIntoField(&record.table, stored_table);
             // SONNY-2757 (P29): an operation or audit level out of range makes
             // the record malformed (below): it loads nowhere, and its HMAC no
             // longer verifies. It used to abort a safe build here, at
@@ -870,14 +902,6 @@ pub const UserStorageBackend = struct {
             // "true").
             record.kind = PolicyKind.fromProperty((try self.store.getNodePropertyOrError(node_id, "kind")));
             if (record.kind == .legacy) record.legacy_shape = (try legacyPolicyShape(self.store, node_id));
-            record.malformed = !(try hasProp(self.store, node_id, "name", .String)) or
-                !(try hasProp(self.store, node_id, "graph", .String)) or
-                !(try hasProp(self.store, node_id, "operation", .Int)) or
-                !(try hasProp(self.store, node_id, "permissive", .Bool)) or
-                !(try hasProp(self.store, node_id, "enabled", .Bool)) or
-                // Since SONNY-2750 a GPS record stores its USING text even
-                // when it is "true"; a legacy one omitted it for "true".
-                (record.kind == .gps and !(try hasProp(self.store, node_id, "using_clause", .String)));
             // CANARY: REQ=REQ-SONNY-2731-POLICY-TEXT-LIMITS; FEATURE="GPS Policy Persistence"; ASPECT=OverlongStoredPolicy; STATUS=TESTED; TEST=tests/test_gps_policy_persistence.zig; OWNER=security; UPDATED=2026-09-25
             // SONNY-2731: a stored name, graph or clause longer than its field
             // (persistPolicy never writes one; an older or foreign writer
@@ -900,14 +924,212 @@ pub const UserStorageBackend = struct {
             }
             const stored_audit_level = storedInt(u8, (try getIntProp(self.store, node_id, "audit_level", 0)), "audit_level", policy_id);
             record.audit_level = stored_audit_level orelse 0;
-            if (stored_operation == null or stored_audit_level == null) record.malformed = true;
+            const defect = try self.policyDefect(node_id, &record, .{
+                .id = id_val,
+                .operation_ok = stored_operation != null,
+                .audit_level_ok = stored_audit_level != null,
+                .name_len = stored_name.len,
+                .graph_len = stored_graph.len,
+                .table_len = stored_table.len,
+                .using_len = stored_using.len,
+                .check_len = stored_check.len,
+            });
+            record.malformed = defect != null;
             record.created_at = try getIntProp(self.store, node_id, "created_at", compat_milliTimestamp());
             record.updated_at = (try getIntProp(self.store, node_id, "updated_at", record.created_at));
             record.created_by = @intCast(@max(0, (try getIntProp(self.store, node_id, "created_by", 0))));
 
+            // A record with no id cannot be kept by one.
+            if (id_val < 0) {
+                if (defect) |reason| try self.refusePolicy(node_id, null, &record, reason);
+                continue;
+            }
+            // Two records with one id: the later one is kept (and hashed), as
+            // before; the earlier one used to be lost without a word.
+            if (self.policy_nodes.get(policy_id)) |earlier| {
+                const lost = self.policy_cache.get(policy_id).?;
+                if (lost.malformed) {
+                    for (self.refused_policies.items) |*r| {
+                        if (r.node_id == earlier) r.cached_id = null;
+                    }
+                } else if (lost.effectiveKind() != .rls) {
+                    try self.refusePolicy(earlier, null, &lost, "another stored record has the same 'id'");
+                }
+            }
             try self.policy_cache.put(policy_id, record);
             try self.policy_nodes.put(policy_id, node_id);
+            if (defect) |reason| try self.refusePolicy(node_id, policy_id, &record, reason);
         }
+        try self.refuseConflictingNames();
+        try self.nameRefusedPolicies();
+    }
+
+    /// What `policyDefect` reads besides the record: the stored values the
+    /// record's fields may have cut or replaced.
+    const StoredPolicyShape = struct {
+        id: i64,
+        operation_ok: bool,
+        audit_level_ok: bool,
+        name_len: usize,
+        graph_len: usize,
+        table_len: usize,
+        using_len: usize,
+        check_len: usize,
+    };
+
+    fn defective(comptime key: []const u8) []const u8 {
+        return "the stored record's '" ++ key ++ "' is missing or has the wrong type";
+    }
+
+    fn overlongField(comptime key: []const u8) []const u8 {
+        return "the stored record's '" ++ key ++ "' is longer than a policy record holds";
+    }
+
+    /// Why no loader may use the record at `node_id`, or null when it is
+    /// sound. The geode-auth CLI's RLS records are used by no loader and have
+    /// no defect. A GPS policy whose USING text alone is too long is kept
+    /// with a text that never compiles (`overlong_policy_text`).
+    fn policyDefect(self: *Self, node_id: u64, record: *const PolicyRecord, stored: StoredPolicyShape) !?[]const u8 {
+        const kind = record.effectiveKind();
+        if (kind == .rls) return null;
+        const store = self.store;
+        if (!(try hasProp(store, node_id, "graph", .String))) return defective("graph");
+        if (stored.graph_len == 0) return "the stored record's 'graph' is empty";
+        if (stored.graph_len > record.graph.len) return overlongField("graph");
+        if (record.kind == .invalid) return "the stored record's 'kind' is not one this version knows";
+        if (kind == .invalid) return "the stored record has no 'kind', and what it has does not show which writer stored it";
+        if (stored.id < 0) return "the stored record's 'id' is missing or is not a valid id";
+        if (!(try hasProp(store, node_id, "name", .String))) return defective("name");
+        if (stored.name_len > record.name.len) return overlongField("name");
+        if (!(try hasProp(store, node_id, "operation", .Int))) return defective("operation");
+        if (!stored.operation_ok) return "the stored record's 'operation' is out of range";
+        if (!(try hasProp(store, node_id, "permissive", .Bool))) return defective("permissive");
+        if (!(try hasProp(store, node_id, "enabled", .Bool))) return defective("enabled");
+        if (!stored.audit_level_ok) return "the stored record's 'audit_level' is out of range";
+        switch (record.kind) {
+            // Since SONNY-2750 a GPS record stores its USING text even when
+            // it is "true"; a legacy one omitted it for "true".
+            .gps => if (!(try hasProp(store, node_id, "using_clause", .String))) return defective("using_clause"),
+            .rls_deny, .rls_attribute => {
+                if (stored.table_len == 0) return defective("table");
+                if (stored.table_len > record.table.len) return overlongField("table");
+                if (stored.using_len > record.using_clause.len) return overlongField("using_clause");
+                if (stored.check_len > record.check_clause.len) return overlongField("check_clause");
+                // A label deny without a user is for every user.
+                if (record.kind == .rls_attribute) {
+                    if (stored.using_len == 0) return defective("using_clause");
+                    if (stored.check_len == 0) return defective("check_clause");
+                }
+            },
+            .legacy, .rls, .invalid => {},
+        }
+        return null;
+    }
+
+    fn refusePolicy(self: *Self, node_id: u64, cached_id: ?u64, record: *const PolicyRecord, reason: []const u8) !void {
+        const graph_known = record.graph_len > 0 and
+            (try hasProp(self.store, node_id, "graph", .String)) and
+            (try getStringProp(self.store, node_id, "graph", "")).len <= record.graph.len;
+        const name_known = record.kind != .rls_deny and record.kind != .rls_attribute and record.name_len > 0 and
+            (try getStringProp(self.store, node_id, "name", "")).len <= record.name.len;
+        const name = try self.allocator.dupe(u8, if (name_known) record.getName() else "");
+        errdefer self.allocator.free(name);
+        const graph = try self.allocator.dupe(u8, if (graph_known) record.getGraph() else "*");
+        errdefer self.allocator.free(graph);
+        try self.refused_policies.append(self.allocator, .{
+            .node_id = node_id,
+            .cached_id = cached_id,
+            .name = name,
+            .graph = graph,
+            // Absent or mistyped reads as true.
+            .enabled = record.enabled,
+            .reason = reason,
+        });
+    }
+
+    fn isSoundGpsPolicy(record: *const PolicyRecord) bool {
+        return !record.malformed and record.effectiveKind() == .gps;
+    }
+
+    /// Stores from before policy names were unique can hold several records
+    /// of one name. Equal ones are one policy. Of different ones only one can
+    /// be loaded under the name: the one with the lowest id. The others are
+    /// refused, not dropped without a word.
+    fn refuseConflictingNames(self: *Self) !void {
+        var it = self.policy_cache.valueIterator();
+        while (it.next()) |record| {
+            if (!isSoundGpsPolicy(record)) continue;
+            var others = self.policy_cache.valueIterator();
+            const conflicts = while (others.next()) |other| {
+                if (other.id < record.id and isSoundGpsPolicy(other) and
+                    std.mem.eql(u8, other.getName(), record.getName()) and !samePolicy(other, record)) break true;
+            } else false;
+            if (!conflicts) continue;
+            try self.refusePolicy(self.policy_nodes.get(record.id).?, record.id, record, "another stored policy has the same 'name' and says something else");
+            record.malformed = true;
+        }
+    }
+
+    fn samePolicy(a: *const PolicyRecord, b: *const PolicyRecord) bool {
+        return a.operation == b.operation and a.permissive == b.permissive and a.enabled == b.enabled and
+            std.mem.eql(u8, a.getGraph(), b.getGraph()) and
+            std.mem.eql(u8, a.getUsingClause() orelse "true", b.getUsingClause() orelse "true");
+    }
+
+    /// Give each refused record a name of its own, one no usable policy has.
+    fn nameRefusedPolicies(self: *Self) !void {
+        for (self.refused_policies.items, 0..) |*refused, i| {
+            if (refused.name.len > 0 and !self.policyNameTaken(refused.name, i)) continue;
+            var name = try std.fmt.allocPrint(self.allocator, "policy_record_{d}", .{refused.node_id});
+            errdefer self.allocator.free(name);
+            while (self.policyNameTaken(name, i)) {
+                const longer = try std.fmt.allocPrint(self.allocator, "{s}_", .{name});
+                self.allocator.free(name);
+                name = longer;
+            }
+            self.allocator.free(refused.name);
+            refused.name = name;
+        }
+    }
+
+    fn policyNameTaken(self: *Self, name: []const u8, refused_before: usize) bool {
+        var it = self.policy_cache.valueIterator();
+        while (it.next()) |record| {
+            if (isSoundGpsPolicy(record) and std.mem.eql(u8, record.getName(), name)) return true;
+        }
+        for (self.refused_policies.items[0..refused_before]) |r| {
+            if (std.mem.eql(u8, r.name, name)) return true;
+        }
+        return false;
+    }
+
+    /// Refuse the usable record `policy_id` after it was loaded: it could not
+    /// be put in force.
+    pub fn refuseLoadedPolicy(self: *Self, policy_id: u64, reason: []const u8) !RefusedPolicy {
+        const record = self.policy_cache.getPtr(policy_id) orelse return error.PolicyNotFound;
+        const node_id = self.policy_nodes.get(policy_id) orelse return error.PolicyNotFound;
+        try self.refusePolicy(node_id, policy_id, record, reason);
+        record.malformed = true;
+        try self.nameRefusedPolicies();
+        return self.refused_policies.items[self.refused_policies.items.len - 1];
+    }
+
+    pub fn findRefusedPolicy(self: *Self, name: []const u8) ?RefusedPolicy {
+        for (self.refused_policies.items) |r| {
+            if (std.mem.eql(u8, r.name, name)) return r;
+        }
+        return null;
+    }
+
+    /// Delete a refused record: its node, and what is cached of it.
+    pub fn removeRefusedPolicy(self: *Self, node_id: u64) !void {
+        for (self.refused_policies.items, 0..) |r, i| {
+            if (r.node_id != node_id) continue;
+            if (r.cached_id) |id| try self.removePolicy(id) else try self.deleteNodeChecked(node_id);
+            self.refused_policies.orderedRemove(i).deinit(self.allocator);
+            return;
+        }
+        return error.PolicyNotFound;
     }
 
     /// The id of a per-graph grant: a 64-bit hash of who, which graph and
@@ -1672,7 +1894,7 @@ pub const UserStorageBackend = struct {
         // signal (root deleted/corrupted on disk) stays loud. SONNY-6594 (5):
         // a root that cannot be READ is the read's error, not "no root" (which
         // `verifyChain` reports as MissingChainRoot, "POSSIBLE TAMPERING").
-        const node = (try self.store.getNodePtrHydratedChecked(node_id)) orelse return null;
+        const node = (try self.store.nodes.getOrHydrate(node_id)) orelse return null;
         if (!std.mem.eql(u8, node.graph_name, SECURITY_GRAPH_NAME)) return null;
 
         self.chain_root_node = node_id;

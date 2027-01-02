@@ -43,6 +43,9 @@ const tenant_visibility = @import("tenant_visibility.zig");
 // RLS policies or its graph. `execute` now builds one `AlgoScope` per call,
 // before any graph data is touched, and every handler takes it.
 const AlgoScope = @import("algo_scope.zig").AlgoScope;
+const algo_row_filter = @import("algo_row_filter.zig");
+const match_operations = @import("match_operations.zig");
+const rls_types = @import("rls_types");
 
 // ---------------------------------------------------------------------------
 // StaticStringMap dispatch table — O(1) lookup replaces sequential if-else chain.
@@ -152,6 +155,8 @@ const dispatch_table = std.StaticStringMap(AlgoHandler).initComptime(.{
     .{ "algo.shortestpath.dijkstra", handleDijkstra },
     .{ "dijkstra", handleDijkstra },
 });
+/// The procedures registered here.
+pub const names = dispatch_table.keys();
 
 /// Execute an algo.* procedure. Returns null if the procedure name is not recognized
 /// by this dispatcher (caller should fall through to other dispatchers).
@@ -175,9 +180,32 @@ pub fn execute(
         // every node and edge the algorithm visits.
         const scope = try AlgoScope.create(allocator, execution.session_graph.current(context), tenant_filter);
         defer scope.destroy();
-        return try handler(allocator, store, call_stmt, context, scope);
+        var result = try handler(allocator, store, call_stmt, context, scope);
+        checkRows(allocator, &result, proc_name, store, scope.graph(), context) catch |err| {
+            result.deinit(allocator);
+            return err;
+        };
+        if (!projects_yield.has(proc_name)) return result;
+        const yield_items = call_stmt.yield_items orelse return result;
+        return try filterYieldColumns(allocator, result, yield_items);
     }
     return null;
+}
+
+/// The procedures whose result is projected to their YIELD columns.
+const projects_yield = std.StaticStringMap(void).initComptime(.{
+    .{"algo.bfs.stream"},            .{"bfs"},
+    .{"algo.dfs.stream"},            .{"dfs"},
+    .{"algo.dijkstra.stream"},       .{"dijkstra"},
+    .{"algo.shortestpath.dijkstra"},
+});
+
+/// The label-deny check of the rows, on the columns the procedure returned.
+fn checkRows(allocator: std.mem.Allocator, result: *ExecutionResult, proc_name: []const u8, store: *graph_store.GraphStore, graph: []const u8, context: ExecutionContext) !void {
+    const engine = rls_types.getGlobalRLSFilterEngine() orelse return;
+    const username = match_operations.rlsUsername(&context) orelse return;
+    const louvain = std.mem.eql(u8, proc_name, "louvain") or std.mem.eql(u8, proc_name, "algo.louvain.stream");
+    return algo_row_filter.filterProcedureRows(allocator, result, engine, store, username, graph, if (louvain) "community" else null);
 }
 
 // ===========================================================================
@@ -329,12 +357,7 @@ fn handleBFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, call_
 
     const bfs_columns = try allocator.alloc([]const u8, 1);
     bfs_columns[0] = try allocator.dupe(u8, "path");
-    var result = try execution.executeBFS(allocator, store, bfs_columns, start_id, max_depth, scope);
-
-    if (call_stmt.yield_items) |yield_items| {
-        result = try filterYieldColumns(allocator, result, yield_items);
-    }
-    return result;
+    return execution.executeBFS(allocator, store, bfs_columns, start_id, max_depth, scope);
 }
 fn handleDFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, call_stmt: ast.CallProcedure, context: ExecutionContext, scope: *AlgoScope) anyerror!ExecutionResult {
     const args = switch (call_stmt.procedure) {
@@ -347,12 +370,7 @@ fn handleDFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, call_
 
     const columns = try allocator.alloc([]const u8, 1);
     columns[0] = try allocator.dupe(u8, "path");
-    var result = try execution.executeDFS(allocator, store, columns, start_id, max_depth, scope);
-
-    if (call_stmt.yield_items) |yield_items| {
-        result = try filterYieldColumns(allocator, result, yield_items);
-    }
-    return result;
+    return execution.executeDFS(allocator, store, columns, start_id, max_depth, scope);
 }
 fn handleDijkstra(allocator: std.mem.Allocator, store: *graph_store.GraphStore, call_stmt: ast.CallProcedure, context: ExecutionContext, scope: *AlgoScope) anyerror!ExecutionResult {
     const args = switch (call_stmt.procedure) {
@@ -381,12 +399,7 @@ fn handleDijkstra(allocator: std.mem.Allocator, store: *graph_store.GraphStore, 
     }
 
     const columns = try allocTwoColumns(allocator, "path", "cost");
-    var result = try execution.executeDijkstra(allocator, store, columns, start_id, end_id, weight_property, scope);
-
-    if (call_stmt.yield_items) |yield_items| {
-        result = try filterYieldColumns(allocator, result, yield_items);
-    }
-    return result;
+    return execution.executeDijkstra(allocator, store, columns, start_id, end_id, weight_property, scope);
 }
 
 /// Allocate a two-column header array. DRY helper for the common pattern.

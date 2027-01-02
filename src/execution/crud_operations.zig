@@ -480,7 +480,7 @@ const MergeVisibility = struct {
     }
 
     /// May MERGE bind `node`, a node that already matches its pattern?
-    fn allows(self: *MergeVisibility, node: *const graph_store.Node) bool {
+    fn allows(self: *MergeVisibility, node: *const graph_store.Node) std.mem.Allocator.Error!bool {
         if (!self.rls_may_deny) return true;
         return match_operations.passesRowVisibilityFilters(&self.rls_row, node.*, self.filter_tenant);
     }
@@ -490,7 +490,7 @@ const MergeVisibility = struct {
     /// its type: the label-deny policy on the type and the expression policies
     /// over the edge's own properties (`passesEdgeRLSFilter`, the check every
     /// traversal applies to an edge it walks).
-    fn allowsEdge(self: *MergeVisibility, edge: *const graph_store.Edge) bool {
+    fn allowsEdge(self: *MergeVisibility, edge: *const graph_store.Edge) std.mem.Allocator.Error!bool {
         if (!self.rls_may_deny) return true;
         return match_operations.passesEdgeRLSFilter(&self.rls_row, edge);
     }
@@ -593,7 +593,7 @@ fn findMergeMatch(
                                 // Verify the candidate matches ALL labels, ALL properties, and tenant
                                 if ((try read_store.nodes.getOrHydratePtr(out_id))) |node| {
                                     if (nodeMatchesPattern(node, graph_name, tenant_id, labels, evaluated_props)) {
-                                        if (visibility.allows(node)) return .{ .visible = out_id };
+                                        if (try visibility.allows(node)) return .{ .visible = out_id };
                                         // SONNY-2686: the bucket holds a node
                                         // the session may not see. It holds
                                         // ONE id per key, so a visible node
@@ -631,7 +631,7 @@ fn findMergeMatch(
         for (first_label_nodes) |node_id| {
             if ((try read_store.nodes.getOrHydratePtr(node_id))) |node| {
                 if (nodeMatchesPattern(node, graph_name, tenant_id, labels, props)) {
-                    if (visibility.allows(node)) return .{ .visible = node_id };
+                    if (try visibility.allows(node)) return .{ .visible = node_id };
                     saw_hidden = true;
                 }
             }
@@ -639,15 +639,31 @@ fn findMergeMatch(
         return if (saw_hidden) .hidden else .none;
     }
 
-    // No labels — must scan all nodes (unchanged behavior, but streaming)
-    var iter = read_store.nodes.iterator();
-    while (iter.next()) |entry| {
-        if (nodeMatchesPattern(entry.value_ptr, graph_name, tenant_id, &.{}, props)) {
-            if (visibility.allows(entry.value_ptr)) return .{ .visible = entry.key_ptr.* };
-            saw_hidden = true;
+    // No labels: every node of the graph, each read through a transient copy.
+    const Probe = struct {
+        graph_name: []const u8,
+        tenant_id: ?[]const u8,
+        props: ?[]const EvaluatedPatternProp,
+        visibility: *MergeVisibility,
+        saw_hidden: bool = false,
+
+        fn bindable(self: *@This(), node: *const graph_store.Node) std.mem.Allocator.Error!bool {
+            if (!nodeMatchesPattern(node, self.graph_name, self.tenant_id, &.{}, self.props)) return false;
+            // The RLS row borrows the copy's properties: empty it before the
+            // copy is freed.
+            defer self.visibility.rls_row.clearRetainingCapacity();
+            if (try self.visibility.allows(node)) return true;
+            self.saw_hidden = true;
+            return false;
         }
+    };
+    var probe: Probe = .{ .graph_name = graph_name, .tenant_id = tenant_id, .props = props, .visibility = visibility };
+    const ids = try read_store.nodeIdsInGraph(visibility.allocator, graph_name);
+    defer visibility.allocator.free(ids);
+    for (ids) |id| {
+        if ((try read_store.decideOnTransientNode(id, &probe, Probe.bindable)) orelse false) return .{ .visible = id };
     }
-    return if (saw_hidden) .hidden else .none;
+    return if (probe.saw_hidden) .hidden else .none;
 }
 
 /// Collect ALL candidate node IDs matching labels (used by relationship MERGE and DELETE).
@@ -669,18 +685,7 @@ fn collectCandidateNodeIds(
         return try candidates.toOwnedSlice(allocator);
     }
 
-    var candidates = std.ArrayList(u64).empty;
-    errdefer candidates.deinit(allocator);
-
-    var iter = read_store.nodes.iterator();
-    while (iter.next()) |entry| {
-        const node = entry.value_ptr;
-        if (!std.mem.eql(u8, node.graph_name, graph_name)) continue;
-        if (!tenant_visibility.passesTenantFilterSlice(node.tenant_id, filter_tenant)) continue;
-        try candidates.append(allocator, entry.key_ptr.*);
-    }
-
-    return try candidates.toOwnedSlice(allocator);
+    return read_store.nodeIdsInGraph(allocator, graph_name);
 }
 
 /// SONNY-6338: the edge's own tag is tested with the MATCH path's predicate
@@ -755,7 +760,7 @@ fn findExistingEdge(
         if (edge.to_id != target_id) continue;
         if (!edgeMatchesScopeAndType(edge, graph_name, tenant_id, rel_types)) continue;
         if (!edgeMatchesEvaluatedProps(edge, props)) continue;
-        if (visibility.allowsEdge(edge)) return .{ .visible = edge_id };
+        if (try visibility.allowsEdge(edge)) return .{ .visible = edge_id };
         saw_hidden = true;
     }
     return if (saw_hidden) .hidden else .none;
@@ -4478,7 +4483,7 @@ fn clusterReplicateMatchSet(
         // node, where the MATCH reads through the RLS row filters. The leader
         // matched on graph, tenant, labels and properties only, so a session
         // updated (and proposed to every node) rows its RLS policies hide.
-        if (!visibility.allows(node)) continue;
+        if (!try visibility.allows(node)) continue;
 
         // Bind the matched node so SET expressions (`n.v + 1`, `n.k`) evaluate on
         // THIS leader's concrete value — followers never re-evaluate.
@@ -4706,6 +4711,11 @@ fn clusterReplicateMatchCreate(
     var var_ids = std.StringHashMap(u64).init(allocator);
     defer var_ids.deinit();
 
+    // CANARY: REQ=REQ-AUDIT-ROWSEC-CLUSTER-CREATE; FEATURE="DistributedCluster"; ASPECT=MatchCreateRowVisibility; STATUS=TESTED; TEST=tests/test_audit_rowsec_cluster_create.zig; OWNER=distributed; UPDATED=2026-12-24
+    // Only a row the session's MATCH can see is bound, as on a single node.
+    var visibility = MergeVisibility.init(allocator, filter_tenant, filter_graph, context);
+    defer visibility.deinit();
+
     for (q.match.chains) |chain| {
         if (chain.hops.len != 0) return error.ClusterWriteNotReplicable;
         const node_pattern = chain.head orelse return error.ClusterWriteNotReplicable;
@@ -4730,6 +4740,7 @@ fn clusterReplicateMatchCreate(
         for (candidate_ids) |node_id| {
             const node = (try read_store.nodes.getOrHydratePtr(node_id)) orelse continue;
             if (!nodeMatchesPattern(node, filter_graph, filter_tenant, node_pattern.labels, evaluated_props)) continue;
+            if (!try visibility.allows(node)) continue;
             // Ambiguous (>1 match) → a Cartesian-product CREATE is out of this
             // slice; fail closed BEFORE touching Raft.
             if (resolved != null) return error.ClusterWriteNotReplicable;
@@ -4952,6 +4963,33 @@ fn deleteExplicitEdges(store: *graph_store.GraphStore, edge_ids: []const u64, ta
     return deleted_count;
 }
 
+/// What the fulltext maintenance of a deleted node needs of it.
+const FulltextDocument = struct {
+    graph: []const u8,
+    labels: []const []const u8,
+
+    fn deinit(self: FulltextDocument, allocator: std.mem.Allocator) void {
+        for (self.labels) |l| allocator.free(l);
+        allocator.free(self.labels);
+        allocator.free(self.graph);
+    }
+};
+
+fn fulltextDocument(allocator: std.mem.Allocator, store: *graph_store.GraphStore, node_id: u64) !?FulltextDocument {
+    const node = (try store.nodes.getOrHydratePtr(node_id)) orelse return null;
+    const labels = try allocator.alloc([]const u8, node.labels.len);
+    var n: usize = 0;
+    errdefer {
+        for (labels[0..n]) |l| allocator.free(l);
+        allocator.free(labels);
+    }
+    for (node.labels) |l| {
+        labels[n] = try allocator.dupe(u8, l);
+        n += 1;
+    }
+    return .{ .graph = try allocator.dupe(u8, node.graph_name), .labels = labels };
+}
+
 pub fn deleteElements(allocator: std.mem.Allocator, node_ids: []const u64, edge_ids: []const u64, detach: bool, current_graph: ?[]const u8) !usize {
     const store = graph_store.getWritableGlobalStore(allocator);
     // GAP-0511: DELETE stages IDs before mutating, so cloning a QueryReadSession
@@ -4982,46 +5020,20 @@ pub fn deleteElements(allocator: std.mem.Allocator, node_ids: []const u64, edge_
         // DETACH DELETE over a large match set must release the write lock
         // promptly, not run to the deadline (no-op without a write scope).
         try write_budget.check();
-        // A4b: drop the node's fulltext postings BEFORE the store delete,
-        // while its labels are still readable (covering-index lookup is
-        // keyed by label). Runs on the executor/connection thread
-        // (executeDelete is never invoked from bulkMergeNode / worker
-        // threads — verified). Cheap-exits when no FTS index covers the
-        // labels. Graph passed explicitly from current_graph.
-        if ((try read_store.nodes.getOrHydratePtr(node_id))) |node_ptr| {
-            fts_index_ops.maintainFulltextOnWrite(allocator, current_graph, node_id, node_ptr.labels, .delete) catch |err| {
-                log.warn("fts maintain (DELETE) failed", &.{
-                    Attr.uint("node_id", node_id),
-                    Attr.string("error", @errorName(err)),
-                });
-            };
-        }
+        // Read while the node is there; its fulltext entries go once it is
+        // gone (below).
+        const doc = try fulltextDocument(allocator, read_store, node_id);
+        defer if (doc) |d| d.deinit(allocator);
 
         if (detach) {
             // P8: Use adjacency indexes instead of full edge scan.
             // Collect edge IDs first since deleteEdgeNoSave mutates the
             // adjacency lists whose slices we are reading.
-            var edges_to_delete = std.ArrayList(u64).empty;
-            defer edges_to_delete.deinit(allocator);
             // ENG-3983: CHECKED reads — an adjacency the engine cannot serve
             // must abort the DETACH, never be read as "no incident edges"
             // (which deletes the node and orphans every one of them).
-            for (try read_store.getOutgoingEdgeIdsChecked(node_id)) |eid| {
-                try edges_to_delete.append(allocator, eid);
-            }
-            for (try read_store.getIncomingEdgeIdsChecked(node_id)) |eid| {
-                // Avoid duplicating self-loop edges already collected above
-                var already = false;
-                for (edges_to_delete.items) |existing| {
-                    if (existing == eid) {
-                        already = true;
-                        break;
-                    }
-                }
-                if (!already) {
-                    try edges_to_delete.append(allocator, eid);
-                }
-            }
+            var edges_to_delete = try read_store.incidentEdgeIdsChecked(allocator, node_id);
+            defer edges_to_delete.deinit(allocator);
             for (edges_to_delete.items) |edge_id| {
                 // SONNY-1841: a high-degree DETACH can spin here for a long
                 // time — poll cancellation between incident-edge deletes.
@@ -5029,8 +5041,13 @@ pub fn deleteElements(allocator: std.mem.Allocator, node_ids: []const u64, edge_
                 // ENG-3983: an incident edge whose body cannot be resolved
                 // cannot be durably deleted (`deleteEdge` needs its endpoint
                 // + edge slots), so proceeding would leave it DANGLING once
-                // the node goes. Refuse the whole DETACH instead.
-                if ((try store.getEdgePtrHydratedChecked(edge_id)) == null) return error.IncidentEdgeUnresolvable;
+                // the node goes. Refuse the whole DETACH instead, unless it
+                // is known to have no other end.
+                if ((try store.getEdgePtrHydratedChecked(edge_id)) == null) {
+                    if (!try store.deleteEdgeOfDeletedNode(node_id, edge_id)) return error.IncidentEdgeUnresolvable;
+                    try detached_edge_ids.append(allocator, edge_id);
+                    continue;
+                }
                 try store.deleteEdgeChecked(edge_id);
                 try detached_edge_ids.append(allocator, edge_id);
             }
@@ -5039,6 +5056,17 @@ pub fn deleteElements(allocator: std.mem.Allocator, node_ids: []const u64, edge_
         if (store.getNodePtr(node_id) == null) {
             deleted_count += 1;
         }
+        // CANARY: REQ=REQ-AUDIT-DELETE-FULLTEXT; FEATURE="FullText"; ASPECT=EntryGoesWithNode; STATUS=TESTED; TEST=tests/test_audit_rowsec_fulltext.zig; OWNER=fts; UPDATED=2026-12-24
+        // After the node, not before its edges: a delete that stops between
+        // them keeps the node, and no undo brought its entry back. An entry
+        // left behind by a crash here is skipped by the search (its node is
+        // gone).
+        if (doc) |d| fts_index_ops.maintainFulltextOnWrite(allocator, current_graph orelse d.graph, node_id, d.labels, .delete) catch |err| {
+            log.warn("fts maintain (DELETE) failed", &.{
+                Attr.uint("node_id", node_id),
+                Attr.string("error", @errorName(err)),
+            });
+        };
     }
 
     // GAP #56: relationship-targeted DELETE. The ids come from the same
@@ -5175,6 +5203,15 @@ pub fn executeDelete(allocator: std.mem.Allocator, d: ast.DeleteStatement, curre
     // the read budget must not install over it (and abort the DELETE, 53200).
     const write_window = read_budget.beginWriteWindow();
     defer read_budget.endWriteWindow(write_window);
+
+    // CANARY: REQ=REQ-DELETE-CANCELLABLE; FEATURE="WriteCancelReleasesLock"; ASPECT=DeleteStatementCancel; STATUS=TESTED; TEST=tests/test_audit_node_cache_eviction.zig; OWNER=execution; UPDATED=2026-12-24
+    // The scope whose cancel flags the polls below read: a DELETE statement had
+    // none, and ran to its end under the graph's write lock. No budget of its
+    // own: the statement's undo record is bounded by the same one.
+    var cancel_scope = write_budget.Scope.init();
+    cancel_scope.budget_bytes = write_budget.unlimited;
+    write_budget.beginScope(&cancel_scope);
+    defer write_budget.endScope(&cancel_scope);
 
     // Track deleted node count
     var deleted_count: usize = 0;

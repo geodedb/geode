@@ -272,6 +272,8 @@ pub const readFastPathDeclines = match_operations.readFastPathDeclinesWrite;
 pub const refuseUnappliedWrites = match_operations.refuseUnappliedWrites;
 pub const AppliedWrites = match_operations.AppliedWrites;
 pub const wouldEvaluateRLS = match_operations.wouldEvaluateRLS;
+pub const rlsMayDeny = match_operations.rlsMayDeny;
+pub const sessionUnderRowPolicies = match_operations.sessionUnderRowPolicies;
 // SONNY-2679 (review): a traversal's label-deny snapshot, and the edge RLS
 // check that reads it, so a test can pin that the snapshot is what answers.
 pub const LabelDenySnapshot = match_operations.LabelDenySnapshot;
@@ -279,6 +281,9 @@ pub const LabelDenySnapshot = match_operations.LabelDenySnapshot;
 pub const policy_ddl = @import("execution/policy_ddl.zig");
 // SONNY-2685: the row visibility of one `CALL algo.*` call.
 pub const AlgoScope = @import("execution/algo_scope.zig").AlgoScope;
+pub const procedure_ids = @import("execution/procedure_ids.zig");
+pub const algo_scope = @import("execution/algo_scope.zig");
+pub const algo_row_filter = @import("execution/algo_row_filter.zig");
 pub const passesEdgeRLSFilter = match_operations.passesEdgeRLSFilter;
 pub const activeRlsPoliciesConfigured = match_operations.activeRlsPoliciesConfigured;
 // H3-P3: planner ordered-scan fast-path hit counter (test path signal).
@@ -346,6 +351,8 @@ pub const executeLegacyQueryWithResolvedParams = query_execution.executeLegacyQu
 // Re-export value utilities for backward compatibility (M1 Phase 12 extraction)
 pub const duplicateResult = value_utilities.duplicateResult;
 pub const ownGraphEntities = value_utilities.ownGraphEntities;
+pub const ownResultValues = value_utilities.ownResultValues;
+pub const ownResult = value_utilities.ownResult;
 pub const duplicateValue = value_utilities.duplicateValue;
 pub const freeValue = value_utilities.freeValue;
 pub const writeValue = value_utilities.writeValue;
@@ -949,6 +956,10 @@ pub const OwnedGraphEntities = struct {
     /// result's rows keep (`adoptPath`), allocated on `allocator`. The nodes
     /// and relationships they point at are not the arrays' to free.
     path_nodes: std.ArrayList([]const *const graph_store.Node) = .empty,
+    // CANARY: REQ=REQ-RD-5-READ-CHECKPOINT; FEATURE="ExecutionResultOwnership"; ASPECT=ExtendedValues; STATUS=TESTED; TEST=tests/test_audit_read_escape.zig; OWNER=execution; UPDATED=2026-12-23
+    /// RD-5: the memory of the rows' extended values (a stored list, a Text, a
+    /// Url, a vector), which `freeValue` does not free: an arena on `allocator`.
+    values: std.heap.ArenaAllocator.State = .init,
     path_edges: std.ArrayList([]const *const graph_store.Edge) = .empty,
     /// SONNY-6613: the trackers `link` keeps alive with this one.
     next: ?*OwnedGraphEntities = null,
@@ -1010,7 +1021,8 @@ pub const OwnedGraphEntities = struct {
             other.next = null;
             self.link(rest);
         }
-        other.deinit();
+        // An arena stays with its tracker, which has nothing else left.
+        if (other.values.used_list != null) self.link(other) else other.deinit();
     }
 
     /// SONNY-6613: keep `other` (and the trackers linked to it) alive until
@@ -1116,6 +1128,7 @@ pub const OwnedGraphEntities = struct {
         self.path_nodes.deinit(allocator);
         for (self.path_edges.items) |edges| allocator.free(edges);
         self.path_edges.deinit(allocator);
+        self.values.promote(allocator).deinit();
         allocator.destroy(self);
     }
 };
@@ -1798,14 +1811,12 @@ pub fn validateProgramShapes(program: *const ast.Program, context: ExecutionCont
 /// SONNY-6449: an executor entry point runs its statements with a scratch
 /// arena (`query_arena.StatementScratch`): the transport's, or one it opens
 /// for an embedded caller. A result that may borrow from an arena it opened
-/// is copied out of it first: its values (`ownResultValues`) and its nodes
-/// and relationships (`ownGraphEntities`), as the gRPC server keeps a result
+/// is copied out of it first (`value_utilities.ownResult`), as the gRPC server keeps a result
 /// past its request.
 pub fn detachFromStatementScratch(allocator: std.mem.Allocator, scratch: *const query_arena.StatementScratch, result: *ExecutionResult) !void {
     if (!scratch.used()) return;
     errdefer result.deinit(allocator);
-    try value_utilities.ownResultValues(allocator, result);
-    try value_utilities.ownGraphEntities(allocator, result);
+    try value_utilities.ownResult(allocator, result);
 }
 
 pub fn executeProgramWithContext(allocator: std.mem.Allocator, program: *const ast.Program, context: ExecutionContext) !ExecutionResult {
@@ -4091,18 +4102,18 @@ pub const VariableLengthPath = struct {
 /// caches each node's verdict for the traversal.
 pub const PathStepFilter = struct {
     ctx: *anyopaque,
-    allowFn: *const fn (ctx: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) bool,
+    allowFn: *const fn (ctx: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool,
 
     /// Admits every step. Only for a caller with no session to apply (unit
     /// tests and benchmarks); every query traversal passes its HopScope.
     pub const unrestricted: PathStepFilter = .{ .ctx = &unrestricted_ctx, .allowFn = allowEveryStep };
     var unrestricted_ctx: u8 = 0;
 
-    fn allowEveryStep(_: *anyopaque, _: *graph_store.GraphStore, _: *const graph_store.Edge, _: u64) bool {
+    fn allowEveryStep(_: *anyopaque, _: *graph_store.GraphStore, _: *const graph_store.Edge, _: u64) anyerror!bool {
         return true;
     }
 
-    pub fn allows(self: PathStepFilter, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) bool {
+    pub fn allows(self: PathStepFilter, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool {
         return self.allowFn(self.ctx, store, edge, next_node_id);
     }
 };
@@ -4195,7 +4206,7 @@ pub const PathIterator = struct {
     }
 
     /// SONNY-2679: may the BFS take `edge` onto `next_node_id`?
-    fn stepVisible(self: *const PathIterator, edge: *const graph_store.Edge, next_node_id: u64) bool {
+    fn stepVisible(self: *const PathIterator, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool {
         return self.scope.allows(self.store, edge, next_node_id);
     }
 
@@ -4411,7 +4422,7 @@ pub const PathIterator = struct {
                         if (!std.mem.eql(u8, edge_ptr.label, rt)) continue;
                     }
                     if (self.shouldSkipByPathMode(&current_path, edge_ptr.id, edge_ptr.to_id)) continue;
-                    if (!self.stepVisible(edge_ptr, edge_ptr.to_id)) continue;
+                    if (!try self.stepVisible(edge_ptr, edge_ptr.to_id)) continue;
                     try self.expandEdge(&current_path, edge_ptr.id, edge_ptr.to_id, depth);
                 }
             }
@@ -4425,7 +4436,7 @@ pub const PathIterator = struct {
                     }
                     const next_node_id = edge_ptr.from_id;
                     if (self.shouldSkipByPathMode(&current_path, edge_ptr.id, next_node_id)) continue;
-                    if (!self.stepVisible(edge_ptr, next_node_id)) continue;
+                    if (!try self.stepVisible(edge_ptr, next_node_id)) continue;
                     try self.expandEdge(&current_path, edge_ptr.id, next_node_id, depth);
                 }
             }

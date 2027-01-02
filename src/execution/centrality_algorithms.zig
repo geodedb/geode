@@ -59,16 +59,22 @@ fn scoreToDecimal(score: f64) Value {
 /// Replaces 24+ inline `var node_list = ...; var node_iter = store.nodes.iterator(); while ...` patterns.
 /// Caller owns the returned ArrayList and must call `node_list.deinit(allocator)`.
 fn collectNodeIds(store: *graph_store.GraphStore, allocator: std.mem.Allocator, scope: *AlgoScope) !std.ArrayList(u64) {
-    var node_list = try std.ArrayList(u64).initCapacity(allocator, store.nodes.count());
-    var node_iter = store.nodes.iterator();
-    while (node_iter.next()) |entry| {
-        // SONNY-1318 / SONNY-2685: this is the node UNIVERSE every algorithm
-        // in this file scores and returns. Filtering here keeps other graphs'
-        // nodes, other tenants' nodes and RLS-hidden nodes out of the result
-        // set; `store.nodes` holds every graph's nodes.
-        if (!scope.nodeVisible(entry.value_ptr)) continue;
-        try node_list.append(allocator, entry.key_ptr.*);
+    // SONNY-1318 / SONNY-2685: this is the node UNIVERSE every algorithm in
+    // this file scores and returns: the graph's nodes, resident or not,
+    // without other tenants' nodes and RLS-hidden nodes.
+    var node_list = std.ArrayList(u64).fromOwnedSlice(try store.nodeIdsInGraph(allocator, scope.graph()));
+    // In order: the index's own order changes with the number of nodes, and a
+    // walk's answer (a bridge's direction) with the node it starts at.
+    std.mem.sort(u64, node_list.items, {}, std.sort.asc(u64));
+    if (!scope.restricts()) return node_list;
+    errdefer node_list.deinit(allocator);
+    var n: usize = 0;
+    for (node_list.items) |id| {
+        if (!try scope.nodeIdVisible(store, id)) continue;
+        node_list.items[n] = id;
+        n += 1;
     }
+    node_list.shrinkRetainingCapacity(n);
     return node_list;
 }
 
@@ -123,14 +129,11 @@ fn visibleEdgeCount(store: *graph_store.GraphStore, allocator: std.mem.Allocator
 }
 
 /// SONNY-1318 / SONNY-2685: number of nodes visible to the scope.
-fn visibleNodeCount(store: *graph_store.GraphStore, scope: *AlgoScope) !usize {
+fn visibleNodeCount(store: *graph_store.GraphStore, allocator: std.mem.Allocator, scope: *AlgoScope) !usize {
     if (!scope.restricts()) return store.countNodesForGraph(scope.graph(), null);
-    var n: usize = 0;
-    var it = store.nodes.iterator();
-    while (it.next()) |entry| {
-        if (scope.nodeVisible(entry.value_ptr)) n += 1;
-    }
-    return n;
+    var nodes = try collectNodeIds(store, allocator, scope);
+    defer nodes.deinit(allocator);
+    return nodes.items.len;
 }
 
 /// DRY helper: Build a single-row ExecutionResult from column/row data.
@@ -190,7 +193,7 @@ pub fn getNeighbors(store: *graph_store.GraphStore, node_id: u64, allocator: std
     if ((try store.getOutgoingEdgeIdsOrError(node_id))) |out_edge_ids| {
         for (out_edge_ids) |edge_id| {
             if ((try store.getEdgeHydratedChecked(edge_id))) |edge| {
-                if (!scope.edgeTraversable(store, edge)) continue;
+                if (!try scope.edgeTraversable(store, edge)) continue;
                 try neighbors.append(allocator, edge.to_id);
             }
         }
@@ -198,7 +201,7 @@ pub fn getNeighbors(store: *graph_store.GraphStore, node_id: u64, allocator: std
     if ((try store.getIncomingEdgeIdsOrError(node_id))) |in_edge_ids| {
         for (in_edge_ids) |edge_id| {
             if ((try store.getEdgeHydratedChecked(edge_id))) |edge| {
-                if (!scope.edgeTraversable(store, edge)) continue;
+                if (!try scope.edgeTraversable(store, edge)) continue;
                 try neighbors.append(allocator, edge.from_id);
             }
         }
@@ -248,7 +251,7 @@ pub fn buildNeighborSets(node_list: []const u64, store: *graph_store.GraphStore,
             for (out_edge_ids) |edge_id| {
                 if ((try store.getEdgeHydratedChecked(edge_id))) |edge| {
                     // SONNY-1318: same visibility rule as getNeighbors.
-                    if (!scope.edgeTraversable(store, edge)) continue;
+                    if (!try scope.edgeTraversable(store, edge)) continue;
                     try set.put(edge.to_id, {});
                 }
             }
@@ -256,7 +259,7 @@ pub fn buildNeighborSets(node_list: []const u64, store: *graph_store.GraphStore,
         if ((try store.getIncomingEdgeIdsOrError(node))) |in_edge_ids| {
             for (in_edge_ids) |edge_id| {
                 if ((try store.getEdgeHydratedChecked(edge_id))) |edge| {
-                    if (!scope.edgeTraversable(store, edge)) continue;
+                    if (!try scope.edgeTraversable(store, edge)) continue;
                     try set.put(edge.from_id, {});
                 }
             }
@@ -708,7 +711,7 @@ pub fn executePageRank(allocator: std.mem.Allocator, store: *graph_store.GraphSt
                     if ((try store.getEdgeHydratedChecked(edge_id))) |edge| {
                         // SONNY-1318: never accumulate rank across an edge (or
                         // from a predecessor) the session's scope cannot see.
-                        if (!scope.edgeTraversable(store, edge)) continue;
+                        if (!try scope.edgeTraversable(store, edge)) continue;
                         const linking_node = edge.from_id;
                         const li = node_id_to_index.get(linking_node) orelse continue;
                         const out_degree = out_degrees[li];
@@ -1064,7 +1067,7 @@ pub fn executeUnionFind(allocator: std.mem.Allocator, store: *graph_store.GraphS
         // SONNY-1318: an invisible edge must not union two components, or a
         // cross-tenant bridge would merge another tenant's nodes into this
         // tenant's component AND introduce that tenant's ids into the result.
-        if (!scope.edgeTraversable(store, edge)) continue;
+        if (!try scope.edgeTraversable(store, edge)) continue;
 
         // Ensure edge endpoints exist in parent map
         if (!parent.contains(edge.from_id)) {
@@ -1154,9 +1157,9 @@ pub fn executeSCC(allocator: std.mem.Allocator, store: *graph_store.GraphStore, 
             var out = try std.ArrayList(u64).initCapacity(alloc, 0);
             if ((try s.getOutgoingEdgeIdsOrError(node_id))) |out_edge_ids| {
                 for (out_edge_ids) |edge_id| {
-                    if (s.edges.get(edge_id)) |edge| {
+                    if (try s.getEdgeHydratedChecked(edge_id)) |edge| {
                         // SONNY-1318 / SONNY-2685: same visibility rule as getNeighbors.
-                        if (!filter.edgeTraversable(s, edge)) continue;
+                        if (!try filter.edgeTraversable(s, edge)) continue;
                         try out.append(alloc, edge.to_id);
                     }
                 }
@@ -1966,7 +1969,7 @@ pub fn executeBiconnectedComponents(allocator: std.mem.Allocator, store: *graph_
 /// For undirected: 2E / (N * (N-1)), for directed: E / (N * (N-1))
 pub fn executeGraphDensity(allocator: std.mem.Allocator, store: *graph_store.GraphStore, columns: [][]const u8, scope: *AlgoScope) !ExecutionResult {
     // SONNY-1318: density of the graph the session's tenant scope can see.
-    const node_count = try visibleNodeCount(store, scope);
+    const node_count = try visibleNodeCount(store, allocator, scope);
     const edge_count = try visibleEdgeCount(store, allocator, scope);
 
     const density: f64 = if (node_count > 1)
@@ -2333,7 +2336,7 @@ pub fn executeHITS(allocator: std.mem.Allocator, store: *graph_store.GraphStore,
             for (edge_ids) |eid| {
                 if ((try store.getEdgeHydratedChecked(eid))) |edge| {
                     // SONNY-1318: same visibility rule as getNeighbors.
-                    if (!scope.edgeTraversable(store, edge)) continue;
+                    if (!try scope.edgeTraversable(store, edge)) continue;
                     try out_tmp.append(allocator, edge.to_id);
                 }
             }
@@ -2344,7 +2347,7 @@ pub fn executeHITS(allocator: std.mem.Allocator, store: *graph_store.GraphStore,
         if ((try store.getIncomingEdgeIdsOrError(node))) |edge_ids| {
             for (edge_ids) |eid| {
                 if ((try store.getEdgeHydratedChecked(eid))) |edge| {
-                    if (!scope.edgeTraversable(store, edge)) continue;
+                    if (!try scope.edgeTraversable(store, edge)) continue;
                     try in_tmp.append(allocator, edge.from_id);
                 }
             }

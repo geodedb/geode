@@ -72,6 +72,9 @@ pub const ValueType = enum {
     timestamp,
     array,
     object,
+    /// A value of a type the engine cannot compare (a date, a list, a
+    /// vector): not NULL, and every comparison with it is UNKNOWN.
+    other,
 };
 
 pub const Value = union(ValueType) {
@@ -83,6 +86,7 @@ pub const Value = union(ValueType) {
     timestamp: i64,
     array: []const Value,
     object: std.StringHashMap(Value),
+    other: void,
 };
 
 // Enhanced Row-Level Security Engine with fine-grained access control
@@ -136,6 +140,17 @@ pub const PolicyVerdict = struct {
 /// restriction).
 pub const no_permissive_policy_allows = true;
 
+/// SEC-011: counts every change to an engine's policies or tenant hierarchy
+/// (`security/authorization_epoch.zig`).
+pub var policy_changes: std.atomic.Value(u64) = .init(0);
+/// How many of them this thread made (`authorization_epoch.ofRequest`).
+pub threadlocal var own_changes: u64 = 0;
+
+fn changed() void {
+    own_changes +%= 1;
+    _ = policy_changes.fetchAdd(1, .acq_rel);
+}
+
 pub const RLSEngine = struct {
     allocator: Allocator,
     /// Guarded by `policies_lock`.
@@ -152,6 +167,8 @@ pub const RLSEngine = struct {
     /// they touch the map or a policy list. Nothing that holds it calls back
     /// into the engine, so it is never taken twice on one thread.
     policies_lock: std.Io.RwLock = std.Io.RwLock.init,
+    /// SEC-011: a policy with a time window was installed.
+    has_temporal: std.atomic.Value(bool) = .init(false),
     policy_cache: PolicyCache,
     context_evaluator: ContextEvaluator,
     hierarchy_manager: HierarchyManager,
@@ -453,6 +470,7 @@ pub const RLSEngine = struct {
     }
 
     fn unlockPoliciesExclusive(self: *Self) void {
+        changed();
         self.policies_lock.unlock(std.Io.Threaded.global_single_threaded.io());
     }
 
@@ -640,6 +658,24 @@ pub const RLSEngine = struct {
         // uses.
         try self.policy_cache.invalidate(key);
         try result.value_ptr.append(self.allocator, compiled_policy);
+        if (policy.temporal != null) self.has_temporal.store(true, .release);
+    }
+
+    /// SEC-011: which policies with a time window apply now, as one number;
+    /// it changes when a window opens or passes.
+    pub fn temporalState(self: *Self) u64 {
+        if (!self.has_temporal.load(.acquire)) return 0;
+        self.lockPoliciesShared();
+        defer self.unlockPoliciesShared();
+        var state: u64 = 0;
+        var it = self.policies.valueIterator();
+        while (it.next()) |list| {
+            for (list.items) |policy| {
+                const window = policy.temporal orelse continue;
+                if (policy.enabled and self.checkTemporalConstraint(window)) state +%= std.hash.int(policy.id +% 1);
+            }
+        }
+        return state;
     }
 
     /// SONNY-2732: how many installed policies were loaded `invalid` (their
@@ -709,6 +745,7 @@ pub const RLSEngine = struct {
                 replacement.owns_check_compiled = made.check != null or
                     (old.owns_check_compiled and exprCompiled(old.check_expr) != null and exprCompiled(old.check_expr) == exprCompiled(replacement.check_expr));
                 policy.* = replacement;
+                if (replacement.temporal != null) self.has_temporal.store(true, .release);
                 self.freeOwned(old, &replacement);
                 return;
             }
@@ -1815,9 +1852,21 @@ pub const RLSEngine = struct {
         graph: []const u8,
         table: []const u8,
     ) bool {
-        const key = PolicyKey{ .graph = graph, .table = table };
         self.lockPoliciesShared();
         defer self.unlockPoliciesShared();
+        return self.needsRowDataForTableHeld(operation, graph, table);
+    }
+
+    /// `needsRowDataForTable` for a caller inside `acquirePoliciesRead`. A
+    /// policy changed between this answer and the check would be evaluated
+    /// on a row that was not built for it, so one hold covers both.
+    pub fn needsRowDataForTableHeld(
+        self: *Self,
+        operation: Operation,
+        graph: []const u8,
+        table: []const u8,
+    ) bool {
+        const key = PolicyKey{ .graph = graph, .table = table };
         const policies = self.policies.get(key) orelse return false;
 
         for (policies.items) |policy| {
@@ -1870,6 +1919,24 @@ pub const RLSEngine = struct {
         table: []const u8,
         seed: PolicyVerdict,
     ) !bool {
+        // SONNY-2679 (review): held across the evaluation, which reads the
+        // policy list; the VM calls nothing that takes this lock again.
+        self.lockPoliciesShared();
+        defer self.unlockPoliciesShared();
+        return self.checkRowAccessByUsernameHeld(row, operation, username, graph, table, seed);
+    }
+
+    /// `checkRowAccessByUsernameSeeded` for a caller inside
+    /// `acquirePoliciesRead`.
+    pub fn checkRowAccessByUsernameHeld(
+        self: *Self,
+        row: *const std.StringHashMap(Value),
+        operation: Operation,
+        username: []const u8,
+        graph: []const u8,
+        table: []const u8,
+        seed: PolicyVerdict,
+    ) !bool {
         if (seed.restrictive_fails) return false;
         const key = PolicyKey{ .graph = graph, .table = table };
 
@@ -1886,10 +1953,6 @@ pub const RLSEngine = struct {
         // CANARY: REQ=REQ-GPS-INVARIANT-001; FEATURE="GPS Fail-Open Catalog"; ASPECT=FailOpenInterim; STATUS=EXEMPT; OWNER=security; UPDATED=2026-05-20
         // Phase 0: no-policy default-allow for pre-RLS data. GPS Phase 4 makes "allow by
         // absence" an explicit policy choice in the catalog.
-        // SONNY-2679 (review): held across the evaluation, which reads the
-        // policy list; the VM calls nothing that takes this lock again.
-        self.lockPoliciesShared();
-        defer self.unlockPoliciesShared();
         // No expression policy: the seed decides.
         const policies = self.policies.get(key) orelse return seed.allows(no_permissive_policy_allows);
 
@@ -3001,6 +3064,7 @@ pub const HierarchyManager = struct {
         });
         // Register self in the parent's children list (owned dupe).
         if (parent_node) |pn| pn.children.appendAssumeCapacity(child_dup.?);
+        changed();
     }
 
     pub fn getTenantPath(self: *HierarchyManager, tenant_id: []const u8) ![]const []const u8 {
@@ -3068,6 +3132,7 @@ pub const HierarchyManager = struct {
         // Remove the entry and free its owned allocations. fetchRemove returns the
         // owned key + value so we can free both deterministically.
         const kv = self.tenant_hierarchy.fetchRemove(tenant_id) orelse return error.TenantNotFound;
+        changed();
         var node = kv.value;
         for (node.path) |seg| self.allocator.free(seg);
         self.allocator.free(node.path);

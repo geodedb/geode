@@ -155,6 +155,11 @@ pub fn hydrateCatalog(
     agm: *AuthGraphManager,
     cat: *PolicyCatalog,
 ) !void {
+    // CANARY: REQ=REQ-AUDIT-ROWSEC-UNUSABLE-POLICIES; FEATURE="GPS Policy Persistence"; ASPECT=HydrateRefused; STATUS=TESTED; TEST=tests/test_audit_rowsec_unusable_policies.zig; OWNER=security; UPDATED=2026-12-23
+    // A record that cannot be read as it stands is not loaded, and not lost:
+    // it closes its graph (`policy_catalog.RefusedPolicy`).
+    for (agm.storage.refused_policies.items) |r| try refuse(agm, cat, r);
+
     var it = agm.storage.policyIterator();
     while (it.next()) |record| {
         // CANARY: REQ=REQ-SONNY-2750-POLICY-RECORD-KIND; FEATURE="GPS Policy Persistence"; ASPECT=HydrateGpsOnly; STATUS=TESTED; TEST=tests/test_sonny2750_policy_record_kind.zig; OWNER=security; UPDATED=2026-09-25
@@ -162,20 +167,15 @@ pub fn hydrateCatalog(
         // geode-auth CLI, `geode auth policy create`) store the same record
         // type with other meanings, and an RLS `update` policy used to load
         // here as "allow write on `default` for everyone". A record that is
-        // not a GPS policy, or whose kind is not recognised, or that lacks a
-        // property the policy needs, is refused: it is not loaded (it grants
-        // nothing), and the refusal is audited. It is never reinterpreted.
+        // not a GPS policy is not loaded (it grants nothing), and that is
+        // audited. It is never reinterpreted.
+        if (record.malformed) continue; // refused above
         const kind = record.effectiveKind();
         // SONNY-3034: the geode.rls.* restrictions are loaded into the RLS
         // engines (server/main.zig), not into the GPS catalog.
         if (kind == .rls_deny or kind == .rls_attribute) continue;
-        if (kind != .gps or record.malformed) {
-            const reason: []const u8 = if (kind == .rls)
-                "not a GPS policy: an RLS policy record"
-            else if (kind != .gps)
-                "not a GPS policy: the record's kind is not recognised"
-            else
-                "a GPS policy record that lacks a property it needs";
+        if (kind != .gps) {
+            const reason = "not a GPS policy: an RLS policy record";
             std.log.scoped(.gps).warn("refusing to load policy record '{s}' (id {d}) as a GPS policy: {s}", .{ record.getName(), record.id, reason });
             agm.auditRefusedPolicyRecord(record, reason);
             continue;
@@ -224,6 +224,14 @@ pub fn hydrateCatalog(
         };
     }
 
+    {
+        const view = cat.acquireRead();
+        defer view.release();
+        for (view.policies()) |*p| {
+            if (PolicyCatalog.invalidReason(p)) |reason| agm.reportUnusablePolicy(p.name, p.scope_graph, reason, p.enabled);
+        }
+    }
+
     // SONNY-2732: one line with the count, so an operator sees at startup
     // how many stored policies are kept fail-closed (SHOW POLICIES and
     // geode.auth.policy_list mark them valid = false).
@@ -233,4 +241,31 @@ pub fn hydrateCatalog(
     } else {
         std.log.scoped(.gps).info("hydrated {d} stored policies; none invalid", .{cat.count()});
     }
+}
+
+fn refuse(agm: *AuthGraphManager, cat: *PolicyCatalog, r: anytype) !void {
+    try cat.addRefused(.{ .name = r.name, .scope_graph = r.graph, .enabled = r.enabled, .reason = r.reason });
+    agm.reportUnusablePolicy(r.name, r.graph, r.reason, r.enabled);
+}
+
+pub const ApplyRestrictionFn = *const fn (r: AuthGraphManager.RlsRestriction) anyerror!void;
+
+/// Put the stored geode.rls.* restrictions in force with `apply`. One that
+/// cannot be applied closes its graph, as a damaged one does
+/// (`hydrateCatalog`). Returns how many are in force. An error means they
+/// could not be read, or one could neither be applied nor close its graph:
+/// the server must not serve.
+pub fn hydrateRlsRestrictions(allocator: std.mem.Allocator, agm: *AuthGraphManager, cat: *PolicyCatalog, apply: ApplyRestrictionFn) !usize {
+    const stored = try agm.listRlsRestrictions(allocator);
+    defer AuthGraphManager.freeRlsRestrictions(allocator, stored);
+    var in_force: usize = 0;
+    for (stored) |r| {
+        apply(r) catch |err| {
+            std.log.scoped(.gps).warn("a stored geode.rls restriction could not be put in force: {s}", .{@errorName(err)});
+            try refuse(agm, cat, try agm.refuseRlsRestriction(r, "the stored geode.rls restriction could not be put in force at startup"));
+            continue;
+        };
+        in_force += 1;
+    }
+    return in_force;
 }

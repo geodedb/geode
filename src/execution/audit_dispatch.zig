@@ -192,6 +192,10 @@ const dispatch_table = std.StaticStringMap(AuditHandler).initComptime(.{
     .{ "audit.cleanup_log_files", handleAuditCleanupLogFiles },
     .{ "audit.cleanup_test_artifacts", handleAuditCleanupTestArtifacts },
 });
+/// The procedures registered here.
+pub const names = dispatch_table.keys();
+/// Those always refused.
+pub const refused_names = refused_procedures.keys();
 
 /// Execute an audit.* procedure. Returns null if not recognized.
 pub fn execute(

@@ -191,7 +191,9 @@ Top-level keys, in the order sent:
   never (both were derived from an invented input count until SONNY-6596).
 - `hashagg_spills`: always 0 (`hashagg_spill_reason` only when it is not).
 - `committed_txns`, `graph_store_nodes`, `graph_store_edges`,
-  `graph_store_dirty`: server counters read when the PROFILE ran.
+  `graph_store_dirty`: server counters read when the PROFILE ran. The node and
+  edge counts are 0 for a user under a row policy or a label deny, and for a
+  session of one tenant: they include rows hidden from it.
 - `flagger_findings`: the statement's findings (also on the outer frame).
 
 Flags remain on the outer frame (`flagger_findings`). Typical flags: `I:IllegalOrderKeyPolicy=ident-only`, `U:NullsFirstPolicy`, `U:OrderTiebreak=LexJSON`, `U:DistinctOutputUnordered` (`U:UnionPhaseTimings` is no longer sent: no
