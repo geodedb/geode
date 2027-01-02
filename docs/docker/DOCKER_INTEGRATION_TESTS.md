@@ -444,7 +444,7 @@ if [ "$SPEC_EXIT_CODE" -eq 0 ]; then
 - Connection tests (basic_connection)
 - Simple queries (simple_return)
 - Parameterized queries
-- Multiple row results (UNWIND tests)
+- Multiple row results (`FOR` tests)
 - Transaction commit/rollback
 - Error handling
 - Advanced types (arrays, objects, nulls)
@@ -574,7 +574,7 @@ async fn main() -> Result<()> {
 - **Passing**: basic_connection, parameterized_query, transaction_commit, transaction_rollback, arrays, objects, null_values, multiple_queries_same_connection
 - **Failing** (GQL server features, not infrastructure):
   - `test_simple_return`: Boolean literal returns as INT(1) instead of BOOL
-  - `test_multiple_rows`: UNWIND statement returns 0 rows (feature not implemented)
+  - `test_multiple_rows`: the test used `UNWIND`, which is not GQL and is refused; the ISO form is `FOR x IN <list>`
   - `test_error_handling`: Invalid syntax doesn't raise exception
 
 **❌ NOT PASSING (2/5)**:
@@ -697,12 +697,14 @@ python3 -m geodetestlab run --spec "$spec_file"
 import pytest
 from geode_client import Client
 
+
 @pytest.mark.asyncio
 async def test_basic_connection(client):
     async with client.connection() as conn:
         page, _ = await conn.query("RETURN 1 AS x")
         assert len(page.rows) == 1
         assert page.rows[0]["x"].as_int == 1
+
 
 # Additional tests:
 # - simple_return, parameterized_query, multiple_rows
@@ -724,7 +726,7 @@ SKIP_VERIFY = os.getenv("GEODE_INSECURE", "true").lower() == "true"
 **Failing Tests** (GQL server features, not infrastructure):
 
 - `test_simple_return`: Boolean literals return as INT(1) instead of BOOL
-- `test_multiple_rows`: UNWIND statement not implemented in GQL server
+- `test_multiple_rows`: the test used `UNWIND`, which is not GQL; the ISO form is `FOR x IN <list>`
 - `test_error_handling`: Invalid syntax doesn't raise exception as expected
 
 ---
@@ -961,7 +963,7 @@ cargo test --release --lib -- --nocapture
 **❌ APPLICATION ISSUES (2/5)**:
 4. **Python Client**: 8/11 tests passing (72.7%)
 
-- 3 failing tests due to GQL server features (UNWIND, boolean types, error handling)
+- 3 failing tests (a query that used `UNWIND`, which is not GQL; boolean types; error handling)
 
 1. **Zig Client**: Exit Code 1 - DNS resolution failure (transient network issue)
 

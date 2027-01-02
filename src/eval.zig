@@ -24,66 +24,23 @@ const evaluator_adapter = @import("execution/evaluator_adapter.zig");
 // Phase 5 M5.2: Import shared value types from value_types.zig module
 const value_types = @import("value_types.zig");
 const query_arena = @import("server/query_arena.zig");
+const subquery_cache = @import("execution/subquery_cache.zig");
 
 // CANARY: REQ=REQ-M5.2-EVAL-REFACTOR-002; FEATURE="Circular Dependency Resolution"; ASPECT=ErrorTypeReexport; STATUS=EXEMPT; OWNER=eval; UPDATED=2025-11-13
 // Phase 5 M5.2: Re-export EvalError from value_types module for backward compatibility
 pub const EvalError = value_types.EvalError;
 
-// CANARY: REQ=REQ-GAP-0924-ARG-ERROR-PROPAGATION; FEATURE="Eval"; ASPECT=NestedArgErrorPropagation; STATUS=TESTED; TEST=tests/test_gap0924_spatial_validation.zig; OWNER=eval; UPDATED=2026-07-10
-/// True for EvalErrors that represent a GENUINE invalid function argument and
-/// must propagate out of a nested call rather than collapse the whole call to
-/// NULL (the extended-registry arg-eval path). Mirrors the "genuine invalid
-/// input" set the func-result handler already re-raises. Benign errors are not
-/// listed, so NULL-propagation for those is preserved.
-fn isPropagatableEvalError(err: EvalError) bool {
-    return switch (err) {
-        EvalError.TypeMismatch,
-        EvalError.InvalidCast,
-        EvalError.UnsupportedCastTarget,
-        EvalError.IntegerOverflow,
-        EvalError.DivisionByZero,
-        EvalError.DecimalDivZero,
-        EvalError.DecimalOverflow,
-        EvalError.InvalidIpAddress,
-        EvalError.InvalidSubnet,
-        EvalError.InvalidMac,
-        EvalError.InvalidArgs,
-        EvalError.MissingParameter,
-        EvalError.TimeParse,
-        EvalError.DurationParse,
-        // ENG-3922(b): an over-cap vector literal is a genuine invalid argument
-        // — `size(vectorf32([ …65536… ]))` must report the limit, not NULL.
-        EvalError.VectorTooLarge,
-        // geode#877 (c): a knn()/vector_knn() call naming a property no row
-        // supplies is a genuine invalid argument. Without this arm a NESTED
-        // call would collapse the diagnostic back to the silent NULL/[] the
-        // ticket is about.
-        EvalError.UnknownProperty,
-        // geode#873 bug 8b residual: an unresolved function name is a static
-        // defect in the query text (SQLSTATE 42883), not a per-argument
-        // evaluation failure — a NESTED unknown call must not collapse the
-        // whole extended-registry call to a silent NULL. Same contract as the
-        // grouped projection path (execution.zig evalGroupedExpr).
-        EvalError.UnknownFunction,
-        // GAP-0840: a strict-tenancy refusal must never degrade to NULL.
-        EvalError.TenantScopeRequired,
-        // SONNY-3181: nor an argument nested past the evaluator's stack.
-        EvalError.ExpressionTooDeep,
-        // Item 5 of the SONNY-2686 review: neither may a refusal to answer
-        // without the session's row visibility.
-        EvalError.EvaluatorNotInitialized,
-        // GAP-ENT-0044/0045: a read-budget / cancel abort must reach the client,
-        // never be swallowed into a NULL that looks like a successful answer.
-        EvalError.ReadQueryBudgetExceeded,
-        EvalError.ReadQueryCancelled,
-        // SONNY-6327: an FLE read refusal nested in a call is never a NULL.
-        EvalError.SearchNotPermitted,
-        EvalError.FleCatalogUnavailable,
-        EvalError.FleDecryptionFailed,
-        EvalError.OutOfMemory,
-        => true,
-        else => false,
-    };
+// CANARY: REQ=REQ-AUDIT-QUERY-ENGINE; FEATURE="SubqueryErrors"; ASPECT=NeverSwallowed; STATUS=TESTED; TEST=tests/test_audit_query_review.zig; OWNER=eval; UPDATED=2026-12-22
+/// What a pattern predicate, a COUNT { }, a pattern comprehension, a path
+/// walk or a property read raises. "No match" is never an error, so every error is the
+/// statement's: read as false or 0, a refusal or a failed read made
+/// `NOT EXISTS` true. A walk's error the evaluator has no name for is a read
+/// that failed.
+fn readError(err: anyerror) EvalError {
+    inline for (@typeInfo(EvalError).error_set.?) |e| {
+        if (err == @field(anyerror, e.name)) return @field(EvalError, e.name);
+    }
+    return value_types.storageReadFailed(err);
 }
 
 // CANARY: REQ=REQ-ENG-3910-IN-PREDICATE-TYPE-SAFETY; FEATURE="InOperator"; ASPECT=SwallowedTypeErrorRelay; STATUS=TESTED; TEST=geodetestlab/specs/in_predicate_type_safety.yml; OWNER=eval; UPDATED=2026-08-24
@@ -588,10 +545,10 @@ const decimal_text = @import("types/decimal_text.zig");
 // Import call handlers module for function call evaluation helpers
 const call_handlers = @import("eval/call_handlers.zig");
 const function_arity = @import("eval/function_arity.zig");
-const value_utilities = @import("execution/value_utilities.zig");
 // GAP-0537: dedicated handler modules extracted from the fallback .Call branch
 const ts_call_handlers = @import("eval/ts_call_handlers.zig");
 const quantifier_call_handlers = @import("eval/quantifier_call_handlers.zig");
+const value_utilities = @import("execution/value_utilities.zig");
 
 // CANARY: REQ=REQ-REFACTOR-EVAL-002; FEATURE="EvalRefactoring"; ASPECT=LogicHelpersImport; STATUS=TESTED; OWNER=refactor; UPDATED=2026-01-30
 // Import logic helpers module for three-valued logic and regex functions
@@ -1375,8 +1332,15 @@ fn evalPostfixChain(allocator: std.mem.Allocator, top: *const ast.Expr, env: Env
         links.append(la, inner) catch return EvalError.OutOfMemory;
         inner = next;
     }
-    var v = try evalExpr(allocator, inner.*, env);
     var i = links.items.len;
+    // An index into a computed list reads one element of it.
+    var element: ?Value = null;
+    if (i > 0 and links.items[i - 1].* == .Index and (inner.* == .Call or inner.* == .ListComprehension)) {
+        const index = try evalExpr(allocator, links.items[i - 1].Index.index.*, env);
+        if (index == .Int) element = try scalarElement(allocator, inner.*, .{ .at = index.Int }, env);
+        if (element != null) i -= 1;
+    }
+    var v = element orelse try evalExpr(allocator, inner.*, env);
     while (i > 0) {
         i -= 1;
         // A new value, then `v`: the result is not written over the
@@ -1467,13 +1431,13 @@ fn projectValue(allocator: std.mem.Allocator, source: Value, fields: []const []c
                 const val = node.properties.get(field) orelse break :blk_node Value{ .Null = {} };
                 // SONNY-6327: a string through the FLE read policy.
                 if (val == .String) break :blk_node Value{ .Str = try fleReadEntity(allocator, .node, if (node.labels.len > 0) node.labels[0] else "Unknown", field, val.String, node.id, node.tenant_id) };
-                break :blk_node property_codec.propertyValueToProjectedValue(allocator, val) catch Value{ .Null = {} };
+                break :blk_node property_codec.propertyValueToProjectedValue(allocator, val) catch |err| return readError(err);
             },
             .Edge => |edge| blk_edge: {
                 // Try to get the property from the edge
                 const val = edge.properties.get(field) orelse break :blk_edge Value{ .Null = {} };
                 if (val == .String) break :blk_edge Value{ .Str = try fleReadEntity(allocator, .edge, edge.label, field, val.String, edge.id, edge.tenant_id) };
-                break :blk_edge property_codec.propertyValueToProjectedValue(allocator, val) catch Value{ .Null = {} };
+                break :blk_edge property_codec.propertyValueToProjectedValue(allocator, val) catch |err| return readError(err);
             },
             // ExtValue types don't support property access
             else => Value{ .Null = {} },
@@ -1496,7 +1460,7 @@ fn evalExprNode(allocator: std.mem.Allocator, e: ast.Expr, env: Env) EvalError!V
         .Date => |dt| blk_date: {
             const datetime_module = @import("types/datetime.zig");
             const days = datetime_module.Date.daysSinceEpoch(@intCast(dt.parsed.y), dt.parsed.m, dt.parsed.d) catch
-                break :blk_date Value{ .Null = {} };
+                return EvalError.TimeParse;
             break :blk_date Value{ .Date = .{ .days_since_epoch = days } };
         },
         .Time => |t| blk_time: {
@@ -1509,7 +1473,7 @@ fn evalExprNode(allocator: std.mem.Allocator, e: ast.Expr, env: Env) EvalError!V
         .DateTime => |dt| blk_datetime: {
             const datetime_module = @import("types/datetime.zig");
             const days = datetime_module.Date.daysSinceEpoch(@intCast(dt.parsed.date.y), dt.parsed.date.m, dt.parsed.date.d) catch
-                break :blk_datetime Value{ .Null = {} };
+                return EvalError.TimeParse;
             const time_micros: i64 = @as(i64, dt.parsed.time.h) * 3600_000_000 +
                 @as(i64, dt.parsed.time.min) * 60_000_000 +
                 @as(i64, dt.parsed.time.s) * 1_000_000 +
@@ -1520,7 +1484,7 @@ fn evalExprNode(allocator: std.mem.Allocator, e: ast.Expr, env: Env) EvalError!V
         .LocalDateTime => |dt| blk_localdatetime: {
             const datetime_module = @import("types/datetime.zig");
             const days = datetime_module.Date.daysSinceEpoch(@intCast(dt.parsed.date.y), dt.parsed.date.m, dt.parsed.date.d) catch
-                break :blk_localdatetime Value{ .Null = {} };
+                return EvalError.TimeParse;
             const time_micros: i64 = @as(i64, dt.parsed.time.h) * 3600_000_000 +
                 @as(i64, dt.parsed.time.min) * 60_000_000 +
                 @as(i64, dt.parsed.time.s) * 1_000_000 +
@@ -1918,27 +1882,12 @@ fn evalExprNode(allocator: std.mem.Allocator, e: ast.Expr, env: Env) EvalError!V
         //   * NULL  -> NULL (UNKNOWN), per ISO/IEC 39075 — WHERE filters it out
         //   * other -> a data exception, never an invented boolean
         // CANARY: REQ=REQ-ENG-3910-IN-PREDICATE-TYPE-SAFETY; FEATURE="InOperator"; ASPECT=NonListRightHandSide; STATUS=TESTED; TEST=tests/test_eng3910_in_type_safety.zig; OWNER=eval; UPDATED=2026-08-24
-        .InListExpr => |ile| {
-            const v = try evalExpr(allocator, ile.value.*, env);
-            const list_val = try evalExpr(allocator, ile.list_expr.*, env);
-            if (list_val == .Null) return Value{ .Null = {} };
-            if (list_val != .List) return raiseInListTypeError();
-            return inValues(allocator, v, list_val.List);
-        },
+        .InListExpr => |ile| try inComputedList(allocator, ile.value.*, ile.list_expr.*, false, env),
         // CANARY: REQ=REQ-GQL-IN-EXPR-004; FEATURE="NotInOperator"; ASPECT=EvalSupport; STATUS=TESTED; TEST=geodetestlab/specs/gql_expressions_comprehensive.yml; OWNER=eval; UPDATED=2025-12-27
         // value NOT IN list_expr
         // ENG-3910: see the InListExpr arm above — same three-valued contract.
         // CANARY: REQ=REQ-ENG-3910-IN-PREDICATE-TYPE-SAFETY; FEATURE="NotInOperator"; ASPECT=NonListRightHandSide; STATUS=TESTED; TEST=tests/test_eng3910_in_type_safety.zig; OWNER=eval; UPDATED=2026-08-24
-        .NotInListExpr => |nile| {
-            const v = try evalExpr(allocator, nile.value.*, env);
-            const list_val = try evalExpr(allocator, nile.list_expr.*, env);
-            if (list_val == .Null) return Value{ .Null = {} };
-            if (list_val != .List) return raiseInListTypeError();
-            return switch (try inValues(allocator, v, list_val.List)) {
-                .Bool => |b| .{ .Bool = !b },
-                else => .{ .Null = {} },
-            };
-        },
+        .NotInListExpr => |nile| try inComputedList(allocator, nile.value.*, nile.list_expr.*, true, env),
         // SONNY-2675 (round 6): `x IN (subquery)` compares x with each value of
         // the subquery's first column as `x IN [list]` does (inStep: `=`, left
         // to right, three-valued). It used its own equality, integers and
@@ -2061,28 +2010,28 @@ fn evalExprNode(allocator: std.mem.Allocator, e: ast.Expr, env: Env) EvalError!V
         .VarcharLit => |v| Value{ .Varchar = .{ .data = v.text, .n = v.n } },
         .TextLit => |t| Value{ .Text = t },
         .ByteaLit => |b| blk_bytea: {
-            const parsed = eval_funcs.Bytea(allocator, b) catch break :blk_bytea Value{ .Null = {} };
+            const parsed = eval_funcs.Bytea(allocator, b) catch return EvalError.InvalidCast;
             break :blk_bytea heapValueToEvalValue(parsed);
         },
         .JsonLit => |j| Value{ .Json = j },
         .JsonbLit => |jb| blk_jsonb: {
-            const parsed = eval_funcs.Jsonb(allocator, jb) catch break :blk_jsonb Value{ .Null = {} };
+            const parsed = eval_funcs.Jsonb(allocator, jb) catch return EvalError.InvalidCast;
             break :blk_jsonb heapValueToEvalValue(parsed);
         },
         .XmlLit => |x| blk_xml: {
-            const parsed = eval_funcs.Xml(allocator, x) catch break :blk_xml Value{ .Null = {} };
+            const parsed = eval_funcs.Xml(allocator, x) catch return EvalError.InvalidCast;
             break :blk_xml heapValueToEvalValue(parsed);
         },
         .UrlLit => |u| blk_url: {
-            const parsed = eval_funcs.Url(allocator, u) catch break :blk_url Value{ .Null = {} };
+            const parsed = eval_funcs.Url(allocator, u) catch return EvalError.InvalidCast;
             break :blk_url heapValueToEvalValue(parsed);
         },
         .DomainLit => |d| blk_domain: {
-            const parsed = eval_funcs.Domain(allocator, d) catch break :blk_domain Value{ .Null = {} };
+            const parsed = eval_funcs.Domain(allocator, d) catch return EvalError.InvalidCast;
             break :blk_domain heapValueToEvalValue(parsed);
         },
         .UuidLit => |u| blk_uuid: {
-            const parsed = eval_funcs.UUID(u) catch break :blk_uuid Value{ .Null = {} };
+            const parsed = eval_funcs.UUID(u) catch return EvalError.InvalidCast;
             break :blk_uuid heapValueToEvalValue(parsed);
         },
         .EnumLit => |enum_val| Value{ .Str = enum_val.value },
@@ -2103,17 +2052,17 @@ fn evalExprNode(allocator: std.mem.Allocator, e: ast.Expr, env: Env) EvalError!V
             // to free. It leaked its source and result lists on every
             // projection path.
             const lent = lentValueAllocator(allocator);
-            const source_val = try evalExpr(lent, comp.source.*, env);
-
-            const source_list = switch (source_val) {
-                .List => |l| l,
-                else => break :blk_lc Value{ .List = &[_]Value{} },
-            };
+            const elements = (try call_handlers.elementsOf(lent, comp.source.*, env)) orelse
+                break :blk_lc Value{ .List = &[_]Value{} };
 
             // Build result list
             var result_list: std.ArrayListUnmanaged(Value) = .empty;
+            var scratch = std.heap.ArenaAllocator.init(allocator);
+            defer scratch.deinit();
 
-            for (source_list) |item| {
+            for (0..elements.len()) |i| {
+                read_budget.check() catch |err| return readError(err);
+                const item = elements.at(i);
                 // Create new environment with variable binding
                 const new_env = try env.withBinding(allocator, comp.variable, item);
                 // OWNERSHIP (REQ-EVAL-ENV-OWNERSHIP-004): `withBinding` allocates
@@ -2129,14 +2078,7 @@ fn evalExprNode(allocator: std.mem.Allocator, e: ast.Expr, env: Env) EvalError!V
 
                 // Check filter condition if present
                 if (comp.filter) |filter| {
-                    const filter_result = try evalExpr(lent, filter.*, new_env);
-                    const matches = switch (filter_result) {
-                        .Bool => |b| b,
-                        .Null => false,
-                        else => false,
-                    };
-
-                    if (!matches) continue;
+                    if (!try filterHolds(&scratch, filter.*, new_env)) continue;
                 }
 
                 // Evaluate map expression if present, otherwise use the item itself
@@ -2145,7 +2087,12 @@ fn evalExprNode(allocator: std.mem.Allocator, e: ast.Expr, env: Env) EvalError!V
                 else
                     item;
 
+                // The list's arena keeps every buffer it outgrows, so
+                // each new one is charged whole.
+                const capacity = result_list.capacity;
                 try result_list.append(lent, result_val);
+                const grown: u64 = if (result_list.capacity != capacity) result_list.capacity else 0;
+                read_budget.charge(grown * @sizeOf(Value) + value_types.heldBytes(result_val) - @sizeOf(Value));
             }
 
             break :blk_lc Value{ .List = try result_list.toOwnedSlice(lent) };
@@ -2156,9 +2103,9 @@ fn evalExprNode(allocator: std.mem.Allocator, e: ast.Expr, env: Env) EvalError!V
             break :blk_bit Value{ .BitString = @import("types/bitstring.zig").BitString.fromString(allocator, bit_literal) catch return EvalError.BitParseError };
         },
         .VarBitLit => |vb| blk_varbit: {
-            const bit_literal = if (std.mem.startsWith(u8, vb, "B'")) vb else std.fmt.allocPrint(allocator, "B'{s}'", .{vb}) catch break :blk_varbit Value{ .Null = {} };
+            const bit_literal = if (std.mem.startsWith(u8, vb, "B'")) vb else std.fmt.allocPrint(allocator, "B'{s}'", .{vb}) catch return EvalError.InvalidCast;
             defer if (bit_literal.ptr != vb.ptr) allocator.free(bit_literal);
-            const parsed = eval_funcs.VarBit(allocator, bit_literal) catch break :blk_varbit Value{ .Null = {} };
+            const parsed = eval_funcs.VarBit(allocator, bit_literal) catch return EvalError.InvalidCast;
             break :blk_varbit heapValueToEvalValue(parsed);
         },
         // SONNY-3251: `evalExpr` evaluates postfix chains itself.
@@ -2207,44 +2154,28 @@ fn evalExprNode(allocator: std.mem.Allocator, e: ast.Expr, env: Env) EvalError!V
         .ShortestPath => |sp| blk_shortest: {
             // ShortestPath expression: shortestPath((a)-[*]-(b))
             // Call the execution layer to find the shortest path(s)
-            // SONNY-1326: a strict-tenancy refusal must reach the client as
-            // 42501, never degrade to NULL (same contract as
-            // `currentKnnScanScope` and `isPropagatableEvalError`).
-            const path_value = (try getExecutionCallbacks()).findShortestPath(allocator, sp.pattern.*, sp.all, env) catch |err| {
-                if (err == error.TenantScopeRequired) return error.TenantScopeRequired;
-                // SONNY-3251: a limit is the query's, not "no path".
-                if (limitAsEvalError(err)) |limit_err| return limit_err;
-                break :blk_shortest Value{ .Null = {} };
-            };
+            const path_value = (try getExecutionCallbacks()).findShortestPath(allocator, sp.pattern.*, sp.all, env) catch |err| return readError(err);
             break :blk_shortest path_value;
         },
         .PatternCount => |pc| blk_count: {
             // CANARY: REQ=REQ-GQL-COUNT-SUBQUERY-002; FEATURE="CountSubquery"; ASPECT=Evaluation; STATUS=TESTED; TEST=geodetestlab/specs/gql_query_comprehensive.yml; OWNER=eval; UPDATED=2025-12-28
             // C02 Fix: Pattern comprehension count with optional WHERE clause
             // Call the execution layer to count pattern matches (pass env for correlated patterns)
-            // SONNY-1326: a strict-tenancy refusal must not degrade to 0.
-            const count = (try getExecutionCallbacks()).countPatternMatches(allocator, pc.pattern.*, pc.where, env) catch |err| {
-                if (err == error.TenantScopeRequired) return error.TenantScopeRequired;
-                // SONNY-3251: a limit is the query's, not a count of 0.
-                if (limitAsEvalError(err)) |limit_err| return limit_err;
-                break :blk_count Value{ .Int = 0 };
-            };
+            const copies = graph_store.ScanCopies.install(statementCopies());
+            defer graph_store.ScanCopies.restore(copies);
+            const count = (try getExecutionCallbacks()).countPatternMatches(allocator, pc.pattern.*, pc.where, env) catch |err| return readError(err);
             break :blk_count Value{ .Int = count };
         },
         // CANARY: REQ=REQ-GQL-EXISTS-001; FEATURE="ExistsSubquery"; ASPECT=Evaluation; STATUS=TESTED; TEST=geodetestlab/specs/gql_query_comprehensive.yml; OWNER=eval; UPDATED=2025-12-27
         // CANARY: REQ=REQ-GQL-EXISTS-WHERE-002; FEATURE="ExistsWithWhere"; ASPECT=WherePassthrough; STATUS=TESTED; TEST=geodetestlab/specs/gql_expressions_comprehensive.yml; OWNER=eval; UPDATED=2025-12-27
         .Exists => |ex| blk_exists: {
             // EXISTS predicate: return true if pattern matches at least once
-            // Call the execution layer to count pattern matches (pass env for correlated subqueries)
+            // Call the execution layer to find one match (pass env for correlated subqueries)
             // Pass the optional WHERE clause for EXISTS { MATCH ... WHERE ... } patterns
-            // SONNY-1326: a strict-tenancy refusal must not degrade to false.
-            const count = (try getExecutionCallbacks()).countPatternMatches(allocator, ex.pattern.*, ex.where, env) catch |err| {
-                if (err == error.TenantScopeRequired) return error.TenantScopeRequired;
-                // SONNY-3251: a limit is the query's, not "does not exist".
-                if (limitAsEvalError(err)) |limit_err| return limit_err;
-                break :blk_exists Value{ .Bool = false };
-            };
-            break :blk_exists Value{ .Bool = count > 0 };
+            const copies = graph_store.ScanCopies.install(statementCopies());
+            defer graph_store.ScanCopies.restore(copies);
+            const found = (try getExecutionCallbacks()).patternExistsFn(allocator, ex.pattern.*, ex.where, env) catch |err| return readError(err);
+            break :blk_exists Value{ .Bool = found };
         },
         .MapProjection => evalPostfixChain(allocator, &e, env),
         .PatternComp => |pc| blk_patterncomp: {
@@ -2252,13 +2183,7 @@ fn evalExprNode(allocator: std.mem.Allocator, e: ast.Expr, env: Env) EvalError!V
             // Pattern comprehension: [ (pattern) WHERE condition | expression ]
             // Shorthand: [(a)--()]  means  [(a)--(x) | x]
             // Execute the pattern and collect results based on the map expression
-            // SONNY-1326: a strict-tenancy refusal must not degrade to [].
-            const result_list = (try getExecutionCallbacks()).executePatternComprehension(allocator, pc.pattern.*, pc.where, pc.map.*, env) catch |err| {
-                if (err == error.TenantScopeRequired) return error.TenantScopeRequired;
-                // SONNY-3251: a limit is the query's, not an empty list.
-                if (limitAsEvalError(err)) |limit_err| return limit_err;
-                break :blk_patterncomp Value{ .List = &.{} };
-            };
+            const result_list = (try getExecutionCallbacks()).executePatternComprehension(allocator, pc.pattern.*, pc.where, pc.map.*, env) catch |err| return readError(err);
             break :blk_patterncomp result_list;
         },
         // Unimplemented in evaluator: treat these as null for now
@@ -2296,6 +2221,123 @@ fn fleReadMemberView(allocator: std.mem.Allocator, kind: fle_integration.EntityK
 fn lentValueAllocator(allocator: std.mem.Allocator) std.mem.Allocator {
     if (t_nothing_lent) return allocator;
     return query_arena.currentScratchAllocator() orelse allocator;
+}
+
+// CANARY: REQ=REQ-AUDIT-ELEMENT-MEMORY; FEATURE="ListComprehension"; ASPECT=FilterScratch; STATUS=TESTED; TEST=tests/test_audit_query_review_server.zig; OWNER=eval; UPDATED=2026-12-23
+/// Whether `filter` is True for one list element. All it builds, nested
+/// lists included, is `scratch`'s and is gone when this returns.
+pub fn filterHolds(scratch: *std.heap.ArenaAllocator, filter: ast.Expr, env: Env) EvalError!bool {
+    const charged = read_budget.mark();
+    const entered = query_arena.enterElement(scratch.allocator());
+    defer {
+        query_arena.leave(entered);
+        _ = scratch.reset(.retain_capacity);
+        read_budget.releaseTo(charged);
+    }
+    return switch (try evalExpr(scratch.allocator(), filter, env)) {
+        .Bool => |b| b,
+        else => false,
+    };
+}
+
+// CANARY: REQ=REQ-AUDIT-ELEMENT-MEMORY; FEATURE="ExpressionEvaluator"; ASPECT=RowConditions; STATUS=TESTED; TEST=tests/test_audit_query_review_server.zig; OWNER=eval; UPDATED=2026-12-24
+/// The value of a row's WHERE or FILTER: True, False or Null. All it builds
+/// is gone when this returns, so a condition over a large product keeps
+/// nothing for a row.
+pub fn evalCondition(condition: ast.Expr, env: Env) EvalError!Value {
+    var consumed: Consumed = .{};
+    var inner = env;
+    inner.allocator = consumed.begin();
+    defer consumed.end();
+    return switch (try evalExpr(inner.allocator, condition, inner)) {
+        .Bool => |b| .{ .Bool = b },
+        .Null => .{ .Null = {} },
+        else => .{ .Bool = false },
+    };
+}
+
+// CANARY: REQ=REQ-AUDIT-ELEMENT-MEMORY; FEATURE="ExpressionEvaluator"; ASPECT=ConsumedLists; STATUS=TESTED; TEST=tests/test_audit_query_review_server.zig; OWNER=eval; UPDATED=2026-12-23
+/// Whether `expr` is not null, what it computes given back: `count(<expr>)`.
+pub fn isNotNull(expr: ast.Expr, env: Env) EvalError!bool {
+    var consumed: Consumed = .{};
+    var inner = env;
+    inner.allocator = consumed.begin();
+    defer consumed.end();
+    return try evalExpr(inner.allocator, expr, inner) != .Null;
+}
+
+/// Which element of a list a call or an index reads.
+pub const ElementAt = union(enum) { first, last, at: i64 };
+
+/// One element of the list `source` computes, the list's memory given back (a
+/// `range()` is not built at all). Null when the caller has to evaluate
+/// `source` itself: it is no computed list, or the element is not a number, a
+/// Boolean, a string or null.
+pub fn scalarElement(allocator: std.mem.Allocator, source: ast.Expr, which: ElementAt, env: Env) EvalError!?Value {
+    if (source != .Call and source != .ListComprehension) return null;
+    var consumed: Consumed = .{};
+    const temporary = consumed.begin();
+    defer consumed.end();
+    const elements = (try call_handlers.elementsOf(temporary, source, env)) orelse return null;
+    const len: i64 = @intCast(elements.len());
+    const at = switch (which) {
+        .first => 0,
+        .last => len - 1,
+        .at => |i| i,
+    };
+    if (at < 0 or at >= len) return Value{ .Null = {} };
+    return switch (elements.at(@intCast(at))) {
+        .Null => Value{ .Null = {} },
+        .Int => |i| .{ .Int = i },
+        .Bool => |b| .{ .Bool = b },
+        .Str => |s| .{ .Str = try allocator.dupe(u8, s) },
+        else => null,
+    };
+}
+
+/// Memory for what an expression builds to answer a number or a Boolean (the
+/// list of `size`, `IN` or a quantifier): gone once it has answered, so that
+/// a statement over many rows does not keep a list for each. `begin` before
+/// evaluating, `end` once nothing of it is read; the value does not move
+/// between the two.
+pub const Consumed = struct {
+    arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(read_budget.walk_heap),
+    charged: u64 = 0,
+    entered: query_arena.Entered = undefined,
+
+    pub fn begin(c: *Consumed) std.mem.Allocator {
+        c.charged = read_budget.mark();
+        c.entered = query_arena.enterElement(c.arena.allocator());
+        return c.arena.allocator();
+    }
+
+    pub fn end(c: *Consumed) void {
+        query_arena.leave(c.entered);
+        c.arena.deinit();
+        read_budget.releaseTo(c.charged);
+    }
+};
+
+/// `v IN list` (`negated`: `NOT IN`), the list's memory given back.
+fn inComputedList(allocator: std.mem.Allocator, value: ast.Expr, list_expr: ast.Expr, negated: bool, env: Env) EvalError!Value {
+    const v = try evalExpr(allocator, value, env);
+    var consumed: Consumed = .{};
+    const temporary = consumed.begin();
+    defer consumed.end();
+    const list_val = try evalExpr(temporary, list_expr, env);
+    if (list_val == .Null) return Value{ .Null = {} };
+    if (list_val != .List) return raiseInListTypeError();
+    return switch (try inValues(temporary, v, list_val.List)) {
+        .Bool => |b| .{ .Bool = b != negated },
+        else => .{ .Null = {} },
+    };
+}
+
+/// Where a COUNT { } or EXISTS predicate keeps the nodes it reads; null for
+/// a statement that writes (a copy would go stale).
+fn statementCopies() ?*graph_store.ScanCopies {
+    const cache = subquery_cache.current() orelse return null;
+    return &cache.copies;
 }
 
 /// SONNY-6449: set while `evalExprNothingLent` runs.
@@ -2347,7 +2389,7 @@ fn memberOfValue(allocator: std.mem.Allocator, target: Value, field: []const u8)
                 // SONNY-6327: the shared FLE read policy (a decrypt failure
                 // is an error; it fell back to the stored bytes).
                 .String => |s| Value{ .Str = try fleReadMemberView(lentValueAllocator(allocator), .node, if (node.labels.len > 0) node.labels[0] else "Unknown", field, s, node.id, node.tenant_id) },
-                else => property_codec.propertyValueToProjectedValue(lentValueAllocator(allocator), val) catch Value{ .Null = {} },
+                else => property_codec.propertyValueToProjectedValue(lentValueAllocator(allocator), val) catch |err| return readError(err),
             };
             return result;
         }
@@ -2362,7 +2404,7 @@ fn memberOfValue(allocator: std.mem.Allocator, target: Value, field: []const u8)
                 // write side encrypts it; it used the node form, so nothing
                 // decrypted and the stored bytes were returned).
                 .String => |s| Value{ .Str = try fleReadMemberView(lentValueAllocator(allocator), .edge, edge.label, field, s, edge.id, edge.tenant_id) },
-                else => property_codec.propertyValueToProjectedValue(lentValueAllocator(allocator), val) catch Value{ .Null = {} },
+                else => property_codec.propertyValueToProjectedValue(lentValueAllocator(allocator), val) catch |err| return readError(err),
             };
             return result;
         }
@@ -2762,8 +2804,9 @@ fn metricDistance(metric: VectorMetric, query: vector_types.VectorF32, candidate
 }
 
 fn compareVectorCandidates(_: void, lhs: VectorCandidate, rhs: VectorCandidate) bool {
-    if (lhs.score == rhs.score) return lhs.id < rhs.id;
-    return lhs.score < rhs.score;
+    // A score that is NaN (a cosine over infinite elements) is the last.
+    const order = value_order.compareFloats(lhs.score, rhs.score);
+    return if (order == 0) lhs.id < rhs.id else order < 0;
 }
 
 // CANARY: REQ=REQ-GEODE-877-KNN-LIST-PROPERTY; FEATURE="VectorKnn"; ASPECT=NumericListCoercion; STATUS=TESTED; TEST=tests/test_vector_knn_silent_failures.zig; OWNER=eval; UPDATED=2026-08-29
@@ -3834,14 +3877,7 @@ fn evalShortestPathBetween(allocator: std.mem.Allocator, args: []*ast.Expr, env:
     }};
     var chains = [_]ast.Chain{.{ .hops = &hops, .is_shortest = true }};
     const pattern = ast.GraphPattern{ .chains = &chains };
-    // As the `.ShortestPath` expression: a tenancy refusal and a limit are
-    // the query's; any other failure is no path.
-    const found = (try getExecutionCallbacks()).findShortestPath(allocator, pattern, all, walk_env) catch |err| {
-        if (err == error.TenantScopeRequired) return error.TenantScopeRequired;
-        if (limitAsEvalError(err)) |limit_err| return limit_err;
-        if (err == error.OutOfMemory) return EvalError.OutOfMemory;
-        return none;
-    };
+    const found = (try getExecutionCallbacks()).findShortestPath(allocator, pattern, all, walk_env) catch |err| return readError(err);
     if (!all) return found;
     return switch (found) {
         .Null => none,
@@ -3909,13 +3945,16 @@ fn tryBasicFunction(allocator: std.mem.Allocator, function_name: []const u8, arg
     // is the standard's "not equal" outcome.
     if (std.ascii.eqlIgnoreCase(function_name, "nullif")) {
         if (args.len != 2) return error.WrongArgumentCount;
-        const eq_expr = ast.Expr{ .Binary = .{ .op = .Eq, .left = args[0], .right = args[1] } };
-        const eq = evalExpr(allocator, eq_expr, env) catch |err| switch (err) {
-            EvalError.OutOfMemory => return err,
-            else => Value{ .Bool = false },
+        // Only the comparison may fail quietly: an operand that cannot be
+        // evaluated fails the statement.
+        const left = try evalExpr(allocator, args[0].*, env);
+        const right = try evalExpr(allocator, args[1].*, env);
+        const eq = evalBinary(allocator, .Eq, left, right) catch |err| switch (err) {
+            EvalError.TypeMismatch, EvalError.ValuesNotComparable => Value{ .Bool = false },
+            else => return err,
         };
         if (eq == .Bool and eq.Bool) return Value{ .Null = {} };
-        return try evalExpr(allocator, args[0].*, env);
+        return left;
     }
 
     // CANARY: REQ=REQ-GQL-PROPERTIES-001; FEATURE="PropertiesFunction"; ASPECT=NodeProperties; STATUS=TESTED; TEST=geodetestlab/specs/geode_functions_comprehensive.yml; OWNER=eval; UPDATED=2025-12-28
@@ -3939,11 +3978,11 @@ fn tryBasicFunction(allocator: std.mem.Allocator, function_name: []const u8, arg
                     const prop_val = if (entry.value_ptr.* == .String)
                         Value{ .Str = try fleReadEntity(allocator, .node, if (node.labels.len > 0) node.labels[0] else "Unknown", entry.key_ptr.*, entry.value_ptr.String, node.id, node.tenant_id) }
                     else
-                        property_codec.propertyValueToProjectedValue(allocator, entry.value_ptr.*) catch continue;
-                    const key_copy = allocator.dupe(u8, entry.key_ptr.*) catch continue;
-                    prop_map.put(key_copy, prop_val) catch {
+                        property_codec.propertyValueToProjectedValue(allocator, entry.value_ptr.*) catch |err| return readError(err);
+                    const key_copy = try allocator.dupe(u8, entry.key_ptr.*);
+                    prop_map.put(key_copy, prop_val) catch |err| {
                         allocator.free(key_copy);
-                        continue;
+                        return err;
                     };
                 }
                 return Value{ .Map = prop_map };
@@ -3957,11 +3996,11 @@ fn tryBasicFunction(allocator: std.mem.Allocator, function_name: []const u8, arg
                     const prop_val = if (entry.value_ptr.* == .String)
                         Value{ .Str = try fleReadEntity(allocator, .edge, edge.label, entry.key_ptr.*, entry.value_ptr.String, edge.id, edge.tenant_id) }
                     else
-                        property_codec.propertyValueToProjectedValue(allocator, entry.value_ptr.*) catch continue;
-                    const key_copy = allocator.dupe(u8, entry.key_ptr.*) catch continue;
-                    prop_map.put(key_copy, prop_val) catch {
+                        property_codec.propertyValueToProjectedValue(allocator, entry.value_ptr.*) catch |err| return readError(err);
+                    const key_copy = try allocator.dupe(u8, entry.key_ptr.*);
+                    prop_map.put(key_copy, prop_val) catch |err| {
                         allocator.free(key_copy);
-                        continue;
+                        return err;
                     };
                 }
                 return Value{ .Map = prop_map };

@@ -50,6 +50,7 @@ fn compat_microTimestamp() i64 {
     return @as(i64, ts.sec) * 1_000_000 + @divTrunc(@as(i64, ts.nsec), 1_000);
 }
 const ast = @import("../gql/ast.zig");
+const procedure_columns = @import("procedure_columns.zig");
 const procedure_access = @import("procedure_access.zig");
 const value_types = @import("../value_types.zig");
 
@@ -1680,13 +1681,10 @@ fn handlePolicyCreate(allocator: std.mem.Allocator, _: []const u8, call_stmt: as
             c == '+' or c == '-' or c == '*' or c == '/' or
             c == '\'' or c == '"' or c == '?';
         if (!ok) {
-            const ec = try allocator.alloc([]const u8, 1);
-            ec[0] = try allocator.dupe(u8, "error");
-            const er = try allocator.alloc(Value, 1);
-            er[0] = Value{ .Str = try std.fmt.allocPrint(allocator, "invalid character {x:0>2} in condition; refusing to install (see #833)", .{c}) };
-            const ers = try allocator.alloc([]Value, 1);
-            ers[0] = er;
-            return .{ .columns = ec, .rows = ers, .flags = std.ArrayList([]const u8).empty };
+            // An error status: it answered 00000 with a row in a column
+            // `error`, and `YIELD status` read NULL for a refused policy.
+            log.warn("geode.auth.policy_create: the condition holds a character no GPS expression uses; refused", &.{Attr.uint("character", c)});
+            return error.InvalidArgs;
         }
     }
 
@@ -2220,4 +2218,8 @@ test "isBuiltinRoleName_recognizes_all_variants" {
     try testing.expect(!isBuiltinRoleName("auditor"));
     try testing.expect(!isBuiltinRoleName(""));
     try testing.expect(!isBuiltinRoleName("superuser"));
+}
+
+comptime {
+    procedure_columns.requireDeclared(dispatch_table.keys());
 }

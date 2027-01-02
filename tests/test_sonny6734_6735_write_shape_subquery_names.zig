@@ -63,9 +63,9 @@ const value_cases = [_]Case{
     } },
 };
 
-// The values a FOR, an initial WITH or an UNWIND binds around the part.
+// The values a FOR or an initial WITH binds around the part.
 const bound_value_cases = [_]Case{
-    .{ .write = "UNWIND [1, 2] AS u MATCH (g:G) WHERE g.i = u SET g.d = COUNT { (g)-[:R]->(x:X) WHERE x.j = u }", .checks = &.{
+    .{ .write = "FOR u IN [1, 2] MATCH (g:G) WHERE g.i = u SET g.d = COUNT { (g)-[:R]->(x:X) WHERE x.j = u }", .checks = &.{
         .{ .query = "MATCH (g:G) WHERE g.d IS NOT NULL RETURN g.i, g.d", .want = &.{ "1|1", "2|1" } },
     } },
     .{ .write = "WITH 3 AS u MATCH (g:G) WHERE g.i = u SET g.d = COUNT { (g)-[:R]->(x:X) WHERE x.j = u }", .checks = &.{
@@ -100,7 +100,7 @@ test "SONNY-6734: a COUNT or EXISTS subquery that only reads is accepted in a va
     try h.runCases("SONNY-6734 accepted", &value_cases);
 }
 
-test "SONNY-6734: a subquery reads the values a FOR, an initial WITH or an UNWIND binds" {
+test "SONNY-6734: a subquery reads the values a FOR or an initial WITH binds" {
     // SONNY-6770: raw Linux syscalls (SIGSYS on macOS).
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     h.execution.initEvaluator();

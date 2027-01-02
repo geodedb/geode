@@ -497,10 +497,10 @@ fn addClauseKeywords(allocator: std.mem.Allocator, completions: *std.ArrayList(C
     const clause_keywords = [_][]const u8{
         "MATCH",   "OPTIONAL", "RETURN",  "WITH",   "CREATE",
         "DELETE",  "MERGE",    "SET",     "REMOVE", "CALL",
-        "UNWIND",  "USE",      "BEGIN",   "COMMIT", "ROLLBACK",
+        "FOR",     "USE",      "BEGIN",   "COMMIT", "ROLLBACK",
         "EXPLAIN", "PROFILE",  "INSERT",  "DROP",   "SHOW",
         // Geode extensions
-        "BACKUP",  "RESTORE",  "SESSION", "VALUES", "FOR",
+        "BACKUP",  "RESTORE",  "SESSION", "VALUES",
     };
 
     for (clause_keywords) |kw| {

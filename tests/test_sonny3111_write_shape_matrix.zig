@@ -49,8 +49,8 @@ const cases = [_]Case{
     .{ .q = "MATCH (n:S2a) CREATE (z:S17) WITH z SET z.k = 1", .err = refused },
     // S18: a CREATE before and after a DELETE.
     .{ .q = "MATCH (d:S18d) CREATE (:S18a) DELETE d CREATE (:S18b)", .err = refused },
-    // S20: FOR before a write with an aggregating RETURN.
-    .{ .q = "FOR v IN [1, 2, 3] CREATE (:S20 {v: v}) RETURN count(*) AS c", .err = refused },
+    // S20: FOR before a write with an aggregating RETURN runs (audit 2026-12-22).
+    .{ .q = "FOR v IN [1, 2, 3] CREATE (:S20 {v: v}) RETURN count(*) AS c", .want = &.{"3"} },
     // S21: a write in a UNION part after a first part that creates.
     .{ .q = "CREATE (:S21 {i: 1}) RETURN 1 AS x UNION ALL CREATE (:S21 {i: 2}) RETURN 2 AS x", .err = refused },
     // S22: a CALL { } that writes.
@@ -70,7 +70,7 @@ const cases = [_]Case{
     .{ .q = "MATCH (n:S2a) RETURN n.i AS i, n.y AS y, n.p AS p, n.m AS m", .want = &.{ "1, null, null, null", "2, null, null, null" } },
     .{ .q = "MATCH ()-[r:R3111]->() WHERE r.w IS NOT NULL RETURN count(*) AS c", .want = &.{"0"} },
     .{ .q = "MATCH (d) WHERE d:S11d OR d:S12m OR d:S18d RETURN count(*) AS c", .want = &.{"3"} },
-    .{ .q = "MATCH (n) WHERE n:S4 OR n:S5 OR n:S9 OR n:S9b OR n:S10 OR n:S10c OR n:S11 OR n:S12z OR n:S13 OR n:S14a OR n:S14b OR n:S16 OR n:S17 OR n:S18a OR n:S18b OR n:S20 OR n:S21 OR n:S22 RETURN count(*) AS c", .want = &.{"0"} },
+    .{ .q = "MATCH (n) WHERE n:S4 OR n:S5 OR n:S9 OR n:S9b OR n:S10 OR n:S10c OR n:S11 OR n:S12z OR n:S13 OR n:S14a OR n:S14b OR n:S16 OR n:S17 OR n:S18a OR n:S18b OR n:S21 OR n:S22 RETURN count(*) AS c", .want = &.{"0"} },
     .{ .q = "MATCH (n:S2a)-[r:R3111]->() WHERE n:L24 OR r.w IS NOT NULL RETURN count(*) AS c", .want = &.{"0"} },
 
     // Accepted, and writes what it names.

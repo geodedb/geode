@@ -896,9 +896,9 @@ fn optHasNestedAggregate(e: ?*const ast.Expr) bool {
     return if (e) |c| hasNestedAggregate(c.*) else false;
 }
 
-/// Whether `e` may read one of `names`. A pattern or subquery may name
-/// anything, so it counts as reading all of them.
-pub fn mentionsAnyName(root: ast.Expr, names: []const []const u8) bool {
+/// Whether `e` may read one of `names` (null: any variable at all). A pattern
+/// or subquery may name anything, so it counts as reading all of them.
+pub fn mentionsAnyName(root: ast.Expr, names: ?[]const []const u8) bool {
     var at: *const ast.Expr = &root;
     while (true) {
         switch (at.*) {
@@ -906,9 +906,9 @@ pub fn mentionsAnyName(root: ast.Expr, names: []const []const u8) bool {
             .SmallIntLit, .BigIntLit, .RealLit, .DoubleLit, .CharLit, .VarcharLit, .TextLit, .ByteaLit => return false,
             .JsonLit, .JsonbLit, .XmlLit, .UrlLit, .DomainLit, .UuidLit, .EnumLit, .BitLit, .VarBitLit => return false,
             .Param => return false,
-            .Ident => |id| return containsName(names, id.orig),
-            .PropertyAccess => |pa| return containsName(names, pa.object),
-            .HasLabel => |hl| return containsName(names, hl.node),
+            .Ident => |id| return containsName(names orelse return true, id.orig),
+            .PropertyAccess => |pa| return containsName(names orelse return true, pa.object),
+            .HasLabel => |hl| return containsName(names orelse return true, hl.node),
             .InSubquery, .NotInSubquery, .PatternComp, .Exists, .ShortestPath, .PatternCount => return true,
             .List, .ArrayLit => |xs| return anyMentions(xs, names),
             .Member => |m| at = m.target,
@@ -971,14 +971,14 @@ pub fn mentionsAnyName(root: ast.Expr, names: []const []const u8) bool {
     }
 }
 
-fn anyMentions(es: []const *ast.Expr, names: []const []const u8) bool {
+fn anyMentions(es: []const *ast.Expr, names: ?[]const []const u8) bool {
     for (es) |c| {
         if (mentionsAnyName(c.*, names)) return true;
     }
     return false;
 }
 
-fn optMentions(e: ?*const ast.Expr, names: []const []const u8) bool {
+fn optMentions(e: ?*const ast.Expr, names: ?[]const []const u8) bool {
     return if (e) |c| mentionsAnyName(c.*, names) else false;
 }
 

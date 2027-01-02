@@ -171,7 +171,7 @@ class TestQueryGqlSyntax(unittest.TestCase):
 
     def test_queries_have_valid_keywords(self):
         """Verify queries contain valid GQL keywords."""
-        valid_starts = ["MATCH", "CREATE", "RETURN", "WITH", "OPTIONAL", "CALL", "UNWIND", "MERGE", "DELETE", "SET"]
+        valid_starts = ["MATCH", "CREATE", "RETURN", "WITH", "OPTIONAL", "CALL", "FOR", "MERGE", "DELETE", "SET"]
         all_queries = POINT_LOOKUPS + TRAVERSAL_QUERIES + AGGREGATION_QUERIES
         for query in all_queries:
             gql = query.query.strip().upper()

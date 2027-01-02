@@ -180,6 +180,7 @@ RETURN CASE
        count(c) AS city_count,
        sum(c.population) AS total_population,
        avg(c.area_sqkm) AS avg_area_sqkm
+GROUP BY region
 ORDER BY total_population DESC;
 
 // Query 10: Calculate midpoint between cities

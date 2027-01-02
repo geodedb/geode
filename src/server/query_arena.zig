@@ -128,6 +128,32 @@ pub fn popScratchAllocator(previous: ?std.mem.Allocator) void {
     g_current_scratch = previous;
 }
 
+/// The statement's arena while an element's scratch is installed.
+threadlocal var g_outside_elements: ?std.mem.Allocator = null;
+
+/// What `enterElement` or `enterStatement` replaced, for `leave`.
+pub const Entered = struct { current: ?std.mem.Allocator, outside: ?std.mem.Allocator };
+
+/// Lend from `alloc`, which the caller resets after one list element.
+pub fn enterElement(alloc: std.mem.Allocator) Entered {
+    const prev: Entered = .{ .current = g_current_scratch, .outside = g_outside_elements };
+    if (g_outside_elements == null) g_outside_elements = g_current_scratch;
+    g_current_scratch = alloc;
+    return prev;
+}
+
+/// Lend from the statement's arena again, for what outlives an element.
+pub fn enterStatement() Entered {
+    const prev: Entered = .{ .current = g_current_scratch, .outside = g_outside_elements };
+    if (g_outside_elements) |outside| g_current_scratch = outside;
+    return prev;
+}
+
+pub fn leave(prev: Entered) void {
+    g_current_scratch = prev.current;
+    g_outside_elements = prev.outside;
+}
+
 /// Returns the current-thread scratch allocator if one is installed, or null
 /// otherwise. Callers that need scratch memory but have no hard requirement
 /// on lifetime beyond the query boundary should prefer this over the

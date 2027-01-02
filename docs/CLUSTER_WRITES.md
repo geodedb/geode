@@ -36,6 +36,17 @@ entry (or none).
   batch byte cap.
 * `MERGE` / `SET` / `DELETE` whose match a statement's own held earlier write
   could change (the leader cannot tell what the MERGE would have matched).
+* `FOR ... MATCH ... DELETE`, though a `MATCH ... DELETE` with no `FOR`
+  replicates: put the values in the `MATCH`'s `WHERE` (`WHERE n.k IN [1, 2]`).
+* `FOR ... MATCH ... <write>` over more than one row when the write could change
+  what its own `MATCH` reads (`FOR x IN [1, 2] MATCH (n:G) CREATE (:G {k: x})`):
+  a leader proposes each row's write by itself, so a later row would match what
+  an earlier one wrote. It replicates when all of this holds: every node of
+  the `MATCH` names a label; the `MATCH` has no `WHERE`; the write sets, removes
+  or creates no label, type or property name that the `MATCH` mentions; and no
+  node or relationship is written for two rows. So `FOR x IN [5, 6] MATCH (n:G
+  {x: x}) SET n.w = x` replicates, and `MATCH (n {x: x})` (no label), `FOR x IN
+  [5, 6, 5]` (one node twice) and a `WHERE` in place of `{x: x}` are refused.
 * Surfaces with no replication slice at all: `CREATE`/`DROP GRAPH`, indexes,
   constraints, auth / policy / tenant DDL, `geode.ts.*` writes, mutating
   TDE / CDC / FLE procedures (`cluster.gateUnreplicatedWrite()`).

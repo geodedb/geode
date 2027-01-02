@@ -152,13 +152,15 @@ pub fn ownGraphEntities(allocator: std.mem.Allocator, result: *ExecutionResult) 
     result.owned_graph_entities = entities;
 }
 
-const EntityCopier = struct {
+pub const EntityCopier = struct {
     allocator: std.mem.Allocator,
     entities: *execution.OwnedGraphEntities,
+    /// Decides which nodes are kept as they are (`RowRegion.keepNode`).
+    region: ?*@import("row_region.zig").RowRegion = null,
     nodes: std.AutoHashMapUnmanaged(usize, *graph_store.Node) = .empty,
     edges: std.AutoHashMapUnmanaged(usize, *graph_store.Edge) = .empty,
 
-    fn own(self: *EntityCopier, value: *Value) anyerror!void {
+    pub fn own(self: *EntityCopier, value: *Value) anyerror!void {
         switch (value.*) {
             .Node => |n| value.* = .{ .Node = try self.node(n) },
             .Edge => |e| value.* = .{ .Edge = try self.edge(e) },
@@ -177,7 +179,8 @@ const EntityCopier = struct {
         }
     }
 
-    fn node(self: *EntityCopier, src: *const graph_store.Node) !*graph_store.Node {
+    fn node(self: *EntityCopier, src: *const graph_store.Node) !*const graph_store.Node {
+        if (self.region) |r| if (try r.keepNode(src)) |kept| return kept;
         const gop = try self.nodes.getOrPut(self.allocator, @intFromPtr(src));
         if (gop.found_existing) return gop.value_ptr.*;
         errdefer _ = self.nodes.remove(@intFromPtr(src));
@@ -254,12 +257,12 @@ fn freeEdgeInterior(allocator: std.mem.Allocator, edge: *graph_store.Edge) void 
     if (edge.tenant_id.len > 0) allocator.free(edge.tenant_id);
 }
 
-fn destroyOwnedNode(allocator: std.mem.Allocator, node: *graph_store.Node) void {
+pub fn destroyOwnedNode(allocator: std.mem.Allocator, node: *graph_store.Node) void {
     freeNodeInterior(allocator, node);
     allocator.destroy(node);
 }
 
-fn destroyOwnedEdge(allocator: std.mem.Allocator, edge: *graph_store.Edge) void {
+pub fn destroyOwnedEdge(allocator: std.mem.Allocator, edge: *graph_store.Edge) void {
     freeEdgeInterior(allocator, edge);
     allocator.destroy(edge);
 }
@@ -575,6 +578,30 @@ fn valueHoldsMap(v: Value, metadata: anytype) bool {
     return false;
 }
 
+/// SONNY-6540 item 5: a stage's rows for the rest of the chain, which reads
+/// a part's values in place and frees only its arrays (`releasePart`), so
+/// the rows it returns may still read them. Under the statement's scratch
+/// arena (every transport installs one, GAP-0755) the values move to it and
+/// live until the response is sent; without one they stay the result's.
+pub fn lendResultValues(allocator: std.mem.Allocator, result: *ExecutionResult) !void {
+    const scratch = query_arena.currentScratchAllocator() orelse return;
+    var total: usize = 0;
+    for (result.rows) |row| total += row.len;
+    const copies = try scratch.alloc(Value, total);
+    var at: usize = 0;
+    for (result.rows) |row| for (row) |cell| {
+        copies[at] = try duplicateValue(scratch, cell);
+        at += 1;
+    };
+    at = 0;
+    for (result.rows) |row| for (row) |*cell| {
+        if (result.owns_value_memory) freeValue(allocator, cell.*);
+        cell.* = copies[at];
+        at += 1;
+    };
+    result.owns_value_memory = false;
+}
+
 /// SONNY-3148: make `result` own its row values (deep copies, and copies of
 /// its flag strings, which `deinit` then frees too), so that memory its rows
 /// borrowed can be freed. An owned result is left as it is: it holds copies.
@@ -652,6 +679,18 @@ pub fn repointValueAllocators(val: *Value, allocator: std.mem.Allocator) void {
         },
         .List => |list| {
             for (list) |*item| repointValueAllocators(item, allocator);
+        },
+        else => {},
+    }
+}
+
+/// `repointValueAllocators` for the maps of `val` that hold `from` alone.
+pub fn repointValueAllocatorsFrom(val: *Value, from: std.mem.Allocator, to: std.mem.Allocator) void {
+    switch (val.*) {
+        .Map => if (val.Map.allocator.ptr == from.ptr) repointValueAllocators(val, to),
+        .List => |list| for (list) |*item| switch (item.*) {
+            .Map, .List => repointValueAllocatorsFrom(item, from, to),
+            else => {},
         },
         else => {},
     }

@@ -176,6 +176,8 @@ pub const Case = struct {
     want: []const []const u8 = &.{},
     /// The rows must come in `want`'s order.
     ordered: bool = false,
+    /// The rows are not checked (the case is about columns).
+    any_rows: bool = false,
     /// The statement must fail with this error instead.
     err: ?anyerror = null,
     /// The query's parameters.
@@ -267,6 +269,7 @@ fn runCase(s: *Session, f: *Failures, c: Case) !void {
         } else true;
         if (!same_cols) try f.add("[{s}] {s}: expected columns {{{s}}}, got {{{s}}}", .{ @tagName(s.mode), c.q, try std.mem.join(aa, ", ", want_cols), try std.mem.join(aa, ", ", got_columns) });
     }
+    if (c.any_rows) return;
     const exp = try aa.dupe([]const u8, c.want);
     const cmp = try aa.dupe([]const u8, rows);
     if (!c.ordered) {

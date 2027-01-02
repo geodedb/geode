@@ -468,7 +468,6 @@ fn formatBasic(allocator: Allocator, text: []const u8) !?[]const u8 {
         .{ "EXCEPT", {} },
         .{ "OPTIONAL", {} },
         .{ "CALL", {} },
-        .{ "UNWIND", {} },
         .{ "USE", {} },
         .{ "DROP", {} },
         .{ "SHOW", {} },

@@ -261,7 +261,12 @@ pub const Lexer = struct {
         }
         const slice = self.src[start..self.idx];
         // case-insensitive keyword mapping
-        const kind = t.keywordKind(slice);
+        // UNWIND is Cypher, not GQL: ISO/IEC 39075:2024 21.3 does not list it,
+        // so it is a name here, whatever the gql library's keyword table says.
+        const kind = switch (t.keywordKind(slice)) {
+            .UNWIND => .identifier,
+            else => |keyword| keyword,
+        };
         // Special handling for typed temporal literals: DATE"..." / DATETIME"..." / TIME"..." / LOCAL DATETIME"..."
         if (kind == .DATE or kind == .DATETIME or kind == .TIME) {
             const save_idx = self.idx;

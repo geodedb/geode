@@ -188,7 +188,7 @@ test "SONNY-6642: a graph whose WAL is damaged mid-log is refused as WalCorrupte
         try quicOk(&client, allocator, "USE GRAPH w6642");
         var i: usize = 0;
         while (i < 4) : (i += 1) {
-            try quicOk(&client, allocator, "UNWIND range(1, 48) AS i CREATE (:W6642 {i: i, s: 'payload-6642'})");
+            try quicOk(&client, allocator, "FOR i IN range(1, 48) CREATE (:W6642 {i: i, s: 'payload-6642'})");
         }
         break :blk names;
     };

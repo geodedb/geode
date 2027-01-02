@@ -60,7 +60,6 @@ pub fn isIncompleteGqlStatement(input: []const u8) bool {
         "LIMIT",
         "SKIP",
         "UNION",
-        "UNWIND",
     };
 
     // Check if input ends with an incomplete GQL keyword (case-insensitive).

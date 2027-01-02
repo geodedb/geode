@@ -55,7 +55,7 @@ for _ in $(seq 1 80); do grep -q "server ready" "$LOG" 2>/dev/null && break; sle
 grep -q "server ready" "$LOG" || { echo "SERVER DID NOT BECOME READY"; tail -20 "$LOG"; kill $SCOPE_PID 2>/dev/null; exit 1; }
 echo "server ready. out-of-band liveness breadcrumb:"; grep -iE "out-of-band liveness|/health" "$LOG" | head -1 || echo "  (MISSING — breadcrumb regression!)"
 
-echo "== seeding $SEED_NODES nodes (comma-CREATE batches; geode rejects UNWIND..CREATE) =="
+echo "== seeding $SEED_NODES nodes (comma-CREATE batches) =="
 B=0
 while [ $B -lt "$SEED_NODES" ]; do
   pat=""; j=$B

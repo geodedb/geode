@@ -22,7 +22,7 @@
 //!
 //! WHAT IS CHECKED, for a part that writes:
 //!   - its facts: the pattern (comma chains, hops, variable length, OPTIONAL
-//!     MATCH), the WHERE, an initial WITH, an UNWIND, a WITH after the MATCH
+//!     MATCH), the WHERE, an initial WITH, a WITH after the MATCH
 //!     and what it carries, the write clauses, the RETURN, and what its
 //!     expressions hold (subqueries, pattern predicates), against the shape of
 //!     the executor that will run it (`queryExecutor`, which the query
@@ -30,8 +30,8 @@
 //!   - every SET, REMOVE and DELETE target is bound, in that part, to what the
 //!     executor writes (`table`, `checkTargets`);
 //!   - every variable an expression names is bound where it is evaluated, and
-//!     a name the dispatcher binds as a parameter (an initial WITH's, an
-//!     UNWIND's or a FOR's) neither shadows a pattern variable nor collides
+//!     a name the dispatcher binds as a parameter (an initial WITH's
+//!     or a FOR's) neither shadows a pattern variable nor collides
 //!     with a client parameter (`checkScope`);
 //!   - inside an explicit transaction, no label is set or removed (a rolled
 //!     back `SET n:L` kept its label postings, SONNY-3059). KNOWN LIMITATION
@@ -45,13 +45,11 @@
 //! (`validateProgram`), and the parser ends a statement only at a `;`
 //! (SONNY-3166), so no trailing clause runs as a statement of its own.
 //!
-//! The query dispatcher runs two steps before any executor, for a part that
-//! writes, and the allowlist checks what they need:
+//! The query dispatcher runs one step before any executor, for a part that
+//! writes, and the allowlist checks what it needs:
 //!   - an initial WITH (and its WHERE) is evaluated once and bound as
 //!     parameters (`initialWithBindable`), so the part's MATCH, WHERE and
-//!     writes see its values;
-//!   - an UNWIND runs the rest of the part once per element, the element bound
-//!     as a parameter (`unwindEachAllowed`), as a FOR body runs.
+//!     writes see its values.
 //!
 //! CANARY: REQ=REQ-SONNY-3139-WRITE-SHAPES; FEATURE="WriteShapeValidator"; ASPECT=PreDispatchValidator; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist.zig; OWNER=engine; UPDATED=2026-09-27
 
@@ -102,8 +100,6 @@ pub const Executor = enum {
     call_subquery,
     /// A standalone WITH (and a FOR after it).
     with,
-    /// UNWIND ... RETURN.
-    unwind,
     /// RETURN only.
     return_only,
     // Everything else that runs a part.
@@ -136,8 +132,6 @@ pub const Feature = enum {
     inline_let,
     /// The WITH that starts the part, bound as parameters before it runs.
     initial_with,
-    /// UNWIND before a write: the rest of the part runs once per element.
-    unwind,
     /// A WITH after the MATCH and before the write, which may rename or drop
     /// variables; the features after it are its own.
     with_projection,
@@ -191,9 +185,9 @@ fn t(comptime list: []const Target) Targets {
 /// WITH's rows through `readPatternRows`, which runs the WITH as the planned
 /// read does (match_operations.zig `readWithStageRows`).
 const with_stage = [_]Feature{ .with_projection, .with_pre_where, .with_where, .with_distinct, .with_group, .with_order, .with_window };
-/// The query dispatcher binds an initial WITH and runs an UNWIND per element
-/// before it hands the part to any of its executors.
-const dispatched = [_]Feature{ .initial_with, .unwind };
+/// The query dispatcher binds an initial WITH before it hands the part to any
+/// of its executors.
+const dispatched = [_]Feature{.initial_with};
 
 // CANARY: REQ=REQ-SONNY-3139-WRITE-SHAPES; FEATURE="WriteShapeValidator"; ASPECT=ExecutorTable; STATUS=TESTED; TEST=tests/test_sonny3139_write_shapes.zig; OWNER=engine; UPDATED=2026-09-27
 /// THE table: what each executor applies. The validator refuses a part that
@@ -240,12 +234,11 @@ pub const table = [_]Declaration{
     .{ .executor = .chain, .applies = f(&.{}) },
     .{ .executor = .call_subquery, .applies = f(&.{}) },
     .{ .executor = .with, .applies = f(&.{}) },
-    .{ .executor = .unwind, .applies = f(&.{}) },
     .{ .executor = .return_only, .applies = f(&.{}) },
     .{ .executor = .read_part, .applies = f(&.{}) },
     .{ .executor = .values_return, .applies = f(&.{}) },
     .{
-        // `executeMatchQueryImpl` directly: no initial WITH, UNWIND or chain.
+        // `executeMatchQueryImpl` directly: no initial WITH or chain.
         .executor = .values_match,
         .applies = f(&([_]Feature{ .set, .remove, .part_where, .inline_let } ++ with_stage)),
         .set_targets = t(&.{ .node, .rel }),
@@ -298,15 +291,15 @@ pub fn fieldRole(comptime field: []const u8) FieldRole {
     @setEvalBranchQuota(20_000);
     const writes = [_][]const u8{ "create_pattern", "merge_statement", "set_clauses", "remove_clauses", "delete_items" };
     const shape = [_][]const u8{
-        "optional_match",      "match",          "unwind_clause",  "where_clause",  "filter_clause",   "with_clause",
-        "inline_let_bindings", "group_by",       "having",         "path_variable", "is_initial_with", "call_clause",
-        "initial_with",        "initial_where",  "pre_with_where", "with_where",    "chained_write",   "split_create",
-        "select_projection",   "optional_where", "match_clauses",
+        "optional_match",      "match",           "where_clause",      "filter_clause",  "with_clause",
+        "inline_let_bindings", "group_by",        "having",            "path_variable",  "is_initial_with",
+        "call_clause",         "initial_with",    "initial_where",     "pre_with_where", "with_where",
+        "chained_write",       "split_create",    "select_projection", "optional_where", "match_clauses",
         // SONNY-3384: DETACH on the part's DELETE; every executor that
         // applies `.delete` (match_delete, match_create) honours it.
-         "detach_delete",
+        "detach_delete",
         // SONNY-2698: which stage `group_by` and `having` belong to.
-        "return_grouping",
+              "return_grouping",
     };
     const nested = [_][]const u8{ "next_query", "for_statement", "initial_call_subquery", "cte_list" };
     // SONNY-3242: `set_clause_ends`, where each SET clause ends, orders the
@@ -346,8 +339,8 @@ pub fn partWrites(q: ast.Query) bool {
     return false;
 }
 
-/// The executor the query dispatcher hands `q` to (after the initial WITH and
-/// the UNWIND steps). `executeLegacyQueryWithResolvedParams` switches on this.
+/// The executor the query dispatcher hands `q` to (after the initial WITH
+/// step). `executeLegacyQueryWithResolvedParams` switches on this.
 pub fn queryExecutor(q: ast.Query) Executor {
     if (q.next_query != null) return .chain;
     const has_match = q.match.chains.len > 0;
@@ -359,7 +352,6 @@ pub fn queryExecutor(q: ast.Query) Executor {
     if (has_match) return .match;
     if (q.initial_call_subquery != null) return .call_subquery;
     if (q.with_clause != null) return .with;
-    if (q.unwind_clause != null) return .unwind;
     return .return_only;
 }
 
@@ -382,11 +374,11 @@ pub fn chainedWriteAsOneQuery(q: ast.Query) ?ast.Query {
     var first = q;
     first.next_query = null;
     if (partWrites(first) or q.call_clause != null) return null;
-    if (q.group_by != null or q.having != null or q.unwind_clause != null or q.call_clause != null or
+    if (q.group_by != null or q.having != null or q.call_clause != null or
         q.initial_call_subquery != null or q.for_statement != null) return null;
     // The second part: the last, a CREATE or a MERGE and nothing else.
     if (next.next_query != null or next.match.chains.len != 0 or next.with_clause != null) return null;
-    if (next.where_clause != null or next.filter_clause != null or next.unwind_clause != null or
+    if (next.where_clause != null or next.filter_clause != null or
         next.call_clause != null or next.initial_call_subquery != null or next.for_statement != null or
         next.cte_list != null or next.let_bindings.len != 0 or next.inline_let_bindings.len != 0 or
         next.initial_with != null) return null;
@@ -461,22 +453,6 @@ fn initialWithBindable(q: ast.Query) bool {
     return true;
 }
 
-/// SONNY-3144: whether the query dispatcher runs `q` once per UNWIND element:
-/// a part that writes after its UNWIND (it was dropped: the CREATE executor
-/// ignored the UNWIND, a traversal read its variable as null).
-pub fn unwindsEach(q: ast.Query) bool {
-    return q.next_query == null and q.unwind_clause != null and partWrites(q);
-}
-
-/// Per element the RETURN sees one element's rows, so it may not aggregate,
-/// be DISTINCT, or order or window the rows of all of them.
-fn unwindEachAllowed(q: ast.Query) bool {
-    if (returnAggregates(q) or q.ret.distinct) return false;
-    if (q.order_by != null or q.limit != null or q.offset != null or q.limit_param != null or q.offset_param != null) return false;
-    if (q.group_by != null or q.having != null) return false;
-    return true;
-}
-
 fn returnAggregates(q: ast.Query) bool {
     for (q.ret.items) |item| {
         if (return_and_sorting.isAggregationExpr(item.expr)) return true;
@@ -530,8 +506,6 @@ pub const Fact = enum {
     initial_with_window,
     /// DISTINCT, ORDER BY, an aggregate, an unnamed item, `*`.
     initial_with_other,
-    /// UNWIND before the write (the rest runs once per element).
-    unwind,
     // A WITH after the MATCH, before the write.
     with,
     with_pre_where,
@@ -716,26 +690,26 @@ pub const shapes = [_]Shape{
     // The query parts.
     .{
         .id = .match_set,
-        .text = "[WITH <values> [WHERE ...] [SKIP/LIMIT] [UNWIND <list> AS x]] MATCH <pattern> [WHERE ...] [OPTIONAL MATCH <one chain from a matched variable>] SET/REMOVE ... [RETURN ...]",
+        .text = "[WITH <values> [WHERE ...] [SKIP/LIMIT]] MATCH <pattern> [WHERE ...] [OPTIONAL MATCH <one chain from a matched variable>] SET/REMOVE ... [RETURN ...]",
         .executor = .match,
         .must = fs(&.{.match}),
-        .may = may(&.{ &pattern_facts, &return_facts, &initial_with_facts, &set_facts, &.{ .optional, .ret_group, .unwind } }),
+        .may = may(&.{ &pattern_facts, &return_facts, &initial_with_facts, &set_facts, &.{ .optional, .ret_group } }),
         .in_union = true,
     },
     .{
         .id = .match_delete,
-        .text = "[WITH <values> [WHERE ...] [SKIP/LIMIT] [UNWIND <list> AS x]] MATCH <pattern> [WHERE ...] [OPTIONAL MATCH <one chain from a matched variable>] [SET/REMOVE ...] [DETACH] DELETE <node, relationship or variable-length relationship variables> [RETURN ...]",
+        .text = "[WITH <values> [WHERE ...] [SKIP/LIMIT]] MATCH <pattern> [WHERE ...] [OPTIONAL MATCH <one chain from a matched variable>] [SET/REMOVE ...] [DETACH] DELETE <node, relationship or variable-length relationship variables> [RETURN ...]",
         .executor = .match_delete,
         .must = fs(&.{ .match, .delete }),
-        .may = may(&.{ &pattern_facts, &return_facts, &initial_with_facts, &set_facts, &.{ .optional, .unwind } }),
+        .may = may(&.{ &pattern_facts, &return_facts, &initial_with_facts, &set_facts, &.{.optional} }),
         .in_union = true,
     },
     .{
         .id = .match_create,
-        .text = "[WITH <values> [WHERE ...] [SKIP/LIMIT] [UNWIND <list> AS x]] MATCH <pattern> [WHERE ...] [OPTIONAL MATCH <one chain from a matched variable>] CREATE <pattern of matched and new variables> [SET/REMOVE ...] [[DETACH] DELETE <matched variables>] [RETURN ...]",
+        .text = "[WITH <values> [WHERE ...] [SKIP/LIMIT]] MATCH <pattern> [WHERE ...] [OPTIONAL MATCH <one chain from a matched variable>] CREATE <pattern of matched and new variables> [SET/REMOVE ...] [[DETACH] DELETE <matched variables>] [RETURN ...]",
         .executor = .match_create,
         .must = fs(&.{ .match, .create }),
-        .may = may(&.{ &pattern_facts, &return_facts, &initial_with_facts, &set_facts, &.{ .create_rel, .delete, .unwind, .optional } }),
+        .may = may(&.{ &pattern_facts, &return_facts, &initial_with_facts, &set_facts, &.{ .create_rel, .delete, .optional } }),
     },
     .{
         .id = .match_merge,
@@ -776,12 +750,12 @@ pub const shapes = [_]Shape{
     },
     .{
         .id = .create_then_set,
-        .text = "[WITH <values> [WHERE ...] [SKIP/LIMIT] [UNWIND <list> AS x]] CREATE <pattern> [WITH <the created variables>] [SET/REMOVE <a created node>] [RETURN ... [ORDER BY ...] [SKIP/LIMIT]]",
+        .text = "[WITH <values> [WHERE ...] [SKIP/LIMIT]] CREATE <pattern> [WITH <the created variables>] [SET/REMOVE <a created node>] [RETURN ... [ORDER BY ...] [SKIP/LIMIT]]",
         .executor = .create,
         .must = fs(&.{.create}),
         // SONNY-6351 item 5: the RETURN's ORDER BY (the dispatcher sorts the
         // created rows) and its window (the statement applies it).
-        .may = may(&.{ &initial_with_facts, &set_facts, &.{ .create_rel, .with_after_write, .ret, .ret_order, .ret_window, .unwind } }),
+        .may = may(&.{ &initial_with_facts, &set_facts, &.{ .create_rel, .with_after_write, .ret, .ret_order, .ret_window } }),
     },
     .{
         // A MERGE in query form: after an initial WITH, or as a FOR body (the
@@ -889,7 +863,6 @@ fn statementWrites(stmt: ast.Statement) bool {
             }
             break :blk false;
         },
-        .Intersect, .Except => |b| queryWrites(b.left) or queryWrites(b.right),
         .Create, .Insert, .Merge, .Delete => true,
         .For => |fr| if (fr.body) |body| queryWrites(body.*) else false,
         .Profile => |p| statementWrites(p.query.*),
@@ -980,7 +953,8 @@ fn allowStatementWith(stmt: ast.Statement, opts: Options, params: *const Names, 
             const body = fr.body orelse return;
             var ctx = base;
             try allowForHeader(fr, &ctx, params);
-            try allowQuery(body.*, ctx, params);
+            var carrier_buf: [8192]u8 = undefined;
+            try allowQuery(try validationBody(body.*, &carrier_buf), ctx, params);
         },
         .StartTransaction => |txn| if (txn.body) |body| {
             for (body) |s| {
@@ -1002,13 +976,27 @@ fn allowStatementWith(stmt: ast.Statement, opts: Options, params: *const Names, 
 fn allowForHeader(fr: ast.ForStatement, ctx: *PartCtx, params: *const Names) Error!void {
     if (fr.return_clause != null or fr.order_by != null or fr.limit != null or fr.offset != null or
         fr.limit_param != null or fr.offset_param != null) return error.WriteClauseNotApplied;
-    if (!exprBound(fr.collection, &ctx.outer)) return error.WriteClauseNotApplied;
-    const names = [_]?[]const u8{ fr.variable, fr.ordinality_var, fr.offset_var };
+    try allowForLoop(.{ .variable = fr.variable, .collection = fr.collection, .ordinality_var = fr.ordinality_var, .offset_var = fr.offset_var, .steps = fr.steps }, ctx, params);
+    for (fr.nested) |loop| try allowForLoop(loop, ctx, params);
+}
+
+fn allowForLoop(loop: ast.ForLoop, ctx: *PartCtx, params: *const Names) Error!void {
+    if (!exprBound(loop.collection, &ctx.outer)) return error.WriteClauseNotApplied;
+    const names = [_]?[]const u8{ loop.variable, loop.ordinality_var, loop.offset_var };
     for (names) |maybe| {
         const name = maybe orelse continue;
         if (ctx.outer.has(name) or params.has(name)) return error.WriteClauseNotApplied;
         ctx.outer.add(name);
     }
+    for (loop.steps) |*step| switch (step.*) {
+        .filter => |e| if (!exprBound(e, &ctx.outer)) return error.WriteClauseNotApplied,
+        .page => for (step.keys()) |k| if (!exprBound(k.expr, &ctx.outer)) return error.WriteClauseNotApplied,
+        .let => |b| {
+            if (!exprBound(b.value, &ctx.outer)) return error.WriteClauseNotApplied;
+            if (ctx.outer.has(b.variable) or params.has(b.variable)) return error.WriteClauseNotApplied;
+            ctx.outer.add(b.variable);
+        },
+    };
     if (ctx.outer.overflow) return error.WriteClauseNotApplied;
 }
 
@@ -1038,18 +1026,18 @@ fn allowQuery(q: ast.Query, ctx: PartCtx, params: *const Names) Error!void {
     try allowPart(part, ctx, params);
 }
 
-/// `WITH <values> FOR x IN <list> <body>`: the WITH carries nothing but named
-/// values (no WHERE, DISTINCT, ORDER BY, SKIP or LIMIT, no aggregate), and
-/// the query nothing else.
+/// `[LET $p = ...] WITH <values> [SKIP/LIMIT] [WHERE ...] FOR x IN <list>
+/// <body>`, a leading LET being such a WITH: it carries nothing but named
+/// values (no DISTINCT, ORDER BY or aggregate), and the query nothing else.
+/// Its WHERE, SKIP and LIMIT decide whether the FOR has a row to extend.
 fn allowWithFor(q: ast.Query, fr: ast.ForStatement, ctx: PartCtx, params: *const Names) Error!void {
     const wc = q.with_clause orelse return error.WriteClauseNotApplied;
-    if (partWrites(q) or q.match.chains.len != 0 or q.where_clause != null or q.initial_where != null or
-        q.unwind_clause != null or q.next_query != null or q.initial_call_subquery != null or
-        q.call_clause != null or q.cte_list != null or q.let_bindings.len != 0 or q.group_by != null or
+    if (partWrites(q) or q.match.chains.len != 0 or q.where_clause != null or
+        q.next_query != null or q.initial_call_subquery != null or
+        q.call_clause != null or q.cte_list != null or q.group_by != null or
         q.having != null or q.ret.items.len != 0 or q.order_by != null or q.limit != null or q.offset != null or
         q.limit_param != null or q.offset_param != null or q.select_projection) return error.WriteClauseNotApplied;
-    if (wc.distinct or wc.order_by != null or wc.limit != null or wc.offset != null or wc.limit_param != null or
-        wc.offset_param != null) return error.WriteClauseNotApplied;
+    if (wc.distinct or wc.order_by != null) return error.WriteClauseNotApplied;
     var inner = ctx;
     for (wc.items) |item| {
         if (return_and_sorting.isAggregationExpr(item.expr)) return error.WriteClauseNotApplied;
@@ -1059,6 +1047,7 @@ fn allowWithFor(q: ast.Query, fr: ast.ForStatement, ctx: PartCtx, params: *const
         if (inner.outer.has(name) or (params.has(name) and !same_param)) return error.WriteClauseNotApplied;
         inner.outer.add(name);
     }
+    if (q.initial_where) |w| if (!exprBound(w, &inner.outer)) return error.WriteClauseNotApplied;
     const body = fr.body orelse return error.WriteClauseNotApplied;
     try allowForHeader(fr, &inner, params);
     var carrier_buf: [8192]u8 = undefined;
@@ -1119,7 +1108,7 @@ pub fn stagedCarrierBody(arena: std.mem.Allocator, body: ast.Query) !ast.Query {
     for (names.slice(), items[0..names.len]) |n, *out| {
         out.* = .{ .expr = .{ .Ident = .{ .orig = n, .cnf = try std.ascii.allocUpperString(arena, n) } }, .alias = n };
     }
-    items[names.len] = .{ .expr = .{ .Int = 1 }, .alias = "__one" };
+    items[names.len] = .{ .expr = .{ .Int = 1 }, .alias = "\x00one" };
     var carrier = body;
     carrier.ret = .{ .items = items, .distinct = false };
     carrier.order_by = null;
@@ -1155,7 +1144,7 @@ pub fn matchWithFor(q: ast.Query) ?*ast.ForStatement {
     if (!queryWrites(body.*)) return null;
     // The next part is the FOR and nothing else.
     if (next.next_query != null or next.match.chains.len != 0 or next.with_clause != null or
-        next.where_clause != null or next.filter_clause != null or next.unwind_clause != null or
+        next.where_clause != null or next.filter_clause != null or
         next.call_clause != null or next.initial_call_subquery != null or next.cte_list != null or
         next.let_bindings.len != 0 or next.inline_let_bindings.len != 0 or next.initial_with != null or
         next.create_pattern != null or next.merge_statement != null or next.set_clauses.len != 0 or
@@ -1174,7 +1163,7 @@ pub fn matchWithFor(q: ast.Query) ?*ast.ForStatement {
 fn allowMatchWithFor(q: ast.Query, fr: ast.ForStatement, ctx: PartCtx, params: *const Names) Error!void {
     var first = q;
     first.next_query = null;
-    if (partWrites(first) or q.unwind_clause != null or q.call_clause != null or q.initial_call_subquery != null or
+    if (partWrites(first) or q.call_clause != null or q.initial_call_subquery != null or
         q.initial_with != null or q.cte_list != null or q.let_bindings.len != 0 or q.for_statement != null or
         q.optional_match or q.select_projection) return error.WriteClauseNotApplied;
     for (q.match.chains) |chain| if (chain.is_optional) return error.WriteClauseNotApplied;
@@ -1287,12 +1276,7 @@ fn allowPart(q: ast.Query, ctx: PartCtx, params: *const Names) Error!void {
         if (!initialWithBindable(part)) return error.WriteClauseNotApplied;
         part = withoutInitialWith(part);
     }
-    if (part.unwind_clause != null) {
-        facts.insert(.unwind);
-        if (!unwindEachAllowed(part)) return error.WriteClauseNotApplied;
-        part.unwind_clause = null;
-    }
-    if (ctx.union_part and (facts.contains(.initial_with) or facts.contains(.unwind))) return error.WriteClauseNotApplied;
+    if (ctx.union_part and facts.contains(.initial_with)) return error.WriteClauseNotApplied;
     const ex = queryExecutor(part);
     // The refusals with an error of their own first (all 0A000): SONNY-2683's
     // grouped RETURN, SONNY-2707's write through a path or a variable-length
@@ -1314,7 +1298,7 @@ fn allowPart(q: ast.Query, ctx: PartCtx, params: *const Names) Error!void {
 }
 
 // CANARY: REQ=REQ-SONNY-3166-WRITE-ALLOWLIST; FEATURE="WriteShapeAllowlist"; ASPECT=QueryFieldFacts; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist.zig; OWNER=engine; UPDATED=2026-09-27
-/// Every structural fact of `q` (the initial WITH and UNWIND already
+/// Every structural fact of `q` (the initial WITH already
 /// stripped), run by `ex`. EXHAUSTIVE over `ast.Query`: a new field fails to
 /// compile here until it is classified, so no clause reaches an allowlisted
 /// executor unchecked.
@@ -1338,8 +1322,6 @@ fn partFacts(facts: *Facts, q: ast.Query, ex: Executor) void {
             }
         } else if (comptime is(name, "match")) {
             patternFacts(facts, v);
-        } else if (comptime is(name, "unwind_clause")) {
-            if (v != null) facts.insert(.unwind);
         } else if (comptime is(name, "create_pattern")) {
             if (v) |cp| {
                 facts.insert(.create);
@@ -1560,7 +1542,7 @@ fn mergeFacts(facts: *Facts, m: ast.MergeStatement) void {
 // ---------------------------------------------------------------------------
 // What expressions hold.
 
-/// Every expression `q` carries (the stripped initial WITH and UNWIND too):
+/// Every expression `q` carries (the stripped initial WITH too):
 /// a subquery or a pattern predicate is a fact no shape allows (SONNY-3182;
 /// SONNY-3184: EXISTS { MATCH ... WHERE <inner variable> } was always false).
 fn queryExprFacts(facts: *Facts, q: ast.Query) void {
@@ -1580,9 +1562,9 @@ fn queryExprFacts(facts: *Facts, q: ast.Query) void {
 fn valuePosition(q: ast.Query, stage: usize) bool {
     return switch (stage) {
         // The WITH between the MATCH and the write (not an initial WITH).
-        9 => !q.is_initial_with and q.initial_with == null,
+        8 => !q.is_initial_with and q.initial_with == null,
         // SET values.
-        16 => true,
+        15 => true,
         else => false,
     };
 }
@@ -1621,7 +1603,7 @@ const QueryExprs = struct {
     index: usize = 0,
 
     fn next(self: *QueryExprs) ?ast.Expr {
-        while (self.stage < 21) {
+        while (self.stage < 20) {
             if (self.at()) |e| return e;
             self.stage += 1;
             self.index = 0;
@@ -1636,32 +1618,31 @@ const QueryExprs = struct {
             0 => return self.single(q.where_clause),
             1 => return self.single(q.filter_clause),
             2 => return self.single(q.having),
-            3 => return self.single(if (q.unwind_clause) |u| u.list_expr else null),
-            4 => if (self.index < q.let_bindings.len) return self.take(q.let_bindings[self.index].value),
-            5 => if (self.index < q.inline_let_bindings.len) return self.take(q.inline_let_bindings[self.index].value),
-            6 => if (q.group_by) |g| if (self.index < g.keys.len) return self.take(g.keys[self.index]),
-            7 => if (q.order_by) |ob| if (self.index < ob.keys.len) return self.take(ob.keys[self.index].expr),
-            8 => if (self.index < q.ret.items.len) return self.take(q.ret.items[self.index].expr),
-            9 => if (q.with_clause) |w| if (self.index < w.items.len) return self.take(w.items[self.index].expr),
-            10 => if (q.with_clause) |w| if (w.order_by) |ob| if (self.index < ob.keys.len) return self.take(ob.keys[self.index].expr),
-            11 => if (q.initial_with) |w| if (self.index < w.items.len) return self.take(w.items[self.index].expr),
-            12 => if (q.initial_with) |w| if (w.order_by) |ob| if (self.index < ob.keys.len) return self.take(ob.keys[self.index].expr),
-            13 => return self.single(q.initial_where),
-            14 => return self.single(q.pre_with_where),
-            15 => return self.single(q.with_where),
-            16 => while (self.index < q.set_clauses.len) {
+            3 => if (self.index < q.let_bindings.len) return self.take(q.let_bindings[self.index].value),
+            4 => if (self.index < q.inline_let_bindings.len) return self.take(q.inline_let_bindings[self.index].value),
+            5 => if (q.group_by) |g| if (self.index < g.keys.len) return self.take(g.keys[self.index]),
+            6 => if (q.order_by) |ob| if (self.index < ob.keys.len) return self.take(ob.keys[self.index].expr),
+            7 => if (self.index < q.ret.items.len) return self.take(q.ret.items[self.index].expr),
+            8 => if (q.with_clause) |w| if (self.index < w.items.len) return self.take(w.items[self.index].expr),
+            9 => if (q.with_clause) |w| if (w.order_by) |ob| if (self.index < ob.keys.len) return self.take(ob.keys[self.index].expr),
+            10 => if (q.initial_with) |w| if (self.index < w.items.len) return self.take(w.items[self.index].expr),
+            11 => if (q.initial_with) |w| if (w.order_by) |ob| if (self.index < ob.keys.len) return self.take(ob.keys[self.index].expr),
+            12 => return self.single(q.initial_where),
+            13 => return self.single(q.pre_with_where),
+            14 => return self.single(q.with_where),
+            15 => while (self.index < q.set_clauses.len) {
                 const sc = q.set_clauses[self.index];
                 self.index += 1;
                 if (setValue(sc)) |e| return e;
             },
-            17 => if (q.merge_statement) |m| while (self.index < m.on_create.len + m.on_match.len) {
+            16 => if (q.merge_statement) |m| while (self.index < m.on_create.len + m.on_match.len) {
                 const sc = if (self.index < m.on_create.len) m.on_create[self.index] else m.on_match[self.index - m.on_create.len];
                 self.index += 1;
                 if (setValue(sc)) |e| return e;
             },
-            18 => if (q.merge_statement) |m| if (m.return_clause) |r| if (self.index < r.items.len) return self.take(r.items[self.index].expr),
-            19 => return self.single(if (q.call_clause) |cc| cc.procedure else null),
-            20 => return self.single(if (q.call_clause) |cc| if (cc.filter) |filter| filter.* else null else null),
+            17 => if (q.merge_statement) |m| if (m.return_clause) |r| if (self.index < r.items.len) return self.take(r.items[self.index].expr),
+            18 => return self.single(if (q.call_clause) |cc| cc.procedure else null),
+            19 => return self.single(if (q.call_clause) |cc| if (cc.filter) |filter| filter.* else null else null),
             else => {},
         }
         return null;
@@ -2094,13 +2075,33 @@ fn collectStatementParams(stmt: ast.Statement, params: *Names) void {
             for (u.tails) |part| collectQueryParams(part.query, params);
         },
         .For => |fr| {
-            exprParams(fr.collection, params);
+            forHeaderParams(fr, params);
             if (fr.body) |body| collectQueryParams(body.*, params);
         },
         .StartTransaction => |txn| if (txn.body) |body| {
             for (body) |s| collectStatementParams(s, params);
         },
         else => {},
+    }
+}
+
+fn forHeaderParams(fr: anytype, params: *Names) void {
+    exprParams(fr.collection, params);
+    forStepParams(fr.steps, params);
+    for (fr.nested) |loop| {
+        exprParams(loop.collection, params);
+        forStepParams(loop.steps, params);
+    }
+}
+
+fn forStepParams(steps: []const ast.ForStep, params: *Names) void {
+    for (steps) |*step| {
+        if (step.condition()) |e| exprParams(e.*, params);
+        for (step.keys()) |k| exprParams(k.expr, params);
+        if (step.* == .page) {
+            if (step.page.limit_param) |p| params.add(p);
+            if (step.page.offset_param) |p| params.add(p);
+        }
     }
 }
 
@@ -2114,7 +2115,7 @@ fn collectQueryParams(q: ast.Query, params: *Names) void {
     if (q.offset_param) |p| params.add(p);
     if (q.next_query) |next| collectQueryParams(next.*, params);
     if (q.for_statement) |fr| {
-        exprParams(fr.collection, params);
+        forHeaderParams(fr, params);
         if (fr.body) |body| collectQueryParams(body.*, params);
     }
 }
@@ -2135,11 +2136,11 @@ fn collectPatternParams(pattern: ast.GraphPattern, params: *Names) void {
 /// names is bound where it is evaluated (an unbound one, or one a WITH
 /// dropped, was null: `WITH nosuch AS k ... SET` wrote nothing, `SET n.y =
 /// nosuch` stored null), and a name the dispatcher binds as a parameter (an
-/// initial WITH's, an UNWIND's, a FOR's) is not also a pattern variable, a
+/// initial WITH's, a FOR's) is not also a pattern variable, a
 /// variable the part creates or merges, or a client parameter (`WITH 5 AS k
-/// ... WHERE n.i = $k` read 5, not the client's value; `UNWIND l AS n MATCH
+/// ... WHERE n.i = $k` read 5, not the client's value; `FOR n IN l MATCH
 /// (n:G) SET` wrote every :G). `q` is the part as written, `part` without
-/// its initial WITH and UNWIND.
+/// its initial WITH.
 fn checkScope(q: ast.Query, part: ast.Query, ex: Executor, ctx: PartCtx, params: *const Names) Error!void {
     const refuse = error.WriteClauseNotApplied;
     // The names bound as parameters.
@@ -2155,11 +2156,6 @@ fn checkScope(q: ast.Query, part: ast.Query, ex: Executor, ctx: PartCtx, params:
             bound.add(n);
         }
         if (q.initial_where) |w| if (!exprBound(w, &bound)) return refuse;
-    }
-    if (q.unwind_clause) |u| {
-        if (!exprBound(u.list_expr, &bound)) return refuse;
-        if (bound.has(u.variable) or params.has(u.variable)) return refuse;
-        bound.add(u.variable);
     }
     // The pattern's variables, and what the part creates and merges.
     var pattern_names = Names{};
@@ -2360,10 +2356,6 @@ fn validateExecutors(stmt: ast.Statement) Error!void {
             const tails_read: Via = if (unionTailsRunOverBindings(u.first)) .read_part else .dispatched;
             for (u.tails) |part| try validateQuery(part.query, tails_read);
         },
-        .Intersect, .Except => |b| {
-            try validateQuery(b.left, .dispatched);
-            try validateQuery(b.right, .dispatched);
-        },
         .Create => try requireApplies(.create_statement, Features.initOne(.create)),
         .Insert => try requireApplies(.insert_statement, Features.initOne(.create)),
         .Merge => |m| {
@@ -2377,7 +2369,10 @@ fn validateExecutors(stmt: ast.Statement) Error!void {
             .Subquery => |s| try validateExecutors(s.statement.*),
             .Procedure => {},
         },
-        .For => |fr| if (fr.body) |body| try validateQuery(body.*, .dispatched),
+        .For => |fr| if (fr.body) |body| {
+            var carrier_buf: [8192]u8 = undefined;
+            try validateQuery(try validationBody(body.*, &carrier_buf), .dispatched);
+        },
         .Values => |v| if (v.next_statement) |next| switch (next.*) {
             .Query => |q| try validateQuery(q, if (q.match.chains.len > 0) .values_match else .values_return),
             else => {},
@@ -2405,12 +2400,10 @@ fn validateQuery(q: ast.Query, via: Via) Error!void {
     // The parts it holds run as parts of their own.
     if (q.initial_call_subquery) |sub| try validateQuery(sub.*, .dispatched);
     if (q.for_statement) |fr| if (fr.body) |body| {
-        // SONNY-6717: after a WITH the body's RETURN stages run over the
-        // FOR's whole table (`executeForWithBindings`); the body runs as its
-        // carrier. A leading FOR runs its body per element, as written.
+        // SONNY-6717: the body's RETURN stages run over the FOR's whole table
+        // (`executeForWithBindings`); the body runs as its carrier.
         var carrier_buf: [8192]u8 = undefined;
-        const staged = q.with_clause != null or via == .read_part;
-        try validateQuery(if (staged) try validationBody(body.*, &carrier_buf) else body.*, .dispatched);
+        try validateQuery(try validationBody(body.*, &carrier_buf), .dispatched);
     };
     if (q.cte_list) |ctes| for (ctes.ctes) |cte| switch (cte.body) {
         .simple => |body| try validateQuery(body.*, .dispatched),
@@ -2451,11 +2444,6 @@ fn validatePart(q: ast.Query, via: Via) Error!void {
         needs.insert(.initial_with);
         if (!initialWithBindable(part)) return error.WriteClauseNotApplied;
         part = withoutInitialWith(part);
-    }
-    if (part.unwind_clause != null) {
-        needs.insert(.unwind);
-        if (!unwindEachAllowed(part)) return error.WriteClauseNotApplied;
-        part.unwind_clause = null;
     }
 
     const ex: Executor = switch (via) {
@@ -2725,7 +2713,7 @@ fn returnGroupsOrFilters(q: ast.Query) bool {
 fn sharedProjectionServes(q: ast.Query) bool {
     if (q.delete_items.len != 0) return false;
     if (q.create_pattern != null or q.merge_statement != null) return false;
-    if (q.call_clause != null or q.unwind_clause != null or q.initial_call_subquery != null) return false;
+    if (q.call_clause != null or q.initial_call_subquery != null) return false;
     if (q.next_query != null or q.for_statement != null) return false;
     return true;
 }

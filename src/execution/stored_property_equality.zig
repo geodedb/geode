@@ -53,14 +53,16 @@ pub fn matches(allocator: std.mem.Allocator, expected: Value, actual: gs.Propert
             else => false,
         },
         .bool => |b| expected == .Bool and expected.Bool == b,
-        .null => expected == .Null,
+        // `n.k = null` is Unknown (ISO/IEC 39075:2024 19.3).
+        .null => false,
         // An extended value (a DOUBLE, a SMALLINT, a duration, a zoned
         // time, ...): decoded as the executor reads it, then compared as the
         // executor compares it.
         .ext => blk: {
             const decoded = try graph_storage_adapter.fromStorageProperty(allocator, actual);
             defer property_codec.freePropertyValue(allocator, decoded);
-            break :blk value_equality.valuesEqual(property_codec.propertyValueToValue(decoded), expected);
+            const stored = property_codec.propertyValueToValue(decoded);
+            break :blk stored != .Null and value_equality.valuesEqual(stored, expected);
         },
     };
 }

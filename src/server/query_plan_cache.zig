@@ -947,22 +947,6 @@ pub fn generateRealPlan(
                     .memory_usage = 512 * 1024,
                 });
             },
-            .Intersect => {
-                try operators.append(allocator, PhysicalOperator{
-                    .op_type = .intersect,
-                    .cost_estimate = 60.0,
-                    .cardinality_estimate = @intCast(estimated_rows / 2),
-                    .memory_usage = 512 * 1024,
-                });
-            },
-            .Except => {
-                try operators.append(allocator, PhysicalOperator{
-                    .op_type = .except,
-                    .cost_estimate = 60.0,
-                    .cardinality_estimate = @intCast(estimated_rows / 2),
-                    .memory_usage = 512 * 1024,
-                });
-            },
             else => {},
         }
     }

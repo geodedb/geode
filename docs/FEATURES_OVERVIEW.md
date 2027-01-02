@@ -280,6 +280,7 @@ RETURN doc.title ORDER BY similarity DESC
 MATCH (user:User)-[:PERFORMED]->(action:Action)
 WHERE action.timestamp > current_timestamp() - duration('PT1H')
 RETURN user.id, count(action) AS recent_actions
+GROUP BY user.id
 ```
 
 ## 🎯 Use Cases

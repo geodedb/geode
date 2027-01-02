@@ -62,15 +62,7 @@ fn getPropertyAsString(prop_val: graph_store.PropertyValue) ?[]const u8 {
     };
 }
 
-pub fn getExpressionNameFromAst(expr: ast.Expr) []const u8 {
-    return switch (expr) {
-        .Ident => |ident| ident.orig,
-        .PropertyAccess => |prop| prop.property,
-        .Member => |mem| mem.field,
-        .Call => |call| if (call.callee.* == .Ident) call.callee.Ident.orig else "expr",
-        else => "expr",
-    };
-}
+pub const getExpressionNameFromAst = ast.ReturnItem.exprName;
 
 // E32 Fix: Extract node variable name from expression tree (e.g., "e" from "e.active")
 // CANARY: REQ=REQ-GQL-AGG-CASE-001; FEATURE="CaseInAggregation"; ASPECT=VariableExtraction; STATUS=TESTED; TEST=geodetestlab/specs/gql_expressions_comprehensive.yml; OWNER=execution; UPDATED=2025-12-26
@@ -287,7 +279,7 @@ pub fn evaluateGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, no
                                     };
 
                                     // Evaluate the expression
-                                    const val = eval.evalExpr(allocator, call.args[0].*, env) catch |err| if (eval.isFleReadRefusal(err)) return err else Value{ .Null = {} }; // SONNY-6327
+                                    const val = try eval.evalExpr(allocator, call.args[0].*, env); // an argument that fails, fails the statement
                                     switch (val) {
                                         .Int => |i| sum_int.add(i),
                                         .Decimal => |d| {
@@ -588,7 +580,7 @@ pub fn computeBindingGroupAggregation(allocator: std.mem.Allocator, expr: ast.Ex
                                 .values = binding.env_values,
                                 .allocator = allocator,
                             };
-                            const val = eval.evalExpr(allocator, call.args[0].*, env) catch |err| if (eval.isFleReadRefusal(err)) return err else Value{ .Null = {} }; // SONNY-6327
+                            const val = try eval.evalExpr(allocator, call.args[0].*, env); // an argument that fails, fails the statement
                             if (val != .Null) {
                                 count += 1;
                             }
@@ -612,7 +604,7 @@ pub fn computeBindingGroupAggregation(allocator: std.mem.Allocator, expr: ast.Ex
                                 .values = binding.env_values,
                                 .allocator = allocator,
                             };
-                            const val = eval.evalExpr(allocator, call.args[0].*, env) catch |err| if (eval.isFleReadRefusal(err)) return err else Value{ .Null = {} }; // SONNY-6327
+                            const val = try eval.evalExpr(allocator, call.args[0].*, env); // an argument that fails, fails the statement
                             _ = try distinct.add(val);
                         }
                         return Value{ .Int = @intCast(distinct.count()) };
@@ -630,7 +622,7 @@ pub fn computeBindingGroupAggregation(allocator: std.mem.Allocator, expr: ast.Ex
                                 .values = binding.env_values,
                                 .allocator = allocator,
                             };
-                            const val = eval.evalExpr(allocator, call.args[0].*, env) catch |err| if (eval.isFleReadRefusal(err)) return err else Value{ .Null = {} }; // SONNY-6327
+                            const val = try eval.evalExpr(allocator, call.args[0].*, env); // an argument that fails, fails the statement
                             switch (val) {
                                 // CANARY: REQ=REQ-OVERFLOW-SAFE-SUM-005; FEATURE="OverflowSafeSum"; ASPECT=IntOverflow; STATUS=TESTED; TEST=tests/test_sonny2774_exact_sum.zig; OWNER=aggregation; UPDATED=2026-11-12
                                 // SONNY-2774: exact, 22003 past i64 (it fell back to a double).
@@ -670,7 +662,7 @@ pub fn computeBindingGroupAggregation(allocator: std.mem.Allocator, expr: ast.Ex
                                 .values = binding.env_values,
                                 .allocator = allocator,
                             };
-                            const val = eval.evalExpr(allocator, call.args[0].*, env) catch |err| if (eval.isFleReadRefusal(err)) return err else Value{ .Null = {} }; // SONNY-6327
+                            const val = try eval.evalExpr(allocator, call.args[0].*, env); // an argument that fails, fails the statement
                             switch (val) {
                                 .Int => |i| {
                                     sum += @floatFromInt(i);
@@ -705,7 +697,7 @@ pub fn computeBindingGroupAggregation(allocator: std.mem.Allocator, expr: ast.Ex
                                 .values = binding.env_values,
                                 .allocator = allocator,
                             };
-                            const val = eval.evalExpr(allocator, call.args[0].*, env) catch |err| if (eval.isFleReadRefusal(err)) return err else Value{ .Null = {} }; // SONNY-6327
+                            const val = try eval.evalExpr(allocator, call.args[0].*, env); // an argument that fails, fails the statement
                             if (val == .Int) {
                                 if (min_int == null or val.Int < min_int.?) {
                                     min_int = val.Int;
@@ -737,7 +729,7 @@ pub fn computeBindingGroupAggregation(allocator: std.mem.Allocator, expr: ast.Ex
                                 .values = binding.env_values,
                                 .allocator = allocator,
                             };
-                            const val = eval.evalExpr(allocator, call.args[0].*, env) catch |err| if (eval.isFleReadRefusal(err)) return err else Value{ .Null = {} }; // SONNY-6327
+                            const val = try eval.evalExpr(allocator, call.args[0].*, env); // an argument that fails, fails the statement
                             if (val == .Int) {
                                 if (max_int == null or val.Int > max_int.?) {
                                     max_int = val.Int;
@@ -769,7 +761,7 @@ pub fn computeBindingGroupAggregation(allocator: std.mem.Allocator, expr: ast.Ex
                                 .values = binding.env_values,
                                 .allocator = allocator,
                             };
-                            const val = eval.evalExpr(allocator, call.args[0].*, env) catch |err| if (eval.isFleReadRefusal(err)) return err else Value{ .Null = {} }; // SONNY-6327
+                            const val = try eval.evalExpr(allocator, call.args[0].*, env); // an argument that fails, fails the statement
                             // B02 Fix: Skip NULL values - COLLECT only collects non-NULL values
                             if (val != .Null) {
                                 list.append(allocator, val) catch {};

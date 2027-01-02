@@ -139,7 +139,7 @@ Top-level keys, in the order sent:
   - `op`: version 2: `ConstProjection`, `AllNodesScan`, `LabelScan`,
     `IndexSeek`, `ExpandOut`, `ExpandIn`, `ExpandEither`, `OptionalMatch`,
     `VarLengthExpand`, `ShortestPath`, `PathModeExpand`, `PathCapture`,
-    `CallProcedure`, `CallSubquery`, `Create`, `Merge`, `Unwind`, `Set`,
+    `CallProcedure`, `CallSubquery`, `Create`, `Merge`, `Set`,
     `Remove`, `Delete`, `RecursiveCTE`, `QueryChain`, `LegacyExecute`,
     `Filter`, `Aggregate`, `Project`, `Distinct`, `Limit`, `Sort`; version 1
     (a statement the legacy executor ran, which has no operator hooks):
@@ -147,7 +147,7 @@ Top-level keys, in the order sent:
     catalog index the executor seeked (SONNY-1335). Until SONNY-6596 version
     1 listed a fixed set (`NodeScan`, `Expand`, `Project`, the `Union*`
     phases, ...) whatever ran.
-  - `phase`: `SCAN`, `EXPAND`, `MATCH`, `PROJECT`, `CALL`, `WRITE`, `UNWIND`,
+  - `phase`: `SCAN`, `EXPAND`, `MATCH`, `PROJECT`, `CALL`, `WRITE`,
     `CTE`, `CHAIN`, `EXECUTE`, `FILTER`, `AGGREGATE`, `DISTINCT`, `ORDER`,
     `PAGE` or `OTHER`.
   - `id` (always 0), `op_index` (0-based position).

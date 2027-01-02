@@ -2,6 +2,46 @@
 
 ## v0.1.0 (Current)
 
+### Variable Names in Queries
+
+**Breaking Change:** a variable is read by the exact name it was bound with
+([GQL_COMPLIANCE.md](GQL_COMPLIANCE.md), "Case-Sensitivity Contract"), and a
+`LET` defines each variable once. Labels, properties, keywords and function
+names are not affected.
+
+| Query | Before | Now |
+|---|---|---|
+| `MATCH (n:P) RETURN n.k ORDER BY N.k` | sorted | 42000 |
+| `MATCH (n:P) RETURN n.k AS o ORDER BY O` | sorted | 42000 |
+| `MATCH (n:P) RETURN N`, `... RETURN count(N)` | the node and the count over QUIC, NULL and 0 over gRPC | 42000 |
+| `MATCH (n:P) RETURN N.k`, `... WHERE N.k > 1 ...` | NULL, no row | 42000 |
+| `LET a = 1, a = 9 RETURN a` | 1 | 42000 |
+| `MATCH (n:P) LET n = 1 RETURN n` | one of the two values | 42000 |
+| `MATCH (n:P) LET c = count(*) RETURN c`, `LET c = count(*) RETURN c` | 1 for each row | 42803 |
+| `MATCH (n:P) RETURN count(*) AS c GROUP BY n.g ORDER BY n.k` | groups in no useful order | 42000 |
+| `LET a = 1, b = a MATCH (b:P) RETURN b` | the nodes; the value of `b` was lost | 42000 |
+| `MATCH (n:P) LET m = n.k RETURN EXISTS { MATCH (n)-[]->(m) } AS e` | false | 42000 |
+| `WITH c AS (...) LET c = 5 RETURN c`, `WITH c AS (...) FOR c IN ...` | the new value; the CTE was hidden | 42000 |
+| `WITH c AS (...) MATCH (c:P) RETURN c.k` | the nodes; the CTE was hidden | 42000 |
+| `WITH c AS (...), c AS (...)` | the first of the two | 42000 |
+| `VALUES (1, 2) AS (v)`, `VALUES (1, 2) AS (v, v)` | 1 | 42000 |
+| `VALUES (1), (2) AS (v) MATCH (n:P) RETURN count(n)` | two rows, a count for each value | one row, the count over both |
+
+**Action Required:**
+
+- Write each reference as the variable is written where it is bound. The error
+  message names both spellings.
+- Give each definition of a `LET` a name of its own.
+- Compute an aggregate in a `WITH` or `RETURN`, not in a `LET`.
+- After a `GROUP BY`, sort by a grouping key, a returned name or an aggregate
+  (`ORDER BY min(n.k)`).
+- Give a pattern variable a name that no `LET`, `FOR` or alias uses for a value.
+- Give each common table expression, and each column of a `VALUES`, a name that
+  nothing else in the query has. Name every value of a `VALUES` row and write
+  NULL for a missing one: `VALUES (1, 2), (3, NULL) AS (v, w)`.
+- For a count per `VALUES` row, return the value and group by it: `RETURN v,
+  count(n) AS c GROUP BY v`.
+
 ### Backup Encryption (`GEODE_TDE_KEY`)
 
 **Breaking Change (SONNY-6355):** when `GEODE_TDE_KEY` is set, `geode backup

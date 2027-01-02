@@ -333,7 +333,7 @@ pub const SimpleNodeMergeSpec = struct {
 ///   * The MATCH clause has exactly two chains, each a single node pattern
 ///     with exactly one label and exactly one property filter
 ///     (literal/param value), no other filters.
-///   * No WHERE / filter / with / unwind / set / remove / delete / order /
+///   * No WHERE / filter / with / set / remove / delete / order /
 ///     limit / return items / call / group_by / having / merge / chaining.
 ///   * The CREATE pattern has exactly one chain with one hop, directed
 ///     RIGHT (`(a)-[:T]->(b)`), single rel_type, scalar edge properties,
@@ -440,7 +440,6 @@ fn matchMergeEdgeSpecFromQuery(q: ast.Query) ?MatchMergeEdgeSpec {
     if (q.where_clause != null) return null;
     if (q.filter_clause != null) return null;
     if (q.with_clause != null) return null;
-    if (q.unwind_clause != null) return null;
     if (q.remove_clauses.len != 0) return null;
     if (q.delete_items.len != 0) return null;
     if (q.group_by != null) return null;
@@ -864,7 +863,6 @@ fn matchEdgeSpecFromQuery(q: ast.Query) ?MatchCreateEdgeSpec {
     if (q.where_clause != null) return null;
     if (q.filter_clause != null) return null;
     if (q.with_clause != null) return null;
-    if (q.unwind_clause != null) return null;
     if (q.set_clauses.len != 0) return null;
     if (q.remove_clauses.len != 0) return null;
     if (q.delete_items.len != 0) return null;

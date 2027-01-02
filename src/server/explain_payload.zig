@@ -265,7 +265,6 @@ fn plannedOpName(kind: planned_read_runtime.OpKind) []const u8 {
         .CallSubquery => "CallSubquery",
         .Create => "Create",
         .Merge => "Merge",
-        .Unwind => "Unwind",
         .Set => "Set",
         .Remove => "Remove",
         .Delete => "Delete",

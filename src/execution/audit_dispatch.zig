@@ -18,6 +18,7 @@ fn compat_milliTimestamp() i64 {
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
 }
 const ast = @import("../gql/ast.zig");
+const procedure_columns = @import("procedure_columns.zig");
 const value_types = @import("../value_types.zig");
 
 const execution = @import("../execution.zig");
@@ -653,4 +654,8 @@ fn handleAuditCleanupTestArtifacts(allocator: std.mem.Allocator, _: ast.CallProc
         .rows = rows,
         .flags = std.ArrayList([]const u8).empty,
     };
+}
+
+comptime {
+    procedure_columns.requireDeclared(dispatch_table.keys());
 }

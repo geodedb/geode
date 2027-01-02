@@ -23,6 +23,7 @@
 const std = @import("std");
 
 const ast = @import("../gql/ast.zig");
+const procedure_columns = @import("procedure_columns.zig");
 const value_types = @import("../value_types.zig");
 
 const logging = @import("logging");
@@ -634,4 +635,8 @@ fn handlePolicyCount(
     const rows = try allocator.alloc([]Value, 1);
     rows[0] = row;
     return .{ .columns = columns, .rows = rows, .flags = std.ArrayList([]const u8).empty };
+}
+
+comptime {
+    procedure_columns.requireDeclared(dispatch_table.keys());
 }

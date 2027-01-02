@@ -12,6 +12,7 @@ const temporal = @import("../temporal.zig");
 const Lexer = @import("lexer.zig").Lexer;
 const identifier_words = @import("identifier_words.zig");
 const stack_guard = @import("../stack_guard.zig");
+const grouped_having = @import("../execution/grouped_having.zig");
 
 // CANARY: REQ=REQ-SONNY-3133-PARSER-NESTING; FEATURE="GQLParser"; ASPECT=StackGuard; STATUS=TESTED; TEST=tests/test_sonny3133_parser_nesting.zig; OWNER=parser; UPDATED=2026-09-27
 /// SONNY-3133: how much of the calling thread's stack must be left for the
@@ -104,14 +105,23 @@ pub const Parser = struct {
     forbid_orderby_paths: bool = false,
     // Track if ordinal sort keys are used
     has_ordinal_sort_key: bool = false,
-    // Track if UNWIND (non-standard GQL) syntax is used
-    has_unwind: bool = false,
     // TS extensions (SERIES UDFs) allowed when true
     ts_extensions: bool = false,
     // SONNY-3244: statements parsed so far (every one, nested ones too), and
     // how many queries the one being parsed is nested in (`limits`).
     statement_count: usize = 0,
     query_depth: u16 = 0,
+    // The variables the FORs (and a MATCH or WITH between them) before the
+    // query being parsed bind: a `MATCH ... FOR` in it passes them on too.
+    for_scope: []const []const u8 = &.{},
+    /// The columns of the VALUES before the query parsed next, when it starts
+    /// with a LET.
+    table_columns: ?[]const []const u8 = null,
+    /// The CTEs before the LET about to be parsed: names it cannot define
+    /// (`parseStatementAfterCtes`).
+    cte_names: std.StringHashMapUnmanaged(void) = .empty,
+    // The query being parsed starts with a CALL of a procedure after a FOR.
+    call_extends_rows: bool = false,
     tokens_since_memory_check: u32 = 0,
     parse_memory_exceeded: bool = false,
     // Last error context message (static or source-backed slice).
@@ -172,6 +182,14 @@ pub const Parser = struct {
             return self.unexpected("statement nesting depth exceeds maximum (8)");
         }
         return self.parseStatement();
+    }
+
+    // CANARY: REQ=REQ-AUDIT-MATCH-INSERT; FEATURE="InsertStatement"; ASPECT=InsertAfterMatch; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=parser; UPDATED=2026-12-23
+    /// Whether the next clause of a query is an INSERT (ISO/IEC 39075:2024
+    /// 13.2) or a CREATE, which writes the same.
+    fn atInsert(self: *Parser) bool {
+        if (self.cur.kind == .INSERT) self.cur.kind = .CREATE;
+        return self.cur.kind == .CREATE;
     }
 
     /// SONNY-3133: a query nested in the one being parsed: the next part of a
@@ -315,7 +333,6 @@ pub const Parser = struct {
             .REMOVE,
             .FOR,
             .FOREACH,
-            .UNWIND,
             .USE,
             .USING,
             .INDEX,
@@ -411,6 +428,37 @@ pub const Parser = struct {
         return tkn.kind;
     }
 
+    // CANARY: REQ=REQ-AUDIT-LIST-PAREN; FEATURE="ListValueConstructor"; ASPECT=ParenthesizedFirstElement; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=parser; UPDATED=2026-12-22
+    /// At the `(` that opens a list's first element: whether it is the node of
+    /// a pattern comprehension (`[(a)-[:R]->(b) | b.k]`, `[(n:A) | n.k]`) and
+    /// not an expression in parentheses (`[(1 + 2), 3]`).
+    fn parenStartsPattern(self: *Parser) bool {
+        var scan = self.lx.*;
+        var depth: usize = 1;
+        var at: usize = 0;
+        var node_shape = false;
+        while (depth != 0) : (at += 1) {
+            const kind = scan.next().kind;
+            switch (kind) {
+                .eof => return true,
+                .l_paren, .l_brace, .l_bracket => depth += 1,
+                .r_paren, .r_brace, .r_bracket => depth -= 1,
+                else => {},
+            }
+            if (at == 0 and kind == .r_paren) node_shape = true;
+            if (at < 2 and (kind == .colon or kind == .l_brace)) node_shape = true;
+        }
+        return switch (scan.next().kind) {
+            .bar, .WHERE, .arrow_l, .arrow_r, .eof => true,
+            .minus => switch (scan.next().kind) {
+                .l_bracket, .minus, .gt, .arrow_r => true,
+                else => false,
+            },
+            .r_bracket => node_shape,
+            else => false,
+        };
+    }
+
     fn peek2Kind(self: *Parser) tok.TokenKind {
         var tmp = self.lx.*;
         _ = tmp.next();
@@ -475,12 +523,12 @@ pub const Parser = struct {
     /// or `sum` name nothing (except the five words Geode's own procedures
     /// yield, `identifier_words.geode_binding_extension`: PATH, VALUE, COUNT,
     /// AVG, TIMESTAMP, a documented non-conformance); a <non-reserved word> (TYPE, PROPERTY, NODE,
-    /// ...) and every word 21.3 does not list (Geode's MERGE, UNWIND, ...)
+    /// ...) and every word 21.3 does not list (Geode's MERGE, ...)
     /// does. A delimited identifier (`match`) always does (a binding variable
     /// written that way is a Geode extension: 21.3 makes it a <regular
     /// identifier>). The parser took any keyword token, reserved or not, in
     /// most of these positions and only plain identifiers in others (SET,
-    /// REMOVE, DELETE, FOR, UNWIND, LET): `MATCH (match:X) RETURN match`
+    /// REMOVE, DELETE, FOR, LET): `MATCH (match:X) RETURN match`
     /// parsed and `MATCH (type:T) SET type.x = 1` did not.
     fn isBindingName(self: *Parser, t: tok.Token) bool {
         return switch (t.kind) {
@@ -547,12 +595,12 @@ pub const Parser = struct {
         const t = self.cur;
         if (self.isBindingName(t)) {
             self.advance();
-            return if (t.kind == .quoted_identifier) try self.delimitedName(t) else t.lexeme;
+            return if (t.kind == .quoted_identifier) self.notStar(try self.delimitedName(t)) else t.lexeme;
         }
         if (self.isDoubleQuoted(t)) {
             const name = try self.doubleQuotedName(t);
             self.advance();
-            return name;
+            return self.notStar(name);
         }
         if (self.isReservedWordToken(t)) return self.refuseReservedName(t, what);
         self.last_error = std.fmt.allocPrint(
@@ -603,6 +651,13 @@ pub const Parser = struct {
         return name;
     }
 
+    /// A projection's `*` is an identifier of that name: a variable named `*`
+    /// read as every variable.
+    fn notStar(self: *Parser, name: []const u8) ParserError![]const u8 {
+        if (std.mem.eql(u8, name, "*")) return self.refuseShape("a variable or an alias named `*` is not supported: choose another name");
+        return name;
+    }
+
     /// The name a delimited identifier stands for: its text with each doubled
     /// accent undoubled (21.1 <accent quoted character sequence>).
     fn delimitedName(self: *Parser, t: tok.Token) ParserError![]const u8 {
@@ -623,7 +678,7 @@ pub const Parser = struct {
     // ENG-3906: `UnknownIndexParameter` — a WITH parameter a vector index does
     // not implement. Distinct from `UnexpectedToken` so the diagnostic can say
     // "this knob does not exist" rather than "syntax error".
-    const ParserError = error{ UnexpectedToken, OutOfMemory, Overflow, InvalidCharacter, InvalidIndexType, UnknownIndexParameter, UnknownIndexOption, UnsupportedAggregateFunction, TooManyWriteClauses, TooManyStatements, ParseMemoryLimit, QueryNestingTooDeep, UndirectedEdgeNotSupported, UnsupportedQueryShape };
+    const ParserError = error{ UnexpectedToken, OutOfMemory, Overflow, InvalidCharacter, InvalidIndexType, UnknownIndexParameter, UnknownIndexOption, UnsupportedAggregateFunction, TooManyWriteClauses, TooManyStatements, ParseMemoryLimit, QueryNestingTooDeep, UndirectedEdgeNotSupported, UnsupportedQueryShape, AggregateInRowFilter, VariableAlreadyBound };
 
     // CANARY: REQ=REQ-SONNY-3190-CLAUSE-CAP; FEATURE="WriteClauseCap"; ASPECT=Parser; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist.zig; OWNER=parser; UPDATED=2026-09-27
     /// SONNY-3190: the most SET, REMOVE, CREATE and MERGE clauses one query
@@ -975,6 +1030,10 @@ pub const Parser = struct {
                 self.last_error = "parsing the request needs more than 64 MiB";
                 return error.ParseMemoryLimit;
             }
+            if (err != error.OutOfMemory and self.atUnwindClause()) {
+                self.last_error = "UNWIND is not GQL (ISO/IEC 39075:2024); use FOR x IN <list> (14.8)";
+                return error.UnexpectedToken;
+            }
             return err;
         };
         // The last tokens' allocations, too.
@@ -983,6 +1042,50 @@ pub const Parser = struct {
             return error.ParseMemoryLimit;
         }
         return program;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-NO-UNWIND; FEATURE="Lexer"; ASPECT=ClauseRefusal; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=parser; UPDATED=2026-12-22
+    /// Whether the token the parse failed at is the word UNWIND before what
+    /// can start a list: Cypher's clause, which GQL does not have. UNWIND is
+    /// an ordinary identifier (`Lexer.scanIdentifierOrKeyword`).
+    fn atUnwindClause(self: *Parser) bool {
+        if (self.unwindBeforeList(self.cur, self.lx.*)) return true;
+        // `n.k IN (UNWIND [1] AS x ...)` reads as the element `UNWIND[1]` and
+        // fails at the AS.
+        if (self.cur.kind != .AS) return false;
+        var lx = Lexer{ .src = self.lx.src };
+        var opened = false;
+        var clause = false;
+        while (lx.idx < self.lx.idx) {
+            const t = lx.next();
+            if (t.kind == .eof) break;
+            if (opened) clause = self.unwindBeforeList(t, lx);
+            opened = t.kind == .l_paren or t.kind == .l_brace;
+        }
+        return clause;
+    }
+
+    /// UNWIND, what can start a list, and the AS that ends it. The AS keeps a
+    /// variable of that name (`x IN (unwind[0], 1)`) from being blamed.
+    fn unwindBeforeList(self: *Parser, t: tok.Token, after: Lexer) bool {
+        if (t.kind != .identifier or !std.ascii.eqlIgnoreCase(t.lexeme, "UNWIND")) return false;
+        var ahead = after;
+        var next = ahead.next();
+        switch (next.kind) {
+            .l_bracket, .l_paren, .dollar, .identifier, .quoted_identifier, .NULL => {},
+            else => if (!self.isKeyword(next.kind)) return false,
+        }
+        var depth: usize = 0;
+        while (true) : (next = ahead.next()) switch (next.kind) {
+            .l_paren, .l_bracket, .l_brace => depth += 1,
+            .r_paren, .r_bracket, .r_brace => {
+                if (depth == 0) return false;
+                depth -= 1;
+            },
+            .AS => if (depth == 0) return true,
+            .RETURN, .MATCH, .WITH, .semicolon, .eof => if (depth == 0 or next.kind == .eof) return false,
+            else => {},
+        };
     }
 
     /// SONNY-6343: refuse a query shape Geode does not run, with 0A000 and
@@ -996,43 +1099,110 @@ pub const Parser = struct {
     /// SONNY-6496 item 3: the query of an IN / NOT IN subquery or of a CTE
     /// body, into `out`. ISO/IEC 39075:2024 14.8 <for statement> is a
     /// <simple query statement>, so one may start the query: it runs once
-    /// over the incoming row, as `WITH * FOR ...` (the executor's FOR after
-    /// an initial WITH). A CALL of a named procedure there is refused with
+    /// over the incoming row, as `WITH * FOR ...` (`parseQueryInto`, the
+    /// executor's FOR after an initial WITH). A CALL of a named procedure there is refused with
     /// 0A000: no executor runs a query that starts with one (both were
     /// syntax errors).
     fn parseSubqueryInto(self: *Parser, out: *ast.Query) ParserError!void {
-        if (self.cur.kind == .FOR) return self.parseForStartedQuery(out);
         if (self.cur.kind == .CALL and self.peekToken() != .l_brace) {
             return self.refuseShape("CALL of a procedure at the start of a subquery or a CTE body is not supported: CALL it as a statement of its own, or start the subquery with MATCH, WITH or FOR");
         }
         return self.parseQueryInto(out);
     }
 
-    /// `FOR ...` at the start of a subquery, as `WITH * FOR ...` into `out`.
-    /// Its own frame: a statement's union is large (see `parseStatement`).
-    noinline fn parseForStartedQuery(self: *Parser, out: *ast.Query) ParserError!void {
-        const a = self.arena.allocator();
-        const for_ptr = try a.create(ast.ForStatement);
-        for_ptr.* = (try self.parseForStatement()).For;
-        const star = try a.alloc(ast.ReturnItem, 1);
-        star[0] = .{ .expr = .{ .Ident = .{ .orig = "*", .cnf = "*" } }, .alias = null };
-        out.* = ast.Query{
+    /// A FOR as a query part that holds it alone: after `with` (null: the
+    /// part a WITH or MATCH before it continues in). Its RETURN's ORDER BY and
+    /// page clauses stay the FOR's, which applies them.
+    fn forPart(fr: *ast.ForStatement, with: ?ast.WithClause) ast.Query {
+        return .{
             .optional_match = false,
             .match = .{ .chains = &.{} },
             .create_pattern = null,
             .where_clause = null,
-            .with_clause = .{ .items = star },
+            .with_clause = with,
             .set_clauses = &.{},
             .remove_clauses = &.{},
-            .ret = for_ptr.return_clause orelse .{ .items = &.{}, .distinct = false },
-            .order_by = for_ptr.order_by,
-            .offset = for_ptr.offset,
-            .limit = for_ptr.limit,
+            .ret = fr.return_clause orelse .{ .items = &.{}, .distinct = false },
+            .order_by = null,
+            .limit = null,
+            .offset = null,
             .next_query = null,
             .group_by = null,
             .having = null,
-            .for_statement = for_ptr,
+            .for_statement = fr,
         };
+    }
+
+    /// A RETURN of what `items` name; null for a `*` or an item with no name.
+    fn namedItems(self: *Parser, items: []const ast.ReturnItem) ParserError!?[]ast.ReturnItem {
+        const out = try self.arena.allocator().alloc(ast.ReturnItem, items.len);
+        for (items, out) |item, *named| {
+            const name = item.alias orelse if (item.expr == .Ident) item.expr.Ident.orig else return null;
+            if (std.mem.eql(u8, name, "*")) return null;
+            named.* = .{ .expr = .{ .Ident = .{ .orig = name, .cnf = name } }, .alias = null };
+        }
+        return out;
+    }
+
+    /// `WITH *`: what a FOR with no projection before it runs over.
+    fn starWith(self: *Parser) ParserError!ast.WithClause {
+        const star = try self.arena.allocator().alloc(ast.ReturnItem, 1);
+        star[0] = .{ .expr = .{ .Ident = .{ .orig = "*", .cnf = "*" } }, .alias = null };
+        return .{ .items = star };
+    }
+
+    /// The FOR at `self.cur` and what follows it, as the query part `out`.
+    /// Its own frame: a statement's union is large (see `parseStatement`).
+    noinline fn parseForPart(self: *Parser, with: ?ast.WithClause, out: *ast.Query) ParserError!void {
+        const fr = try self.arena.allocator().create(ast.ForStatement);
+        const scope_before = self.for_scope;
+        defer self.for_scope = scope_before;
+        if (with) |wc| self.for_scope = try self.itemNames(wc.items);
+        fr.* = (try self.parseForStatement()).For;
+        out.* = forPart(fr, with);
+    }
+
+    /// A FOR statement as the query `WITH * FOR ...`; any other is left.
+    noinline fn forStatementAsQuery(self: *Parser, st: *ast.Statement) ParserError!void {
+        if (st.* != .For) return;
+        const fr = try self.arena.allocator().create(ast.ForStatement);
+        fr.* = st.For;
+        st.* = .{ .Query = forPart(fr, try self.starWith()) };
+    }
+
+    fn atSetOperator(self: *const Parser) bool {
+        return self.cur.kind == .UNION or self.cur.kind == .INTERSECT or self.cur.kind == .EXCEPT;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-FOR-SET-OPERAND; FEATURE="ForStatement"; ASPECT=SetOperand; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=parser; UPDATED=2026-12-22
+    /// A statement that starts with a FOR. Its query is a <linear query
+    /// statement> (ISO/IEC 39075:2024 14.3, 14.4, 14.8), so it may be the
+    /// first operand of a set operation.
+    noinline fn parseForLedStatement(self: *Parser) ParserError!ast.Statement {
+        var st = try self.parseForStatement();
+        if (!self.atSetOperator()) return st;
+        try self.forStatementAsQuery(&st);
+        return self.handleQueryResult(st.Query);
+    }
+
+    /// The ORDER BY and page clauses of a set operand whose last part is a
+    /// FOR, moved to `q`, where the set operation reads (and strips) them.
+    fn liftForPaging(q: *ast.Query) void {
+        var part: *ast.Query = q;
+        while (part.next_query) |next| part = next;
+        var fr = part.for_statement orelse return;
+        while (true) {
+            var last = fr.body orelse return movePaging(fr, q);
+            while (last.next_query) |next| last = next;
+            fr = last.for_statement orelse return movePaging(last, q);
+        }
+    }
+
+    fn movePaging(from: anytype, q: *ast.Query) void {
+        inline for (.{ "order_by", "limit", "offset", "limit_param", "offset_param" }) |name| {
+            @field(q, name) = @field(from, name);
+            @field(from, name) = null;
+        }
     }
 
     // CANARY: REQ=REQ-SONNY-6343-NEXT-AND-CALL; FEATURE="LinearComposition"; ASPECT=NextAsWithChain; STATUS=TESTED; TEST=tests/test_sonny6343_next_and_call.zig; OWNER=parser; UPDATED=2026-11-13
@@ -1121,7 +1291,17 @@ pub const Parser = struct {
     /// SONNY-6343: what may follow a statement-level CALL { }.
     fn refuseClauseAfterCallSubquery(self: *Parser) ParserError!void {
         switch (self.cur.kind) {
-            .MATCH, .OPTIONAL, .CALL, .CREATE, .INSERT, .MERGE, .SET, .REMOVE, .DELETE, .DETACH, .FOR, .LET, .FILTER, .UNWIND => return self.refuseShape("CALL { } followed by another clause than WITH, WHERE or RETURN is not supported: continue with WITH (for example CALL { ... } WITH x MATCH ...)"),
+            .MATCH, .OPTIONAL, .CALL, .CREATE, .INSERT, .MERGE, .SET, .REMOVE, .DELETE, .DETACH, .FOR, .LET, .FILTER => return self.refuseShape("CALL { } followed by another clause than WITH, WHERE or RETURN is not supported: continue with WITH (for example CALL { ... } WITH x MATCH ...)"),
+            else => {},
+        }
+    }
+
+    /// The same for a CALL { } inside a query (`FOR ... CALL { } ...`), which
+    /// a MATCH may follow.
+    fn refuseClauseAfterChainedCall(self: *Parser) ParserError!void {
+        switch (self.cur.kind) {
+            .FOR => return self.refuseShape("CALL { } followed by FOR is not supported: write WITH * between them (CALL { ... } WITH * FOR x IN ...)"),
+            .CREATE, .INSERT, .MERGE, .SET, .REMOVE, .DELETE, .DETACH => return self.refuseShape("CALL { } followed by a write (INSERT, CREATE, MERGE, SET, REMOVE, DELETE) is not supported: read what the subquery returns with a MATCH, FOR or LET before the write"),
             else => {},
         }
     }
@@ -1133,6 +1313,16 @@ pub const Parser = struct {
         if (self.cur.kind == .CALL) return self.refuseShape("OPTIONAL CALL is not supported");
     }
 
+    /// The statement after `names`, the CTEs of its WITH. They are bound in the
+    /// query the WITH stands before only: a LET that starts it cannot define
+    /// one, a LET in a later operand, a subquery or a later statement can.
+    fn parseStatementAfterCtes(self: *Parser, names: std.StringHashMapUnmanaged(void)) ParserError!ast.Statement {
+        const outer = self.cte_names;
+        defer self.cte_names = outer;
+        self.cte_names = if (self.cur.kind == .LET) names else .empty;
+        return self.parseStatement();
+    }
+
     fn parseProgramInner(self: *Parser) ParserError!ast.Program {
         // initialize alias set arraylist
         self.path_aliases = std.ArrayList([]const u8).empty;
@@ -1141,6 +1331,7 @@ pub const Parser = struct {
         // GAP-0082: Parse CTEs if WITH keyword present at program start
         // CANARY: REQ=REQ-GQL-CTE-002; FEATURE="CTEParsing"; ASPECT=ParserProgram; STATUS=TESTED; TEST=geodetestlab/specs/recursive_and_cte.yml; OWNER=parser; UPDATED=2026-01-10
         var cte_list: ?ast.CTEList = null;
+        var cte_names: std.StringHashMapUnmanaged(void) = .empty;
         if (self.cur.kind == .WITH) {
             // Check if this is a CTE (WITH name AS (...)) vs projection (WITH expr AS alias)
             // CTEs have: WITH identifier AS ( or WITH RECURSIVE identifier AS (
@@ -1183,11 +1374,19 @@ pub const Parser = struct {
 
             if (is_cte) {
                 cte_list = try self.parseCTEList();
+                var names: std.StringHashMapUnmanaged(void) = .empty;
+                for (cte_list.?.ctes) |cte| {
+                    if ((try names.getOrPut(self.arena.allocator(), cte.name)).found_existing) return self.unexpected("each common table expression of a WITH has a name of its own: two have the same name");
+                }
+                cte_names = names;
             }
         }
 
         while (self.cur.kind != .eof) {
-            const st = try self.parseStatement();
+            var st = try self.parseStatementAfterCtes(cte_names);
+            // `USE g` scopes the query after it: that is the CTEs' query.
+            if (st != .UseGraph) cte_names = .empty;
+            if (cte_list != null) try self.forStatementAsQuery(&st);
             // If we parsed CTEs, attach them to Query statements
             if (cte_list) |ctes| {
                 switch (st) {
@@ -1264,7 +1463,10 @@ pub const Parser = struct {
             return;
         }
         if (self.cur.kind == close) return;
-        return self.unexpected("a statement ends at ';' or at the end of the request; this clause cannot follow the one before it");
+        if (self.cur.kind == .FROM) return self.unexpected("a FROM clause is not supported: read the graph with MATCH ... RETURN");
+        const at = self.cur.lexeme;
+        if (at.len == 0 or at.len > 32) return self.unexpected("a statement ends at ';' or at the end of the request; this clause cannot follow the one before it");
+        return self.unexpected(try std.fmt.allocPrint(self.arena.allocator(), "a statement ends at ';' or at the end of the request; this clause cannot follow the one before it: '{s}'", .{at}));
     }
 
     /// GAP-0082: Parse WITH [RECURSIVE] cte_name [(col1, col2)] AS (query) [, cte_name2 AS (query2)]
@@ -1403,17 +1605,10 @@ pub const Parser = struct {
         const at_nodetach = self.atNoDetachDelete();
         out.* = try @as(ParserError!ast.Statement, if (at_nodetach) self.parseDeleteStatement() else switch (self.cur.kind) {
             .VALUES => self.parseValuesStatement(),
-            .FOR => self.parseForStatement(),
+            .FOR => self.parseForLedStatement(),
             .LET => blk_let: {
                 const first = try self.parseQuery();
                 break :blk_let self.handleQueryResult(first);
-            },
-            // SONNY-6613: UNWIND (a Geode extension; ISO/IEC 39075 iterates
-            // with FOR, 14.8) may begin a statement, read as that FOR.
-            .UNWIND => blk_unwind: {
-                var unwind_stmt: ast.Statement = undefined;
-                try self.parseLeadingUnwindInto(&unwind_stmt);
-                break :blk_unwind unwind_stmt;
             },
             .CREATE => self.parseCreateStatement(),
             .DELETE => self.parseDeleteStatement(),
@@ -1422,7 +1617,7 @@ pub const Parser = struct {
                 const m = try self.parseMergeStatement();
                 // SONNY-6496 item 3: no executor runs a CREATE after a
                 // statement-level MERGE (it was a syntax error).
-                if (self.cur.kind == .CREATE) return self.refuseShape("MERGE followed by CREATE is not supported: end the MERGE with ';' and CREATE in a statement of its own, or MATCH ... MERGE ... CREATE");
+                if (self.atInsert()) return self.refuseShape("MERGE followed by CREATE is not supported: end the MERGE with ';' and CREATE in a statement of its own, or MATCH ... MERGE ... CREATE");
                 break :blk_merge m;
             },
             .DROP => self.parseDropStatement(),
@@ -1640,6 +1835,7 @@ pub const Parser = struct {
                 // Handle WITH as statement starter: WITH expr AS alias [WITH ...] RETURN ...
                 var first = try self.parseQuery();
                 if (self.cur.kind == .UNION) {
+                    liftForPaging(&first);
                     // Move ORDER BY/LIMIT/OFFSET from first query to UNION level
                     var order_by: ?*ast.OrderBy = null;
                     if (first.order_by) |ord| {
@@ -1671,6 +1867,7 @@ pub const Parser = struct {
                         }
                         if (self.cur.kind == .ALL or self.cur.kind == .DISTINCT) return self.unexpected("both ALL and DISTINCT specified");
                         var q2 = try self.parseQuery();
+                        liftForPaging(&q2);
                         // If this is the last part, move its ORDER BY/LIMIT/OFFSET to UNION level
                         if (self.cur.kind != .UNION) {
                             if (q2.order_by) |ord| {
@@ -1768,120 +1965,8 @@ pub const Parser = struct {
                     // After grouped set expr, allow ORDER/LIMIT/OFFSET handled by outer caller; here we return a Union statement
                     break :blk_r .{ .Union = .{ .first = first, .tails = try parts.toOwnedSlice(self.arena.allocator()) } };
                 }
-                var first = try self.parseQuery();
-                if (self.cur.kind == .UNION) {
-                    // Move ORDER BY/LIMIT/OFFSET from first query to UNION level
-                    var order_by: ?*ast.OrderBy = null;
-                    if (first.order_by) |ord| {
-                        const order_by_ptr = try self.arena.allocator().create(ast.OrderBy);
-                        order_by_ptr.* = ord;
-                        order_by = order_by_ptr;
-                    }
-                    var limit_val: ?u64 = if (first.limit) |l| @as(u64, @intCast(l)) else null;
-                    var offset_val: ?u64 = if (first.offset) |o| @as(u64, @intCast(o)) else null;
-                    var limit_param: ?[]const u8 = first.limit_param;
-                    var offset_param: ?[]const u8 = first.offset_param;
-                    first.order_by = null;
-                    first.limit = null;
-                    first.offset = null;
-                    first.limit_param = null;
-                    first.offset_param = null;
-
-                    var parts = std.ArrayList(ast.UnionQuery.Part).empty;
-                    while (self.cur.kind == .UNION) {
-                        self.advance();
-                        var all = false;
-                        var distinct = false;
-                        if (self.cur.kind == .ALL) {
-                            all = true;
-                            self.advance();
-                        } else if (self.cur.kind == .DISTINCT) {
-                            distinct = true;
-                            self.advance();
-                        }
-                        if (self.cur.kind == .ALL or self.cur.kind == .DISTINCT) return self.unexpected("both ALL and DISTINCT specified");
-                        var q2 = try self.parseQuery();
-                        // If this is the last part, move its ORDER BY/LIMIT/OFFSET to UNION level
-                        if (self.cur.kind != .UNION) {
-                            if (q2.order_by) |ord| {
-                                const order_by_ptr = try self.arena.allocator().create(ast.OrderBy);
-                                order_by_ptr.* = ord;
-                                order_by = order_by_ptr;
-                            }
-                            if (q2.limit) |lim| limit_val = @intCast(lim);
-                            if (q2.offset) |off| offset_val = @intCast(off);
-                            if (q2.limit_param) |p| limit_param = p;
-                            if (q2.offset_param) |p| offset_param = p;
-                        }
-                        // Strip ORDER BY/LIMIT/OFFSET from tail queries
-                        q2.order_by = null;
-                        q2.limit = null;
-                        q2.offset = null;
-                        q2.limit_param = null;
-                        q2.offset_param = null;
-                        try parts.append(self.arena.allocator(), .{ .all = all, .distinct = distinct, .query = q2 });
-                    }
-
-                    // Parse optional ORDER BY, LIMIT, OFFSET after UNION (if not already set)
-
-                    if (self.cur.kind == .ORDER) {
-                        self.advance();
-                        _ = try self.expect(.BY);
-                        var keys = std.ArrayList(ast.OrderBy.OrderKey).empty;
-                        while (true) {
-                            const key_expr = try self.parseOrExpr();
-                            const mods = try self.parseOrderKeyModifiers();
-                            try keys.append(self.arena.allocator(), .{ .expr = key_expr, .desc = mods.desc, .nulls = mods.nulls });
-                            if (self.cur.kind != .comma) break;
-                            self.advance();
-                        }
-                        const order_by_ptr = try self.arena.allocator().create(ast.OrderBy);
-                        order_by_ptr.* = .{ .keys = try keys.toOwnedSlice(self.arena.allocator()) };
-                        order_by = order_by_ptr;
-                    }
-
-                    // SONNY-6555 item 6: OFFSET / SKIP before LIMIT (14.9).
-                    const page = try self.parsePageClauses();
-                    if (page.has_limit) {
-                        limit_val = page.limit;
-                        limit_param = page.limit_param;
-                    }
-                    if (page.has_offset) {
-                        offset_val = page.offset;
-                        offset_param = page.offset_param;
-                    }
-
-                    break :blk_r .{ .Union = .{
-                        .first = first,
-                        .tails = try parts.toOwnedSlice(self.arena.allocator()),
-                        .order_by = order_by,
-                        .limit = limit_val,
-                        .offset = offset_val,
-                        .limit_param = limit_param,
-                        .offset_param = offset_param,
-                    } };
-                }
-                if (self.cur.kind == .INTERSECT or self.cur.kind == .EXCEPT) {
-                    const kind = self.cur.kind;
-                    self.advance();
-                    var all = false;
-                    var distinct = false;
-                    if (self.cur.kind == .ALL) {
-                        all = true;
-                        self.advance();
-                    } else if (self.cur.kind == .DISTINCT) {
-                        distinct = true;
-                        self.advance();
-                    }
-                    if (self.cur.kind == .ALL or self.cur.kind == .DISTINCT) return self.unexpected("both ALL and DISTINCT specified");
-                    const rhs = try self.parseQuery();
-                    if (kind == .INTERSECT) {
-                        break :blk_r .{ .Intersect = .{ .left = first, .right = rhs, .all = all, .distinct = distinct } };
-                    } else {
-                        break :blk_r .{ .Except = .{ .left = first, .right = rhs, .all = all, .distinct = distinct } };
-                    }
-                }
-                break :blk_r .{ .Query = first };
+                const first = try self.parseQuery();
+                break :blk_r self.handleQueryResult(first);
             },
             .SESSION => blk: {
                 self.advance();
@@ -2100,6 +2185,7 @@ pub const Parser = struct {
                             self.advance();
                             var witems = std.ArrayList(ast.ReturnItem).empty;
                             try self.parseProjectionItems(&witems);
+                            try self.refuseRepeatedWithName(witems.items);
                             with_clause = .{
                                 .items = try witems.toOwnedSlice(self.arena.allocator()),
                                 .order_by = null,
@@ -2325,61 +2411,14 @@ pub const Parser = struct {
                 // Parse parenthesized statement: (MATCH ... UNION ...) INTERSECT ...
                 self.advance(); // consume (
                 // SONNY-3133: a nested statement.
-                const inner_stmt = try self.parseNestedStatement();
+                var inner_stmt = try self.parseNestedStatement();
                 _ = try self.expect(.r_paren);
 
                 // Check if this is followed by set operations
-                if (self.cur.kind == .UNION or self.cur.kind == .INTERSECT or self.cur.kind == .EXCEPT) {
-                    // Extract the first query from the inner statement
-                    const first = switch (inner_stmt) {
-                        .Query => |q| q,
-                        .Union => |u| blk_first: {
-                            // Convert Union statement back to a query by wrapping it
-                            // For now, we'll just use the first query from the union
-                            break :blk_first u.first;
-                        },
-                        else => return error.UnexpectedToken,
-                    };
-
-                    // Parse the rest of the set operations
-                    var parts = std.ArrayList(ast.UnionQuery.Part).empty;
-
-                    // If inner_stmt was a Union, add its tails first
-                    if (inner_stmt == .Union) {
-                        for (inner_stmt.Union.tails) |tail| {
-                            try parts.append(self.arena.allocator(), tail);
-                        }
-                    }
-
-                    // Parse additional set operations
-                    while (self.cur.kind == .UNION or self.cur.kind == .INTERSECT or self.cur.kind == .EXCEPT) {
-                        const operation = switch (self.cur.kind) {
-                            .UNION => ast.SetOperation.union_op,
-                            .INTERSECT => ast.SetOperation.intersect,
-                            .EXCEPT => ast.SetOperation.except,
-                            else => unreachable,
-                        };
-                        self.advance();
-                        var all = false;
-                        var distinct = false;
-                        if (self.cur.kind == .ALL) {
-                            all = true;
-                            self.advance();
-                        } else if (self.cur.kind == .DISTINCT) {
-                            distinct = true;
-                            self.advance();
-                        }
-                        const q = try self.parseQuery();
-                        try parts.append(self.arena.allocator(), .{ .operation = operation, .all = all, .distinct = distinct, .query = q });
-                    }
-
-                    break :blk_paren .{ .Union = .{
-                        .first = first,
-                        .tails = try parts.toOwnedSlice(self.arena.allocator()),
-                        .order_by = null,
-                        .limit = null,
-                        .offset = null,
-                    } };
+                if (self.atSetOperator()) {
+                    try self.forStatementAsQuery(&inner_stmt);
+                    if (inner_stmt == .Query) liftForPaging(&inner_stmt.Query);
+                    break :blk_paren try self.parseAfterParenthesised(&inner_stmt);
                 }
 
                 // No set operations, just return the inner statement
@@ -2387,6 +2426,31 @@ pub const Parser = struct {
             },
             else => return error.UnexpectedToken,
         });
+    }
+
+    /// The set operations after a parenthesised operand (`inner`). The ORDER
+    /// BY and page clauses of a parenthesised set operation apply to what the
+    /// parentheses group (`ast.SetWindow`), not to what follows.
+    noinline fn parseAfterParenthesised(self: *Parser, inner: *const ast.Statement) ParserError!ast.Statement {
+        const a = self.arena.allocator();
+        var first: ast.Query = undefined;
+        var parts = std.ArrayList(ast.UnionQuery.Part).empty;
+        var windows = std.ArrayList(ast.SetWindow).empty;
+        var group: ast.SetWindow = .{};
+        switch (inner.*) {
+            // A single query keeps its own ORDER BY and page clauses: they are
+            // applied over its own variables, as when it stands alone.
+            .Query => |q| first = q,
+            .Union => |u| {
+                first = u.first;
+                try parts.appendSlice(a, u.tails);
+                try windows.appendSlice(a, u.inner_windows);
+                group = .{ .after_tails = u.tails.len, .order_by = u.order_by, .limit = u.limit, .offset = u.offset, .limit_param = u.limit_param, .offset_param = u.offset_param };
+            },
+            else => return error.UnexpectedToken,
+        }
+        if (!group.isEmpty()) try windows.append(a, group);
+        return self.parseSetOperations(&first, &parts, try windows.toOwnedSlice(a));
     }
 
     /// The ORDER BY, LIMIT and OFFSET / SKIP after a RETURN of `return_len`
@@ -2475,111 +2539,125 @@ pub const Parser = struct {
         return .{ .order_by = ord, .limit = limit, .offset = offset, .limit_param = limit_param, .offset_param = offset_param };
     }
 
-    fn handleQueryResult(self: *Parser, first: ast.Query) ParserError!ast.Statement {
-        if (self.cur.kind == .UNION or self.cur.kind == .INTERSECT or self.cur.kind == .EXCEPT) {
+    fn handleQueryResult(self: *Parser, query: ast.Query) ParserError!ast.Statement {
+        if (self.atSetOperator()) {
+            var first = query;
+            liftForPaging(&first);
             // CANARY: REQ=REQ-GQL-100; FEATURE="UNION Query Operations"; ASPECT=Parser; STATUS=TESTED; TEST=gql_conformance.T1; OWNER=parser; UPDATED=2025-10-14
-            // When we have set operations, individual queries should not have their own ORDER BY/LIMIT/OFFSET
-            // Those clauses apply to the entire set operation result
-            // If the first query has these, they should be moved to the UNION level
-            var first_query = first;
-            var order_by: ?*ast.OrderBy = null;
-            if (first.order_by) |ord| {
-                const order_by_ptr = try self.arena.allocator().create(ast.OrderBy);
-                order_by_ptr.* = ord;
-                order_by = order_by_ptr;
-            }
-            var limit_val: ?u64 = if (first.limit) |l| @as(u64, @intCast(l)) else null;
-            var offset_val: ?u64 = if (first.offset) |o| @as(u64, @intCast(o)) else null;
-            var limit_param: ?[]const u8 = first.limit_param;
-            var offset_param: ?[]const u8 = first.offset_param;
-            first_query.order_by = null;
-            first_query.limit = null;
-            first_query.offset = null;
-            first_query.limit_param = null;
-            first_query.offset_param = null;
-
+            // The first operand keeps its own ORDER BY and page clauses.
             var parts = std.ArrayList(ast.UnionQuery.Part).empty;
-            while (self.cur.kind == .UNION or self.cur.kind == .INTERSECT or self.cur.kind == .EXCEPT) {
-                const operation = switch (self.cur.kind) {
-                    .UNION => ast.SetOperation.union_op,
-                    .INTERSECT => ast.SetOperation.intersect,
-                    .EXCEPT => ast.SetOperation.except,
-                    else => unreachable,
-                };
+            return self.parseSetOperations(&first, &parts, &.{});
+        }
+        return .{ .Query = query };
+    }
+
+    /// The set operations after `first` and `parts`, and the ORDER BY and page
+    /// clauses of the whole result.
+    noinline fn parseSetOperations(
+        self: *Parser,
+        first: *const ast.Query,
+        parts: *std.ArrayList(ast.UnionQuery.Part),
+        inner_windows: []const ast.SetWindow,
+    ) ParserError!ast.Statement {
+        var order_by: ?*ast.OrderBy = null;
+        var limit_val: ?u64 = null;
+        var offset_val: ?u64 = null;
+        var limit_param: ?[]const u8 = null;
+        var offset_param: ?[]const u8 = null;
+        while (self.cur.kind == .UNION or self.cur.kind == .INTERSECT or self.cur.kind == .EXCEPT) {
+            const operation = switch (self.cur.kind) {
+                .UNION => ast.SetOperation.union_op,
+                .INTERSECT => ast.SetOperation.intersect,
+                .EXCEPT => ast.SetOperation.except,
+                else => unreachable,
+            };
+            self.advance();
+            var all = false;
+            var distinct = false;
+            if (self.cur.kind == .ALL) {
+                all = true;
                 self.advance();
-                var all = false;
-                var distinct = false;
-                if (self.cur.kind == .ALL) {
-                    all = true;
-                    self.advance();
-                } else if (self.cur.kind == .DISTINCT) {
-                    distinct = true;
-                    self.advance();
+            } else if (self.cur.kind == .DISTINCT) {
+                distinct = true;
+                self.advance();
+            }
+            // Disallow both modifiers at once
+            if (self.cur.kind == .ALL or self.cur.kind == .DISTINCT) return self.unexpected("both ALL and DISTINCT specified");
+            // A parenthesised operand (a Geode extension) is one query, with its
+            // own ORDER BY and page clauses.
+            const parenthesised = self.cur.kind == .l_paren;
+            if (parenthesised) self.advance();
+            const nested = "a parenthesised right operand holds one query: a nested group or set operation inside it is not supported";
+            if (parenthesised and self.cur.kind == .l_paren) return self.unexpected(nested);
+            var q = try self.parseQuery();
+            if (parenthesised) {
+                if (self.cur.kind == .UNION or self.cur.kind == .INTERSECT or self.cur.kind == .EXCEPT) return self.unexpected(nested);
+                _ = try self.expect(.r_paren);
+                try parts.append(self.arena.allocator(), .{ .operation = operation, .all = all, .distinct = distinct, .query = q });
+                continue;
+            }
+            // An operand followed by another owns its ORDER BY and page
+            // clauses (ISO/IEC 39075:2024 14.2, 14.10). Those after the last
+            // operand order and page the combined result.
+            liftForPaging(&q);
+            if (self.cur.kind != .UNION and self.cur.kind != .INTERSECT and self.cur.kind != .EXCEPT) {
+                if (q.order_by) |ord| {
+                    const order_by_ptr = try self.arena.allocator().create(ast.OrderBy);
+                    order_by_ptr.* = ord;
+                    order_by = order_by_ptr;
                 }
-                // Disallow both modifiers at once
-                if (self.cur.kind == .ALL or self.cur.kind == .DISTINCT) return self.unexpected("both ALL and DISTINCT specified");
-                var q = try self.parseQuery();
-                // If this is the last part and it has ORDER BY/LIMIT/OFFSET, use those for the UNION level
-                if (self.cur.kind != .UNION and self.cur.kind != .INTERSECT and self.cur.kind != .EXCEPT) {
-                    if (q.order_by) |ord| {
-                        const order_by_ptr = try self.arena.allocator().create(ast.OrderBy);
-                        order_by_ptr.* = ord;
-                        order_by = order_by_ptr;
-                    }
-                    if (q.limit) |lim| limit_val = @intCast(lim);
-                    if (q.offset) |off| offset_val = @intCast(off);
-                    if (q.limit_param) |p| limit_param = p;
-                    if (q.offset_param) |p| offset_param = p;
-                }
-                // Strip ORDER BY/LIMIT/OFFSET from tail queries - they apply at set operation level
+                if (q.limit) |lim| limit_val = @intCast(lim);
+                if (q.offset) |off| offset_val = @intCast(off);
+                if (q.limit_param) |p| limit_param = p;
+                if (q.offset_param) |p| offset_param = p;
                 q.order_by = null;
                 q.limit = null;
                 q.offset = null;
                 q.limit_param = null;
                 q.offset_param = null;
-                try parts.append(self.arena.allocator(), .{ .operation = operation, .all = all, .distinct = distinct, .query = q });
             }
-
-            // Parse optional ORDER BY, LIMIT, OFFSET after set operations (if not already set from last query)
-
-            if (self.cur.kind == .ORDER) {
-                self.advance();
-                _ = try self.expect(.BY);
-                var keys = std.ArrayList(ast.OrderBy.OrderKey).empty;
-                while (true) {
-                    const key_expr = try self.parseOrExpr();
-                    const mods = try self.parseOrderKeyModifiers();
-                    try keys.append(self.arena.allocator(), .{ .expr = key_expr, .desc = mods.desc, .nulls = mods.nulls });
-                    if (self.cur.kind != .comma) break;
-                    self.advance();
-                }
-                const order_by_ptr = try self.arena.allocator().create(ast.OrderBy);
-                order_by_ptr.* = .{ .keys = try keys.toOwnedSlice(self.arena.allocator()) };
-                order_by = order_by_ptr;
-            }
-
-            // SONNY-6555 item 6: OFFSET / SKIP before LIMIT (14.9).
-            const page = try self.parsePageClauses();
-            if (page.has_limit) {
-                limit_val = page.limit;
-                limit_param = page.limit_param;
-            }
-            if (page.has_offset) {
-                offset_val = page.offset;
-                offset_param = page.offset_param;
-            }
-
-            return .{ .Union = .{
-                .first = first_query,
-                .tails = try parts.toOwnedSlice(self.arena.allocator()),
-                .order_by = order_by,
-                .limit = limit_val,
-                .offset = offset_val,
-                .limit_param = limit_param,
-                .offset_param = offset_param,
-            } };
+            try parts.append(self.arena.allocator(), .{ .operation = operation, .all = all, .distinct = distinct, .query = q });
         }
-        return .{ .Query = first };
+
+        // Parse optional ORDER BY, LIMIT, OFFSET after set operations (if not already set from last query)
+
+        if (self.cur.kind == .ORDER) {
+            self.advance();
+            _ = try self.expect(.BY);
+            var keys = std.ArrayList(ast.OrderBy.OrderKey).empty;
+            while (true) {
+                const key_expr = try self.parseOrExpr();
+                const mods = try self.parseOrderKeyModifiers();
+                try keys.append(self.arena.allocator(), .{ .expr = key_expr, .desc = mods.desc, .nulls = mods.nulls });
+                if (self.cur.kind != .comma) break;
+                self.advance();
+            }
+            const order_by_ptr = try self.arena.allocator().create(ast.OrderBy);
+            order_by_ptr.* = .{ .keys = try keys.toOwnedSlice(self.arena.allocator()) };
+            order_by = order_by_ptr;
+        }
+
+        // SONNY-6555 item 6: OFFSET / SKIP before LIMIT (14.9).
+        const page = try self.parsePageClauses();
+        if (page.has_limit) {
+            limit_val = page.limit;
+            limit_param = page.limit_param;
+        }
+        if (page.has_offset) {
+            offset_val = page.offset;
+            offset_param = page.offset_param;
+        }
+
+        return .{ .Union = .{
+            .first = first.*,
+            .tails = try parts.toOwnedSlice(self.arena.allocator()),
+            .order_by = order_by,
+            .limit = limit_val,
+            .offset = offset_val,
+            .limit_param = limit_param,
+            .offset_param = offset_param,
+            .inner_windows = inner_windows,
+        } };
     }
 
     /// SONNY-738 (item 0b): a query, parsed into `out` by `parseQueryInto`.
@@ -2696,11 +2774,15 @@ pub const Parser = struct {
         try self.enterQuery();
         defer self.query_depth -= 1;
         if (test_frame_probe) |probe| probe.query_frames[self.query_depth] = @frameAddress();
+        const scope_before = self.for_scope;
+        defer self.for_scope = scope_before;
+        const loop_names: []const []const u8 = if (self.cur.kind == .WITH) &.{} else scope_before;
+        self.for_scope = &.{};
         // SONNY-3190: the SET, REMOVE and CREATE clauses of this part.
         var write_clauses: usize = 0;
         // Parse LET bindings first (LET $var = expr, ...)
         var let_bindings = std.ArrayList(ast.LetBinding).empty;
-        // CANARY: REQ=REQ-SONNY-6613-LEADING-LET; FEATURE="LetStatement"; ASPECT=StatementLeading; STATUS=TESTED; TEST=tests/test_sonny6613_leading_let_unwind.zig; OWNER=parser; UPDATED=2026-11-15
+        // CANARY: REQ=REQ-SONNY-6613-LEADING-LET; FEATURE="LetStatement"; ASPECT=StatementLeading; STATUS=TESTED; TEST=tests/test_sonny6613_leading_let.zig; OWNER=parser; UPDATED=2026-11-15
         // SONNY-6613: ISO/IEC 39075:2024 14.7 <let statement> is a <primitive
         // query statement> (14.4), so a linear query may begin with one:
         // `LET x = 4 RETURN x`. Over the incoming unit table it is the
@@ -2717,13 +2799,34 @@ pub const Parser = struct {
         // its own stack slot (SONNY-3133's depth guard counts this frame).
         defer if (let_stages) |stages| finishLetStages(stages, let_tail, out);
         errdefer let_stages = null;
-        if (self.cur.kind == .LET and self.peekKind() != .dollar) {
+        const table_columns = self.table_columns;
+        self.table_columns = null;
+        const cte_names = self.cte_names;
+        self.cte_names = .empty;
+        if (table_columns) |columns| {
+            // `VALUES ... AS (v) LET ...` is `WITH v LET ...` over its rows.
+            const items = try self.arena.allocator().alloc(ast.ReturnItem, columns.len);
+            for (columns, items) |name, *item| item.* = .{ .expr = .{ .Ident = .{ .orig = name, .cnf = name } }, .alias = null };
+            leading_let_items = items;
+        } else if (self.cur.kind == .LET and self.peekKind() != .dollar) {
             self.advance();
             var items = std.ArrayList(ast.ReturnItem).empty;
+            var defined: std.StringHashMapUnmanaged(void) = .empty;
             while (true) {
                 const var_name = try self.expectBindingName("a variable");
+                try self.defineLetName(&defined, var_name);
+                if (cte_names.contains(var_name)) {
+                    self.last_error = try std.fmt.allocPrint(self.arena.allocator(), "variable '{s}' is already bound: a LET defines a new variable (ISO/IEC 39075:2024 14.7), and it is the name of a common table expression of the WITH before it", .{var_name});
+                    return error.VariableAlreadyBound;
+                }
                 _ = try self.expect(.eq);
-                try items.append(self.arena.allocator(), .{ .expr = try self.parseOrExpr(), .alias = var_name });
+                const value = try self.parseOrExpr();
+                // It is evaluated for one row, where `count(*)` was 1.
+                if (grouped_having.containsAggregate(value)) {
+                    self.last_error = "an aggregate function is not allowed in a LET: compute it as an item of a WITH or RETURN first";
+                    return error.AggregateInRowFilter;
+                }
+                try items.append(self.arena.allocator(), .{ .expr = value, .alias = var_name });
                 if (self.cur.kind != .comma) break;
                 self.advance();
             }
@@ -2735,7 +2838,7 @@ pub const Parser = struct {
                 leading_let_items = null;
             }
         }
-        if (self.cur.kind == .LET) {
+        if (self.cur.kind == .LET and self.peekKind() == .dollar) {
             self.advance();
             while (true) {
                 // Parse $variable
@@ -2782,6 +2885,7 @@ pub const Parser = struct {
             } else false;
             var witems = std.ArrayList(ast.ReturnItem).empty;
             try self.parseProjectionItems(&witems);
+            try self.refuseRepeatedWithName(witems.items);
 
             // Parse optional ORDER BY, LIMIT, OFFSET after WITH items
             var with_order_by: ?*ast.OrderBy = null;
@@ -2836,38 +2940,6 @@ pub const Parser = struct {
                 initial_where_expr = try self.parseOrExpr();
             }
 
-            // Check for FOR after initial WITH clause
-            if (self.cur.kind == .FOR) {
-                // Parse FOR statement and store it in the query
-                const for_stmt = try self.parseForStatement();
-                // Allocate ForStatement on arena
-                const for_ptr = try self.arena.allocator().create(ast.ForStatement);
-                for_ptr.* = for_stmt.For;
-
-                out.* = ast.Query{
-                    .optional_match = false,
-                    .match = .{ .chains = &.{} }, // Empty match pattern
-                    .create_pattern = null,
-                    .where_clause = null,
-                    .with_clause = initial_with_clause,
-                    .set_clauses = &.{},
-                    .remove_clauses = &.{},
-                    .ret = for_stmt.For.return_clause orelse .{ .items = &.{}, .distinct = false },
-                    .order_by = for_stmt.For.order_by,
-                    .offset = for_stmt.For.offset,
-                    .limit = for_stmt.For.limit,
-                    .next_query = null,
-                    .group_by = null,
-                    .having = null,
-                    .for_statement = for_ptr,
-                    // SONNY-3183: the WITH's WHERE, which nothing applies
-                    // before a FOR: the write-shape allowlist refuses a FOR
-                    // that writes after one.
-                    .initial_where = initial_where_expr,
-                };
-                return;
-            }
-
             // CANARY: REQ=REQ-GQL-WITH-CHAIN-003; FEATURE="ConsecutiveWithClauses"; ASPECT=ParserSupport; STATUS=TESTED; TEST=geodetestlab/specs/gql_query_comprehensive.yml; OWNER=parser; UPDATED=2025-12-24
             // Check for another WITH after initial WITH (chained WITH clauses without MATCH)
             // e.g., WITH 'Alice' AS n WITH n AS n2 RETURN n2
@@ -2877,6 +2949,29 @@ pub const Parser = struct {
                 // Allocate on arena and store pointer
                 const next_ptr = try self.arena.allocator().create(ast.Query);
                 next_ptr.* = next_query;
+
+                // CANARY: REQ=REQ-AUDIT-WITH-WHERE-CHAIN; FEATURE="ConsecutiveWithClauses"; ASPECT=OwnWhereAndPage; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=parser; UPDATED=2026-12-23
+                // The WHERE and the page of a WITH followed by another are
+                // the WITH's: its WHERE sees the WITH's names, and its page
+                // is not the statement's.
+                const wc = initial_with_clause.?;
+                if (initial_where_expr != null or page.has_limit or page.has_offset) if (try self.namedItems(wc.items)) |names| {
+                    out.* = .{
+                        .optional_match = false,
+                        .match = .{ .chains = &.{} },
+                        .where_clause = initial_where_expr,
+                        .with_clause = wc,
+                        .is_initial_with = true,
+                        .initial_with = wc,
+                        .initial_where = initial_where_expr,
+                        .ret = .{ .items = names, .distinct = false },
+                        .order_by = null,
+                        .limit = null,
+                        .offset = null,
+                        .next_query = next_ptr,
+                    };
+                    return;
+                };
 
                 // Return a query with initial_with_clause and next_query
                 out.* = ast.Query{
@@ -2934,42 +3029,54 @@ pub const Parser = struct {
             }
         }
 
+        // A FOR at the start of the query, or after its LETs or initial WITH:
+        // it extends the one row they make (ISO/IEC 39075:2024 14.8), the
+        // last of a staged LET's parts (`let_tail`) continuing the chain.
+        if (self.cur.kind == .FOR) {
+            try self.parseForPart(if (let_stages != null) null else initial_with_clause orelse try self.starWith(), out);
+            out.let_bindings = try let_bindings.toOwnedSlice(self.arena.allocator());
+            out.initial_where = initial_where_expr;
+            return;
+        }
+
         // Check for SELECT at the beginning (for queries like: SELECT 1 AS x)
         // SELECT maps to RETURN semantics - treat as RETURN to allow variable access
         // When SELECT appears in UNION after CREATE, it should access CREATE variables
         var select_mode = false;
+        var select_distinct = false;
+        var select_after_with: ?[]ast.ReturnItem = null;
         if (self.cur.kind == .SELECT) {
             select_mode = true;
             self.advance();
-            var distinct = false;
             if (self.cur.kind == .DISTINCT) {
-                distinct = true;
+                select_distinct = true;
                 self.advance();
             }
             var items = std.ArrayList(ast.ReturnItem).empty;
             try self.parseProjectionItems(&items);
 
-            // Instead of returning immediately, store as initial_with_clause
-            // This allows SELECT to access variables from enclosing scope (like CREATE variables in UNION)
-            initial_with_clause = .{
-                .items = try items.toOwnedSlice(self.arena.allocator()),
-                .order_by = null,
-                .limit = null,
-                .offset = null,
+            const select_items = try items.toOwnedSlice(self.arena.allocator());
+            const ends_part = switch (self.cur.kind) {
+                .eof, .semicolon, .r_paren, .r_brace, .GROUP, .HAVING, .ORDER, .LIMIT, .OFFSET, .SKIP, .NEXT => true,
+                else => self.atSetOperator(),
             };
+            if (initial_with_clause != null and ends_part) {
+                // After a WITH, SELECT is its RETURN: the WITH was dropped.
+                // One that a clause follows stays a projection, which no
+                // write may follow (`select_projection`).
+                select_mode = false;
+                select_after_with = select_items;
+            } else {
+                // Instead of returning immediately, store as initial_with_clause
+                // This allows SELECT to access variables from enclosing scope (like CREATE variables in UNION)
+                initial_with_clause = .{
+                    .items = select_items,
+                    .order_by = null,
+                    .limit = null,
+                    .offset = null,
+                };
+            }
             // Continue parsing - SELECT acts like WITH, making variables available to RETURN
-        }
-
-        // Check for UNWIND clause
-        // UNWIND list_expr AS variable
-        var unwind_clause: ?ast.UnwindClause = null;
-        if (self.cur.kind == .UNWIND) {
-            self.has_unwind = true;
-            self.advance();
-            const list_expr = try self.parseOrExpr();
-            _ = try self.expect(.AS);
-            const var_name = try self.expectBindingName("a variable"); // SONNY-6564
-            unwind_clause = .{ .list_expr = list_expr, .variable = var_name };
         }
 
         // Check for CALL { subquery } at the beginning
@@ -2991,9 +3098,14 @@ pub const Parser = struct {
                 const inner_query_ptr = try self.arena.allocator().create(ast.Query);
                 inner_query_ptr.* = inner_query;
                 initial_call_subquery = inner_query_ptr;
+                try self.refuseClauseAfterChainedCall();
 
                 // Continue parsing - don't return yet, let the rest of parseQuery handle
                 // any WITH/WHERE/RETURN that follows
+            } else if (self.call_extends_rows or initial_with_clause != null or let_bindings.items.len != 0) {
+                // The CALL extends the rows before it: parsed below, as after
+                // a MATCH.
+                self.call_extends_rows = false;
             } else {
                 // Regular procedure CALL - return empty query for now
                 // This will be handled elsewhere in the query body
@@ -3021,10 +3133,10 @@ pub const Parser = struct {
         // Check for CREATE at the beginning - support multiple consecutive CREATE clauses
         // e.g., CREATE (a:Node) CREATE (b:Node) WITH 1 AS x ...
         // CANARY: REQ=REQ-GQL-MULTI-CREATE-001; FEATURE="MultipleConsecutiveCreate"; ASPECT=Parser; STATUS=TESTED; TEST=geodetestlab/specs/gql_data_modification_comprehensive.yml; OWNER=parser; UPDATED=2025-12-27
-        if (self.cur.kind == .CREATE) {
+        if (self.atInsert()) {
             have_create = true;
             var create_chains = std.ArrayList(ast.Chain).empty;
-            while (self.cur.kind == .CREATE) {
+            while (self.atInsert()) {
                 try self.countWriteClause(&write_clauses);
                 self.advance();
                 const cp = try self.parseGraphPattern();
@@ -3277,10 +3389,10 @@ pub const Parser = struct {
 
             // After MATCH ... WHERE, check for CREATE - support multiple CREATE clauses
             // e.g., MATCH (a), (b), (c) CREATE (a)-[:R]->(b) CREATE (a)-[:R]->(c)
-            if (self.cur.kind == .CREATE) {
+            if (self.atInsert()) {
                 have_create = true;
                 var create_chains = std.ArrayList(ast.Chain).empty;
-                while (self.cur.kind == .CREATE) {
+                while (self.atInsert()) {
                     try self.countWriteClause(&write_clauses);
                     self.advance();
                     const cp = try self.parseGraphPattern();
@@ -3313,6 +3425,11 @@ pub const Parser = struct {
         const final_filter: ?ast.Expr = try self.parseFilterStatements();
         // SONNY-6467 (3): with the FILTER statements between MATCH statements.
         var filter_expr: ?ast.Expr = if (between_filter) |earlier| (if (final_filter) |later| try self.makeBinary(.And, earlier, later) else earlier) else final_filter;
+        // With no pattern to filter, a FILTER keeps rows as a WHERE does.
+        if (!have_match and !have_create) if (filter_expr) |f| {
+            where_expr = if (where_expr) |w| try self.makeBinary(.And, w, f) else f;
+            filter_expr = null;
+        };
 
         // Parse inline LET clause (after MATCH/WHERE/FILTER, before WITH/RETURN)
         // Syntax: MATCH ... LET var1 = expr1, var2 = expr2 RETURN ...
@@ -3320,9 +3437,11 @@ pub const Parser = struct {
         var inline_let_bindings = std.ArrayList(ast.LetBinding).empty;
         if (self.cur.kind == .LET) {
             self.advance();
+            var defined: std.StringHashMapUnmanaged(void) = .empty;
             while (true) {
                 // Parse variable name (no $ prefix for inline LET)
                 const var_name = try self.expectBindingName("a variable"); // SONNY-6564
+                try self.defineLetName(&defined, var_name);
                 _ = try self.expect(.eq);
                 const value_expr = try self.parseOrExpr();
                 try inline_let_bindings.append(self.arena.allocator(), .{ .variable = var_name, .value = value_expr });
@@ -3338,6 +3457,17 @@ pub const Parser = struct {
         // Optional WITH projection forwarding (works for both MATCH and CREATE)
         // CANARY: REQ=REQ-GQL-CHAIN; FEATURE="Query Chaining via WITH"; ASPECT=Parser; STATUS=TESTED; TEST=graph_algorithms; OWNER=parser; UPDATED=2025-10-10
         var next_query_ptr: ?*ast.Query = null;
+        // What the parts before the MATCH pass on is read after the LET too.
+        const before_match: []const []const u8 = if (let_stages) |stages|
+            try self.itemNames(stages[stages.len - 1].ret.items)
+        else if (initial_with_clause) |iw|
+            (if (isStarOnly(iw.items)) loop_names else try self.itemNames(iw.items))
+        else
+            loop_names;
+        // `WITH * MATCH`, and a MATCH in a later part of the chain: which names
+        // those are is known at run time only.
+        const after_star = let_stages == null and loop_names.len == 0 and
+            (if (initial_with_clause) |iw| isStarOnly(iw.items) else self.query_depth > 1);
         if (have_match and self.cur.kind == .FILTER and inline_let_bindings.items.len > 0 and !have_create and merge_statement == null) {
             // CANARY: REQ=REQ-SONNY-6467-FILTER-AFTER-LET; FEATURE="FilterStatement"; ASPECT=AfterInlineLet; STATUS=TESTED; TEST=tests/test_sonny6467_query_residuals.zig; OWNER=parser; UPDATED=2026-11-13
             // SONNY-6467 (3): ISO/IEC 39075:2024 14.6 <filter statement> is a
@@ -3347,7 +3477,8 @@ pub const Parser = struct {
             // carries every row with the LET's values, and its WHERE keeps the
             // rows the FILTER keeps.
             const condition = (try self.parseFilterStatements()).?;
-            with_clause = .{ .items = try self.patternAndLetItems(pat, inline_let_bindings.items) };
+            const named = try self.patternAndLetItems(pat, inline_let_bindings.items, before_match);
+            with_clause = .{ .items = if (after_star) try self.starAndLetItems(inline_let_bindings.items) else named };
             // The WHERE and the FILTERs before the LET filter the pattern's
             // rows; `where_clause` joins them with the WITH's (SONNY-3140).
             var before: ?ast.Expr = where_expr;
@@ -3356,13 +3487,28 @@ pub const Parser = struct {
             pre_with_where = before;
             with_where = condition;
             where_expr = if (before) |cond1| try self.makeBinary(.And, cond1, condition) else condition;
+            self.for_scope = try self.itemNames(named);
+            if (self.cur.kind == .FOR) next_query_ptr = try self.parseForContinuation();
+        } else if (!have_match and self.cur.kind == .FILTER and inline_let_bindings.items.len > 0 and !have_create and merge_statement == null) {
+            // The same with no pattern before the LET (`WITH .. LET .. FILTER`,
+            // `.. NEXT LET .. FILTER`): the WITH carries every incoming
+            // variable too. It was a syntax error.
+            with_clause = .{ .items = try self.starAndLetItems(inline_let_bindings.items) };
+            pre_with_where = where_expr;
+            with_where = (try self.parseFilterStatements()).?;
+            where_expr = if (where_expr) |w| try self.makeBinary(.And, w, with_where.?) else with_where;
         } else if (have_match and self.cur.kind == .FOR and !have_create and merge_statement == null) {
             // ISO/IEC 39075: a FOR after a MATCH extends each matched row
             // (`MATCH (n) FOR x IN n.list RETURN sum(x)`). It is the chain
             // `MATCH ... WITH <its variables> FOR ...`, whose FOR runs over
             // every row of the MATCH; it was a syntax error.
-            with_clause = .{ .items = try self.patternVariableItems(pat) };
+            // The FILTERs and LETs between them belong to the MATCH's rows.
+            const named = try self.patternAndLetItems(pat, inline_let_bindings.items, before_match);
+            with_clause = .{ .items = if (after_star) try self.starAndLetItems(inline_let_bindings.items) else named };
+            if (filter_expr) |f| where_expr = if (where_expr) |w| try self.makeBinary(.And, w, f) else f;
+            filter_expr = null;
             pre_with_where = where_expr;
+            self.for_scope = try self.itemNames(named);
             next_query_ptr = try self.parseForContinuation();
         } else if (self.cur.kind == .WITH) {
             self.advance();
@@ -3373,6 +3519,7 @@ pub const Parser = struct {
             } else false;
             var witems = std.ArrayList(ast.ReturnItem).empty;
             try self.parseProjectionItems(&witems);
+            try self.refuseRepeatedWithName(witems.items);
 
             // Parse optional ORDER BY, LIMIT, OFFSET after WITH items
             var with_order_by: ?*ast.OrderBy = null;
@@ -3437,9 +3584,10 @@ pub const Parser = struct {
             // If we see WITH, MATCH, CREATE, or FOR after WITH, parse it as a chained query or statement
             // SONNY-6337: and OPTIONAL MATCH (`MATCH (q) WITH q OPTIONAL MATCH
             // (q)-[:S]->(t)`), which was a syntax error.
-            if (self.cur.kind == .WITH or self.cur.kind == .MATCH or self.cur.kind == .OPTIONAL or self.cur.kind == .CREATE or self.cur.kind == .FOR or self.cur.kind == .MERGE) {
+            if (self.cur.kind == .WITH or self.cur.kind == .MATCH or self.cur.kind == .OPTIONAL or self.atInsert() or self.cur.kind == .FOR or self.cur.kind == .MERGE) {
                 if (self.cur.kind == .FOR) {
                     // FOR needs special handling as it's a statement, not a query
+                    self.for_scope = try self.itemNames(witems.items);
                     next_query_ptr = try self.parseForContinuation();
                 } else if (self.cur.kind == .MERGE) {
                     // GAP #57: MERGE needs special handling as it's a statement, not a query.
@@ -3480,6 +3628,7 @@ pub const Parser = struct {
                 // The WITH clause serves as an implicit RETURN for passing bindings forward
             }
         }
+        try self.refuseClauseAfterLet(inline_let_bindings.items.len != 0, with_where != null);
         // GROUP BY (optional)
         if (self.cur.kind == .GROUP) {
             self.advance();
@@ -3501,7 +3650,7 @@ pub const Parser = struct {
             // A CREATE or MERGE after a WITH's GROUP BY / HAVING is a chained
             // part of its own, which the write-shape allowlist refuses (0A000);
             // it was a syntax error (the statement ended at it).
-            if (with_clause != null and next_query_ptr == null and (self.cur.kind == .CREATE or self.cur.kind == .MERGE)) {
+            if (with_clause != null and next_query_ptr == null and (self.atInsert() or self.cur.kind == .MERGE)) {
                 next_query_ptr = try self.parseWriteContinuation();
             }
         }
@@ -3573,13 +3722,13 @@ pub const Parser = struct {
             // the write-shape validator refuses it (the executors run all of
             // a statement's CREATE before its DELETE).
             // SONNY-3190: one list, capped.
-            if (self.cur.kind == .CREATE) {
+            if (self.atInsert()) {
                 var all = std.ArrayList(ast.Chain).empty;
                 if (create_pattern) |earlier| {
                     split_create = true;
                     try all.appendSlice(self.arena.allocator(), earlier.chains);
                 }
-                while (self.cur.kind == .CREATE) {
+                while (self.atInsert()) {
                     try self.countWriteClause(&write_clauses);
                     self.advance();
                     const cp = try self.parseGraphPattern();
@@ -3687,10 +3836,13 @@ pub const Parser = struct {
             // Query chaining: WITH followed by MATCH/CREATE
             // Use WITH items as implicit RETURN to pass bindings forward
             return_clause = .{ .items = with_clause.?.items, .distinct = false };
+        } else if (select_after_with) |items| {
+            return_clause = .{ .items = items, .distinct = select_distinct };
+            return_grouping = group_by != null or having_expr != null;
         } else if (select_mode and initial_with_clause != null) {
             // SELECT was parsed and stored in initial_with_clause
             // Use SELECT items as implicit RETURN
-            return_clause = .{ .items = initial_with_clause.?.items, .distinct = false };
+            return_clause = .{ .items = initial_with_clause.?.items, .distinct = select_distinct };
         } else if (!have_match and !have_create) {
             // No pattern - check if we have RETURN
             if (self.cur.kind != .RETURN) {
@@ -3702,6 +3854,18 @@ pub const Parser = struct {
             // No SET/REMOVE/CREATE, no chaining, and no RETURN - error
             _ = try self.expect(.RETURN);
             unreachable;
+        }
+
+        // CANARY: REQ=REQ-AUDIT-FILTER-BEFORE-WRITE; FEATURE="FilterStatement"; ASPECT=MatchFilterWrite; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=parser; UPDATED=2026-12-22
+        // A FILTER between a MATCH and its write keeps the matched rows its
+        // condition holds for (ISO/IEC 39075:2024 14.6), as the MATCH's WHERE
+        // does. After an OPTIONAL MATCH the two differ: refused as before.
+        if (filter_expr) |f| {
+            const writes = create_pattern != null or merge_statement != null or set_clauses.len != 0 or remove_clauses.len != 0 or delete_items.len != 0;
+            if (writes and have_match and !optional_match and with_clause == null and initial_with_clause == null) {
+                where_expr = if (where_expr) |w| try self.makeBinary(.And, w, f) else f;
+                filter_expr = null;
+            }
         }
 
         const page = try self.parseOrderAndPage(return_clause.items.len);
@@ -3753,7 +3917,6 @@ pub const Parser = struct {
             .call_clause = call_clause,
             .next_query = next_query_ptr, // Query chaining support
             .initial_call_subquery = initial_call_subquery,
-            .unwind_clause = unwind_clause,
             .merge_statement = merge_statement,
         };
     }
@@ -3789,32 +3952,29 @@ pub const Parser = struct {
         return false;
     }
 
+    /// A path mode word, when one begins here (not a path variable so named).
+    fn parsePathMode(self: *Parser) ?ast.PathMode {
+        const mode: ast.PathMode = switch (self.cur.kind) {
+            .WALK => .walk,
+            .TRAIL => .trail,
+            .ACYCLIC => .acyclic,
+            .SIMPLE => .simple,
+            else => return null,
+        };
+        if (self.peekKind() == .eq) return null;
+        self.advance();
+        return mode;
+    }
+
     fn parseGraphPattern(self: *Parser) ParserError!ast.GraphPattern {
         var chains = std.ArrayList(ast.Chain).empty;
 
-        // CANARY: REQ=REQ-GQL-PATH-MODES-003; FEATURE="GQL Path Mode Parsing"; ASPECT=Parser; STATUS=TESTED; TEST=geodetestlab/specs/gql_pattern_matching_comprehensive.yml; OWNER=parser; UPDATED=2026-01-08
-        // Check for path mode specifier (WALK, TRAIL, ACYCLIC, SIMPLE) before the pattern
-        var path_mode: ast.PathMode = .walk;
-        var path_mode_explicit = false;
-        if (self.cur.kind == .WALK) {
-            self.advance();
-            path_mode = .walk;
-            path_mode_explicit = true;
-        } else if (self.cur.kind == .TRAIL) {
-            self.advance();
-            path_mode = .trail;
-            path_mode_explicit = true;
-        } else if (self.cur.kind == .ACYCLIC) {
-            self.advance();
-            path_mode = .acyclic;
-            path_mode_explicit = true;
-        } else if (self.cur.kind == .SIMPLE) {
-            self.advance();
-            path_mode = .simple;
-            path_mode_explicit = true;
-        }
-
         while (true) {
+            // CANARY: REQ=REQ-GQL-PATH-MODES-003; FEATURE="GQL Path Mode Parsing"; ASPECT=Parser; STATUS=TESTED; TEST=tests/test_audit_query_review.zig; OWNER=parser; UPDATED=2026-12-22
+            // ISO/IEC 39075:2024 16.3: each path pattern has its own <path
+            // pattern prefix>, after its path variable declaration. The
+            // prefix before the declaration is Geode's extension.
+            var mode = self.parsePathMode();
             // parse a chain with one-or-more hops
             var hops = std.ArrayList(ast.Hop).empty;
             // Optional path alias: ident '=' before a node pattern or shortestPath function
@@ -3825,6 +3985,10 @@ pub const Parser = struct {
             if ((self.isBindingName(self.cur) or self.isReservedWordToken(self.cur) or self.isDoubleQuoted(self.cur)) and self.peekKind() == .eq) {
                 chain_name = try self.expectBindingName("a path variable");
                 _ = try self.expect(.eq);
+                if (self.parsePathMode()) |m| {
+                    if (mode != null) return self.unexpected("a path pattern takes one path mode");
+                    mode = m;
+                }
 
                 // Check if this is a shortestPath or allShortestPaths function call
                 if (self.cur.kind == .identifier) {
@@ -3851,8 +4015,10 @@ pub const Parser = struct {
                             var modified_chain = chain;
                             modified_chain.name = chain_name;
                             modified_chain.is_shortest = true;
-                            modified_chain.path_mode = path_mode;
-                            modified_chain.path_mode_explicit = path_mode_explicit;
+                            if (mode) |m| {
+                                modified_chain.path_mode = m;
+                                modified_chain.path_mode_explicit = true;
+                            }
                             try chains.append(self.arena.allocator(), modified_chain);
                         }
 
@@ -4001,7 +4167,7 @@ pub const Parser = struct {
             if (owned_hops.len == 0) {
                 head = left;
             }
-            try chains.append(self.arena.allocator(), .{ .name = chain_name, .hops = owned_hops, .head = head, .path_mode = path_mode, .path_mode_explicit = path_mode_explicit });
+            try chains.append(self.arena.allocator(), .{ .name = chain_name, .hops = owned_hops, .head = head, .path_mode = mode orelse .walk, .path_mode_explicit = mode != null });
             // comma-separated chains
             if (self.cur.kind != .comma) break;
             self.advance();
@@ -4210,6 +4376,50 @@ pub const Parser = struct {
         }
         _ = try self.expect(.r_brace);
         return try list.toOwnedSlice(self.arena.allocator());
+    }
+
+    /// The name a later reference reads `item` by: its alias, or the
+    /// variable, property or function it names. Null for any other expression.
+    fn givenName(item: ast.ReturnItem) ?[]const u8 {
+        const name = item.boundName();
+        if (item.alias == null and std.mem.eql(u8, name, "expr")) return null;
+        return name;
+    }
+
+    const Reference = struct { variable: []const u8, property: []const u8 = "" };
+
+    /// What a variable or a property reference reads, or null.
+    fn reference(expr: ast.Expr) ?Reference {
+        return switch (expr) {
+            .Ident => |ident| .{ .variable = ident.orig },
+            .PropertyAccess => |prop| .{ .variable = prop.object, .property = prop.property },
+            .Member => |mem| if (mem.target.* == .Ident) .{ .variable = mem.target.Ident.orig, .property = mem.field } else null,
+            else => null,
+        };
+    }
+
+    /// Two WITH items of one name would make a later reference to it read
+    /// whichever came first. The same reference written twice reads the same.
+    fn refuseRepeatedWithName(self: *Parser, items: []const ast.ReturnItem) ParserError!void {
+        for (items, 0..) |item, i| {
+            const name = givenName(item) orelse continue;
+            if (std.mem.eql(u8, name, "*")) continue;
+            for (items[0..i]) |earlier| {
+                if (!std.mem.eql(u8, givenName(earlier) orelse continue, name)) continue;
+                if (item.alias == null and earlier.alias == null) {
+                    if (reference(item.expr)) |a| if (reference(earlier.expr)) |b| {
+                        if (std.mem.eql(u8, a.variable, b.variable) and std.mem.eql(u8, a.property, b.property)) continue;
+                    };
+                }
+                return self.unexpected("two items of a WITH, or of a RETURN before NEXT, have the same name; give them different names with AS");
+            }
+        }
+    }
+
+    // CANARY: REQ=REQ-AUDIT-LET-SCOPE; FEATURE="LetStatement"; ASPECT=NameDefinedOnce; STATUS=TESTED; TEST=tests/test_audit_let_scope.zig; OWNER=parser; UPDATED=2026-12-24
+    /// `LET a = 1, a = 9` answered the first value.
+    fn defineLetName(self: *Parser, defined: *std.StringHashMapUnmanaged(void), name: []const u8) ParserError!void {
+        if ((try defined.getOrPut(self.arena.allocator(), name)).found_existing) return self.unexpected("a LET defines a variable once: two of its definitions have the same name (ISO/IEC 39075:2024 14.7)");
     }
 
     fn parseProjectionItems(self: *Parser, out: *std.ArrayList(ast.ReturnItem)) ParserError!void {
@@ -4669,6 +4879,49 @@ pub const Parser = struct {
         return left;
     }
 
+    // CANARY: REQ=REQ-AUDIT-EXISTS-FOR; FEATURE="ExistsSubquery"; ASPECT=NestedQueryStartingWithFor; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=parser; UPDATED=2026-12-22
+    /// `EXISTS { FOR ... RETURN ... }` (ISO/IEC 39075:2024 19.4, a nested query
+    /// specification), at the FOR: whether the query has a row, as `1 IN
+    /// (<query> NEXT RETURN 1)`. The NEXT is `desugarNext`'s: the RETURN
+    /// becomes a WITH.
+    noinline fn parseExistsFor(self: *Parser) ParserError!ast.Expr {
+        const src = self.lx.src;
+        const start = @intFromPtr(self.cur.lexeme.ptr) - @intFromPtr(src.ptr);
+        var scan = self.lx.*;
+        var depth: usize = 0;
+        var ret_at: ?usize = null;
+        const end = while (true) {
+            const t = scan.next();
+            const at = @intFromPtr(t.lexeme.ptr) -| @intFromPtr(src.ptr);
+            switch (t.kind) {
+                .eof => return self.unexpected("expected } after EXISTS { FOR ... RETURN ..."),
+                .l_paren, .l_brace, .l_bracket => depth += 1,
+                .r_paren, .r_brace, .r_bracket => {
+                    if (depth == 0) break at;
+                    depth -= 1;
+                },
+                .RETURN => if (depth == 0) {
+                    ret_at = at;
+                },
+                .UNION, .INTERSECT, .EXCEPT => if (depth == 0) return self.refuseShape("a set operation in EXISTS { FOR ... } is not supported: write one EXISTS { } for each operand"),
+                else => {},
+            }
+        };
+        const ret = ret_at orelse return self.unexpected("the query in EXISTS { FOR ... } ends with a RETURN (ISO/IEC 39075:2024 19.4)");
+        const a = self.arena.allocator();
+        const text = try std.mem.concat(a, u8, &.{ src[start..ret], "WITH ", src[ret + "RETURN".len .. end], " RETURN 1 AS found" });
+        self.lx.* = Lexer{ .src = text };
+        self.advance();
+        const qp = try a.create(ast.Query);
+        try self.parseSubqueryInto(qp);
+        if (self.cur.kind != .eof) return self.unexpected("expected } after the query in EXISTS { FOR ... }");
+        self.lx.* = scan;
+        self.advance();
+        const vp = try a.create(ast.Expr);
+        vp.* = .{ .Int = 1 };
+        return .{ .InSubquery = .{ .value = vp, .subquery = qp } };
+    }
+
     fn parseUnaryExpr(self: *Parser) ParserError!ast.Expr {
         // NOT is now handled in parseNotExpr at correct precedence level
         if (self.cur.kind == .EXISTS and self.peekToken() == .l_brace) {
@@ -4679,6 +4932,7 @@ pub const Parser = struct {
             self.advance(); // consume EXISTS
             _ = try self.expect(.l_brace);
 
+            if (self.cur.kind == .FOR) return self.parseExistsFor();
             // Check if this is EXISTS { MATCH pattern } or EXISTS { pattern }
             if (self.cur.kind == .MATCH) {
                 self.advance(); // consume MATCH
@@ -5359,7 +5613,7 @@ pub const Parser = struct {
                 // literal whose first element is negative) from the expression parser.
                 self.advance();
                 var starts_pattern = false;
-                if (self.cur.kind == .l_paren or ((self.isBindingName(self.cur) or self.isReservedWordToken(self.cur)) and self.peekKind() == .eq)) {
+                if ((self.cur.kind == .l_paren and self.parenStartsPattern()) or ((self.isBindingName(self.cur) or self.isReservedWordToken(self.cur)) and self.peekKind() == .eq)) {
                     starts_pattern = true;
                 }
                 if (!starts_pattern) {
@@ -5456,7 +5710,7 @@ pub const Parser = struct {
                     // We'll use a special marker to indicate "return all matched nodes"
                     // The execution engine will interpret this as returning the target node
                     const unicode = @import("../unicode/unicode_tables.zig");
-                    const synthetic_name = "__pattern_target__";
+                    const synthetic_name = ast.pattern_target_name;
                     const cnf = unicode.caseFoldToUpper(self.arena.allocator(), synthetic_name) catch |fold_err| switch (fold_err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => synthetic_name,
@@ -5614,7 +5868,10 @@ pub const Parser = struct {
             .Binary => true, // allow arithmetic expressions
             .Unary => true,
             .Ident => true,
-            .Member => true,
+            .Member, .PropertyAccess, .Index => true,
+            // What these answer is only known when they run.
+            .Case, .PatternCount => true,
+            .SmallIntLit, .BigIntLit, .RealLit => true,
             .Call => true, // allow nested function calls
             .Null => true, // NULL is valid for functions like abs(NULL)
             // ENG-3905: a $param is only known at bind time; the runtime validates it.
@@ -5627,7 +5884,7 @@ pub const Parser = struct {
         return switch (e) {
             .String => true,
             .Ident => true,
-            .Member => true,
+            .Member, .PropertyAccess, .Index, .Case => true,
             .Call => true, // allow nested function calls
             // ENG-3905: a $param is only known at bind time; the runtime validates it.
             .Param => true,
@@ -5890,7 +6147,7 @@ pub const Parser = struct {
             // Handle additional CREATE patterns
             // SONNY-3190: at most `max_write_clauses_per_part` clauses.
             var write_clauses: usize = 1;
-            while (self.cur.kind == .CREATE) {
+            while (self.atInsert()) {
                 try self.countWriteClause(&write_clauses);
                 self.advance();
                 const next_pattern = try self.parseGraphPattern();
@@ -5914,6 +6171,7 @@ pub const Parser = struct {
                 self.advance();
                 var witems = std.ArrayList(ast.ReturnItem).empty;
                 try self.parseProjectionItems(&witems);
+                try self.refuseRepeatedWithName(witems.items);
 
                 // Parse optional ORDER BY, LIMIT, OFFSET after WITH items
                 var with_order_by: ?*ast.OrderBy = null;
@@ -5961,7 +6219,7 @@ pub const Parser = struct {
                 // CANARY: REQ=REQ-GQL-CHAIN; FEATURE="Query Chaining via WITH"; ASPECT=Parser; STATUS=TESTED; TEST=graph_algorithms; OWNER=parser; UPDATED=2026-01-17
                 // Check for query chaining: WITH ... MATCH/CREATE ...
                 // If we see MATCH or CREATE after WITH, parse it as a chained query
-                if (self.cur.kind == .MATCH or self.cur.kind == .CREATE) {
+                if (self.cur.kind == .MATCH or self.atInsert()) {
                     // Parse the continuation as a new query
                     const next_query = try self.parseQuery();
                     // Allocate on arena and store pointer
@@ -7213,11 +7471,15 @@ pub const Parser = struct {
         var column_names = std.ArrayList([]const u8).empty;
 
         // SONNY-6564: each column name binds a variable for what follows.
-        try column_names.append(self.arena.allocator(), try self.expectBindingName("a column name"));
-        while (self.cur.kind == .comma) {
+        var defined: std.StringHashMapUnmanaged(void) = .empty;
+        while (true) {
+            const name = try self.expectBindingName("a column name");
+            if ((try defined.getOrPut(self.arena.allocator(), name)).found_existing) return self.unexpected("VALUES names each column once: two of its columns have the same name");
+            try column_names.append(self.arena.allocator(), name);
+            if (self.cur.kind != .comma) break;
             self.advance();
-            try column_names.append(self.arena.allocator(), try self.expectBindingName("a column name"));
         }
+        for (rows_list.items) |row| if (row.len != column_names.items.len) return self.unexpected("each row of VALUES has as many values as there are column names after AS");
 
         _ = try self.expect(.r_paren);
 
@@ -7225,6 +7487,7 @@ pub const Parser = struct {
         var next_stmt: ?*ast.Statement = null;
         if (self.cur.kind != .eof and self.cur.kind != .semicolon) {
             const stmt_ptr = try self.arena.allocator().create(ast.Statement);
+            if (self.cur.kind == .LET and self.peekKind() != .dollar) self.table_columns = column_names.items;
             // SONNY-3133: a nested statement.
             stmt_ptr.* = try self.parseNestedStatement();
             next_stmt = stmt_ptr;
@@ -7241,19 +7504,49 @@ pub const Parser = struct {
     /// variables, each once, in order): what a MATCH passes on to a FOR
     /// after it.
     /// SONNY-6467 (3): the FILTER statements after one MATCH statement's
-    /// WHERE, before the next MATCH, ANDed onto `acc`. A FILTER here before a
-    /// CREATE or MERGE stays refused (it was a syntax error).
+    /// WHERE, before the next MATCH or the write, ANDed onto `acc`.
     fn parseFilterBetweenMatches(self: *Parser, acc: *?ast.Expr) ParserError!void {
         const condition = (try self.parseFilterStatements()) orelse return;
         acc.* = if (acc.*) |earlier| try self.makeBinary(.And, earlier, condition) else condition;
-        if (self.cur.kind == .CREATE or self.cur.kind == .MERGE) return self.unexpected("a FILTER statement before CREATE or MERGE is not supported: filter with the MATCH statement's WHERE");
+    }
+
+    /// `*` and the variables of `lets`, as a WITH's items.
+    noinline fn starAndLetItems(self: *Parser, lets: []const ast.LetBinding) ParserError![]ast.ReturnItem {
+        const items = try self.arena.allocator().alloc(ast.ReturnItem, lets.len + 1);
+        items[0] = (try self.starWith()).items[0];
+        for (lets, items[1..]) |let, *item| {
+            item.* = .{ .expr = .{ .Ident = .{ .orig = let.variable, .cnf = let.variable } }, .alias = let.variable };
+        }
+        return items;
+    }
+
+    /// The places where a LET, or a WITH after its FILTER, is not run yet
+    /// (ISO/IEC 39075:2024 14.4 allows them): the refusal says how to write it.
+    noinline fn refuseClauseAfterLet(self: *Parser, after_let: bool, filtered: bool) ParserError!void {
+        if (self.cur.kind == .LET) return self.refuseShape(if (after_let)
+            "a LET after another LET is not supported: write the definitions in one LET, separated by commas (each reads the ones before it)"
+        else
+            "a LET after the WITH of a MATCH, or after MATCH ... RETURN ... NEXT, is not supported: put the LET before that WITH or RETURN, or write its definitions as items of another WITH (after NEXT, of another RETURN)");
+        if (self.cur.kind == .WITH and after_let and filtered) return self.refuseShape("a WITH or NEXT after LET ... FILTER is not supported: write the FILTER's condition as the WHERE of that WITH (LET ... WITH ... WHERE ...)");
+    }
+
+    fn isStarOnly(items: []const ast.ReturnItem) bool {
+        return items.len == 1 and items[0].expr == .Ident and std.mem.eql(u8, items[0].expr.Ident.orig, "*");
     }
 
     /// SONNY-6467 (3): `patternVariableItems` and then each inline LET
     /// variable, as WITH items.
-    fn patternAndLetItems(self: *Parser, pattern: ast.GraphPattern, lets: []const ast.LetBinding) ParserError![]ast.ReturnItem {
+    /// `loop_names`: the variables bound before the MATCH (`for_scope`).
+    noinline fn patternAndLetItems(self: *Parser, pattern: ast.GraphPattern, lets: []const ast.LetBinding, loop_names: []const []const u8) ParserError![]ast.ReturnItem {
         const a = self.arena.allocator();
-        const pattern_items = try self.patternVariableItems(pattern);
+        const bound = try self.patternVariableItems(pattern);
+        var before = std.ArrayList(ast.ReturnItem).empty;
+        next: for (loop_names) |name| {
+            for (bound) |item| if (std.mem.eql(u8, item.expr.Ident.orig, name)) continue :next;
+            for (lets) |let| if (std.mem.eql(u8, let.variable, name)) continue :next;
+            try before.append(a, .{ .expr = .{ .Ident = .{ .orig = name, .cnf = name } }, .alias = null });
+        }
+        const pattern_items = try std.mem.concat(a, ast.ReturnItem, &.{ before.items, bound });
         const items = try a.alloc(ast.ReturnItem, pattern_items.len + lets.len);
         @memcpy(items[0..pattern_items.len], pattern_items);
         const unicode = @import("../unicode/unicode_tables.zig");
@@ -7265,6 +7558,31 @@ pub const Parser = struct {
             item.* = .{ .expr = .{ .Ident = .{ .orig = let.variable, .cnf = cnf } }, .alias = null };
         }
         return items;
+    }
+
+    /// The names a projection's items make, those of `*` left out.
+    noinline fn itemNames(self: *Parser, items: []const ast.ReturnItem) ParserError![]const []const u8 {
+        var names = std.ArrayList([]const u8).empty;
+        for (items) |item| {
+            const name = item.alias orelse if (item.expr == .Ident) item.expr.Ident.orig else continue;
+            if (!std.mem.eql(u8, name, "*")) try names.append(self.arena.allocator(), name);
+        }
+        return names.items;
+    }
+
+    /// `for_scope` for what follows `header` and `nested`.
+    noinline fn scopeAfterFor(self: *Parser, header: ast.ForLoop, nested: []const ast.ForLoop) ParserError![]const []const u8 {
+        const a = self.arena.allocator();
+        var names = std.ArrayList([]const u8).empty;
+        try names.appendSlice(a, self.for_scope);
+        for (0..nested.len + 1) |i| {
+            const loop = if (i == 0) header else nested[i - 1];
+            try names.append(a, loop.variable);
+            if (loop.ordinality_var) |n| try names.append(a, n);
+            if (loop.offset_var) |n| try names.append(a, n);
+            for (loop.steps) |step| if (step == .let) try names.append(a, step.let.variable);
+        }
+        return names.items;
     }
 
     fn patternVariableItems(self: *Parser, pattern: ast.GraphPattern) ParserError![]ast.ReturnItem {
@@ -7300,27 +7618,8 @@ pub const Parser = struct {
     /// A FOR statement after a WITH (or a MATCH), as the next part of the
     /// chain: a query that holds only the FOR.
     fn parseForContinuation(self: *Parser) ParserError!*ast.Query {
-        const for_stmt = try self.parseForStatement();
-        const for_ptr = try self.arena.allocator().create(ast.ForStatement);
-        for_ptr.* = for_stmt.For;
         const next_ptr = try self.arena.allocator().create(ast.Query);
-        next_ptr.* = ast.Query{
-            .optional_match = false,
-            .match = .{ .chains = &.{} }, // Empty match pattern
-            .create_pattern = null,
-            .where_clause = null,
-            .with_clause = null,
-            .set_clauses = &.{},
-            .remove_clauses = &.{},
-            .ret = for_stmt.For.return_clause orelse .{ .items = &.{}, .distinct = false },
-            .order_by = for_stmt.For.order_by,
-            .offset = for_stmt.For.offset,
-            .limit = for_stmt.For.limit,
-            .next_query = null,
-            .group_by = null,
-            .having = null,
-            .for_statement = for_ptr,
-        };
+        try self.parseForPart(null, next_ptr);
         return next_ptr;
     }
 
@@ -7341,25 +7640,116 @@ pub const Parser = struct {
         var ordinality_var: ?[]const u8 = null;
         var offset_var: ?[]const u8 = null;
 
-        if (self.cur.kind == .WITH) {
-            self.advance();
-            if (self.cur.kind == .ORDINALITY) {
+        // Any other WITH is a clause of its own, over the FOR's rows.
+        if (self.cur.kind == .WITH) switch (self.peekToken()) {
+            .ORDINALITY => {
+                self.advance();
                 self.advance();
                 ordinality_var = try self.expectBindingName("an ORDINALITY variable"); // SONNY-6564
-            } else if (self.cur.kind == .OFFSET) {
+            },
+            .OFFSET => {
+                self.advance();
                 self.advance();
                 offset_var = try self.expectBindingName("an OFFSET variable"); // SONNY-6564
-            } else {
-                return self.unexpected("expected ORDINALITY or OFFSET after WITH");
-            }
-        }
+            },
+            else => {},
+        };
 
         return .{
             .variable = variable,
             .collection = collection,
             .ordinality_var = ordinality_var,
             .offset_var = offset_var,
+            .steps = try self.parseForSteps(),
         };
+    }
+
+    // CANARY: REQ=REQ-AUDIT-FOR-STEPS; FEATURE="ForStatement"; ASPECT=FilterAndLet; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=parser; UPDATED=2026-12-22
+    /// The FILTER, LET and ORDER BY / page statements after a FOR header
+    /// (ISO/IEC 39075:2024 14.4: any of them follows another), whatever comes next: a RETURN,
+    /// another FOR, a read or a write. A FILTER was accepted before a RETURN
+    /// only, and a LET dropped the FOR's own variables. `LET $p` (a Geode
+    /// extension) was dropped by most of the paths after a FOR: refused.
+    fn parseForSteps(self: *Parser) ParserError![]const ast.ForStep {
+        const a = self.arena.allocator();
+        var steps = std.ArrayList(ast.ForStep).empty;
+        while (true) {
+            if (try self.parseFilterStatements()) |condition| {
+                try steps.append(a, .{ .filter = condition });
+            } else if (self.cur.kind == .LET and self.peekKind() != .dollar) {
+                self.advance();
+                while (true) {
+                    const name = try self.expectBindingName("a variable");
+                    _ = try self.expect(.eq);
+                    try steps.append(a, .{ .let = .{ .variable = name, .value = try self.parseOrExpr() } });
+                    if (self.cur.kind != .comma) break;
+                    self.advance();
+                }
+            } else if (self.cur.kind == .ORDER or self.cur.kind == .OFFSET or self.cur.kind == .SKIP or self.cur.kind == .LIMIT) {
+                try steps.append(a, .{ .page = try self.parseForPage() });
+            } else if (self.cur.kind == .LET) {
+                // A parameter has one value for the statement, not one per row.
+                return self.refuseShape("LET $name after a FOR is not supported: define a variable with LET name = <expression> (ISO/IEC 39075:2024 14.7), or write the LET $name before the FOR");
+            } else return steps.toOwnedSlice(a);
+        }
+    }
+
+    /// 14.9 <order by and page statement>.
+    fn parseForPage(self: *Parser) ParserError!ast.ForPage {
+        var page = ast.ForPage{};
+        if (self.cur.kind == .ORDER) {
+            self.advance();
+            _ = try self.expect(.BY);
+            var keys = std.ArrayList(ast.OrderBy.OrderKey).empty;
+            while (true) {
+                const expr = try self.parseOrExpr();
+                const mods = try self.parseOrderKeyModifiers();
+                try keys.append(self.arena.allocator(), .{ .expr = expr, .desc = mods.desc, .nulls = mods.nulls });
+                if (self.cur.kind != .comma) break;
+                self.advance();
+            }
+            page.order_by = .{ .keys = try keys.toOwnedSlice(self.arena.allocator()) };
+        }
+        const window = try self.parsePageClauses();
+        page.limit = if (window.limit) |v| @intCast(v) else null;
+        page.offset = if (window.offset) |v| @intCast(v) else null;
+        page.limit_param = window.limit_param;
+        page.offset_param = window.offset_param;
+        return page;
+    }
+
+    /// A LET defines a new variable (14.7), and so does a FOR (14.8). One the
+    /// FORs before it bind would hide or keep the earlier value.
+    fn refuseForRebinding(self: *Parser, header: ast.ForLoop, nested: []const ast.ForLoop) ParserError!void {
+        for (0..1 + nested.len) |i| {
+            const at = if (i == 0) header else nested[i - 1];
+            const own = [_]?[]const u8{ at.variable, at.ordinality_var, at.offset_var };
+            for (own, 0..) |maybe, n| {
+                const name = maybe orelse continue;
+                for (own[0..n]) |earlier| if (earlier) |e| if (std.mem.eql(u8, e, name)) return self.unexpected(for_rebinds);
+                for (0..i) |j| {
+                    const loop = if (j == 0) header else nested[j - 1];
+                    if (loopBinds(loop, loop.steps, name)) return self.unexpected(for_rebinds);
+                }
+            }
+            for (at.steps, 0..) |step, n| if (step == .let) {
+                for (0..i + 1) |j| {
+                    const loop = if (j == 0) header else nested[j - 1];
+                    const earlier = if (j == i) loop.steps[0..n] else loop.steps;
+                    if (loopBinds(loop, earlier, step.let.variable)) return self.unexpected("a LET after a FOR defines a new variable: this name is already bound (ISO/IEC 39075:2024 14.7)");
+                }
+            };
+        }
+    }
+
+    const for_rebinds = "a FOR defines new variables: this name is already bound (ISO/IEC 39075:2024 14.8)";
+
+    fn loopBinds(loop: ast.ForLoop, steps: []const ast.ForStep, name: []const u8) bool {
+        for ([_]?[]const u8{ loop.variable, loop.ordinality_var, loop.offset_var }) |bound| {
+            if (bound) |b| if (std.mem.eql(u8, b, name)) return true;
+        }
+        for (steps) |s| if (s == .let and std.mem.eql(u8, s.let.variable, name)) return true;
+        return false;
     }
 
     /// SONNY-738 (item 0b): a FOR statement, parsed into `out` by
@@ -7376,20 +7766,6 @@ pub const Parser = struct {
         return self.parseForRestInto(try self.parseForHeader(), out);
     }
 
-    // CANARY: REQ=REQ-SONNY-6613-LEADING-UNWIND; FEATURE="Unwind"; ASPECT=StatementLeading; STATUS=TESTED; TEST=tests/test_sonny6613_leading_let_unwind.zig; OWNER=parser; UPDATED=2026-11-15
-    /// SONNY-6613: a statement-leading `UNWIND <list> AS x <rest>` (a Geode
-    /// extension) is the ISO/IEC 39075:2024 14.8 `FOR x IN <list> <rest>`:
-    /// the same working table, a row per element, and the same RETURN (its
-    /// aggregates over every row) or write body.
-    fn parseLeadingUnwindInto(self: *Parser, out: *ast.Statement) ParserError!void {
-        _ = try self.expect(.UNWIND);
-        self.has_unwind = true;
-        const collection = try self.parseOrExpr();
-        _ = try self.expect(.AS);
-        const variable = try self.expectBindingName("a variable");
-        return self.parseForRestInto(.{ .variable = variable, .collection = collection, .ordinality_var = null, .offset_var = null }, out);
-    }
-
     fn parseForRestInto(self: *Parser, header: ast.ForLoop, out: *ast.Statement) ParserError!void {
         const variable = header.variable;
         const collection = header.collection;
@@ -7398,15 +7774,14 @@ pub const Parser = struct {
 
         // A FOR that follows this one before the RETURN extends every row of
         // this one: `FOR x IN [[1, 2], [3]] FOR y IN x RETURN sum(y)` sums
-        // 1, 2 and 3. Only before a RETURN: a write body runs once per
-        // element of one list.
+        // 1, 2 and 3.
         var nested = std.ArrayList(ast.ForLoop).empty;
         while (self.cur.kind == .FOR) {
             try nested.append(self.arena.allocator(), try self.parseForHeader());
         }
-        if (nested.items.len > 0 and self.cur.kind != .RETURN) {
-            return self.unexpected("expected RETURN after a nested FOR");
-        }
+        try self.refuseForRebinding(header, nested.items);
+        // ISO/IEC 39075:2024 14.8 has no WHERE; 14.6 <filter statement> filters.
+        if (self.cur.kind == .WHERE) return self.unexpected("a FOR takes no WHERE: filter its elements with FILTER <condition> (ISO/IEC 39075:2024 14.6)");
 
         // CANARY: REQ=REQ-GQL-FOR-WRITE-BODY-876; FEATURE="ForStatement"; ASPECT=BodyParse; STATUS=TESTED; TEST=tests/test_for_write_body.zig; OWNER=parser; UPDATED=2026-08-29
         // geode#876: FOR is a <primitive query statement> (ISO/IEC 39075:2024) —
@@ -7415,7 +7790,11 @@ pub const Parser = struct {
         // loop BODY (CREATE / MERGE / MATCH ... SET ..., with its own optional
         // trailing RETURN). The RETURN form below is unchanged.
         if (self.cur.kind != .RETURN) {
+            self.call_extends_rows = self.cur.kind == .CALL and self.peekKind() != .l_brace;
             const body_ptr = try self.arena.allocator().create(ast.Query);
+            const scope_before = self.for_scope;
+            defer self.for_scope = scope_before;
+            self.for_scope = try self.scopeAfterFor(header, nested.items);
             if (self.cur.kind == .MERGE) {
                 // parseQuery has no leading-MERGE arm; wrap the MERGE in a query
                 // exactly like the post-WITH chaining path does.
@@ -7448,8 +7827,10 @@ pub const Parser = struct {
                 .collection = collection,
                 .ordinality_var = ordinality_var,
                 .offset_var = offset_var,
+                .steps = header.steps,
                 .return_clause = null,
                 .body = body_ptr,
+                .nested = try nested.toOwnedSlice(self.arena.allocator()),
             } };
             return;
         }
@@ -7531,6 +7912,7 @@ pub const Parser = struct {
             .collection = collection,
             .ordinality_var = ordinality_var,
             .offset_var = offset_var,
+            .steps = header.steps,
             .return_clause = return_clause,
             .nested = try nested.toOwnedSlice(self.arena.allocator()),
             .group_by = group_by,

@@ -772,11 +772,6 @@ const DeleteTargets = struct {
     }
 };
 
-fn appendUniqueId(allocator: std.mem.Allocator, list: *std.ArrayList(u64), id: u64) !void {
-    for (list.items) |existing| if (existing == id) return;
-    try list.append(allocator, id);
-}
-
 // CANARY: REQ=REQ-DELETE-MATCH-SET-RESOLUTION; FEATURE="DeleteWhereEvaluation"; ASPECT=MatchSetResolution; STATUS=TESTED; TEST=tests/test_eng3913_where_delete.zig; OWNER=crud_operations; UPDATED=2026-08-25
 /// ENG-3913 — resolve the entities a `MATCH … [WHERE …] DELETE …` statement
 /// targets by running the SAME matching path a `RETURN` of those variables
@@ -847,15 +842,15 @@ fn resolveDeleteTargets(
         }
     }
 
-    var node_ids = std.ArrayList(u64).empty;
-    errdefer node_ids.deinit(allocator);
-    var edge_ids = std.ArrayList(u64).empty;
-    errdefer edge_ids.deinit(allocator);
+    var node_ids: match_operations.IdSet = .empty;
+    defer node_ids.deinit(allocator);
+    var edge_ids: match_operations.IdSet = .empty;
+    defer edge_ids.deinit(allocator);
 
     if (target_vars.items.len == 0) {
         return .{
-            .node_ids = try node_ids.toOwnedSlice(allocator),
-            .edge_ids = try edge_ids.toOwnedSlice(allocator),
+            .node_ids = &.{},
+            .edge_ids = &.{},
         };
     }
 
@@ -904,10 +899,9 @@ fn resolveDeleteTargets(
         for (row) |value| try match_operations.appendDeleteTargets(allocator, &node_ids, &edge_ids, value);
     }
 
-    return .{
-        .node_ids = try node_ids.toOwnedSlice(allocator),
-        .edge_ids = try edge_ids.toOwnedSlice(allocator),
-    };
+    const nodes = try allocator.dupe(u64, node_ids.keys());
+    errdefer allocator.free(nodes);
+    return .{ .node_ids = nodes, .edge_ids = try allocator.dupe(u64, edge_ids.keys()) };
 }
 
 fn appendUniqueVar(allocator: std.mem.Allocator, list: *std.ArrayList([]const u8), name: []const u8) !void {
@@ -1827,11 +1821,7 @@ pub fn executeCreateQuery(
 
         var columns = try allocator.alloc([]const u8, with_clause.items.len);
         for (with_clause.items, 0..) |item, i| {
-            const col_name = item.alias orelse switch (item.expr) {
-                .Ident => |ident| ident.orig,
-                else => "column",
-            };
-            columns[i] = try allocator.dupe(u8, col_name);
+            columns[i] = try allocator.dupe(u8, item.boundName());
         }
 
         result = ExecutionResult{
@@ -1950,16 +1940,10 @@ pub fn executeCreateQuery(
     if (q.with_clause != null) {
         // WITH clause creates a result that filters/transforms the created nodes
         // RETURN should evaluate in the context of the WITH result
-        var return_columns = try allocator.alloc([]const u8, q.ret.items.len);
-        for (q.ret.items, 0..) |item, i| {
-            const col_name = item.alias orelse switch (item.expr) {
-                .Ident => |ident| ident.orig,
-                .PropertyAccess => |prop| prop.property,
-                .Member => |mem| mem.field,
-                else => "column",
-            };
-            return_columns[i] = try allocator.dupe(u8, col_name);
-        }
+        const return_columns = try allocator.alloc([]const u8, q.ret.items.len);
+        const return_names = try generateUniqueColumnNames(allocator, q.ret.items);
+        defer match_operations.result_utils.freeColumnNames(allocator, return_names);
+        for (return_names, return_columns) |name, *column| column.* = try allocator.dupe(u8, name);
 
         // Evaluate RETURN items using the WITH result as environment
         var return_rows = try allocator.alloc([]Value, result.rows.len);
@@ -2017,8 +2001,7 @@ pub fn executeCreateQuery(
                 call.args.len == 1 and call.args[0].* == .Ident and
                 std.mem.eql(u8, call.args[0].Ident.orig, "*");
             if (is_count_star) {
-                var columns = try allocator.alloc([]const u8, 1);
-                columns[0] = try allocator.dupe(u8, q.ret.items[0].alias orelse "count");
+                const columns = try generateUniqueColumnNames(allocator, q.ret.items);
                 var rows = try allocator.alloc([]Value, 1);
                 var ret_row = try allocator.alloc(Value, 1);
                 ret_row[0] = Value{ .Int = total_created_count };
@@ -2053,7 +2036,7 @@ pub fn executeCreateQuery(
 }
 
 /// SONNY-6433: `param_names` / `param_values` are the statement's parameters,
-/// a FOR's loop variable among them (`statement_handlers.executeForBody` binds
+/// a FOR's loop variable among them (`statement_handlers.runForBodyInto` binds
 /// it as one): `FOR u IN [1, 2] CREATE (:T {v: u}) RETURN u` evaluated u in an
 /// environment with no parameters, and returned null.
 pub fn executeReturnClauseWithNodes(
@@ -2101,14 +2084,10 @@ pub fn executeReturnClauseWithNodes(
         .param_values = param_values,
     };
 
+    const item_names = try generateUniqueColumnNames(allocator, items);
+    defer match_operations.result_utils.freeColumnNames(allocator, item_names);
     for (items, 0..) |item, i| {
-        const col_name = item.alias orelse switch (item.expr) {
-            .Ident => |ident| ident.orig,
-            .PropertyAccess => |prop| prop.property,
-            .Member => |mem| mem.field,
-            else => "column",
-        };
-        columns[i] = try allocator.dupe(u8, col_name);
+        columns[i] = try allocator.dupe(u8, item_names[i]);
         // SONNY-6449, SONNY-6450 item 4: the row borrows what the item
         // computes, so it is the statement's scratch arena's
         // (`value_utilities.lentAllocator`); on `allocator` it was never
@@ -2956,8 +2935,7 @@ pub fn executeCreate(allocator: std.mem.Allocator, c: ast.CreateStatement, curre
                 std.mem.eql(u8, call.args[0].Ident.orig, "*"))
             {
                 const created_entity_count: i64 = @intCast(created_nodes.count() + created_relationships.count());
-                var columns = try allocator.alloc([]const u8, 1);
-                columns[0] = try allocator.dupe(u8, ret.items[0].alias orelse "count");
+                const columns = try generateUniqueColumnNames(allocator, ret.items);
                 var rows = try allocator.alloc([]Value, 1);
                 var ret_row = try allocator.alloc(Value, 1);
                 ret_row[0] = Value{ .Int = created_entity_count };
@@ -4297,11 +4275,11 @@ fn clusterReplicateDelete(
     // Resolved, deduplicated id sets to encode into the GDEL payload.
     var node_ids = std.ArrayList(u64).empty;
     defer node_ids.deinit(allocator);
-    var edge_ids = std.ArrayList(u64).empty;
+    var edge_ids: match_operations.IdSet = .empty;
     defer edge_ids.deinit(allocator);
 
     try node_ids.appendSlice(allocator, targets.node_ids);
-    for (targets.edge_ids) |eid| try appendUniqueId(allocator, &edge_ids, eid);
+    for (targets.edge_ids) |eid| try edge_ids.put(allocator, eid, {});
 
     // GQL plain-DELETE validation: a node that still has incident edges errors
     // (mirror the local path) BEFORE proposing anything. DETACH collects the
@@ -4312,24 +4290,24 @@ fn clusterReplicateDelete(
     // standalone path, propagated to EVERY node in the cluster. Fail closed.
     if (d.detach) {
         for (node_ids.items) |node_id| {
-            for (try read_store.getOutgoingEdgeIdsChecked(node_id)) |eid| try appendUniqueId(allocator, &edge_ids, eid);
-            for (try read_store.getIncomingEdgeIdsChecked(node_id)) |eid| try appendUniqueId(allocator, &edge_ids, eid);
+            for (try read_store.getOutgoingEdgeIdsChecked(node_id)) |eid| try edge_ids.put(allocator, eid, {});
+            for (try read_store.getIncomingEdgeIdsChecked(node_id)) |eid| try edge_ids.put(allocator, eid, {});
         }
     } else {
         // SONNY-6728: the statement's own edges do not count (apply deletes
         // the payload's edges before its nodes).
-        try checkDeleteEligible(allocator, node_ids.items, edge_ids.items, false);
+        try checkDeleteEligible(allocator, node_ids.items, edge_ids.keys(), false);
     }
 
     // Bounds: refuse to propose a payload larger than the GDEL cap (fail-closed).
     if (node_ids.items.len > cluster_replication.MAX_DELETE_IDS or
-        edge_ids.items.len > cluster_replication.MAX_DELETE_IDS)
+        edge_ids.count() > cluster_replication.MAX_DELETE_IDS)
         return error.ClusterWriteNotReplicable;
 
     const payload = cluster_replication.serializeDelete(
         allocator,
         filter_graph,
-        edge_ids.items,
+        edge_ids.keys(),
         node_ids.items,
     ) catch |err| switch (err) {
         cluster_replication.CodecError.UnsupportedPropertyType,
@@ -4497,7 +4475,7 @@ fn clusterReplicateMatchSet(
         // error, as on a single node; it answered ClusterWriteNotReplicable
         // (40001, "retry"), which no retry can cure. Nothing is proposed.
         if (q.where_clause) |where_expr| {
-            const where_result = try eval.evalExpr(allocator, where_expr, env);
+            const where_result = try eval.evalCondition(where_expr, env);
             const keep = switch (where_result) {
                 .Bool => |b| b,
                 else => false,
@@ -4759,7 +4737,7 @@ fn clusterReplicateMatchCreate(
     };
 
     if (q.where_clause) |where_expr| {
-        const where_result = eval.evalExpr(allocator, where_expr, env) catch
+        const where_result = eval.evalCondition(where_expr, env) catch
             return error.ClusterWriteNotReplicable;
         const keep = switch (where_result) {
             .Bool => |b| b,
@@ -4927,7 +4905,7 @@ pub fn checkDeleteEligible(allocator: std.mem.Allocator, node_ids: []const u64, 
 /// Delete the statement's relationship-targeted edges (GAP #56) and return how
 /// many it deleted. `taken` are the edges a DETACH'd node already took with
 /// it in this statement: gone, and not counted again.
-fn deleteExplicitEdges(store: *graph_store.GraphStore, edge_ids: []const u64, taken: []const u64) !usize {
+fn deleteExplicitEdges(store: *graph_store.GraphStore, edge_ids: []const u64, taken: *const match_operations.IdSet) !usize {
     var deleted_count: usize = 0;
     for (edge_ids) |edge_id| {
         // SONNY-1841: poll cancellation between edge deletes too.
@@ -4935,7 +4913,7 @@ fn deleteExplicitEdges(store: *graph_store.GraphStore, edge_ids: []const u64, ta
         if ((try store.getEdgePtrHydratedChecked(edge_id)) == null) {
             // Already gone (removed as an incident edge of a DETACH'd node
             // above) — do not double-count it.
-            if (std.mem.indexOfScalar(u64, taken, edge_id) != null) continue;
+            if (taken.contains(edge_id)) continue;
             // ENG-3983: the MATCH resolved this edge id, so the row is NOT
             // an honestly-empty match — the body simply cannot be read back,
             // and `deleteEdge` would be a silent no-op. Fail closed rather
@@ -4967,13 +4945,13 @@ pub fn deleteElements(allocator: std.mem.Allocator, node_ids: []const u64, edge_
     // 39075:2024 13.5 GR 7: members of EDGES, then of NODES). With DETACH the
     // nodes go first, taking their incident edges, and the explicit edges
     // that remain go after (so an edge a DETACH'd node took is not counted).
-    if (!detach) deleted_count += try deleteExplicitEdges(store, edge_ids, &.{});
+    if (!detach) deleted_count += try deleteExplicitEdges(store, edge_ids, &.empty);
 
     // ENG-3983: edge ids removed as incident edges of a DETACH'd node in THIS
     // statement. The relationship loop below needs them to tell "already
     // deleted here" (fine) apart from "resolved by the MATCH but its body
     // cannot be read back" (a silent no-op — fail closed instead).
-    var detached_edge_ids = std.ArrayList(u64).empty;
+    var detached_edge_ids: match_operations.IdSet = .empty;
     defer detached_edge_ids.deinit(allocator);
 
     // Delete the resolved nodes
@@ -5001,28 +4979,15 @@ pub fn deleteElements(allocator: std.mem.Allocator, node_ids: []const u64, edge_
             // P8: Use adjacency indexes instead of full edge scan.
             // Collect edge IDs first since deleteEdgeNoSave mutates the
             // adjacency lists whose slices we are reading.
-            var edges_to_delete = std.ArrayList(u64).empty;
+            // A set: a self-loop is in both adjacency lists.
+            var edges_to_delete: match_operations.IdSet = .empty;
             defer edges_to_delete.deinit(allocator);
             // ENG-3983: CHECKED reads — an adjacency the engine cannot serve
             // must abort the DETACH, never be read as "no incident edges"
             // (which deletes the node and orphans every one of them).
-            for (try read_store.getOutgoingEdgeIdsChecked(node_id)) |eid| {
-                try edges_to_delete.append(allocator, eid);
-            }
-            for (try read_store.getIncomingEdgeIdsChecked(node_id)) |eid| {
-                // Avoid duplicating self-loop edges already collected above
-                var already = false;
-                for (edges_to_delete.items) |existing| {
-                    if (existing == eid) {
-                        already = true;
-                        break;
-                    }
-                }
-                if (!already) {
-                    try edges_to_delete.append(allocator, eid);
-                }
-            }
-            for (edges_to_delete.items) |edge_id| {
+            for (try read_store.getOutgoingEdgeIdsChecked(node_id)) |eid| try edges_to_delete.put(allocator, eid, {});
+            for (try read_store.getIncomingEdgeIdsChecked(node_id)) |eid| try edges_to_delete.put(allocator, eid, {});
+            for (edges_to_delete.keys()) |edge_id| {
                 // SONNY-1841: a high-degree DETACH can spin here for a long
                 // time — poll cancellation between incident-edge deletes.
                 try write_budget.check();
@@ -5032,7 +4997,7 @@ pub fn deleteElements(allocator: std.mem.Allocator, node_ids: []const u64, edge_
                 // the node goes. Refuse the whole DETACH instead.
                 if ((try store.getEdgePtrHydratedChecked(edge_id)) == null) return error.IncidentEdgeUnresolvable;
                 try store.deleteEdgeChecked(edge_id);
-                try detached_edge_ids.append(allocator, edge_id);
+                try detached_edge_ids.put(allocator, edge_id, {});
             }
         }
         try store.deleteNodeChecked(node_id);
@@ -5044,7 +5009,7 @@ pub fn deleteElements(allocator: std.mem.Allocator, node_ids: []const u64, edge_
     // GAP #56: relationship-targeted DELETE. The ids come from the same
     // resolved match set, so a WHERE over the relationship variable is
     // honoured here exactly as it is for nodes.
-    if (detach) deleted_count += try deleteExplicitEdges(store, edge_ids, detached_edge_ids.items);
+    if (detach) deleted_count += try deleteExplicitEdges(store, edge_ids, &detached_edge_ids);
 
     return deleted_count;
 }

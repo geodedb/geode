@@ -1,7 +1,10 @@
 const std = @import("std");
+const read_budget = @import("../read_budget.zig");
 const builtin = @import("builtin");
 const ast = @import("../gql/ast.zig");
 const eval = @import("../eval.zig");
+const order_key_columns = @import("order_key_columns.zig");
+const write_budget = @import("../write_budget.zig");
 const graph_store = @import("../graph_store.zig");
 // GAP-0840: shared strict-tenancy decision (opt-in rejection of unscoped reads).
 const tenancy = @import("tenancy.zig");
@@ -29,11 +32,11 @@ const catalog_mod = @import("../schema/catalog.zig");
 const planned_read_runtime = @import("planned_read_runtime.zig");
 const result_utils = @import("result_utils.zig");
 const value_utilities = @import("value_utilities.zig");
-const query_arena = @import("../server/query_arena.zig");
+const row_region = @import("row_region.zig");
 
 // Import helper functions used by statement handlers
 const getCatalog = execution.getCatalog;
-const executeMatchQueryWithParams = execution.executeMatchQueryWithParams;
+const checkBudgets = execution.checkBudgets;
 const executeStatementWithContext = execution.executeStatementWithContext;
 
 // Local type aliases
@@ -601,86 +604,35 @@ const ForBodyAccumulator = struct {
 };
 
 // CANARY: REQ=REQ-GQL-FOR-WRITE-BODY-876; FEATURE="ForStatement"; ASPECT=BodyExecution; STATUS=TESTED; TEST=tests/test_for_write_body.zig; OWNER=engine; UPDATED=2026-08-29
-/// geode#876: execute the FOR body once per collection element. The loop
-/// variable (plus WITH ORDINALITY / WITH OFFSET counters and any enclosing WITH
-/// bindings) rides as query parameters, which is how the body's CREATE / MERGE /
+/// geode#876: execute the FOR body once per row of the FOR's table, a row per
+/// element its FILTERs keep. The loop variable (plus WITH ORDINALITY / WITH
+/// OFFSET counters, its LETs and any enclosing WITH bindings) rides as query parameters, which is how the body's CREATE / MERGE /
 /// MATCH...SET clauses already resolve bare identifiers (Env.get falls back to
 /// param bindings, value_types.zig:186). Dispatch goes through the ordinary
 /// executeQueryWithContext path, so cluster write gating, budgets, RLS/tenancy
 /// and the FTS live-maintenance hooks all fire exactly as they do for a
 /// standalone statement.
-fn executeForBody(
-    allocator: std.mem.Allocator,
-    for_stmt: ast.ForStatement,
-    body: *const ast.Query,
-    items: []const Value,
-    base_names: []const []const u8,
-    base_values: []const Value,
-    context: ExecutionContext,
-) !ExecutionResult {
-    std.debug.assert(base_names.len == base_values.len);
-    std.debug.assert(context.query_param_names.len == context.query_param_values.len);
-
-    var acc = ForBodyAccumulator{};
-    errdefer acc.deinit(allocator);
-    try runForBodyInto(allocator, for_stmt, body, items, base_names, base_values, context, &acc);
-    return acc.finish(allocator);
-}
-
-/// `body` once per element of `items` with `base_values` bound, each run's
-/// result absorbed into `acc` (`executeForBody`'s loop).
 fn runForBodyInto(
     allocator: std.mem.Allocator,
-    for_stmt: ast.ForStatement,
     body: *const ast.Query,
-    items: []const Value,
-    base_names: []const []const u8,
-    base_values: []const Value,
+    table: ForTable,
     context: ExecutionContext,
     acc: *ForBodyAccumulator,
 ) !void {
-    const loop_binding_count = 1 +
-        (if (for_stmt.ordinality_var != null) @as(usize, 1) else 0) +
-        (if (for_stmt.offset_var != null) @as(usize, 1) else 0);
-    const binding_capacity = loop_binding_count + base_names.len + context.query_param_names.len;
+    // The row's names come first, so the loop variable (the first column)
+    // shadows an outer binding or parameter of its name.
+    const names = try std.mem.concat(allocator, []const u8, &.{ table.columns, context.query_param_names });
+    defer allocator.free(names);
+    const values = try allocator.alloc(Value, names.len);
+    defer allocator.free(values);
+    @memcpy(values[table.columns.len..], context.query_param_values);
 
-    var param_names = try std.ArrayList([]const u8).initCapacity(allocator, binding_capacity);
-    defer param_names.deinit(allocator);
-    var param_values = try std.ArrayList(Value).initCapacity(allocator, binding_capacity);
-    defer param_values.deinit(allocator);
-
-    for (items, 0..) |item, idx| {
-        param_names.clearRetainingCapacity();
-        param_values.clearRetainingCapacity();
-
-        // Loop bindings come FIRST so the iteration variable shadows an outer
-        // binding or parameter of the same name (lookups take the first match).
-        try param_names.append(allocator, for_stmt.variable);
-        try param_values.append(allocator, item);
-
-        if (for_stmt.ordinality_var) |ord_var| {
-            try param_names.append(allocator, ord_var);
-            try param_values.append(allocator, Value{ .Int = @intCast(idx + 1) });
-        }
-
-        if (for_stmt.offset_var) |off_var| {
-            try param_names.append(allocator, off_var);
-            try param_values.append(allocator, Value{ .Int = @intCast(idx) });
-        }
-
-        for (base_names, base_values) |name, value| {
-            try param_names.append(allocator, name);
-            try param_values.append(allocator, value);
-        }
-
-        for (context.query_param_names, context.query_param_values) |name, value| {
-            try param_names.append(allocator, name);
-            try param_values.append(allocator, value);
-        }
-
+    for (table.rows) |row| {
+        try checkBudgets();
+        @memcpy(values[0..row.len], row);
         var iter_ctx = context;
-        iter_ctx.query_param_names = param_names.items;
-        iter_ctx.query_param_values = param_values.items;
+        iter_ctx.query_param_names = names;
+        iter_ctx.query_param_values = values;
 
         var iter_result = try execution.executeQueryWithContext(allocator, body.*, iter_ctx);
         errdefer iter_result.deinit(allocator);
@@ -693,18 +645,31 @@ fn runForBodyInto(
     }
 }
 
-/// SONNY-3144: `body` once per element of `items`, with `variable` bound to
-/// the element as a parameter (ahead of the context's), as a FOR body runs;
-/// the results appended in order. An UNWIND before a write runs this way.
-pub fn executeQueryPerElement(
-    allocator: std.mem.Allocator,
-    variable: []const u8,
-    items: []const Value,
-    body: *const ast.Query,
-    context: ExecutionContext,
-) anyerror!ExecutionResult {
-    const for_stmt = ast.ForStatement{ .variable = variable, .collection = .Null, .body = @constCast(body) };
-    return executeForBody(allocator, for_stmt, body, items, &.{}, &.{}, context);
+/// Whether a writing `body` runs once over the whole `table`: one that
+/// matches does, so that no row matches what an earlier one wrote. A cluster
+/// leader proposes each row's write by itself, so a body whose writes its own
+/// MATCH could read is refused there when there is more than one row.
+fn matchesOverTable(allocator: std.mem.Allocator, body: ast.Query, table: ForTable) !bool {
+    if (body.match.chains.len == 0) return false;
+    if (@import("../distributed/cluster.zig").getGlobalClusterCoordinator() == null) return true;
+    if (table.rows.len > 1 and try @import("match_write_overlap.zig").writesReachMatch(allocator, body)) return error.ClusterWriteNotReplicable;
+    return false;
+}
+
+/// `body` over all of `table`: its MATCH is read for every row, then its
+/// writes are applied to the rows it matched, then its RETURN is computed over
+/// them.
+fn runMatchWriteInto(allocator: std.mem.Allocator, body: *const ast.Query, table: ForTable, context: ExecutionContext, acc: *ForBodyAccumulator) !void {
+    const match_operations = @import("match_operations.zig");
+    match_operations.offerOuterRows(.{ .columns = table.columns, .rows = table.rows });
+    defer _ = match_operations.takeOuterRows();
+    var result = try execution.executeQueryWithContext(allocator, body.*, context);
+    errdefer result.deinit(allocator);
+    // Every write executor reads its MATCH for the offered rows; one that did
+    // not would have run once for all of them.
+    if (match_operations.takeOuterRows() != null) return error.WriteClauseNotApplied;
+    try value_utilities.ownGraphEntities(allocator, &result);
+    try acc.absorb(allocator, &result);
 }
 
 pub fn executeForWithBindings(allocator: std.mem.Allocator, for_stmt: ast.ForStatement, with_result: ExecutionResult, context: ExecutionContext) !ExecutionResult {
@@ -716,45 +681,54 @@ pub fn executeForWithBindings(allocator: std.mem.Allocator, for_stmt: ast.ForSta
     // table: every row of the WITH (only the first was read), its stages
     // (an aggregate, DISTINCT, ORDER BY, SKIP / LIMIT) over all of them.
     if (readsOnlyBody(body)) return @import("query_execution.zig").runReadForBody(allocator, for_stmt, body, with_result.columns, with_result.rows, context);
-
-    // geode#876: a composed body (CREATE / MERGE / MATCH ... SET) runs once per
-    // element with the WITH bindings still in scope.
-    if (with_result.rows.len == 0) {
-        return ExecutionResult{
-            .columns = try allocator.alloc([]const u8, 0),
-            .rows = try allocator.alloc([]Value, 0),
-            .flags = std.ArrayList([]const u8).empty,
-        };
+    // The part of the statement before the FOR may have opened the budget.
+    if (write_budget.activeScope() != null) return executeWritingFor(allocator, for_stmt, body, with_result, context);
+    const window = read_budget.beginWriteWindow();
+    defer read_budget.endWriteWindow(window);
+    var scope = write_budget.Scope.init();
+    write_budget.beginScope(&scope);
+    defer write_budget.endScope(&scope);
+    var metered = write_budget.MeteredAllocator{ .inner = allocator };
+    var result = row_region.overStatement(metered.allocator(), executeWritingFor, .{ for_stmt, body, with_result, context }) catch |err| {
+        if (scope.exceeded and err == error.OutOfMemory) return error.WriteQueryBudgetExceeded;
+        return err;
+    };
+    @import("query_execution.zig").repointResultAllocators(&result, allocator);
+    if (scope.exceeded) {
+        result.deinit(allocator);
+        return error.WriteQueryBudgetExceeded;
     }
+    return result;
+}
 
+fn executeWritingFor(allocator: std.mem.Allocator, for_stmt: ast.ForStatement, body: *ast.Query, with_result: ExecutionResult, context: ExecutionContext) anyerror!ExecutionResult {
     // CANARY: REQ=REQ-SONNY-6587-FOR-WRITE-EVERY-ROW; FEATURE="ForStatement"; ASPECT=WriteBodyAfterWith; STATUS=TESTED; TEST=tests/test_sonny6587_for_write_after_with.zig; OWNER=engine; UPDATED=2026-11-15
     // SONNY-6587 item 5: every row of the WITH, each with its own list (ISO/IEC
     // 39075:2024 14.8); the first row only was used. The write allowlist
     // admits a WITH of values (write_shape.allowWithFor) and, SONNY-6613,
-    // MATCH ... WITH (write_shape.allowMatchWithFor) here. The list
-    // is the statement's (`lentAllocator`), as a header's in
-    // `expandForTable` (SONNY-6449): it leaked on every run.
-    const staged = @import("write_shape.zig").returnStagesNeedWholeTable(body.*);
+    // MATCH ... WITH (write_shape.allowMatchWithFor) here.
+    const write_shape = @import("write_shape.zig");
+    const has_return = body.next_query == null and body.ret.items.len != 0;
+    const staged = write_shape.returnStagesNeedWholeTable(body.*);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const carrier = if (staged) try @import("write_shape.zig").stagedCarrierBody(arena.allocator(), body.*) else null;
     const run_body: *const ast.Query = if (carrier) |*c| c else body;
     var acc = ForBodyAccumulator{};
     errdefer acc.deinit(allocator);
-    for (with_result.rows) |row| {
-        // The request params are in scope so a `$param` collection resolves
-        // to the bound value instead of Null.
-        const env = Env{
-            .names = with_result.columns,
-            .values = row,
-            .allocator = allocator,
-            .param_names = context.query_param_names,
-            .param_values = context.query_param_values,
-        };
-        const collection_value = try eval.evalExpr(value_utilities.lentAllocator(allocator), for_stmt.collection, env);
-        const items = try forElements(allocator, collection_value);
-        defer if (items.owned) allocator.free(items.values);
-        try runForBodyInto(allocator, for_stmt, run_body, items.values, with_result.columns, row, context, &acc);
+    // The whole table first: every list, FILTER and LET is evaluated before
+    // the body writes anything.
+    const table = try forTable(allocator, for_stmt, .{ .columns = with_result.columns, .rows = with_result.rows }, .table, context);
+    defer freeForTable(allocator, table);
+    // With no row nothing runs; the RETURN still answers (a count is 0).
+    if (table.rows.len == 0) {
+        if (has_return) return stageForReturn(allocator, body.*, &acc, context);
+        return acc.finish(allocator);
+    }
+    if (try matchesOverTable(allocator, body.*, table)) {
+        try runMatchWriteInto(allocator, run_body, table, context, &acc);
+    } else {
+        try runForBodyInto(allocator, run_body, table, context, &acc);
     }
     if (staged) return stageForReturn(allocator, body.*, &acc, context);
     return acc.finish(allocator);
@@ -765,7 +739,7 @@ pub fn executeForWithBindings(allocator: std.mem.Allocator, for_stmt: ast.ForSta
 /// aggregated over all of them, then DISTINCT, ORDER BY, SKIP and LIMIT, as
 /// `executeForReturn` stages a FOR's RETURN.
 fn stageForReturn(allocator: std.mem.Allocator, body: ast.Query, acc: *ForBodyAccumulator, context: ExecutionContext) !ExecutionResult {
-    const return_clause = body.ret;
+    var return_clause = body.ret;
     try execution.validateGroupBy(return_clause, body.group_by);
     try execution.validateNoNestedAggregate(return_clause);
     var input = try acc.finish(allocator);
@@ -773,6 +747,13 @@ fn stageForReturn(allocator: std.mem.Allocator, body: ast.Query, acc: *ForBodyAc
         // The projection below holds the values; free the arrays only.
         input.owns_value_memory = false;
         input.deinit(allocator);
+    }
+    var order_by = body.order_by;
+    var extended = if (order_by == null or return_clause.distinct) null else try order_key_columns.extend(allocator, input.columns, return_clause.items, body.group_by, body.having, order_by.?);
+    defer if (extended) |*e| e.deinit();
+    if (extended) |e| {
+        return_clause.items = e.items;
+        order_by = e.order;
     }
     const projection = ast.WithClause{ .items = return_clause.items };
     var result = try execution.executeWithClauseWithGroupByAndParams(
@@ -796,30 +777,27 @@ fn stageForReturn(allocator: std.mem.Allocator, body: ast.Query, acc: *ForBodyAc
     result.columns = columns;
 
     if (return_clause.distinct) try result_utils.applyDistinct(allocator, &result);
-    if (body.order_by) |order| try execution.sortRowsEx(allocator, &result, order, return_clause.items);
+    if (order_by) |order| try execution.sortRowsEx(allocator, &result, order, return_clause.items);
 
     const start = try forWindowValue(body.offset, body.offset_param, context) orelse 0;
     const limit = try forWindowValue(body.limit, body.limit_param, context);
     var end = result.rows.len;
     if (limit) |l| end = @min(end, std.math.add(usize, start, l) catch std.math.maxInt(usize));
     if (start != 0 or end != result.rows.len) try execution.applyRowWindow(allocator, &result, start, end);
+    if (extended) |e| try order_key_columns.drop(allocator, &result, e.count);
     return result;
 }
 
-/// The elements a FOR iterates for its list's value: a list's elements; none
-/// for a Null (e.g. an unbound/absent $param yields ZERO iterations, never one
-/// spurious null iteration); any other value alone.
-const ForElements = struct { values: []const Value, owned: bool };
-
-fn forElements(allocator: std.mem.Allocator, collection_value: Value) !ForElements {
+// CANARY: REQ=REQ-AUDIT-FOR-LIST-ONLY; FEATURE="ForStatement"; ASPECT=ElementsOfAList; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-22
+/// The elements a FOR iterates for its list's value: a list's; none for a
+/// Null (an unbound `$param` yields no iteration, never one over a null). ISO/IEC
+/// 39075:2024 14.8 iterates a list value: anything else is a type error (22G03;
+/// it was iterated as if it were a list of itself).
+fn forElements(collection_value: Value) ![]const Value {
     return switch (collection_value) {
-        .List => |list| .{ .values = list, .owned = false },
-        .Null => .{ .values = &.{}, .owned = false },
-        else => blk: {
-            const one = try allocator.alloc(Value, 1);
-            one[0] = collection_value;
-            break :blk .{ .values = one, .owned = true };
-        },
+        .List => |list| list,
+        .Null => &.{},
+        else => error.TypeMismatch,
     };
 }
 
@@ -827,15 +805,32 @@ fn forElements(allocator: std.mem.Allocator, collection_value: Value) !ForElemen
 const ForTable = struct {
     columns: []const []const u8,
     rows: []const []Value,
+    /// Holds the rows, unless each is an allocation of its own.
+    arena: ?std.heap.ArenaAllocator.State = null,
 };
+
+/// Whether a table's rows end with it, or each may be handed on.
+const RowOwner = enum { table, row };
 
 /// `table` extended by one FOR header, as ISO/IEC 39075 FOR extends the
 /// working table: every row once per element of the header's list
 /// (evaluated in that row), with the loop variable (and its ORDINALITY or
-/// OFFSET) bound. The loop's names come first, so they shadow an outer name.
+/// OFFSET) bound, then its LETs; a row a FILTER does not hold for is dropped.
+/// The loop's names come first, so they shadow an outer name.
 /// The new table's columns and rows are allocated; the values are borrowed.
-fn expandForTable(allocator: std.mem.Allocator, header: ast.ForLoop, table: ForTable, context: ExecutionContext) !ForTable {
-    const extra: usize = 1 + @as(usize, @intFromBool(header.ordinality_var != null)) + @as(usize, @intFromBool(header.offset_var != null));
+/// Rows that end with the table are freed at once: one at a time, a cancelled
+/// statement took as long to stop as it had run.
+fn expandForTable(allocator: std.mem.Allocator, header: ast.ForLoop, table: ForTable, owner: RowOwner, context: ExecutionContext) !ForTable {
+    var extra: usize = 1 + @as(usize, @intFromBool(header.ordinality_var != null)) + @as(usize, @intFromBool(header.offset_var != null));
+    // The steps up to the first page read one row; the rest read the table.
+    var per_row: usize = header.steps.len;
+    for (header.steps, 0..) |*step, i| {
+        // Neither an aggregate's rows nor its groups exist here.
+        if (step.condition()) |e| if (execution.isAggregationExpr(e.*)) return error.AggregateInRowFilter;
+        for (step.keys()) |k| if (execution.isAggregationExpr(k.expr)) return error.AggregateInRowFilter;
+        if (step.* == .let) extra += 1;
+        if (step.* == .page) per_row = @min(per_row, i);
+    }
     const columns = try allocator.alloc([]const u8, extra + table.columns.len);
     errdefer allocator.free(columns);
     var c: usize = 0;
@@ -849,14 +844,30 @@ fn expandForTable(allocator: std.mem.Allocator, header: ast.ForLoop, table: ForT
         columns[c] = name;
         c += 1;
     }
+    for (header.steps) |step| if (step == .let) {
+        columns[c] = step.let.variable;
+        c += 1;
+    };
     @memcpy(columns[extra..], table.columns);
 
+    var row_arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer row_arena.deinit();
+    const row_alloc = if (owner == .table) row_arena.allocator() else allocator;
+    // The integers of a `range()` are copied to the rows, which borrow the
+    // elements of any other list.
+    var range_arena = std.heap.ArenaAllocator.init(allocator);
+    defer range_arena.deinit();
+    const is_range = isRangeCall(header.collection);
+    var range_bytes: u64 = 0;
+    defer read_budget.credit(range_bytes);
     var rows = std.ArrayList([]Value).empty;
     errdefer {
-        for (rows.items) |row| allocator.free(row);
+        if (owner == .row) for (rows.items) |row| allocator.free(row);
         rows.deinit(allocator);
     }
     for (table.rows) |row| {
+        // A row whose list is empty polls too.
+        try checkBudgets();
         // The request params ride along so a `$param` list resolves.
         const env = Env{
             .names = table.columns,
@@ -867,12 +878,25 @@ fn expandForTable(allocator: std.mem.Allocator, header: ast.ForLoop, table: ForT
         };
         // SONNY-6449: a list the header computes is the statement's (its
         // scratch arena): the rows borrow its elements, and it leaked.
-        const collection_value = try eval.evalExpr(value_utilities.lentAllocator(allocator), header.collection, env);
-        const items = try forElements(allocator, collection_value);
-        defer if (items.owned) allocator.free(items.values);
-        try rows.ensureUnusedCapacity(allocator, items.values.len);
-        for (items.values, 0..) |item, idx| {
-            const new_row = try allocator.alloc(Value, extra + row.len);
+        _ = range_arena.reset(.retain_capacity);
+        read_budget.credit(range_bytes);
+        const charged = read_budget.mark();
+        const collection_value = if (is_range)
+            try eval.evalExpr(range_arena.allocator(), header.collection, env)
+        else
+            try forList(allocator, header.collection, env);
+        // The integers of a range() are gone at the next row, and so is
+        // their charge.
+        range_bytes = if (is_range) read_budget.mark() - charged else 0;
+        // Computing one list can take long.
+        try checkBudgets();
+        const items = try forElements(collection_value);
+        try rows.ensureUnusedCapacity(allocator, items.len);
+        for (items, 0..) |item, idx| {
+            try checkBudgets();
+            const new_row = try row_alloc.alloc(Value, extra + row.len);
+            var kept = false;
+            defer if (!kept) row_alloc.free(new_row);
             var v: usize = 0;
             new_row[v] = item;
             v += 1;
@@ -884,15 +908,145 @@ fn expandForTable(allocator: std.mem.Allocator, header: ast.ForLoop, table: ForT
                 new_row[v] = Value{ .Int = @intCast(idx) };
                 v += 1;
             }
+            @memset(new_row[v..extra], .Null);
             @memcpy(new_row[extra..], row);
-            rows.appendAssumeCapacity(new_row);
+            kept = try applyForSteps(allocator, header.steps[0..per_row], columns, new_row, v, context);
+            if (kept) rows.appendAssumeCapacity(new_row);
         }
     }
-    return .{ .columns = columns, .rows = try rows.toOwnedSlice(allocator) };
+    var next_let: usize = extra;
+    for (header.steps) |step| next_let -= @intFromBool(step == .let);
+    for (header.steps[0..per_row]) |step| next_let += @intFromBool(step == .let);
+    for (header.steps[per_row..]) |step| switch (step) {
+        .page => |page| try pageForRows(allocator, row_alloc, page, columns, &rows, context),
+        .filter, .let => {
+            var kept: usize = 0;
+            var at: usize = 0;
+            // Rows before `kept` stay, those from `at` on are unread; what is
+            // between was moved or freed, so an error leaves no gap.
+            errdefer {
+                std.mem.copyForwards([]Value, rows.items[kept..], rows.items[at..]);
+                rows.shrinkRetainingCapacity(kept + (rows.items.len - at));
+            }
+            while (at < rows.items.len) {
+                try checkBudgets();
+                const row = rows.items[at];
+                const keep = try applyForSteps(allocator, &.{step}, columns, row, next_let, context);
+                at += 1;
+                if (keep) {
+                    rows.items[kept] = row;
+                    kept += 1;
+                } else row_alloc.free(row);
+            }
+            rows.shrinkRetainingCapacity(kept);
+            if (step == .let) next_let += 1;
+        },
+    };
+    return .{ .columns = columns, .rows = try rows.toOwnedSlice(allocator), .arena = if (owner == .table) row_arena.state else null };
+}
+
+/// Whether `list` is `range(..)`, whose value is a list of integers.
+fn isRangeCall(list: ast.Expr) bool {
+    if (list != .Call or list.Call.callee.* != .Ident) return false;
+    return std.ascii.eqlIgnoreCase(list.Call.callee.Ident.orig, "range");
+}
+
+// CANARY: REQ=REQ-AUDIT-FOR-PAGE; FEATURE="ForStatement"; ASPECT=OrderByAndPageStatement; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-22
+/// ISO/IEC 39075:2024 14.9 after a FOR: `rows` sorted by the keys, then the
+/// page of them.
+fn pageForRows(allocator: std.mem.Allocator, row_alloc: std.mem.Allocator, page: ast.ForPage, columns: []const []const u8, rows: *std.ArrayList([]Value), context: ExecutionContext) !void {
+    if (page.order_by) |order| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        // The keys' values, then the row they belong to: a key may read a
+        // parameter or a subquery, and a number is a constant, not a column.
+        const names = try aa.alloc([]const u8, order.keys.len + 1);
+        const keys = try aa.alloc(ast.OrderBy.OrderKey, order.keys.len);
+        for (order.keys, keys, names[0..order.keys.len], 0..) |k, *key, *name, i| {
+            name.* = try std.fmt.allocPrint(aa, "key{d}", .{i});
+            key.* = .{ .expr = .{ .Ident = .{ .orig = name.*, .cnf = name.* } }, .desc = k.desc, .nulls = k.nulls };
+        }
+        names[order.keys.len] = "row";
+        const sorted = try aa.alloc([]Value, rows.items.len);
+        for (rows.items, sorted, 0..) |row, *cells, i| {
+            try checkBudgets();
+            cells.* = try aa.alloc(Value, names.len);
+            const env = Env{
+                .names = columns,
+                .values = row,
+                .allocator = allocator,
+                .param_names = context.query_param_names,
+                .param_values = context.query_param_values,
+                .exec_context = @constCast(&context),
+            };
+            for (order.keys, cells.*[0..order.keys.len]) |k, *cell| cell.* = try eval.evalExpr(value_utilities.lentAllocator(allocator), k.expr, env);
+            cells.*[order.keys.len] = .{ .Int = @intCast(i) };
+        }
+        var table = ExecutionResult{ .columns = names, .rows = sorted, .flags = .empty };
+        try execution.sortRowsEx(aa, &table, .{ .keys = keys }, null);
+        const before = try aa.dupe([]Value, rows.items);
+        for (table.rows, rows.items) |cells, *row| row.* = before[@intCast(cells[order.keys.len].Int)];
+    }
+    const start = @min(try forWindowValue(page.offset, page.offset_param, context) orelse 0, rows.items.len);
+    const count = @min(try forWindowValue(page.limit, page.limit_param, context) orelse rows.items.len, rows.items.len - start);
+    for (rows.items[0..start]) |row| row_alloc.free(row);
+    for (rows.items[start + count ..]) |row| row_alloc.free(row);
+    std.mem.copyForwards([]Value, rows.items[0..count], rows.items[start..][0..count]);
+    rows.shrinkRetainingCapacity(count);
+}
+
+// CANARY: REQ=REQ-AUDIT-FOR-STEPS; FEATURE="ForStatement"; ASPECT=FilterAndLetExecution; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-22
+/// The FILTERs and LETs of a FOR over one row it made, in the order written:
+/// each LET fills the next column from `at`. False when a FILTER's condition is
+/// not True (ISO/IEC 39075:2024 14.6: null drops the row too).
+fn applyForSteps(allocator: std.mem.Allocator, steps: []const ast.ForStep, columns: []const []const u8, row: []Value, at: usize, context: ExecutionContext) !bool {
+    var next = at;
+    for (steps) |step| {
+        const env = Env{
+            .names = columns,
+            .values = row,
+            .allocator = allocator,
+            .param_names = context.query_param_names,
+            .param_values = context.query_param_values,
+            .exec_context = @constCast(&context),
+        };
+        switch (step) {
+            .filter => |condition| {
+                if (!try row_region.holds(allocator, condition, env)) return false;
+            },
+            .let => |b| {
+                row[next] = try eval.evalExpr(value_utilities.lentAllocator(allocator), b.value, env);
+                next += 1;
+            },
+            // Over the whole table (`pageForRows`).
+            .page => unreachable,
+        }
+    }
+    return true;
+}
+
+/// `in` extended by every header of `for_stmt`, outermost first. The caller
+/// frees it (`freeForTable`); its values are borrowed.
+fn forTable(allocator: std.mem.Allocator, for_stmt: ast.ForStatement, in: ForTable, owner: RowOwner, context: ExecutionContext) !ForTable {
+    var table = try expandForTable(allocator, .{
+        .variable = for_stmt.variable,
+        .collection = for_stmt.collection,
+        .ordinality_var = for_stmt.ordinality_var,
+        .offset_var = for_stmt.offset_var,
+        .steps = for_stmt.steps,
+    }, in, if (for_stmt.nested.len == 0) owner else .table, context);
+    errdefer freeForTable(allocator, table);
+    for (for_stmt.nested, 1..) |header, i| {
+        const next = try expandForTable(allocator, header, table, if (i == for_stmt.nested.len) owner else .table, context);
+        freeForTable(allocator, table);
+        table = next;
+    }
+    return table;
 }
 
 fn freeForTable(allocator: std.mem.Allocator, table: ForTable) void {
-    for (table.rows) |row| allocator.free(row);
+    if (table.arena) |state| state.promote(allocator).deinit() else for (table.rows) |row| allocator.free(row);
     allocator.free(table.rows);
     allocator.free(table.columns);
 }
@@ -911,22 +1065,9 @@ pub fn forTableResult(
     in_rows: []const []Value,
     context: ExecutionContext,
 ) !ExecutionResult {
-    var table = ForTable{ .columns = in_columns, .rows = in_rows };
-    var owns_table = false;
+    const table = try forTable(allocator, for_stmt, .{ .columns = in_columns, .rows = in_rows }, .row, context);
+    var owns_table = true;
     defer if (owns_table) freeForTable(allocator, table);
-    const first = ast.ForLoop{
-        .variable = for_stmt.variable,
-        .collection = for_stmt.collection,
-        .ordinality_var = for_stmt.ordinality_var,
-        .offset_var = for_stmt.offset_var,
-    };
-    for (0..1 + for_stmt.nested.len) |i| {
-        const header = if (i == 0) first else for_stmt.nested[i - 1];
-        const next = try expandForTable(allocator, header, table, context);
-        if (owns_table) freeForTable(allocator, table);
-        table = next;
-        owns_table = true;
-    }
     const columns = try allocator.alloc([]const u8, table.columns.len);
     var filled: usize = 0;
     errdefer {
@@ -937,6 +1078,7 @@ pub fn forTableResult(
         o.* = try allocator.dupe(u8, c);
         filled += 1;
     }
+    try orderColumns(allocator, for_stmt, in_columns, columns, table.rows);
     // The rows move to the result; the column-name slice is freed.
     allocator.free(table.columns);
     owns_table = false;
@@ -947,11 +1089,50 @@ pub fn forTableResult(
     };
 }
 
+/// `columns`, and the cells of `rows`, in the order the statement binds them,
+/// which a later `RETURN *` returns. A name bound twice stays as it is: the
+/// loop's comes first.
+fn orderColumns(allocator: std.mem.Allocator, for_stmt: ast.ForStatement, in_columns: []const []const u8, columns: [][]const u8, rows: []const []Value) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const names = try forNamesInOrder(arena.allocator(), for_stmt, in_columns);
+    if (names.len != columns.len) return;
+    const from = try arena.allocator().alloc(usize, names.len);
+    for (names, from, 0..) |name, *f, i| {
+        for (names[0..i]) |earlier| if (std.mem.eql(u8, earlier, name)) return;
+        f.* = for (columns, 0..) |c, k| {
+            if (std.mem.eql(u8, c, name)) break k;
+        } else return;
+    }
+    const old_columns = try arena.allocator().dupe([]const u8, columns);
+    for (from, columns) |f, *c| c.* = old_columns[f];
+    const old = try arena.allocator().alloc(Value, names.len);
+    for (rows) |row| {
+        @memcpy(old, row);
+        for (from, row) |f, *cell| cell.* = old[f];
+    }
+}
+
 /// SONNY-6555 item 7: whether a FOR's body runs over the FOR's whole working
 /// table (`query_execution.runReadForBody`): a body that reads. A body that
 /// writes still runs once per element (geode#876).
 fn readsOnlyBody(body: *const ast.Query) bool {
     return !@import("../query/query_traits.zig").isQueryMutating(body);
+}
+
+/// What a FOR's `RETURN *` names, in the order the statement binds it.
+fn forNamesInOrder(arena: std.mem.Allocator, for_stmt: ast.ForStatement, in_columns: []const []const u8) ![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    try names.appendSlice(arena, in_columns);
+    const first = ast.ForLoop{ .variable = for_stmt.variable, .collection = for_stmt.collection, .ordinality_var = for_stmt.ordinality_var, .offset_var = for_stmt.offset_var, .steps = for_stmt.steps };
+    for (0..1 + for_stmt.nested.len) |i| {
+        const loop = if (i == 0) first else for_stmt.nested[i - 1];
+        try names.append(arena, loop.variable);
+        if (loop.ordinality_var) |n| try names.append(arena, n);
+        if (loop.offset_var) |n| try names.append(arena, n);
+        for (loop.steps) |step| if (step == .let) try names.append(arena, step.let.variable);
+    }
+    return names.items;
 }
 
 /// A FOR's SKIP or LIMIT: the literal, else the named parameter's value.
@@ -988,27 +1169,15 @@ pub fn executeForReturn(
     in_rows: []const []Value,
     context: ExecutionContext,
 ) !ExecutionResult {
-    const return_clause = for_stmt.return_clause orelse return error.InvalidForStatement;
+    var return_clause = for_stmt.return_clause orelse return error.InvalidForStatement;
     try execution.validateGroupBy(return_clause, for_stmt.group_by);
     try execution.validateNoNestedAggregate(return_clause);
 
-    // The loops, outermost first.
-    var table = ForTable{ .columns = in_columns, .rows = in_rows };
-    var owns_table = false;
-    defer if (owns_table) freeForTable(allocator, table);
-    const first = ast.ForLoop{
-        .variable = for_stmt.variable,
-        .collection = for_stmt.collection,
-        .ordinality_var = for_stmt.ordinality_var,
-        .offset_var = for_stmt.offset_var,
-    };
-    for (0..1 + for_stmt.nested.len) |i| {
-        const header = if (i == 0) first else for_stmt.nested[i - 1];
-        const next = try expandForTable(allocator, header, table, context);
-        if (owns_table) freeForTable(allocator, table);
-        table = next;
-        owns_table = true;
-    }
+    const table = try forTable(allocator, for_stmt, .{ .columns = in_columns, .rows = in_rows }, .table, context);
+    defer freeForTable(allocator, table);
+    var star_arena = std.heap.ArenaAllocator.init(allocator);
+    defer star_arena.deinit();
+    return_clause.items = try @import("query_execution.zig").spelledOutStar(star_arena.allocator(), return_clause.items, try forNamesInOrder(star_arena.allocator(), for_stmt, in_columns));
 
     // The projection: the WITH projection's, which aggregates and groups
     // as a RETURN after a MATCH does (validated above).
@@ -1017,6 +1186,13 @@ pub fn executeForReturn(
         .rows = @constCast(table.rows),
         .flags = std.ArrayList([]const u8).empty,
     };
+    var order_by = for_stmt.order_by;
+    var extended = if (order_by == null or return_clause.distinct) null else try order_key_columns.extend(allocator, table.columns, return_clause.items, for_stmt.group_by, null, order_by.?);
+    defer if (extended) |*e| e.deinit();
+    if (extended) |e| {
+        return_clause.items = e.items;
+        order_by = e.order;
+    }
     const projection = ast.WithClause{ .items = return_clause.items };
     var result = try execution.executeWithClauseWithGroupByAndParams(
         allocator,
@@ -1036,52 +1212,60 @@ pub fn executeForReturn(
     result.columns = columns;
 
     if (return_clause.distinct) try result_utils.applyDistinct(allocator, &result);
-    if (for_stmt.order_by) |order| try execution.sortRowsEx(allocator, &result, order, return_clause.items);
+    if (order_by) |order| try execution.sortRowsEx(allocator, &result, order, return_clause.items);
 
     const start = try forWindowValue(for_stmt.offset, for_stmt.offset_param, context) orelse 0;
     const limit = try forWindowValue(for_stmt.limit, for_stmt.limit_param, context);
     var end = result.rows.len;
     if (limit) |l| end = @min(end, std.math.add(usize, start, l) catch std.math.maxInt(usize));
     if (start != 0 or end != result.rows.len) try execution.applyRowWindow(allocator, &result, start, end);
+    if (extended) |e| try order_key_columns.drop(allocator, &result, e.count);
     return result;
 }
 
-// PERF: PHASE5_COLUMN_BATCH_ALLOC - Helper function for batch column allocation
-// CANARY: REQ=REQ-PERF-PHASE5-001; FEATURE="ColumnOptimization"; ASPECT=HELPER_FN; STATUS=EXEMPT; OWNER=performance; UPDATED=2025-10-16
-/// Phase 5.1.1 optimization: Allocate all column strings in a single buffer
-/// Reduces N allocations to 1 allocation for N columns (20-30% performance gain)
-///
-/// Returns a struct containing:
-/// - columns: Array of string slices pointing into the buffer
-/// - buffer: The allocated buffer (must be stored in ExecutionResult.column_buffer)
-fn allocateColumnStrings(allocator: std.mem.Allocator, strings: []const []const u8) !struct { columns: [][]const u8, buffer: []u8 } {
-    // Calculate total size needed
-    var total_size: usize = 0;
-    for (strings) |s| {
-        total_size += s.len;
+// CANARY: REQ=REQ-AUDIT-FOR-BUDGET; FEATURE="ForStatement"; ASPECT=BudgetAndCancel; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-22
+/// A statement that starts with a FOR, under the read (or the write) budget and
+/// the statement's cancel sources, as one that starts with a MATCH is
+/// (`query_execution.executeQueryWithContext`).
+pub fn executeFor(allocator: std.mem.Allocator, for_stmt: ast.ForStatement, context: ExecutionContext) anyerror!ExecutionResult {
+    // One that writes: `executeForWithBindings`.
+    if (for_stmt.body) |body| if (!readsOnlyBody(body)) return runLeadingFor(allocator, for_stmt, context);
+    var scope = read_budget.Scope.init();
+    var metered: read_budget.MeteredAllocator = .{ .inner = allocator };
+    if (!read_budget.beginStatementScope(&scope)) return runLeadingFor(allocator, for_stmt, context);
+    defer read_budget.endScope(&scope);
+    var result = row_region.overStatement(read_budget.meter(&scope, &metered, allocator), runLeadingFor, .{ for_stmt, context }) catch |err| {
+        if (scope.exceeded and err == error.OutOfMemory) return error.ReadQueryBudgetExceeded;
+        return err;
+    };
+    @import("query_execution.zig").repointResultAllocators(&result, allocator);
+    if (scope.exceeded) {
+        result.deinit(allocator);
+        return error.ReadQueryBudgetExceeded;
     }
-
-    // Allocate single buffer for all strings
-    const buffer = try allocator.alloc(u8, total_size);
-    errdefer allocator.free(buffer);
-
-    // Allocate columns array
-    const columns = try allocator.alloc([]const u8, strings.len);
-    errdefer allocator.free(columns);
-
-    // Copy strings into buffer and create slices
-    var offset: usize = 0;
-    for (strings, 0..) |s, i| {
-        const slice = buffer[offset .. offset + s.len];
-        @memcpy(slice, s);
-        columns[i] = slice;
-        offset += s.len;
-    }
-
-    return .{ .columns = columns, .buffer = buffer };
+    return result;
 }
 
-pub fn executeFor(allocator: std.mem.Allocator, for_stmt: ast.ForStatement, context: ExecutionContext) !ExecutionResult {
+/// The list of a FOR, charged to the budget of the statement that runs: it is
+/// on the statement's scratch arena, which no budget meters.
+fn forList(allocator: std.mem.Allocator, collection: ast.Expr, env: Env) !Value {
+    const lent = value_utilities.lentAllocator(allocator);
+    // The caller's allocator, or a region's arena, is metered already.
+    if (lent.ptr == allocator.ptr or row_region.active()) return eval.evalExpr(lent, collection, env);
+    var read = read_budget.MeteredAllocator{ .inner = lent };
+    var write = write_budget.MeteredAllocator{ .inner = lent };
+    const metered = if (write_budget.activeScope() != null) write.allocator() else read.allocator();
+    var value = eval.evalExpr(metered, collection, env) catch |err| {
+        if (err == error.OutOfMemory) try checkBudgets();
+        return err;
+    };
+    // Its maps hold the allocator they were built on, which ends here. What
+    // the row lends the list is not on it, and is left as it is.
+    value_utilities.repointValueAllocatorsFrom(&value, metered, lent);
+    return value;
+}
+
+fn runLeadingFor(allocator: std.mem.Allocator, for_stmt: ast.ForStatement, context: ExecutionContext) !ExecutionResult {
     // geode#876: `FOR x IN <list> <data-modifying statement>` — run the body
     // once per element instead of projecting a RETURN. An empty collection
     // therefore writes nothing (zero iterations).
@@ -1095,21 +1279,9 @@ pub fn executeFor(allocator: std.mem.Allocator, for_stmt: ast.ForStatement, cont
             const one_row = [_][]Value{&no_values};
             return @import("query_execution.zig").runReadForBody(allocator, for_stmt, body, &.{}, &one_row, context);
         }
-        // Evaluate the collection expression with the request params in scope
-        // so a `$param` collection (FOR..IN parameter-bound list) resolves to
-        // the bound value instead of Null.
-        const empty_env = Env{
-            .allocator = allocator,
-            .names = &.{},
-            .values = &.{},
-            .param_names = context.query_param_names,
-            .param_values = context.query_param_values,
-        };
-        // SONNY-6449: on the statement's scratch arena, as in `expandForTable`.
-        const collection_value = try eval.evalExpr(value_utilities.lentAllocator(allocator), for_stmt.collection, empty_env);
-        const items = try forElements(allocator, collection_value);
-        defer if (items.owned) allocator.free(items.values);
-        return executeForBody(allocator, for_stmt, body, items.values, &.{}, &.{}, context);
+        var cells = [_]Value{};
+        var one = [_][]Value{&cells};
+        return executeForWithBindings(allocator, for_stmt, .{ .columns = &.{}, .rows = &one, .flags = .empty }, context);
     }
 
     // One empty row in: the FOR's rows come from its list alone.
@@ -1118,227 +1290,51 @@ pub fn executeFor(allocator: std.mem.Allocator, for_stmt: ast.ForStatement, cont
     return executeForReturn(allocator, for_stmt, &.{}, &input_rows, context);
 }
 
+// CANARY: REQ=REQ-AUDIT-LET-VALUES; FEATURE="ValuesStatement"; ASPECT=RowsAreTheWorkingTable; STATUS=TESTED; TEST=tests/test_audit_let_scope.zig; OWNER=engine; UPDATED=2026-12-24
+/// `VALUES (.., ..), (.., ..) AS (a, b)`: its rows, or the query after it over them.
+/// That query ran once per row (its aggregates, ORDER BY and window too), and
+/// with no MATCH only its RETURN items were evaluated: a LET, a FILTER, an
+/// ORDER BY and a LIMIT were dropped.
 pub fn executeValues(allocator: std.mem.Allocator, values_stmt: ast.ValuesStatement, context: ExecutionContext) !ExecutionResult {
-    // Evaluate all row expressions with the request params in scope so a
-    // `VALUES ($param, ...)` row resolves the bound value instead of Null.
-    const empty_env = Env{
+    const next: ?*ast.Query = if (values_stmt.next_statement) |statement| switch (statement.*) {
+        .Query => |*query| query,
+        else => return error.UnsupportedValuesChain,
+    } else null;
+    // The request's parameters are in scope of the row expressions.
+    const env = Env{
         .allocator = allocator,
         .names = &.{},
         .values = &.{},
         .param_names = context.query_param_names,
         .param_values = context.query_param_values,
     };
+    // The rows of a query after them borrow what they compute.
+    const cells_of = if (next != null) value_utilities.lentAllocator(allocator) else allocator;
 
-    // Prepare result rows
-    var result_rows = try std.ArrayList([]Value).initCapacity(allocator, values_stmt.rows.len);
-
-    // Evaluate each row
-    for (values_stmt.rows) |row_exprs| {
-        var row_values = try allocator.alloc(Value, row_exprs.len);
-        for (row_exprs, 0..) |expr, i| {
-            row_values[i] = try eval.evalExpr(allocator, expr, empty_env);
-        }
-        try result_rows.append(allocator, row_values);
+    var rows: std.ArrayList([]Value) = .empty;
+    var columns: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (rows.items) |row| allocator.free(row);
+        rows.deinit(allocator);
+        for (columns.items) |column| allocator.free(column);
+        columns.deinit(allocator);
     }
-
-    // If there's a next statement (like MATCH or RETURN), evaluate it with VALUES bindings
-    if (values_stmt.next_statement) |next_stmt| {
-        switch (next_stmt.*) {
-            .Query => |query| {
-                // Check if query has MATCH clause - if so, execute full query with parameters
-                if (query.match.chains.len > 0) {
-                    // The VALUES rows are this branch's own: they are bound
-                    // as parameters for each run below and never returned.
-                    // They leaked. (Their values are not freed: a row of the
-                    // result may share one, such as a string it projects.)
-                    defer {
-                        for (result_rows.items) |row| allocator.free(row);
-                        result_rows.deinit(allocator);
-                    }
-                    // CANARY: REQ=REQ-SONNY-6351-VALUES-MATCH-STRINGS; FEATURE="ValuesStatement"; ASPECT=RowValueOwnership; STATUS=TESTED; TEST=tests/test_sonny2672_read_semantics_batch.zig; OWNER=engine; UPDATED=2026-11-12
-                    // SONNY-6351 item 4: what a VALUES row computed (a string
-                    // concatenation, a list or map literal, an allocating
-                    // call) moves to the query's scratch arena, which the
-                    // transports release after the result is sent, and its
-                    // first copy is freed: a row of the result may borrow it,
-                    // so it cannot be freed here, and it leaked. As a WITH
-                    // stage's computed values do (SONNY-3148,
-                    // `match_operations.ownWithStageValues`). SONNY-6383
-                    // item 8: without a scratch arena (an embedded caller)
-                    // the result copies its rows' values and owns them, and
-                    // what the VALUES rows computed is freed after the last
-                    // MATCH run (it leaked).
-                    const values_scratch = query_arena.currentScratchAllocator();
-                    if (values_scratch) |scratch| {
-                        for (values_stmt.rows, result_rows.items) |row_exprs, row_values| {
-                            for (row_exprs, row_values) |expr, *cell| {
-                                if (!value_utilities.evaluatesFresh(expr)) continue;
-                                const computed = cell.*;
-                                cell.* = try value_utilities.duplicateValue(scratch, computed);
-                                value_utilities.freeEvaluatedValue(allocator, expr, computed);
-                            }
-                        }
-                    }
-                    // SONNY-2682: the RETURN is checked as any query's is: a
-                    // mix of aggregates and plain items with no GROUP BY is
-                    // refused (42000), as without the VALUES.
-                    // SONNY-6383 item 3: the RETURN's own GROUP BY.
-                    try execution.validateGroupBy(query.ret, query.returnStageGroupBy());
-                    // VALUES ... MATCH pattern: execute MATCH for each VALUES row and collect results
-                    var final_rows = try std.ArrayList([]Value).initCapacity(allocator, result_rows.items.len * 4); // Estimate
-                    var final_columns: ?[]const []const u8 = null;
-
-                    // PERF: PHASE5_PARAM_ALLOC - Allocate parameter arrays once instead of per-iteration
-                    // CANARY: REQ=REQ-PERF-PHASE5-002; FEATURE="ExecutionOptimization"; ASPECT=PARAM_REUSE; STATUS=BENCHED; BENCH=docs/benchmarks/phase5_allocation.md; OWNER=performance; UPDATED=2026-01-25
-                    // Phase 5.1.2: Pre-allocate parameter arrays before loop (reduces N allocations to 1)
-                    var param_names = try allocator.alloc([]const u8, values_stmt.column_names.len);
-                    defer allocator.free(param_names);
-                    var param_values = try allocator.alloc(Value, values_stmt.column_names.len);
-                    defer allocator.free(param_values);
-
-                    // For each VALUES row, execute the full MATCH query with bindings as parameters
-                    for (result_rows.items) |row_values| {
-                        // Build parameter names and values from VALUES columns (reuse arrays)
-                        for (values_stmt.column_names, 0..) |col_name, i| {
-                            if (i < row_values.len) {
-                                param_names[i] = col_name;
-                                param_values[i] = row_values[i];
-                            }
-                        }
-
-                        // Execute the query with VALUES bindings as parameters
-                        // CANARY: REQ=REQ-MULTI-GRAPH-014; FEATURE="MultiGraphIsolation"; ASPECT=ValuesMatch; STATUS=TESTED; TEST=geodetestlab/specs/multi_graph.yml; OWNER=engine; UPDATED=2025-12-22
-                        const values_graph = if (context.session_state) |session| session.graph else null;
-                        const match_result = try executeMatchQueryWithParams(allocator, query, param_names, param_values, query.inline_let_bindings, values_graph);
-
-                        // Collect results from this execution
-                        for (match_result.rows) |row| {
-                            try final_rows.append(allocator, row);
-                        }
-
-                        // Use column names from first result
-                        if (final_columns == null) {
-                            final_columns = match_result.columns;
-                        } else {
-                            // Free duplicate column arrays
-                            for (match_result.columns) |col| {
-                                allocator.free(col);
-                            }
-                            allocator.free(match_result.columns);
-                        }
-
-                        // Free the rows array (but not the individual rows, which are now owned by final_rows)
-                        allocator.free(match_result.rows);
-                    }
-
-                    var owns_values = false;
-                    if (values_scratch == null) {
-                        const computed_any = computed: {
-                            for (values_stmt.rows) |row_exprs| {
-                                for (row_exprs) |expr| if (value_utilities.evaluatesFresh(expr)) break :computed true;
-                            }
-                            break :computed false;
-                        };
-                        if (computed_any) {
-                            for (final_rows.items) |row| {
-                                for (row) |*cell| cell.* = try value_utilities.duplicateValue(allocator, cell.*);
-                            }
-                            owns_values = true;
-                            for (values_stmt.rows, result_rows.items) |row_exprs, row_values| {
-                                for (row_exprs, row_values) |expr, cell| {
-                                    if (value_utilities.evaluatesFresh(expr)) value_utilities.freeEvaluatedValue(allocator, expr, cell);
-                                }
-                            }
-                        }
-                    }
-
-                    return ExecutionResult{
-                        .columns = if (final_columns) |cols| @constCast(cols) else try allocator.alloc([]const u8, 0),
-                        .rows = try final_rows.toOwnedSlice(allocator),
-                        .flags = std.ArrayList([]const u8).empty,
-                        .owns_value_memory = owns_values,
-                    };
-                } else {
-                    // VALUES ... RETURN pattern (no MATCH): evaluate RETURN for each VALUES row
-                    var final_rows = try std.ArrayList([]Value).initCapacity(allocator, result_rows.items.len);
-
-                    // Build arrays for environment (pre-sized)
-                    var env_names_list = try std.ArrayList([]const u8).initCapacity(allocator, values_stmt.column_names.len);
-                    var env_values_list = try std.ArrayList(Value).initCapacity(allocator, values_stmt.column_names.len);
-
-                    // For each VALUES row, create environment and evaluate RETURN
-                    for (result_rows.items) |row_values| {
-                        env_names_list.clearRetainingCapacity();
-                        env_values_list.clearRetainingCapacity();
-
-                        // Bind column names to row values
-                        for (values_stmt.column_names, 0..) |col_name, i| {
-                            if (i < row_values.len) {
-                                try env_names_list.append(allocator, col_name);
-                                try env_values_list.append(allocator, row_values[i]);
-                            }
-                        }
-
-                        // Create environment for this row. The request params
-                        // ride along so a RETURN item referencing `$param`
-                        // resolves.
-                        const row_env = Env{
-                            .allocator = allocator,
-                            .names = env_names_list.items,
-                            .values = env_values_list.items,
-                            .param_names = context.query_param_names,
-                            .param_values = context.query_param_values,
-                        };
-
-                        // Evaluate RETURN items for this row (pre-sized)
-                        var result_row = try std.ArrayList(Value).initCapacity(allocator, query.ret.items.len);
-
-                        for (query.ret.items) |ret_item| {
-                            const value = try eval.evalExpr(allocator, ret_item.expr, row_env);
-                            try result_row.append(allocator, value);
-                        }
-
-                        try final_rows.append(allocator, try result_row.toOwnedSlice(allocator));
-                    }
-
-                    // Build column names from RETURN clause (Phase 5.1.1 optimization: batch allocation)
-                    var col_name_strings = try std.ArrayList([]const u8).initCapacity(allocator, query.ret.items.len);
-                    defer col_name_strings.deinit(allocator);
-
-                    for (query.ret.items) |ret_item| {
-                        const col_name = if (ret_item.alias) |alias|
-                            alias
-                        else
-                            "?column?";
-                        try col_name_strings.append(allocator, col_name);
-                    }
-
-                    const col_result = try allocateColumnStrings(allocator, col_name_strings.items);
-
-                    return ExecutionResult{
-                        .columns = col_result.columns,
-                        .rows = try final_rows.toOwnedSlice(allocator),
-                        .flags = std.ArrayList([]const u8).empty,
-                        .column_buffer = col_result.buffer,
-                    };
-                }
-            },
-            else => return error.UnsupportedValuesChain,
-        }
+    for (values_stmt.rows) |exprs| {
+        try rows.ensureUnusedCapacity(allocator, 1);
+        // One value for each column name: the parser refuses another number.
+        const row = try allocator.alloc(Value, exprs.len);
+        @memset(row, .Null);
+        rows.appendAssumeCapacity(row);
+        for (exprs, row[0..exprs.len]) |expr, *cell| cell.* = try eval.evalExpr(cells_of, expr, env);
     }
-
-    // No continuation - return VALUES table directly
-    // Copy column names
-    var columns = try allocator.alloc([]const u8, values_stmt.column_names.len);
-    for (values_stmt.column_names, 0..) |col, i| {
-        columns[i] = try allocator.dupe(u8, col);
-    }
-
-    return ExecutionResult{
-        .columns = columns,
-        .rows = try result_rows.toOwnedSlice(allocator),
-        .flags = std.ArrayList([]const u8).empty,
-    };
+    try columns.ensureTotalCapacity(allocator, values_stmt.column_names.len);
+    for (values_stmt.column_names) |name| columns.appendAssumeCapacity(try allocator.dupe(u8, name));
+    const column_names = try columns.toOwnedSlice(allocator);
+    columns = .fromOwnedSlice(column_names);
+    const table = ExecutionResult{ .columns = column_names, .rows = try rows.toOwnedSlice(allocator), .flags = .empty };
+    columns = .empty;
+    const query = next orelse return table;
+    return @import("query_execution.zig").runOverTable(allocator, table, query, context);
 }
 
 pub fn executeExplain(allocator: std.mem.Allocator, exp: ast.ExplainStatement, context: ExecutionContext) anyerror!ExecutionResult {
@@ -1818,7 +1814,7 @@ fn classifyAction(stmt: ast.Statement) @import("../security/gps.zig").Action {
     _ = gps; // Action enum values referenced via return type
     return switch (stmt) {
         // Read operations
-        .Query, .Union, .Intersect, .Except, .ScanValues, .InsertValue => .match_,
+        .Query, .Union, .ScanValues, .InsertValue => .match_,
         // Write / graph mutation
         .Create, .Insert, .Merge => .create,
         .Delete => .delete,
@@ -1893,7 +1889,6 @@ fn plannedOpName(kind: planned_read_runtime.OpKind) []const u8 {
         .CallSubquery => "CallSubquery",
         .Create => "Create",
         .Merge => "Merge",
-        .Unwind => "Unwind",
         .Set => "Set",
         .Remove => "Remove",
         .Delete => "Delete",

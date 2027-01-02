@@ -398,9 +398,13 @@ test "SONNY-2693: a tenant never reads another tenant's edge between its own nod
     try expectHidden(&f, &s, "L");
     // With R and L hidden, a1 and a2 are not connected for tenant_a.
     try f.expectRows(&s, tenant_a, "RETURN shortestPath((a:A {s: 'a1'})-[*]-(b:A {s: 'a2'})) AS p", &.{"null"});
-    // `MATCH p = shortestPath(..)` always yields one row; p is null here.
-    try f.expectRows(&s, tenant_a, "MATCH p = shortestPath((a:A {s: 'a1'})-[*]-(b:A {s: 'a2'})) RETURN p", &.{"null"});
-    try f.expectRows(&s, tenant_a, "MATCH p = shortestPath((a:A {s: 'a1'})-[*]-(b:A {s: 'a2'})) RETURN [x IN relationships(p) | x.secret] AS xs", &.{"[]"});
+    // A MATCH without a path has no row (ISO/IEC 39075:2024 14.4): a path
+    // over another tenant's edges answers as a path that does not exist.
+    try f.expectRows(&s, tenant_a, "MATCH p = shortestPath((a:A {s: 'a1'})-[*]-(b:A {s: 'a2'})) RETURN p", &.{});
+    try f.expectRows(&s, tenant_a, "MATCH p = shortestPath((a:A {s: 'a1'})-[*]-(b:A {s: 'nosuch'})) RETURN p", &.{});
+    try f.expectRows(&s, tenant_a, "MATCH p = shortestPath((a:A {s: 'a1'})-[*]-(b:A {s: 'a2'})) RETURN [x IN relationships(p) | x.secret] AS xs", &.{});
+    try f.expectRows(&s, tenant_a, "OPTIONAL MATCH p = shortestPath((a:A {s: 'a1'})-[*]-(b:A {s: 'a2'})) RETURN p", &.{"null"});
+    try f.expectRows(&s, tenant_a, "OPTIONAL MATCH p = shortestPath((a:A {s: 'a1'})-[*]-(b:A {s: 'nosuch'})) RETURN p", &.{"null"});
     // tenant_a's own edge, and the unscoped (admin) session, are unchanged.
     try f.expectRows(&s, tenant_a, "MATCH (a:A)-[r:S]->(c) RETURN a.s, c.s", &.{"a2|c1"});
     try f.expectRows(&s, null, "MATCH (a:A)-[r]->(b:A) RETURN type(r), r.secret", &.{ "L|default-secret", "R|b-secret" });

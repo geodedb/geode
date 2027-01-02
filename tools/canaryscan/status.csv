@@ -151,14 +151,36 @@ REQ-API-DOCS-002,APIDocumentation,BuildTarget,EXEMPT,build.zig,,,tooling,2026-01
 REQ-ARCH-M2-FIX,DependencyInjection,CATALOG,EXEMPT,src/schema/catalog.zig,,,core,2025-10-17
 REQ-AUDIT-ACTOR-001,Audit Actor Canonical Key,ActorFieldPresent,TESTED,tests/test_audit_actor_key.zig,,,security,2026-05-21
 REQ-AUDIT-ACTOR-001,Audit Actor Canonical Key,NoLegacyAlias,TESTED,tests/test_audit_actor_key.zig,,,security,2026-05-21
+REQ-AUDIT-CHAIN-EMPTY-TABLE,LinearComposition,NoIncomingRow,TESTED,src/execution/query_execution.zig,tests/test_audit_unwind_removed.zig,,engine,2026-12-22
+REQ-AUDIT-CHAIN-WHOLE-TABLE,LinearComposition,EveryClauseApplied,TESTED,src/execution/query_execution.zig,tests/test_audit_unwind_removed.zig,,engine,2026-12-22
 REQ-AUDIT-CLI-001,CLI Audit Configuration,Configuration,TESTED,src/cli/cli_dispatcher.zig,TestCANARY_REQ_AUDIT_CLI_001_Configuration,,audit,2025-09-30
 REQ-AUDIT-CLI-003,CLI Audit Events,EventLogging,TESTED,src/cli/cli_dispatcher.zig,TestCANARY_REQ_AUDIT_CLI_003_EventLogging,,audit,2025-09-30
 REQ-AUDIT-CLI-004,Windows Event Log Integration,EventLogging,TESTED,src/cli/cli_dispatcher.zig,TestCANARY_REQ_AUDIT_CLI_004_WindowsEventLog,,audit,2025-09-30
+REQ-AUDIT-EXISTS-FOR,ExistsSubquery,NestedQueryStartingWithFor,TESTED,src/gql/parser.zig,tests/test_audit_unwind_removed.zig,,parser,2026-12-22
+REQ-AUDIT-FILTER-BEFORE-WRITE,FilterStatement,MatchFilterWrite,TESTED,src/gql/parser.zig,tests/test_audit_unwind_removed.zig,,parser,2026-12-22
+REQ-AUDIT-FOR-AFTER-WITH,ForStatement,WithBeforeFor,TESTED,src/execution/query_execution.zig,tests/test_audit_unwind_removed.zig,,engine,2026-12-22
+REQ-AUDIT-FOR-AFTER-WITH,WithClause,WhereBeforeWith,TESTED,src/execution/query_execution.zig,tests/test_audit_unwind_removed.zig,,engine,2026-12-22
+REQ-AUDIT-FOR-BUDGET,ForStatement,BudgetAndCancel,TESTED,src/execution/statement_handlers.zig,tests/test_audit_unwind_removed.zig,,engine,2026-12-22
+REQ-AUDIT-FOR-CALL-SUBQUERY,CallSubquery,PerIncomingRow,TESTED,src/execution/query_execution.zig,tests/test_audit_unwind_removed.zig,,engine,2026-12-22
+REQ-AUDIT-FOR-LIST-ONLY,ForStatement,ElementsOfAList,TESTED,src/execution/statement_handlers.zig,tests/test_audit_unwind_removed.zig,,engine,2026-12-22
+REQ-AUDIT-FOR-MATCH-WRITE,ForStatement,MatchesBeforeWrites,TESTED,src/execution/match_operations.zig,tests/test_audit_unwind_removed.zig,,engine,2026-12-22
+REQ-AUDIT-FOR-MATCH-WRITE,ForStatement,ClusterWrites,TESTED,tests/test_cluster_replicable_mutations.zig,tests/test_cluster_replicable_mutations.zig,,distributed,2026-12-22
+REQ-AUDIT-FOR-PAGE,ForStatement,OrderByAndPageStatement,TESTED,src/execution/statement_handlers.zig,tests/test_audit_unwind_removed.zig,,engine,2026-12-22
+REQ-AUDIT-FOR-REBINDING,ForStatement,NewVariables,TESTED,src/execution/scope_check.zig,tests/test_audit_unwind_removed.zig,,engine,2026-12-22
+REQ-AUDIT-FOR-SET-OPERAND,ForStatement,SetOperand,TESTED,src/gql/parser.zig,tests/test_audit_unwind_removed.zig,,parser,2026-12-22
+REQ-AUDIT-FOR-STEPS,ForStatement,FilterAndLetExecution,TESTED,src/execution/statement_handlers.zig,tests/test_audit_unwind_removed.zig,,engine,2026-12-22
+REQ-AUDIT-FOR-STEPS,ForStatement,FilterAndLet,TESTED,src/gql/parser.zig,tests/test_audit_unwind_removed.zig,,parser,2026-12-22
+REQ-AUDIT-LIST-PAREN,ListValueConstructor,ParenthesizedFirstElement,TESTED,src/gql/parser.zig,tests/test_audit_unwind_removed.zig,,parser,2026-12-22
+REQ-AUDIT-NO-UNWIND,Lexer,ClauseRefusal,TESTED,src/gql/parser.zig,tests/test_audit_unwind_removed.zig,,parser,2026-12-22
 REQ-AUDIT-PROC-006,AuditProcedures,SignatureVerification,TESTED,src/execution/audit_dispatch.zig,geodetestlab/specs/geode_audit_logging_enterprise.yml,,audit,2026-01-15
 REQ-AUDIT-PROC-009,AuditProcedures,FileOutput,TESTED,src/execution/audit_dispatch.zig,geodetestlab/specs/geode_audit_logging_enterprise.yml,,audit,2026-01-15
 REQ-AUDIT-PROC-010,AuditProcedures,AuthCategories,TESTED,src/execution/audit_dispatch.zig,geodetestlab/specs/geode_audit_logging_enterprise.yml,,audit,2026-01-15
 REQ-AUDIT-PROC-023,AuditProcedures,LogCleanup,TESTED,src/execution/audit_dispatch.zig,tests/test_sonny6346_silent_degrade_audit_housekeeping.zig,,audit,2026-11-12
 REQ-AUDIT-PROC-036,AuditProcedures,TestCleanup,TESTED,src/execution/audit_dispatch.zig,geodetestlab/specs/geode_audit_logging_enterprise.yml,,audit,2026-01-15
+REQ-AUDIT-QUERY-ENGINE,PathModes,WholePath,TESTED,src/execution.zig,tests/test_audit_query_engine.zig,,execution,2026-12-22
+REQ-AUDIT-QUERY-ENGINE,ProcedureCall,ReadCancelScope,TESTED,src/execution/procedure_registry.zig,tests/test_audit_query_engine.zig,,execution,2026-12-22
+REQ-AUDIT-QUERY-ENGINE,SetOperations,HashedRows,TESTED,src/execution/set_operations.zig,tests/test_audit_query_engine.zig,,execution,2026-12-22
+REQ-AUDIT-QUERY-ENGINE,SetOperations,AuditRegression,TESTED,tests/test_audit_query_engine.zig,tests/test_audit_query_engine.zig,,execution,2026-12-22
 REQ-AUDIT-SECURITY-001,AuditSecurity,AuditLog,IMPL,tests/test_gap_0193_batch2_security.zig,,,audit,2026-11-12
 REQ-AUDIT-SECURITY-002,AuditSecurity,ComplianceLog,IMPL,tests/test_gap_0193_batch2_security.zig,,,audit,2026-11-12
 REQ-AUDIT-SYSLOG-001,SyslogAuditIntegration,AuditLogging,EXEMPT,src/cli/cli_dispatcher.zig,,,cli,2026-01-10
@@ -168,6 +190,7 @@ REQ-AUDIT-SYSLOG-004,SyslogUdpSend,AuditLogging,EXEMPT,src/cli/cli_dispatcher.zi
 REQ-AUDIT-TENANT-001,AuditTenantId,PerThreadTenant,IMPL,src/security/audit.zig,,,security,2026-04-05
 REQ-AUDIT-TEST-001,AuditTests,UnitTests,IMPL,tests/test_gap_0193_batch2_testing.zig,,,security,2026-11-12
 REQ-AUDIT-TLS-TEST-001,AuditTLS,SyslogTests,IMPL,tests/test_gap_0193_batch2_security.zig,,,audit,2026-11-12
+REQ-AUDIT-UNWIND-REMOVED,ForStatement,UnwindRemoved,TESTED,tests/test_audit_unwind_removed.zig,tests/test_audit_unwind_removed.zig,,parser,2026-12-22
 REQ-AUDIT-VERIFY-001,Audit Verification,ChainVerification,TESTED,src/cli/geode_audit_verify.zig,geodetestlab/specs/geode_auth.yml,,security,2026-05-21
 REQ-AUDIT-VERIFY-001,Audit Verification,ChainVerification,TESTED,,tests/test_audit_verify_chain_roundtrip.zig,,security,2026-05-21
 REQ-AUTH-001,AuthenticationLogin,RealImplementation,TESTED,src/cli/main.zig,TestCANARY_REQ_AUTH_001_RealLogin,,cli,2025-09-30
@@ -403,9 +426,9 @@ REQ-CAPABILITY-DISCOVERY-001,SHOW CAPABILITIES,DiscoveryRows,TESTED,src/executio
 REQ-CAPABILITY-DISCOVERY-001,SHOW CAPABILITIES,DiscoveryRows,TESTED,tests/test_show_capabilities.zig,,,execution,2026-08-28
 REQ-CDC-PROC-001,CDCProcedures,Enable,TESTED,src/execution/storage_dispatch.zig,tests/test_sonny6570_cdc_honesty.zig,,cdc,2026-11-15
 REQ-CDC-PROC-002,CDCProcedures,Disable,TESTED,src/execution/storage_dispatch.zig,tests/test_sonny6570_cdc_honesty.zig,,cdc,2026-11-15
-REQ-CDC-PROC-003,CDCProcedures,Status,TESTED,src/execution/storage_dispatch.zig,tests/test_sonny6570_cdc_honesty.zig,,cdc,2026-11-15
+REQ-CDC-PROC-003,CDCProcedures,Status,TESTED,src/execution/storage_dispatch.zig,tests/test_sonny6570_cdc_honesty.zig,,cdc,2026-12-04
 REQ-CDC-PROC-004,CDCProcedures,ExportDiagnostics,TESTED,src/execution/storage_dispatch.zig,tests/test_sonny6570_cdc_honesty.zig,,cdc,2026-11-15
-REQ-CDC-PROC-005,CDCProcedures,GetEvents,STUB,src/execution/storage_dispatch.zig,,,cdc,2026-11-15
+REQ-CDC-PROC-005,CDCProcedures,GetEvents,TESTED,src/execution/storage_dispatch.zig,tests/test_sonny7111_cdc_tenant_binding.zig,,cdc,2026-12-04
 REQ-CDC-PROC-006,CDCProcedures,Pause,STUB,src/execution/storage_dispatch.zig,,,cdc,2026-11-15
 REQ-CDC-PROC-007,CDCProcedures,Resume,STUB,src/execution/storage_dispatch.zig,,,cdc,2026-11-15
 REQ-CDC-PROC-008,CDCProcedures,SetGuardrail,STUB,src/execution/storage_dispatch.zig,,,cdc,2026-11-15
@@ -2104,7 +2127,7 @@ REQ-GQL-FTS-DDL-001,Fulltext node write-maintenance,E2E,TESTED,tests/test_fts_ma
 REQ-GQL-FTS-E2E-001,Fulltext CREATE/DROP + search end-to-end,E2E,TESTED,tests/test_fts_e2e.zig,tests/test_fts_e2e.zig,,index,2026-05-30
 REQ-GQL-FTS-PROC-001,"CALL geode.fts.search YIELD node,score",ReadOnlyClassification,TESTED,src/execution/procedure_access.zig,tests/test_fts_e2e.zig,,index,2026-05-31
 REQ-GQL-FTS-PROC-001,"CALL geode.fts.search YIELD node,score",Dispatch,TESTED,src/execution/procedure_registry.zig,tests/test_fts_e2e.zig,,index,2026-05-31
-REQ-GQL-FTS-STORAGE-PERF-001,FtsStorageBackend,VarianceEnvelope,BENCHED,benchmarks/benchmark_fts_storage.zig,,BenchmarkCANARY_REQ_GQL_FTS_STORAGE_PERF_001_FtsStorageVarianceEnvelope,storage,2026-05-31
+REQ-GQL-FTS-STORAGE-PERF-001,FtsStorageBackend,VarianceEnvelope,BENCHED,benchmarks/benchmark_fts_storage.zig,,BenchmarkCANARY_REQ_GQL_FTS_STORAGE_PERF_001_FtsStorageVarianceEnvelope,storage,2026-11-22
 REQ-GQL-FTS-STORAGE-PERF-001,FtsStorageBackend,SearchLatencyGate,TESTED,tests/test_fts_latency.zig,tests/test_fts_latency.zig,,storage,2026-05-31
 REQ-GQL-FTS-TEST,FTS Test Suite,Testing,TESTED,tests/test_fulltext_bm25.zig,TestCANARY_FTS_Suite,,test,2026-05-30
 REQ-GQL-GEO-FUNC-001,GeographicFunctions,BuiltinFunctions,TESTED,src/types/geographic.zig,geodetestlab/specs/spatial_wkb_functions.yml,,types,2025-10-19
@@ -2373,7 +2396,7 @@ REQ-GQL-TRIANGLE-COUNT-001,TriangleCounting,Statistics,TESTED,src/execution/cent
 REQ-GQL-TRIANGLE-COUNT-001,Statistics,TriangleCount,IMPL,tests/test_gap_0193_batch2_engine.zig,,,graph,2026-11-12
 REQ-GQL-TS-PROC-001,CALL geode.ts.* read procedures,ReadOnlyClassification,TESTED,src/execution/procedure_access.zig,tests/ts_ingest_roundtrip.zig,,timeseries,2026-05-31
 REQ-GQL-TS-PROC-001,CALL geode.ts.* native timeseries surface,Dispatch,TESTED,src/execution/procedure_registry.zig,tests/ts_ingest_roundtrip.zig,,timeseries,2026-05-31
-REQ-GQL-TS-STORAGE-PERF-001,TimeseriesStorageBackend,VarianceEnvelope,BENCHED,benchmarks/benchmark_ts_storage.zig,,BenchmarkCANARY_REQ_GQL_TS_STORAGE_PERF_001_TsStorageVarianceEnvelope,storage,2026-05-31
+REQ-GQL-TS-STORAGE-PERF-001,TimeseriesStorageBackend,VarianceEnvelope,BENCHED,benchmarks/benchmark_ts_storage.zig,,BenchmarkCANARY_REQ_GQL_TS_STORAGE_PERF_001_TsStorageVarianceEnvelope,storage,2026-11-22
 REQ-GQL-TS-STORAGE-PERF-001,TimeseriesStorageBackend,RangeLatencyGate,TESTED,tests/test_ts_latency.zig,tests/test_ts_latency.zig,,storage,2026-05-31
 REQ-GQL-TYPES,NetworkTypes,Implementation,BENCHED,src/types/network.zig,test_type_extensions.zig,benchmark_patricia_trie.zig,types-team,2025-10-03
 REQ-GQL-UNDIRECTED-PATTERN-001,UndirectedPatternMatch,DirectionHandling,TESTED,src/execution/match_operations.zig,geodetestlab/specs/undirected_pattern_matching.yml,,engine,2026-01-29
@@ -2394,7 +2417,6 @@ REQ-GQL-UNICODE-010,UnicodeOrderBy,CompareNfc,TESTED,tests/canary_unicode_orderb
 REQ-GQL-UNICODE-012,UnicodeUtf16,Utf8ToUtf16,TESTED,src/unicode/geode_unicode.zig,TestCANARY_REQ_GQL_UNICODE_012_Utf8ToUtf16RoundTrip,,unicode,2025-09-27
 REQ-GQL-UNICODE-013,UnicodeUtf16,Utf16ToUtf8,TESTED,src/unicode/geode_unicode.zig,TestCANARY_REQ_GQL_UNICODE_013_Utf16ToUtf8RoundTrip,,unicode,2025-09-27
 REQ-GQL-UNICODE-014,UnicodeWtf8,Wtf8LossyDecode,TESTED,src/unicode/geode_unicode.zig,TestCANARY_REQ_GQL_UNICODE_014_Wtf8Lossy,,unicode,2025-09-27
-REQ-GQL-UNWIND-001,UNWIND Clause,Execution,TESTED,src/execution/query_execution.zig,geodetestlab/specs/gql_query_comprehensive.yml,,execution,2026-01-25
 REQ-GQL-VALUES-MATCH-001,ValuesMatchChaining,Parser,TESTED,src/gql/parser.zig,TestValuesMatchBasic|TestValuesMatchWhere|TestValuesMatchMultiRow,,engine,2026-04-17
 REQ-GQL-VAR-LEN-SUBQUERY-001,VariableLengthSubquery,CountMatches,TESTED,src/execution/graph_algorithms.zig,tests/test_sonny2707_count_direction.zig,,execution,2026-11-11
 REQ-GQL-VAR-LEN-SUBQUERY-001,GQLPaths,VarLenSubquery,TESTED,tests/test_shell_requirements_verification.zig,test_shell_requirements_verification.zig,,engine,2026-01-15
@@ -2823,7 +2845,7 @@ REQ-MULTI-GRAPH-019,MultiGraphIsolation,ExecuteInsert,TESTED,src/execution/crud_
 REQ-MULTI-GRAPH-019,MultiGraphIsolation,WithFiltering,IMPL,tests/test_gap_0193_priority_categories.zig,,,engine,2026-11-14
 REQ-MULTI-GRAPH-020,MultiGraphIsolation,ExecuteMerge,TESTED,src/execution/crud_operations.zig,geodetestlab/specs/multi_graph.yml,,engine,2025-12-22
 REQ-MULTI-GRAPH-020,MultiGraphIsolation,ExecuteMerge,TESTED,tests/test_gap_0193_impl_verification.zig,test_gap_0193_impl_verification.zig,,engine,2026-01-15
-REQ-MULTI-GRAPH-020,MultiGraphIsolation,UnwindFiltering,IMPL,tests/test_gap_0193_priority_categories.zig,,,engine,2026-11-14
+REQ-MULTI-GRAPH-020,MultiGraphIsolation,ForFiltering,IMPL,tests/test_gap_0193_priority_categories.zig,,,engine,2026-11-14
 REQ-MULTI-GRAPH-021,MultiGraphIsolation,VarLengthPathFilter,TESTED,src/execution/match_operations.zig,geodetestlab/specs/multi_graph.yml,,engine,2025-12-22
 REQ-MULTI-GRAPH-021,MultiGraphIsolation,VarLengthPathFilter,TESTED,tests/test_gap_0193_impl_verification.zig,test_gap_0193_impl_verification.zig,,engine,2026-01-15
 REQ-MULTI-GRAPH-021,MultiGraphIsolation,VarLengthPathFilter,IMPL,tests/test_gap_0193_priority_categories.zig,,,engine,2026-11-14
@@ -3323,6 +3345,7 @@ REQ-QUIC-HC-124,High-Concurrency Test Harness,ConnectionWorkerHeadroom,TESTED,te
 REQ-QUIC-HC-125,ParallelUnionArms,ThreadSafeArmAllocator,TESTED,src/execution/set_operations.zig,test_gap0814_union_parallelism,,execution,2026-05-28
 REQ-QUIC-HC-126,High-Concurrency Test Harness,FanoutScaledServerDefaults,TESTED,tests/e2e_quic_high_concurrency.zig,test-quic-high-concurrency-e2e,,transport,2026-05-28
 REQ-QUIC-HC-127,High-Concurrency Mutations,ShardedMergePropertyIndex,TESTED,src/graph_store.zig,test-merge-prop-index-concurrent,,storage,2026-06-11
+REQ-QUIC-HC-127,High-Concurrency Mutations,MergeReaderSnapshot,TESTED,src/graph_store.zig,test-merge-prop-index-concurrent,,storage,2026-12-21
 REQ-QUIC-HC-128,High-Concurrency Test Harness,CooperativeFirstStreamWorkerHeadroom,TESTED,tests/e2e_quic_high_concurrency.zig,test-quic-high-concurrency-e2e,,transport,2026-06-11
 REQ-QUIC-HC-129,DetachedFirstStream,ParserSafeOwnerStack,TESTED,src/server/quic_connection_handler.zig,test_quic_condition_timedwait_cadence,,transport,2026-06-10
 REQ-QUIC-HC-130,QUIC High-Concurrency Requests,AuthRefreshSingleFlight,TESTED,src/security/user_management.zig,authenticate_concurrent_cached_user_singleflights_persistent_refresh,,security,2026-05-28
@@ -3467,6 +3490,11 @@ REQ-RLS-SECURITY-001,RLS,PolicyEnforcement,IMPL,tests/test_gap_0193_batch2_secur
 REQ-RLS-SECURITY-002,RLS,RowFiltering,IMPL,tests/test_gap_0193_batch2_security.zig,,,security,2026-11-12
 REQ-RLS-SECURITY-003,RLS,PolicyCompilation,IMPL,tests/test_gap_0193_batch2_security.zig,,,security,2026-11-12
 REQ-RLS-SESSION-001,RLSSessionAccess,Security,TESTED,src/security/rls_core.zig,,,security,2026-04-16
+REQ-RLS-SESSION-ROW-CONDITIONS,GPS Row Conditions,MatchRowFilter,TESTED,src/execution/match_operations.zig,tests/test_rls_session_row_conditions.zig,,security,2026-10-11
+REQ-RLS-SESSION-ROW-CONDITIONS,GPS Row Conditions,RowPolicyApplicability,TESTED,src/security/gps.zig,tests/test_rls_session_row_conditions.zig,,security,2026-10-11
+REQ-RLS-SESSION-ROW-CONDITIONS,GPS Row Conditions,RowPolicyVerdict,TESTED,src/security/gps.zig,tests/test_rls_session_row_conditions.zig,,security,2026-10-11
+REQ-RLS-SESSION-ROW-CONDITIONS,GPS Row Conditions,ReadOnlyRowConditions,TESTED,src/security/policy_catalog.zig,tests/test_rls_session_row_conditions.zig,,security,2026-10-11
+REQ-RLS-SESSION-ROW-CONDITIONS,GPS Row Conditions,Regression,TESTED,tests/test_rls_session_row_conditions.zig,tests/test_rls_session_row_conditions.zig,,security,2026-10-11
 REQ-RLS-TEMPORAL-001,RLSTemporalConstraints,Security,TESTED,src/security/rls_core.zig,,,security,2026-01-30
 REQ-RLS-TEST-001,RLSUnitTests,Security,TESTED,src/security/rls_core.zig,,,security,2026-01-30
 REQ-SEC-AUTH-ROLE-LIVE-STORE-001,AuthOutcomeClassification,ResolverIgnoresReadSnapshot,TESTED,tests/test_auth_unavailable_classification.zig,tests/test_auth_unavailable_classification.zig,,security,2026-10-11
@@ -3687,6 +3715,7 @@ REQ-SONNY-2409-ZEROED-PAGE-FAIL-CLOSED,StorageIntegrity,Regression,TESTED,tests/
 REQ-SONNY-2410-SECURITY-MANAGER-LOCKING,SecurityManagerThreadSafety,ReentrantLock,TESTED,src/security/geode_auth_lib.zig,tests/test_sonny2410_security_manager_locking.zig,,security,2026-11-12
 REQ-SONNY-2410-SECURITY-MANAGER-LOCKING,SecurityManagerThreadSafety,Regression,TESTED,tests/test_sonny2410_security_manager_locking.zig,tests/test_sonny2410_security_manager_locking.zig,,security,2026-11-12
 REQ-SONNY-2412-KMS-LATENCY-FLAT,RemoteKMSPrototype,Regression,TESTED,tests/test_sonny2412_kms_latency_flat.zig,tests/test_sonny2412_kms_latency_flat.zig,,security,2026-11-13
+REQ-SONNY-2439-FTS-VARIANCE-ROBUST,Perf Gates,FtsVarianceEnvelopeUnderContention,TESTED,tests/test_sonny2439_fts_variance_contention.zig,tests/test_sonny2439_fts_variance_contention.zig,,performance,2026-11-22
 REQ-SONNY-2439-PERF-METHODOLOGY,Perf Gates,MonotonicClockNoTestLocalBenchmarks,TESTED,tests/test_sonny2439_perf_methodology.zig,tests/test_sonny2439_perf_methodology.zig,,performance,2026-11-12
 REQ-SONNY-2440-BLOCKING-WORKER-FALLBACK,ThreadPool,DefaultLaneFallbackLatency,TESTED,tests/test_sonny2440_blocking_worker_fallback.zig,tests/test_sonny2440_blocking_worker_fallback.zig,,transport,2026-11-13
 REQ-SONNY-2440-DEFAULT-LANE-WAKE,ThreadPool,ParkedWorkerWake,TESTED,tests/test_sonny2440_default_lane_wake.zig,tests/test_sonny2440_default_lane_wake.zig,,transport,2026-11-13
@@ -3707,7 +3736,8 @@ REQ-SONNY-2652-PLANNED-READ-SKIP,PlannedReadRowWindow,MaterializeCapNeedsLimit,T
 REQ-SONNY-2652-PLANNED-READ-SKIP,PlannedReadRowWindow,Regression,TESTED,tests/test_sonny2652_planned_read_skip_without_limit.zig,tests/test_sonny2652_planned_read_skip_without_limit.zig,,engine,2026-09-25
 REQ-SONNY-2653-PLANNED-READ-EXT-LEAK,PlannedReadStorageReads,FreeExtendedReadCopy,TESTED,src/execution/planned_read_runtime.zig,tests/test_sonny2653_planned_read_ext_read_leak.zig,,engine,2026-09-25
 REQ-SONNY-2653-PLANNED-READ-EXT-LEAK,PlannedReadStorageReads,Regression,TESTED,tests/test_sonny2653_planned_read_ext_read_leak.zig,tests/test_sonny2653_planned_read_ext_read_leak.zig,,engine,2026-09-25
-REQ-SONNY-2656-EXTENDED-VALUE-LEAKS,EngineDirectExtendedValueOwnership,PredicateScratchArena,TESTED,src/server/node_scan_stream.zig,tests/test_sonny2656_extended_value_leaks.zig,,engine,2026-09-25
+REQ-SONNY-2656-EXTENDED-VALUE-LEAKS,EngineDirectExtendedValueOwnership,FleSingletonsProcessAllocator,TESTED,src/fle_integration.zig,src/fle_integration.zig,,security,2026-10-27
+REQ-SONNY-2656-EXTENDED-VALUE-LEAKS,EngineDirectExtendedValueOwnership,PredicateScratchArena,TESTED,src/server/node_scan_stream.zig,tests/test_sonny2656_extended_value_leaks.zig,,engine,2026-10-27
 REQ-SONNY-2656-EXTENDED-VALUE-LEAKS,EngineDirectExtendedValueOwnership,Regression,TESTED,tests/test_sonny2656_extended_value_leaks.zig,tests/test_sonny2656_extended_value_leaks.zig,,engine,2026-09-25
 REQ-SONNY-2667-RETURN-WHERE,PlannedReadReturnWhere,PostProjectionFilter,TESTED,src/execution.zig,tests/test_sonny2667_return_where.zig,,engine,2026-09-25
 REQ-SONNY-2667-RETURN-WHERE,PlannedReadReturnWhere,Regression,TESTED,tests/test_sonny2667_return_where.zig,tests/test_sonny2667_return_where.zig,,engine,2026-09-25
@@ -3921,8 +3951,7 @@ REQ-SONNY-2781-GPS-ACTION-ENFORCEMENT,GPS Policy Evaluation,UnenforcedDenyRefuse
 REQ-SONNY-2781-GPS-ACTION-ENFORCEMENT,GPS Policy Evaluation,Regression,TESTED,tests/test_sonny2781_gps_action_enforcement.zig,tests/test_sonny2781_gps_action_enforcement.zig,,security,2026-11-11
 REQ-SONNY-2782-AUTH-DISABLED-PARITY,StatementAuthorization,RequestGate,TESTED,src/execution/session_graph.zig,tests/test_sonny2782_auth_disabled_transport_parity.zig,,security,2026-11-11
 REQ-SONNY-2782-AUTH-DISABLED-PARITY,StatementAuthorization,Regression,TESTED,tests/test_sonny2782_auth_disabled_transport_parity.zig,tests/test_sonny2782_auth_disabled_transport_parity.zig,,security,2026-11-11
-REQ-SONNY-2790-FTS-DEFAULT-GRAPH,FullText,DefaultGraphProcedures,TESTED,src/execution/procedure_access.zig,tests/test_sonny2790_fts_graph_lock.zig,,index,2026-09-26
-REQ-SONNY-2790-FTS-DEFAULT-GRAPH,FullText,Regression,TESTED,tests/test_sonny2790_fts_graph_lock.zig,tests/test_sonny2790_fts_graph_lock.zig,,index,2026-09-26
+REQ-SONNY-2790-FTS-DEFAULT-GRAPH,FullText,Regression,TESTED,tests/test_sonny2790_fts_graph_lock.zig,tests/test_sonny2790_fts_graph_lock.zig,,index,2026-12-04
 REQ-SONNY-2791-INTERNAL-GRAPHS,GraphRBACEnforcement,RefuseInternal,TESTED,src/execution/session_graph.zig,tests/test_sonny2791_internal_graphs_reseal.zig,,security,2026-09-26
 REQ-SONNY-2791-INTERNAL-GRAPHS,GraphRBACEnforcement,Regression,TESTED,tests/test_sonny2791_internal_graphs_reseal.zig,tests/test_sonny2791_internal_graphs_reseal.zig,,security,2026-09-26
 REQ-SONNY-2791-RESEAL-LEGACY,AuthDDLPersistence,SealRefusesUnsignedLegacy,TESTED,src/security/auth_graph_manager.zig,tests/test_sonny2791_internal_graphs_reseal.zig,,security,2026-09-26
@@ -3996,6 +4025,13 @@ REQ-SONNY-2819-AUDIT-JSON-ESCAPE,AuditDurability,JsonStringEscape,TESTED,src/sec
 REQ-SONNY-2819-AUDIT-JSON-ESCAPE,AuditDurability,Regression,TESTED,tests/test_sonny2819_audit_log_injection.zig,tests/test_sonny2819_audit_log_injection.zig,,security,2026-09-27
 REQ-SONNY-2820-KNN-HIDDEN-PROPERTY-EMPTY,VectorKnn,HiddenOnlyPropertyEmptyList,TESTED,src/eval.zig,tests/test_sonny6338_tenant_visibility_consistency.zig,,security,2026-11-12
 REQ-SONNY-2820-KNN-TENANT-HIERARCHY,VectorKnn,HierarchyAwareTenantScope,TESTED,src/eval.zig,tests/test_sonny6338_tenant_visibility_consistency.zig,,security,2026-11-12
+REQ-SONNY-2822-UPDATE-COUNTS,WireProtocol,ProgramUpdateCounts,TESTED,src/execution.zig,tests/test_sonny2822_update_counts.zig,,execution,2026-11-22
+REQ-SONNY-2822-UPDATE-COUNTS,WireProtocol,UpdateCountsMessage,TESTED,src/proto/schema.zig,tests/test_sonny2822_update_counts.zig,,transport,2026-11-22
+REQ-SONNY-2822-UPDATE-COUNTS,WireProtocol,FinalPageUpdateCounts,TESTED,src/server/proto_util.zig,tests/test_sonny2822_update_counts.zig,,transport,2026-11-22
+REQ-SONNY-2822-UPDATE-COUNTS,WireProtocol,FastPathUpdateCounts,TESTED,src/server/quic_connection_handler.zig,tests/test_sonny2822_update_counts.zig,,transport,2026-11-22
+REQ-SONNY-2822-UPDATE-COUNTS,WireProtocol,CreatedNodeLabels,TESTED,src/statement_undo.zig,tests/test_sonny2822_update_counts.zig,,storage,2026-11-22
+REQ-SONNY-2822-UPDATE-COUNTS,WireProtocol,StatementUpdateCounts,TESTED,src/update_counts.zig,tests/test_sonny2822_update_counts.zig,,execution,2026-11-22
+REQ-SONNY-2822-UPDATE-COUNTS,WireProtocol,UpdateCountsWireMatrix,TESTED,tests/test_sonny2822_update_counts.zig,tests/test_sonny2822_update_counts.zig,,transport,2026-11-22
 REQ-SONNY-2823-SESSION-ENGINE-TXN,TransactionManagement,ProgramEnd,TESTED,src/execution.zig,tests/test_sonny2823_session_engine_txn.zig,,storage,2026-09-27
 REQ-SONNY-2823-SESSION-ENGINE-TXN,TransactionManagement,CommitStatement,TESTED,src/execution.zig,tests/test_sonny2823_session_engine_txn.zig,,storage,2026-09-26
 REQ-SONNY-2823-SESSION-ENGINE-TXN,TransactionManagement,QuicPerMessage,TESTED,src/server/quic_connection_handler.zig,tests/test_sonny2823_session_engine_txn.zig,,storage,2026-09-26
@@ -4104,7 +4140,9 @@ REQ-SONNY-3041-WRITE-GUARD,WriteStep,StructuralWriteGuard,TESTED,src/execution/m
 REQ-SONNY-3042-REFUSE-BEFORE-WRITE,WriteStep,Regression,TESTED,tests/test_sonny3042_refuse_before_write.zig,tests/test_sonny3042_refuse_before_write.zig,,engine,2026-09-27
 REQ-SONNY-3043-MIXED-WRITE-CLAUSES,WriteStep,Regression,TESTED,tests/test_sonny3043_mixed_write_clauses.zig,tests/test_sonny3043_mixed_write_clauses.zig,,engine,2026-09-27
 REQ-SONNY-3044-CLUSTER-DELETE-RETURN,DistributedCluster,DeleteReturnBeforePropose,TESTED,src/execution/crud_operations.zig,tests/test_cluster_replicable_mutations.zig,,distributed,2026-09-27
+REQ-SONNY-3044-CLUSTER-DELETE-RETURN,DistributedCluster,DrainLogsDuringQuery,TESTED,tests/test_cluster_replicable_mutations.zig,tests/test_cluster_replicable_mutations.zig,,distributed,2026-10-30
 REQ-SONNY-3044-CLUSTER-DELETE-RETURN,DistributedCluster,Regression,TESTED,tests/test_cluster_replicable_mutations.zig,tests/test_cluster_replicable_mutations.zig,,distributed,2026-09-27
+REQ-SONNY-3044-CLUSTER-DELETE-RETURN,DistributedCluster,LostResponseNoReplay,TESTED,tests/test_cluster_replicable_mutations.zig,tests/test_cluster_replicable_mutations.zig,,distributed,2026-10-30
 REQ-SONNY-3045-AUDIT-TEXT-ESCAPING,AuditDurability,JoinAuditTextUnambiguous,TESTED,src/execution/crud_operations.zig,tests/test_sonny3045_audit_text_escaping.zig,,security,2026-09-27
 REQ-SONNY-3045-AUDIT-TEXT-ESCAPING,AuditDurability,ExporterEscaping,TESTED,src/security/audit_formatter.zig,tests/test_sonny3045_audit_text_escaping.zig,,security,2026-09-27
 REQ-SONNY-3045-AUDIT-TEXT-ESCAPING,AuditDurability,Regression,TESTED,tests/test_sonny3045_audit_text_escaping.zig,tests/test_sonny3045_audit_text_escaping.zig,,security,2026-09-27
@@ -4166,7 +4204,6 @@ REQ-SONNY-3139-WRITE-SHAPES,WriteShapeValidator,QueryFieldClassification,TESTED,
 REQ-SONNY-3139-WRITE-SHAPES,WriteShapeValidator,ParserRecords,TESTED,src/gql/ast.zig,tests/test_sonny3139_write_shapes.zig,,parser,2026-09-27
 REQ-SONNY-3139-WRITE-SHAPES,WriteShapeValidator,Regression,TESTED,tests/test_sonny3139_write_shapes.zig,tests/test_sonny3139_write_shapes.zig,,engine,2026-09-27
 REQ-SONNY-3140-WITH-STAGE,WriteStep,WithStageRows,TESTED,src/execution/match_operations.zig,tests/test_sonny3139_write_shapes.zig,,engine,2026-09-27
-REQ-SONNY-3144-UNWIND-WRITES,WriteShapeValidator,UnwindEach,TESTED,src/execution/query_execution.zig,tests/test_sonny3139_write_shapes.zig,,engine,2026-09-27
 REQ-SONNY-3145-SET-BEFORE-CREATE,PropertyStorage,StorableValues,TESTED,src/execution/write_precheck.zig,tests/test_sonny3139_write_shapes.zig,,engine,2026-09-27
 REQ-SONNY-3146-DELETE-PATHS,DeleteStatement,ExpandPathsAndLists,TESTED,src/execution/match_operations.zig,tests/test_sonny3139_write_shapes.zig,,engine,2026-09-27
 REQ-SONNY-3147-AUDIT-HASH-COVERAGE,Audit Verification,RecomputeEveryRecordHash,TESTED,src/cli/geode_audit_verify.zig,tests/test_sonny3147_audit_hash_coverage.zig,,security,2026-11-12
@@ -4278,6 +4315,7 @@ REQ-SONNY-3312-MULTI-GRAPH-READ,MultiGraphIsolation,Regression,TESTED,tests/test
 REQ-SONNY-3313-GRPC-PEER-IP,GrpcSessionLifetime,PeerAddress,TESTED,src/transport/grpc_server.zig,tests/test_sonny3313_grpc_peer_ip.zig,,transport,2026-09-28
 REQ-SONNY-3313-GRPC-PEER-IP,GrpcSessionLifetime,Regression,TESTED,tests/test_sonny3313_grpc_peer_ip.zig,tests/test_sonny3313_grpc_peer_ip.zig,,transport,2026-09-28
 REQ-SONNY-3314-IDMAP-PINS,IdMap,PerMapHolders,TESTED,src/graph_store.zig,tests/test_sonny3314_idmap_holders.zig,,storage,2026-09-28
+REQ-SONNY-3314-IDMAP-PINS,IdMap,StoragePinOnNodeHydration,TESTED,src/graph_store.zig,tests/test_sonny3314_idmap_holders.zig,,storage,2026-12-21
 REQ-SONNY-3314-IDMAP-PINS,IdMap,DropWaitsForHydration,TESTED,src/graph_store.zig,tests/test_sonny3314_idmap_holders.zig,,storage,2026-09-28
 REQ-SONNY-3314-IDMAP-PINS,IdMap,Regression,TESTED,tests/test_sonny3314_idmap_holders.zig,tests/test_sonny3314_idmap_holders.zig,,storage,2026-09-28
 REQ-SONNY-3315-UNION-ARM-ALLOCATOR,ParallelUnionArms,ReownArmResults,TESTED,src/execution/set_operations.zig,tests/test_sonny3315_parallel_union_allocator.zig,,execution,2026-09-28
@@ -4350,6 +4388,8 @@ REQ-SONNY-4877-GRANT-RETIRE-FAIL-CLOSED,PerGraphGrants,DisableAllowsByPrefix,TES
 REQ-SONNY-4877-GRANT-RETIRE-FAIL-CLOSED,PerGraphGrants,Regression,TESTED,tests/test_sonny4877_grant_retire_fail_closed.zig,tests/test_sonny4877_grant_retire_fail_closed.zig,,security,2026-11-11
 REQ-SONNY-4877-GRANT-RETIRE-FAIL-CLOSED,PerGraphGrants,NameCollectionAllocFailure,TESTED,tests/test_sonny4877_grant_retire_fail_closed.zig,tests/test_sonny4877_grant_retire_fail_closed.zig,,security,2026-11-11
 REQ-SONNY-4877-GRANT-RETIRE-FAIL-CLOSED,PerGraphGrants,PersistenceDeleteFailure,TESTED,tests/test_sonny4877_grant_retire_fail_closed.zig,tests/test_sonny4877_grant_retire_fail_closed.zig,,security,2026-11-11
+REQ-SONNY-4878-ROW-DENY-UNKNOWN,GPS Row Conditions,ThreeValuedEval,TESTED,src/security/policy_expression.zig,tests/test_sonny4878_row_deny_unknown.zig,,security,2026-11-11
+REQ-SONNY-4878-ROW-DENY-UNKNOWN,GPS Row Conditions,Regression,TESTED,tests/test_sonny4878_row_deny_unknown.zig,tests/test_sonny4878_row_deny_unknown.zig,,security,2026-11-11
 REQ-SONNY-6264-VARLEN-PATH-COUNT,VariableLengthPaths,EveryPathExpands,TESTED,src/execution.zig,tests/test_sonny6264_varlen_path_count.zig,,execution,2026-11-13
 REQ-SONNY-6264-VARLEN-PATH-COUNT,VariableLengthPaths,OneRowPerPath,TESTED,tests/test_sonny6264_varlen_path_count.zig,tests/test_sonny6264_varlen_path_count.zig,,execution,2026-11-13
 REQ-SONNY-6265-END-NODE-PROPERTY-MAP,PatternMatching,Regression,TESTED,tests/test_sonny6265_end_node_property_map.zig,tests/test_sonny6265_end_node_property_map.zig,,execution,2026-11-13
@@ -4393,12 +4433,15 @@ REQ-SONNY-6290-BACKUP-DOC-COMMANDS,CLI Backup,DocumentedCommandsExist,TESTED,tes
 REQ-SONNY-6291-APIKEY-USER-SHOW,GQL Auth DDL,UserShowSelfOrAdmin,TESTED,src/execution/auth_dispatch.zig,tests/test_sonny6291_apikey_user_show.zig,,security,2026-11-12
 REQ-SONNY-6291-APIKEY-USER-SHOW,GQL Auth DDL,ApiKeysNotSupported,TESTED,src/execution/auth_dispatch.zig,tests/test_sonny6291_apikey_user_show.zig,,security,2026-11-12
 REQ-SONNY-6291-APIKEY-USER-SHOW,GQL Auth DDL,Regression,TESTED,tests/test_sonny6291_apikey_user_show.zig,tests/test_sonny6291_apikey_user_show.zig,,security,2026-11-12
+REQ-SONNY-6291-AUTH-PROCEDURES,Auth procedure safety,Regression,TESTED,tests/test_sonny6291_auth_procedures.zig,tests/test_sonny6291_auth_procedures.zig,,security,2026-11-11
 REQ-SONNY-6292-CUSTOM-ROLE-GRANT-REFUSED,GQL Auth DDL,CustomRoleGrantRefused,TESTED,src/execution/auth_dispatch.zig,tests/test_sonny6292_custom_role_membership.zig,,security,2026-11-12
 REQ-SONNY-6292-CUSTOM-ROLE-GRANT-REFUSED,GQL Auth DDL,Regression,TESTED,tests/test_sonny6292_custom_role_membership.zig,tests/test_sonny6292_custom_role_membership.zig,,security,2026-11-12
+REQ-SONNY-6292-CUSTOM-ROLE-MEMBERSHIP,Custom role membership refusal,Regression,TESTED,tests/test_sonny6292_custom_role_refusal.zig,tests/test_sonny6292_custom_role_refusal.zig,,security,2026-11-11
+REQ-SONNY-6293-CHECKED-AUTH-DELETE,Checked security record deletion,Regression,TESTED,tests/test_sonny6293_checked_auth_delete.zig,tests/test_sonny6293_checked_auth_delete.zig,,security,2026-11-11
 REQ-SONNY-6293-CHECKED-AUTH-DELETES,GQL Auth DDL Persistence,CheckedRecordRemoval,TESTED,src/storage/user_storage.zig,tests/test_sonny6293_checked_auth_deletes.zig,,security,2026-11-12
 REQ-SONNY-6293-CHECKED-AUTH-DELETES,GQL Auth DDL Persistence,Regression,TESTED,tests/test_sonny6293_checked_auth_deletes.zig,tests/test_sonny6293_checked_auth_deletes.zig,,security,2026-11-12
 REQ-SONNY-6294-DROP-INDEX-RULES,SchemaCatalog,DropAllRowsOfTheName,TESTED,src/execution.zig,tests/test_sonny6294_drop_index_rules.zig,,catalog,2026-11-11
-REQ-SONNY-6294-DROP-INDEX-RULES,SchemaCatalog,FulltextDropInDefault,TESTED,src/execution.zig,tests/test_sonny6294_drop_index_rules.zig,,catalog,2026-11-11
+REQ-SONNY-6294-DROP-INDEX-RULES,SchemaCatalog,FulltextDropInDefault,TESTED,src/execution.zig,tests/test_sonny6294_drop_index_rules.zig,,catalog,2026-12-04
 REQ-SONNY-6294-DROP-INDEX-RULES,SchemaCatalog,DropIndexSessionGraphLock,TESTED,src/query/query_traits.zig,tests/test_sonny6294_drop_index_rules.zig,,catalog,2026-11-11
 REQ-SONNY-6294-DROP-INDEX-RULES,SchemaCatalog,NameIsOneObjectPerGraph,TESTED,src/schema/catalog.zig,tests/test_sonny6294_drop_index_rules.zig,,catalog,2026-11-11
 REQ-SONNY-6294-DROP-INDEX-RULES,SchemaCatalog,SqlstateMapping,TESTED,src/server/proto_util.zig,tests/test_sonny6294_drop_index_rules.zig,,catalog,2026-11-11
@@ -4409,9 +4452,14 @@ REQ-SONNY-6296-PLANNED-WHERE-ERRORS,PlannedRead,WhereErrorsFailTheQuery,TESTED,s
 REQ-SONNY-6296-REL-MAP-PARAMS,PatternMatching,RelationshipMapParameters,TESTED,src/execution/pattern_helpers.zig,tests/test_sonny6296_legacy_read_gaps.zig,,execution,2026-11-13
 REQ-SONNY-6297-ALLOCATION-FAILURE-SWEEP,ExecutionResultOwnership,ErrorPathOwnership,TESTED,tests/test_sonny6297_allocation_failure_sweep.zig,tests/test_sonny6297_allocation_failure_sweep.zig,,engine,2026-11-13
 REQ-SONNY-6297-PER-ROW-ITEM-LEAKS,LegacyReturnProjection,Regression,TESTED,tests/test_sonny6297_per_row_item_leaks.zig,tests/test_sonny6297_per_row_item_leaks.zig,,engine,2026-11-13
+REQ-SONNY-6300,Restore jobs,JobWire,TESTED,src/proto/schema.zig,tests/test_sonny6300_restore_jobs.zig,,storage,2026-11-11
+REQ-SONNY-6300,Restore jobs,WorkerLifetime,TESTED,src/server/restore_jobs.zig,tests/test_sonny6300_restore_jobs.zig,,storage,2026-11-11
+REQ-SONNY-6300,Restore jobs,SharedTransport,TESTED,src/server/restore_service.zig,tests/test_sonny6300_restore_transport.zig,,storage,2026-11-11
+REQ-SONNY-6300,Restore jobs,Regression,TESTED,tests/test_sonny6300_restore_jobs.zig,tests/test_sonny6300_restore_jobs.zig,,storage,2026-11-11
+REQ-SONNY-6300,Restore jobs,TransportRegression,TESTED,tests/test_sonny6300_restore_transport.zig,tests/test_sonny6300_restore_transport.zig,,storage,2026-11-11
 REQ-SONNY-6300-STAGED-RESTORE-ONLY,Backup Restore,ManagerRestoreIsStaged,TESTED,src/storage/backup.zig,tests/test_sonny6300_staged_restore_paths.zig,,storage,2026-11-12
 REQ-SONNY-6300-STAGED-RESTORE-ONLY,Backup Restore,S3RestoreIsStaged,IMPL,src/storage/s3_backup.zig,,,storage,2026-11-12
-REQ-SONNY-6300-STAGED-RESTORE-ONLY,Backup Restore,NoInPlaceRestoreOneSyncTimeouts,TESTED,tests/test_sonny6300_staged_restore_paths.zig,tests/test_sonny6300_staged_restore_paths.zig,,storage,2026-11-12
+REQ-SONNY-6300-STAGED-RESTORE-ONLY,Backup Restore,NoInPlaceRestoreOneSyncTimeouts,TESTED,tests/test_sonny6300_staged_restore_paths.zig,tests/test_sonny6300_staged_restore_paths.zig,,storage,2026-11-24
 REQ-SONNY-6302-WRITE-ERRORS,DistributedCluster,ApplyDeleteFailure,TESTED,src/distributed/cluster_replication.zig,tests/test_sonny6302_edge_write_and_delete_errors.zig,,distributed,2026-11-11
 REQ-SONNY-6302-WRITE-ERRORS,TenantLifecycle,DropDeleteFailure,TESTED,src/execution/tenant_dispatch.zig,tests/test_sonny6302_edge_write_and_delete_errors.zig,,security,2026-11-11
 REQ-SONNY-6302-WRITE-ERRORS,GraphStoreFailureAtomicity,LongNameKeyLookup,TESTED,src/graph_store.zig,tests/test_sonny6302_label_count_and_missing_edge.zig,,storage,2026-11-15
@@ -5136,10 +5184,9 @@ REQ-SONNY-6613-FOR-WRITE-RESULT,ForStatement,NoRowsWithoutReturn,TESTED,tests/te
 REQ-SONNY-6613-FUNCTION-CATALOGUE,FunctionCatalogue,EvaluatedFunctionsListed,TESTED,tests/test_sonny6613_function_catalogue.zig,tests/test_sonny6613_function_catalogue.zig,,gql,2026-11-15
 REQ-SONNY-6613-GROUP-KEY-OOM,Grouping,KeyAllocationFailureIsOutOfMemory,TESTED,src/execution/distinct_set.zig,tests/test_sonny6613_group_key_oom.zig,,engine,2026-11-15
 REQ-SONNY-6613-GROUP-KEY-OOM,Grouping,KeyAllocationFailureIsOutOfMemory,TESTED,tests/test_sonny6613_group_key_oom.zig,,,engine,2026-11-15
-REQ-SONNY-6613-LEADING-LET,LetStatement,StatementLeading,TESTED,src/gql/parser.zig,tests/test_sonny6613_leading_let_unwind.zig,,parser,2026-11-15
-REQ-SONNY-6613-LEADING-LET,LetStatement,StatementLeading,TESTED,tests/test_sonny6613_leading_let_unwind.zig,,,parser,2026-11-15
-REQ-SONNY-6613-LEADING-UNWIND,Unwind,StatementLeading,TESTED,src/gql/parser.zig,tests/test_sonny6613_leading_let_unwind.zig,,parser,2026-11-15
-REQ-SONNY-6613-LEADING-UNWIND,Unwind,StatementLeadingWrite,TESTED,tests/test_sonny6613_leading_unwind_write.zig,tests/test_sonny6613_leading_unwind_write.zig,,engine,2026-11-15
+REQ-SONNY-6613-LEADING-FOR,ForStatement,StatementLeadingWrite,TESTED,tests/test_sonny6613_leading_for_write.zig,tests/test_sonny6613_leading_for_write.zig,,engine,2026-12-22
+REQ-SONNY-6613-LEADING-LET,LetStatement,StatementLeading,TESTED,src/gql/parser.zig,tests/test_sonny6613_leading_let.zig,,parser,2026-11-15
+REQ-SONNY-6613-LEADING-LET,LetStatement,StatementLeading,TESTED,tests/test_sonny6613_leading_let.zig,tests/test_sonny6613_leading_let.zig,,parser,2026-12-22
 REQ-SONNY-6613-MATCH-WITH-FOR-WRITE,ForStatement,WriteBodyAfterMatchWith,TESTED,src/execution/query_execution.zig,tests/test_sonny6613_match_with_for_write.zig,,engine,2026-11-15
 REQ-SONNY-6613-MATCH-WITH-FOR-WRITE,ForStatement,WriteBodyAfterMatchWith,TESTED,src/execution/write_shape.zig,,,engine,2026-11-15
 REQ-SONNY-6613-MATCH-WITH-FOR-WRITE,ForStatement,WriteBodyAfterMatchWith,TESTED,tests/test_sonny6613_match_with_for_write.zig,,,engine,2026-11-15
@@ -5181,13 +5228,15 @@ REQ-SONNY-6624-MFA-RESET-AUDIT,MFA authentication,ResetByAdminAudited,TESTED,src
 REQ-SONNY-6624-MFA-RESET-AUDIT,MFA authentication,Regression,TESTED,tests/test_sonny6624_mfa_reset_audit.zig,tests/test_sonny6624_mfa_reset_audit.zig,,security,2026-11-15
 REQ-SONNY-6631-APPLY-HYDRATION-OFF-RAFT-MUTEX,DistributedCluster,ApplyCriticalSectionMeasured,TESTED,src/distributed/raft_consensus.zig,tests/test_sonny6631_apply_hydration_off_mutex.zig,,distributed,2026-11-15
 REQ-SONNY-6631-APPLY-HYDRATION-OFF-RAFT-MUTEX,DistributedCluster,PrehydrateWhereEntriesEnterTheLog,TESTED,src/distributed/raft_consensus.zig,tests/test_sonny6631_apply_hydration_off_mutex.zig,,distributed,2026-11-15
-REQ-SONNY-6631-APPLY-HYDRATION-OFF-RAFT-MUTEX,DistributedCluster,Regression,TESTED,tests/test_sonny6631_apply_hydration_off_mutex.zig,tests/test_sonny6631_apply_hydration_off_mutex.zig,,distributed,2026-11-15
+REQ-SONNY-6631-APPLY-HYDRATION-OFF-RAFT-MUTEX,DistributedCluster,HydrationsDuringApplyCounted,TESTED,src/graph_store.zig,tests/test_sonny6631_apply_hydration_off_mutex.zig,,distributed,2026-11-24
+REQ-SONNY-6631-APPLY-HYDRATION-OFF-RAFT-MUTEX,DistributedCluster,Regression,TESTED,tests/test_sonny6631_apply_hydration_off_mutex.zig,tests/test_sonny6631_apply_hydration_off_mutex.zig,,distributed,2026-11-24
 REQ-SONNY-6632-EDGE-TYPE-COUNT-OOM,StorageIntegrity,CountFailureNotSilent,TESTED,src/graph_store.zig,tests/test_sonny6632_hydration_followups.zig,,storage,2026-11-15
 REQ-SONNY-6632-HYDRATION-FOLLOWUPS,StorageIntegrity,Regression,TESTED,tests/test_sonny6632_hydration_followups.zig,tests/test_sonny6632_hydration_followups.zig,,storage,2026-11-15
 REQ-SONNY-6632-OPEN-FAILED-REBUILT,StorageIntegrity,FailedClearedOnRebuild,TESTED,src/graph_store.zig,tests/test_sonny6632_hydration_followups.zig,,storage,2026-11-15
 REQ-SONNY-6632-RECLAIM-NOT-BUILT,StorageIntegrity,ReclaimGateRunningBuild,TESTED,src/graph_store.zig,tests/test_sonny6632_hydration_followups.zig,,storage,2026-11-15
 REQ-SONNY-6633-DEDUP-IN-SNAPSHOT,DistributedCluster,DedupSerialized,TESTED,src/distributed/cluster_replication.zig,tests/test_sonny6633_snapshot_wire.zig,,distributed,2026-11-15
 REQ-SONNY-6633-INTERN-LABELS-BEFORE-APPLY,DistributedCluster,PrehydrateInternsNames,TESTED,src/distributed/raft_apply.zig,tests/test_sonny6631_apply_hydration_off_mutex.zig,,distributed,2026-11-15
+REQ-SONNY-6633-INTERN-LABELS-BEFORE-APPLY,DistributedCluster,AssignmentsDuringApplyCounted,TESTED,src/storage/graph_storage_adapter.zig,tests/test_sonny6631_apply_hydration_off_mutex.zig,,distributed,2026-11-24
 REQ-SONNY-6633-INTERN-LABELS-BEFORE-APPLY,DistributedCluster,InternOffRaftMutex,TESTED,src/storage/graph_storage_adapter.zig,tests/test_sonny6631_apply_hydration_off_mutex.zig,,distributed,2026-11-15
 REQ-SONNY-6633-SNAPSHOT-WIRE,Raft Snapshot Persistence,Regression,TESTED,tests/test_sonny6633_snapshot_wire.zig,tests/test_sonny6633_snapshot_wire.zig,,distributed,2026-11-16
 REQ-SONNY-6635-REGISTRY-BINDING,TDEFileLevelEncryption,DataDirIdentityAndSealedMarker,TESTED,src/storage/graph_storage_adapter.zig,tests/test_sonny6635_registry_binding.zig,,security,2026-11-15
@@ -5275,8 +5324,9 @@ REQ-SONNY-6665-STAGED-INSTALL-OFF-MUTEX,Raft Snapshot Persistence,Regression,TES
 REQ-SONNY-6665-WIRE-FIELDS,Raft Snapshot Persistence,FrameRoundTrip,TESTED,tests/test_sonny6665_wire_fields.zig,tests/test_sonny6665_wire_fields.zig,,distributed,2026-11-16
 REQ-SONNY-6667-DEDUP-RESTORE-RACE,DistributedCluster,Regression,TESTED,tests/test_sonny6667_dedup_restore_race.zig,tests/test_sonny6667_dedup_restore_race.zig,,distributed,2026-11-16
 REQ-SONNY-6667-QUIESCE-BEFORE-FREE,DistributedCluster,RestoreJoinedBeforeApplyTargetsFreed,TESTED,src/distributed/raft_consensus.zig,tests/test_sonny6667_dedup_restore_race.zig,,distributed,2026-11-16
+REQ-SONNY-6670-TDE-STAGED-SNAPSHOT,TDEFileLevelEncryption,WholeSnapshotSealsCounted,TESTED,src/distributed/raft_tde_storage.zig,tests/test_sonny6670_tde_staged_snapshot.zig,,distributed,2026-11-24
 REQ-SONNY-6670-TDE-STAGED-SNAPSHOT,TDEFileLevelEncryption,StagedSealedSegments,TESTED,src/distributed/raft_tde_storage.zig,tests/test_sonny6670_tde_staged_snapshot.zig,,distributed,2026-11-16
-REQ-SONNY-6670-TDE-STAGED-SNAPSHOT,TDEFileLevelEncryption,Regression,TESTED,tests/test_sonny6670_tde_staged_snapshot.zig,tests/test_sonny6670_tde_staged_snapshot.zig,,distributed,2026-11-16
+REQ-SONNY-6670-TDE-STAGED-SNAPSHOT,TDEFileLevelEncryption,Regression,TESTED,tests/test_sonny6670_tde_staged_snapshot.zig,tests/test_sonny6670_tde_staged_snapshot.zig,,distributed,2026-11-24
 REQ-SONNY-6671-WORKER-SHARD,High-Concurrency Mutations,ForeignShardWriteCounter,TESTED,src/storage/graph_storage_adapter.zig,tests/test_sonny6671_group_commit_routing.zig,,storage,2026-11-16
 REQ-SONNY-6671-WORKER-SHARD,High-Concurrency Mutations,EngineShardOfPublicId,TESTED,src/storage/graph_storage_adapter.zig,tests/test_sonny6671_group_commit_routing.zig,,storage,2026-11-16
 REQ-SONNY-6671-WORKER-SHARD,High-Concurrency Mutations,Regression,TESTED,tests/test_sonny6671_group_commit_routing.zig,tests/test_sonny6671_group_commit_routing.zig,,storage,2026-11-16
@@ -5325,6 +5375,67 @@ REQ-SONNY-6734-VALUE-SUBQUERY,WriteShapeAllowlist,ValueSubquery,TESTED,tests/tes
 REQ-SONNY-6735-NAME-LIMIT,WriteShapeAllowlist,NameLimit,TESTED,tests/test_sonny6734_6735_write_shape_subquery_names.zig,tests/test_sonny6734_6735_write_shape_subquery_names.zig,,engine,2026-11-17
 REQ-SONNY-6738-G1001-EDGES-STILL-EXIST,ErrorMapping,DependentObjectError,TESTED,tests/test_sonny6738_edges_still_exist_status.zig,tests/test_sonny6738_edges_still_exist_status.zig,,server,2026-11-18
 REQ-SONNY-6744-READ-BUDGET-SCRATCH,ReadExecutorBudget,ScratchInteriorCharge,TESTED,src/execution/planned_read_runtime.zig,tests/test_gap0044_read_budget_cancel.zig,,execution,2026-11-18
+REQ-SONNY-6747-WRITE-NOT-READ-BUDGETED,ReadExecutorBudget,WriteExempt,TESTED,tests/test_sonny6747_write_not_read_budgeted.zig,tests/test_sonny6747_write_not_read_budgeted.zig,,execution,2026-11-18
+REQ-SONNY-6749-NO-BUILD-DURING-RESTORE,Raft Snapshot Persistence,FirstTouchRefusedMidRestore,TESTED,src/graph_store.zig,tests/test_sonny6749_restore_hydration_race.zig,,storage,2026-11-18
+REQ-SONNY-6749-NO-OPEN-DURING-SWAP,Raft Snapshot Persistence,EngineOpenRefusedMidSwap,TESTED,src/storage/graph_storage_adapter.zig,tests/test_sonny6749_restore_hydration_race.zig,,storage,2026-11-18
+REQ-SONNY-6749-RESTORE-HYDRATION-RACE,Raft Snapshot Persistence,Regression,TESTED,tests/test_sonny6749_restore_hydration_race.zig,tests/test_sonny6749_restore_hydration_race.zig,,storage,2026-11-18
+REQ-SONNY-6753-GRPC-SHUTDOWN-CANCEL,GrpcServerLifecycle,Regression,TESTED,tests/test_sonny6753_grpc_shutdown_cancel.zig,tests/test_sonny6753_grpc_shutdown_cancel.zig,,transport,2026-11-18
+REQ-SONNY-6757-GRPC-HANDSHAKE-LEAK,GrpcServerLifecycle,Regression,TESTED,tests/test_sonny6757_grpc_handshake_leak.zig,tests/test_sonny6757_grpc_handshake_leak.zig,,transport,2026-11-18
+REQ-SONNY-6758-TXN-UNDO-LOG-CLOSE,TransactionManagement,ShutdownClose,TESTED,tests/test_sonny6758_txn_undo_log_close.zig,tests/test_sonny6758_txn_undo_log_close.zig,,storage,2026-11-18
+REQ-SONNY-6759-GRPC-DISCONNECT-CANCEL,GrpcServerLifecycle,Regression,TESTED,tests/test_sonny6759_grpc_disconnect_cancel.zig,tests/test_sonny6759_grpc_disconnect_cancel.zig,,transport,2026-11-18
+REQ-SONNY-6844-SUPERSEDED-PROPOSAL,DistributedCluster,ProposalIdentityDecision,TESTED,src/distributed/cluster.zig,tests/test_sonny6844_superseded_proposal.zig,,distributed,2026-11-20
+REQ-SONNY-6844-SUPERSEDED-PROPOSAL,DistributedCluster,WaitChecksProposalTerm,TESTED,src/distributed/cluster.zig,tests/test_sonny6844_superseded_proposal.zig,,distributed,2026-11-20
+REQ-SONNY-6844-SUPERSEDED-PROPOSAL,DistributedCluster,ProposalCarriesTerm,TESTED,src/distributed/raft_consensus.zig,tests/test_sonny6844_superseded_proposal.zig,,distributed,2026-11-20
+REQ-SONNY-6844-SUPERSEDED-PROPOSAL,DistributedCluster,ProposalTermChecked,TESTED,tests/test_sonny6844_superseded_proposal.zig,tests/test_sonny6844_superseded_proposal.zig,,distributed,2026-11-20
+REQ-SONNY-6924-SCAN-NODE-READ-SHARD-EXCLUSION,NodeScanStream,ScanReadsUnderShardLock,TESTED,src/server/node_scan_stream.zig,tests/test_sonny6924_scan_node_read_shard_exclusion.zig,,storage,2026-11-22
+REQ-SONNY-6924-SCAN-NODE-READ-SHARD-EXCLUSION,NodeScanStream,NodeShardReadLock,TESTED,src/storage/graph_storage_adapter.zig,tests/test_sonny6924_scan_node_read_shard_exclusion.zig,,storage,2026-11-22
+REQ-SONNY-6924-SCAN-NODE-READ-SHARD-EXCLUSION,NodeScanStream,Regression,TESTED,tests/test_sonny6924_scan_node_read_shard_exclusion.zig,tests/test_sonny6924_scan_node_read_shard_exclusion.zig,,storage,2026-11-22
+REQ-SONNY-6941-EXPLAIN-INDEX-SEEK,EXPLAIN,Regression,TESTED,tests/test_sonny6941_explain_index_seek.zig,tests/test_sonny6941_explain_index_seek.zig,,engine,2026-11-23
+REQ-SONNY-6941-LEGACY-START-SEEK,EXPLAIN,LegacyExecutorSeek,TESTED,src/execution/match_operations.zig,tests/test_sonny6941_explain_index_seek.zig,,engine,2026-11-23
+REQ-SONNY-6941-LEGACY-START-SEEK,EXPLAIN,LegacyExecutorSeek,TESTED,src/execution/planned_read_runtime.zig,,,engine,2026-11-23
+REQ-SONNY-6942-STATEMENT-SHARD-TXNS,TransactionManagement,StatementShardTxns,TESTED,src/storage/graph_storage_adapter.zig,tests/test_sonny6942_detach_delete_shards.zig,,storage,2026-11-23
+REQ-SONNY-6942-STATEMENT-SHARD-TXNS,TransactionManagement,StatementShardTxns,TESTED,tests/test_sonny6942_detach_delete_shards.zig,,,storage,2026-11-23
+REQ-SONNY-6942-STATEMENT-SHARD-TXNS,TransactionManagement,StatementThreads,TESTED,tests/test_sonny6942_statement_threads.zig,tests/test_sonny6942_statement_threads.zig,,storage,2026-11-23
+REQ-SONNY-6956-RESTORE-SYNC-SCOPE,Backup Restore,SyncOwnFilesOnly,TESTED,tests/test_sonny6956_restore_sync_scope.zig,tests/test_sonny6956_restore_sync_scope.zig,,storage,2026-11-24
+REQ-SONNY-7102-CDC-STRICT-REFUSED,CDCProcedures,RefusedUnderStrictTenancy,TESTED,src/execution/storage_dispatch.zig,tests/test_sonny7102_tenant_scope_fail_closed.zig,,security,2026-12-04
+REQ-SONNY-7102-CDC-STRICT-REFUSED,CDCProcedures,Regression,TESTED,tests/test_sonny7102_tenant_scope_fail_closed.zig,tests/test_sonny7102_tenant_scope_fail_closed.zig,,security,2026-12-04
+REQ-SONNY-7102-STRICT-PRODUCTION-DEFAULT,StrictTenancyAutoDefault,ProductionDefault,TESTED,src/execution/tenancy.zig,tests/test_sonny7102_strict_default.zig,,security,2026-12-04
+REQ-SONNY-7102-STRICT-PRODUCTION-DEFAULT,StrictTenancyAutoDefault,Regression,TESTED,tests/test_sonny7102_strict_default.zig,tests/test_sonny7102_strict_default.zig,,security,2026-12-04
+REQ-SONNY-7102-TENANT-BINDING,TenantBinding,ServerVerifiedHelloTenant,TESTED,src/security/tenant_binding.zig,tests/test_sonny7102_tenant_binding.zig,,security,2026-12-04
+REQ-SONNY-7102-TENANT-BINDING,TenantBinding,QuicHello,TESTED,src/server/quic_connection_handler.zig,tests/test_sonny7102_tenant_binding.zig,,security,2026-12-04
+REQ-SONNY-7102-TENANT-BINDING,TenantBinding,GrpcHandshake,TESTED,src/transport/grpc_server.zig,tests/test_sonny7102_tenant_binding.zig,,security,2026-12-04
+REQ-SONNY-7102-TENANT-BINDING,TenantBinding,Regression,TESTED,tests/test_sonny7102_tenant_binding.zig,tests/test_sonny7102_tenant_binding.zig,,security,2026-12-04
+REQ-SONNY-7102-TENANT-BINDING-GRANTS,TenantBinding,GrantProcedures,TESTED,src/execution/tenant_dispatch.zig,tests/test_sonny7102_tenant_binding.zig,,security,2026-12-04
+REQ-SONNY-7102-TENANT-BINDING-GRANTS,TenantBinding,DurableGrants,TESTED,src/security/tenant_registry.zig,tests/test_sonny7102_tenant_binding.zig,,security,2026-12-04
+REQ-SONNY-7103-EMBEDDING-SPACE-PINNING,VectorKnn,QueryDimensionPinned,TESTED,src/eval.zig,tests/test_sonny7103_embedding_pin_wire.zig,,eval,2026-12-04
+REQ-SONNY-7103-EMBEDDING-SPACE-PINNING,VectorIndex,PinPersisted,TESTED,src/execution.zig,tests/test_sonny7103_embedding_space_pinning.zig,,index,2026-12-04
+REQ-SONNY-7103-EMBEDDING-SPACE-PINNING,VectorIndex,PinPersisted,TESTED,src/index/index_manager.zig,,,index,2026-12-04
+REQ-SONNY-7103-EMBEDDING-SPACE-PINNING,VectorIndex,PinAtCreate,TESTED,src/execution.zig,tests/test_sonny7103_embedding_space_pinning.zig,,index,2026-12-04
+REQ-SONNY-7103-EMBEDDING-SPACE-PINNING,VectorIndex,ListVectorPin,TESTED,src/execution/property_mutation.zig,tests/test_sonny7103_embedding_space_pinning.zig,,index,2026-12-04
+REQ-SONNY-7103-EMBEDDING-SPACE-PINNING,VectorIndex,DeclaredDimension,TESTED,src/gql/parser.zig,tests/test_sonny7103_embedding_space_pinning.zig,,index,2026-12-04
+REQ-SONNY-7103-EMBEDDING-SPACE-PINNING,VectorIndex,PinFromCatalog,TESTED,src/index/index_manager.zig,tests/test_sonny7103_embedding_space_pinning.zig,,index,2026-12-04
+REQ-SONNY-7103-EMBEDDING-SPACE-PINNING,VectorIndex,IndexedPinCheck,TESTED,src/index/index_manager.zig,tests/test_sonny7103_embedding_space_pinning.zig,,index,2026-12-04
+REQ-SONNY-7103-EMBEDDING-SPACE-PINNING,SchemaCatalog,DimensionField,TESTED,src/schema/catalog.zig,tests/test_sonny7103_embedding_space_pinning.zig,,catalog,2026-12-04
+REQ-SONNY-7103-EMBEDDING-SPACE-PINNING,SchemaCatalog,DimensionTrailer,TESTED,src/schema/catalog.zig,tests/test_sonny7103_embedding_space_pinning.zig,,catalog,2026-12-04
+REQ-SONNY-7103-EMBEDDING-SPACE-PINNING,SchemaCatalog,PinPersisted,TESTED,src/schema/catalog.zig,tests/test_sonny7103_embedding_space_pinning.zig,,catalog,2026-12-04
+REQ-SONNY-7103-EMBEDDING-SPACE-PINNING,VectorIndex,WirePathMatrix,TESTED,tests/test_sonny7103_embedding_pin_wire.zig,tests/test_sonny7103_embedding_pin_wire.zig,,index,2026-12-04
+REQ-SONNY-7103-EMBEDDING-SPACE-PINNING,VectorIndex,Regression,TESTED,tests/test_sonny7103_embedding_space_pinning.zig,tests/test_sonny7103_embedding_space_pinning.zig,,index,2026-12-04
+REQ-SONNY-7103-FTS-MULTI-GRAPH,FullText,CreateInSessionGraph,TESTED,src/execution.zig,tests/test_sonny7103_fts_multi_graph.zig,,fts,2026-12-04
+REQ-SONNY-7103-FTS-MULTI-GRAPH,FullText,SessionGraphProcedures,TESTED,src/execution/fts_dispatch.zig,tests/test_sonny7103_fts_multi_graph.zig,,fts,2026-12-04
+REQ-SONNY-7103-FTS-MULTI-GRAPH,FullText,HitInSearchedGraph,TESTED,src/execution/fts_dispatch.zig,tests/test_sonny7103_fts_multi_graph.zig,,fts,2026-12-04
+REQ-SONNY-7103-FTS-MULTI-GRAPH,FullText,RowGraphScope,TESTED,src/execution/fts_index_ops.zig,tests/test_sonny7103_fts_multi_graph.zig,,fts,2026-12-04
+REQ-SONNY-7103-FTS-MULTI-GRAPH,FullText,Regression,TESTED,tests/test_sonny7103_fts_multi_graph.zig,tests/test_sonny7103_fts_multi_graph.zig,,fts,2026-12-04
+REQ-SONNY-7103-KNN-DELETE-LIVENESS,VectorKnn,IndexHitLiveness,TESTED,src/eval.zig,tests/test_sonny7103_knn_delete_liveness.zig,,eval,2026-12-04
+REQ-SONNY-7103-KNN-DELETE-LIVENESS,VectorKnn,Regression,TESTED,tests/test_sonny7103_knn_delete_liveness.zig,tests/test_sonny7103_knn_delete_liveness.zig,,eval,2026-12-04
+REQ-SONNY-7109-FULL-LABEL-DELETE-CRASH,CrashRecovery,RecoveredNodeCountReconcile,TESTED,src/storage/graph_storage_adapter.zig,tests/test_sonny7109_full_label_delete_crash.zig,,storage,2026-12-07
+REQ-SONNY-7109-FULL-LABEL-DELETE-CRASH,CrashRecovery,Regression,TESTED,tests/test_sonny7109_full_label_delete_crash.zig,tests/test_sonny7109_full_label_delete_crash.zig,,storage,2026-12-07
+REQ-SONNY-7109-FULL-LABEL-DELETE-CRASH,CrashRecovery,WireSigkillAfterDelete,TESTED,tests/test_sonny7109_full_label_delete_crash_wire.zig,tests/test_sonny7109_full_label_delete_crash_wire.zig,,storage,2026-12-07
+REQ-SONNY-7111-CDC-TENANT-BOUND,CDC Engine,TenantCapture,TESTED,src/execution/cdc_capture.zig,tests/test_sonny7111_cdc_tenant_binding.zig,,streaming,2026-12-04
+REQ-SONNY-7111-CDC-TENANT-BOUND,CDCProcedures,SessionTenantBinding,TESTED,src/execution/storage_dispatch.zig,tests/test_sonny7111_cdc_tenant_binding.zig,,security,2026-12-04
+REQ-SONNY-7111-CDC-TENANT-BOUND,CDC Engine,QuicFastPathDecline,TESTED,src/server/quic_connection_handler.zig,tests/test_sonny7111_cdc_tenant_binding.zig,,transport,2026-12-04
+REQ-SONNY-7111-CDC-TENANT-BOUND,CDC Engine,TenantStream,TESTED,src/streaming/cdc_tenant_stream.zig,tests/test_sonny7111_cdc_tenant_binding.zig,,streaming,2026-12-04
+REQ-SONNY-7111-CDC-TENANT-BOUND,CDC Engine,CommitHooks,TESTED,src/txn_undo_log.zig,tests/test_sonny7111_cdc_tenant_binding.zig,,streaming,2026-12-04
+REQ-SONNY-7111-CDC-TENANT-BOUND,CDCProcedures,Regression,TESTED,tests/test_sonny7111_cdc_tenant_binding.zig,tests/test_sonny7111_cdc_tenant_binding.zig,,security,2026-12-04
 REQ-SONNY-738-CREATE-QUERY-ONE-COMMIT,StatementTxnBatching,CreateQueryStatementTxn,TESTED,src/execution/crud_operations.zig,tests/test_sonny738_create_query_one_commit.zig,,storage,2026-11-13
 REQ-SONNY-738-CREATE-QUERY-ONE-COMMIT,StatementTxnBatching,Regression,TESTED,tests/test_sonny738_create_query_one_commit.zig,tests/test_sonny738_create_query_one_commit.zig,,storage,2026-11-13
 REQ-SONNY-738-EQUALITY-CONSISTENCY,ComparisonPredicate,ListsRecordsUniversal,TESTED,src/eval.zig,tests/test_sonny738_equality_consistency.zig,,eval,2026-11-13

@@ -116,10 +116,10 @@ test "GAP-0193: MultiGraphIsolation - With clause filtering" {
     try testing.expect(result.program.statements.len > 0);
 }
 
-// CANARY: REQ=REQ-MULTI-GRAPH-020; FEATURE="MultiGraphIsolation"; ASPECT=UnwindFiltering; STATUS=IMPL; OWNER=engine; UPDATED=2026-11-14
-test "GAP-0193: MultiGraphIsolation - Unwind filtering" {
-    // UNWIND respects graph context
-    var result = try geode.parse(testing.allocator, "UNWIND [1, 2, 3] AS num RETURN num", .{});
+// CANARY: REQ=REQ-MULTI-GRAPH-020; FEATURE="MultiGraphIsolation"; ASPECT=ForFiltering; STATUS=IMPL; OWNER=engine; UPDATED=2026-11-14
+test "GAP-0193: MultiGraphIsolation - For filtering" {
+    // FOR respects graph context
+    var result = try geode.parse(testing.allocator, "FOR num IN [1, 2, 3] RETURN num", .{});
     defer result.deinit();
     try testing.expect(result.program.statements.len > 0);
 }
@@ -610,14 +610,14 @@ test "GAP-0193: MemorySafety - Bounds checking on array access" {
 
 // CANARY: REQ=REQ-STR-001; FEATURE="StringMinMax"; ASPECT=StringMin; STATUS=IMPL; OWNER=engine; UPDATED=2026-11-14
 test "GAP-0193: StringMinMax - MIN on strings" {
-    var result = try geode.parse(testing.allocator, "UNWIND ['cherry', 'apple', 'banana'] AS fruit RETURN min(fruit)", .{});
+    var result = try geode.parse(testing.allocator, "FOR fruit IN ['cherry', 'apple', 'banana'] RETURN min(fruit)", .{});
     defer result.deinit();
     try testing.expect(result.program.statements.len > 0);
 }
 
 // CANARY: REQ=REQ-STR-002; FEATURE="StringMinMax"; ASPECT=StringMax; STATUS=IMPL; OWNER=engine; UPDATED=2026-11-14
 test "GAP-0193: StringMinMax - MAX on strings" {
-    var result = try geode.parse(testing.allocator, "UNWIND ['cherry', 'apple', 'banana'] AS fruit RETURN max(fruit)", .{});
+    var result = try geode.parse(testing.allocator, "FOR fruit IN ['cherry', 'apple', 'banana'] RETURN max(fruit)", .{});
     defer result.deinit();
     try testing.expect(result.program.statements.len > 0);
 }

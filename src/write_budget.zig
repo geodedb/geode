@@ -110,28 +110,52 @@ pub const Scope = struct {
     exceeded: bool = false,
     /// SONNY-1841: per-stream (connection close) cancel flag captured at install.
     cancel: ?*const std.atomic.Value(bool) = null,
-    /// SONNY-1841: per-reader (QUIC CANCEL / stall watchdog) cancel flag.
+    /// SONNY-1841: per-reader stall watchdog cancel flag.
     watchdog_cancel: ?*const std.atomic.Value(bool) = null,
+    /// Client CANCEL of this statement.
+    statement_cancel: ?*const read_budget.StatementCancel = null,
     prev: ?*Scope = null,
+    wrapper: ?*MeteredAllocator = null,
 
     pub fn init() Scope {
         return .{
             .budget_bytes = budgetBytes(),
             .cancel = read_budget.streamCancelSource(),
             .watchdog_cancel = read_budget.watchdogCancelSource(),
+            .statement_cancel = read_budget.statementCancelSource(),
         };
     }
 };
 
-/// Install `s` as the current thread's active scope (LIFO; nested write
-/// queries — chains/subqueries — each meter independently).
+/// Install `s` as the current thread's active scope (LIFO; a nested
+/// write query — a chain's, a subquery's — counts against the same budget).
 pub fn beginScope(s: *Scope) void {
     s.prev = t_active;
+    // CANARY: REQ=REQ-AUDIT-ONE-STATEMENT-BUDGET; FEATURE="WriteExecutorBudget"; ASPECT=NestedScopeSharesBudget; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=execution; UPDATED=2026-12-23
+    // A query run inside a statement (one per incoming row, a subquery) goes
+    // on from what the statement holds: with a count of its own, no number of
+    // rows reached the budget.
+    if (s.prev) |outer| s.live_bytes +|= outer.live_bytes;
     t_active = s;
 }
 
 pub fn endScope(s: *Scope) void {
     t_active = s.prev;
+    const outer = s.prev orelse return;
+    outer.live_bytes = s.live_bytes -| (if (s.wrapper) |w| w.live_bytes else 0);
+    outer.peak_bytes = @max(outer.peak_bytes, s.peak_bytes);
+    if (s.exceeded) outer.exceeded = true;
+}
+
+/// The allocator a scope's query runs on: `inner` itself when the enclosing
+/// scope's `MeteredAllocator` is behind it already (it was charged twice),
+/// else `wrapper` over it. What is still held through `wrapper` when the scope
+/// ends is freed through `inner`, so it is not left charged.
+pub fn meter(s: *Scope, wrapper: *MeteredAllocator, inner: std.mem.Allocator) std.mem.Allocator {
+    if (s.prev != null and inner.vtable == &MeteredAllocator.vtable) return inner;
+    wrapper.* = .{ .inner = inner };
+    if (s.prev != null) s.wrapper = wrapper;
+    return wrapper.allocator();
 }
 
 pub fn activeScope() ?*Scope {
@@ -176,6 +200,9 @@ pub fn cancelled() bool {
     if (s.watchdog_cancel) |flag| {
         if (flag.load(.acquire)) return true;
     }
+    if (s.statement_cancel) |state| {
+        if (state.load(.acquire) == .cancelled) return true;
+    }
     return false;
 }
 
@@ -195,6 +222,9 @@ pub fn check() CheckError!void {
     if (s.watchdog_cancel) |flag| {
         if (flag.load(.acquire)) return error.WriteQueryCancelled;
     }
+    if (s.statement_cancel) |state| {
+        if (state.load(.acquire) == .cancelled) return error.WriteQueryCancelled;
+    }
 }
 
 /// Pass-through observer allocator. Forwards every call to `inner` unchanged
@@ -206,6 +236,7 @@ pub fn check() CheckError!void {
 /// `error.WriteQueryBudgetExceeded` when the scope tripped.
 pub const MeteredAllocator = struct {
     inner: std.mem.Allocator,
+    live_bytes: u64 = 0,
 
     pub fn allocator(self: *MeteredAllocator) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &vtable };
@@ -218,11 +249,21 @@ pub const MeteredAllocator = struct {
         .free = freeImpl,
     };
 
+    fn hold(self: *MeteredAllocator, n: u64) void {
+        self.live_bytes +|= n;
+        charge(n);
+    }
+
+    fn drop(self: *MeteredAllocator, n: u64) void {
+        self.live_bytes -|= n;
+        credit(n);
+    }
+
     fn allocImpl(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *MeteredAllocator = @ptrCast(@alignCast(ctx));
         if (exceeded()) return null; // backstop: no new memory once tripped
         const p = self.inner.rawAlloc(len, alignment, ret_addr) orelse return null;
-        charge(len);
+        self.hold(len);
         return p;
     }
 
@@ -231,9 +272,9 @@ pub const MeteredAllocator = struct {
         if (new_len > memory.len and exceeded()) return false;
         if (!self.inner.rawResize(memory, alignment, new_len, ret_addr)) return false;
         if (new_len > memory.len) {
-            charge(new_len - memory.len);
+            self.hold(new_len - memory.len);
         } else {
-            credit(memory.len - new_len);
+            self.drop(memory.len - new_len);
         }
         return true;
     }
@@ -243,16 +284,16 @@ pub const MeteredAllocator = struct {
         if (new_len > memory.len and exceeded()) return null;
         const p = self.inner.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
         if (new_len > memory.len) {
-            charge(new_len - memory.len);
+            self.hold(new_len - memory.len);
         } else {
-            credit(memory.len - new_len);
+            self.drop(memory.len - new_len);
         }
         return p;
     }
 
     fn freeImpl(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
         const self: *MeteredAllocator = @ptrCast(@alignCast(ctx));
-        credit(memory.len);
+        self.drop(memory.len);
         self.inner.rawFree(memory, alignment, ret_addr);
     }
 };

@@ -36,6 +36,12 @@
 //! `setBudgetBytesForTest`.
 
 const std = @import("std");
+const builtin = @import("builtin");
+
+/// What a walk's partial paths are allocated from: freeing one returns the
+/// memory, so the budget's credit for it is true. The statement's scratch
+/// arena keeps what is freed into it.
+pub const walk_heap: std.mem.Allocator = if (builtin.is_test) std.testing.allocator else std.heap.smp_allocator;
 
 pub const env_var_name = "GEODE_READ_EXECUTOR_BUDGET_MB";
 pub const default_budget_mb: u64 = 8192;
@@ -64,6 +70,12 @@ threadlocal var t_stream_cancel: ?*const std.atomic.Value(bool) = null;
 /// logging. Separate from the connection flag so a targeted watchdog abort
 /// never tears down healthy sibling streams.
 threadlocal var t_watchdog_cancel: ?*const std.atomic.Value(bool) = null;
+
+/// The statement a QUIC stream is serving. A client CANCEL moves `running` to
+/// `cancelled` and nothing else, so it cannot reach a later statement.
+pub const StatementState = enum(u8) { idle, running, cancelled };
+pub const StatementCancel = std.atomic.Value(StatementState);
+threadlocal var t_statement_cancel: ?*const StatementCancel = null;
 
 /// Resolve the configured budget in BYTES. Env parsed once and cached.
 pub fn budgetBytes() u64 {
@@ -100,8 +112,17 @@ pub fn streamCancelSource() ?*const std.atomic.Value(bool) {
     return t_stream_cancel;
 }
 
+/// Install the CURRENT thread's client CANCEL source (null to clear).
+pub fn setStatementCancelSource(state: ?*const StatementCancel) void {
+    t_statement_cancel = state;
+}
+
+pub fn statementCancelSource() ?*const StatementCancel {
+    return t_statement_cancel;
+}
+
 /// SONNY-1841: expose the CURRENT thread's watchdog cancel flag (the per-reader
-/// `cancel_requested` the QUIC CANCEL / stall watchdog sets) so the WRITE-path
+/// `cancel_requested` the stall watchdog sets) so the WRITE-path
 /// budget scope can capture the SAME cancel sources the read scope does — a
 /// write-carrying mutation must observe cancellation and release the per-graph
 /// write lock, not run to its deadline. Null on threads with no transport.
@@ -113,6 +134,18 @@ pub fn watchdogCancelSource() ?*const std.atomic.Value(bool) {
 /// `cancel_requested` set by the stall watchdog via the reader registry).
 pub fn setWatchdogCancelSource(flag: ?*const std.atomic.Value(bool)) void {
     t_watchdog_cancel = flag;
+}
+
+/// This thread's cancel sources, for a thread that runs part of its
+/// statement to install (`installCancelSources`).
+pub fn cancelSources() CancelFlags {
+    return .{ .cancel = t_stream_cancel, .watchdog = t_watchdog_cancel, .statement = t_statement_cancel };
+}
+
+pub fn installCancelSources(sources: CancelFlags) void {
+    t_stream_cancel = sources.cancel;
+    t_watchdog_cancel = sources.watchdog;
+    t_statement_cancel = sources.statement;
 }
 
 /// One active read-query budget/cancel window. Owned by the installing frame
@@ -127,26 +160,60 @@ pub const Scope = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     /// Per-reader (watchdog abort) cancel flag captured at install time.
     watchdog_cancel: ?*const std.atomic.Value(bool) = null,
+    /// Client CANCEL of this statement, captured at install time.
+    statement_cancel: ?*const StatementCancel = null,
     prev: ?*Scope = null,
+    wrapper: ?*MeteredAllocator = null,
 
     pub fn init() Scope {
         return .{
             .budget_bytes = budgetBytes(),
             .cancel = t_stream_cancel,
             .watchdog_cancel = t_watchdog_cancel,
+            .statement_cancel = t_statement_cancel,
         };
     }
 };
 
-/// Install `s` as the current thread's active scope (LIFO; nested read
-/// queries — chains/subqueries — each meter independently).
+/// Install `s` as the current thread's active scope (LIFO; a nested
+/// read query, a chain's or a subquery's, counts against the same budget).
 pub fn beginScope(s: *Scope) void {
     s.prev = t_active;
+    // CANARY: REQ=REQ-AUDIT-ONE-STATEMENT-BUDGET; FEATURE="ReadExecutorBudget"; ASPECT=NestedScopeSharesBudget; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=execution; UPDATED=2026-12-23
+    // A query run inside a statement (one per incoming row, a subquery) goes
+    // on from what the statement holds: with a count of its own, no number of
+    // rows reached the budget.
+    if (s.prev) |outer| s.live_bytes +|= outer.live_bytes;
     t_active = s;
 }
 
 pub fn endScope(s: *Scope) void {
     t_active = s.prev;
+    const outer = s.prev orelse return;
+    outer.live_bytes = s.live_bytes -| (if (s.wrapper) |w| w.live_bytes else 0);
+    outer.peak_bytes = @max(outer.peak_bytes, s.peak_bytes);
+    if (s.exceeded) outer.exceeded = true;
+}
+
+/// The allocator a scope's query runs on: `inner` itself when the enclosing
+/// scope's `MeteredAllocator` is behind it already (it was charged twice),
+/// else `wrapper` over it. What is still held through `wrapper` when the scope
+/// ends is freed through `inner`, so it is not left charged.
+pub fn meter(s: *Scope, wrapper: *MeteredAllocator, inner: std.mem.Allocator) std.mem.Allocator {
+    if (s.prev != null and inner.vtable == &MeteredAllocator.vtable) return inner;
+    wrapper.* = .{ .inner = inner };
+    if (s.prev != null) s.wrapper = wrapper;
+    return wrapper.allocator();
+}
+
+/// Install `s` around a statement that writes nothing, unless it runs inside a
+/// write or has neither a budget nor a cancel source. True when installed (the
+/// caller then `endScope`s it).
+pub fn beginStatementScope(s: *Scope) bool {
+    if (inWriteWindow()) return false;
+    if (s.budget_bytes == unlimited and s.cancel == null and s.watchdog_cancel == null and s.statement_cancel == null) return false;
+    beginScope(s);
+    return true;
 }
 
 pub fn activeScope() ?*Scope {
@@ -198,6 +265,19 @@ pub fn credit(n: u64) void {
     s.live_bytes -|= n;
 }
 
+/// The bytes charged now, for `releaseTo`.
+pub fn mark() u64 {
+    const s = t_active orelse return 0;
+    return s.live_bytes;
+}
+
+/// Credit what was charged since `mark` returned `bytes`: the caller has
+/// freed all of it.
+pub fn releaseTo(bytes: u64) void {
+    const s = t_active orelse return;
+    s.live_bytes = @min(s.live_bytes, bytes);
+}
+
 pub fn exceeded() bool {
     const s = t_active orelse return false;
     return s.exceeded;
@@ -211,6 +291,9 @@ pub fn cancelled() bool {
     if (s.watchdog_cancel) |flag| {
         if (flag.load(.acquire)) return true;
     }
+    if (s.statement_cancel) |state| {
+        if (state.load(.acquire) == .cancelled) return true;
+    }
     return false;
 }
 
@@ -220,6 +303,10 @@ pub fn cancelled() bool {
 /// wedged executor (SQLSTATE 57014). No-op without an installed scope.
 pub fn check() CheckError!void {
     const s = t_active orelse return;
+    if (builtin.is_test) if (t_checks_left) |*left| {
+        if (left.* == 0) return error.ReadQueryCancelled;
+        left.* -= 1;
+    };
     if (s.exceeded) return error.ReadQueryBudgetExceeded;
     if (s.cancel) |flag| {
         if (flag.load(.acquire)) return error.ReadQueryCancelled;
@@ -227,6 +314,17 @@ pub fn check() CheckError!void {
     if (s.watchdog_cancel) |flag| {
         if (flag.load(.acquire)) return error.ReadQueryCancelled;
     }
+    if (s.statement_cancel) |state| {
+        if (state.load(.acquire) == .cancelled) return error.ReadQueryCancelled;
+    }
+}
+
+threadlocal var t_checks_left: ?u64 = null;
+
+/// Test hook: cancel this thread's statement at the poll after `n` more, so
+/// that a test sees whether a loop polls at all. Pass null to clear it.
+pub fn setCancelAfterChecksForTest(n: ?u64) void {
+    t_checks_left = n;
 }
 
 /// GAP-ENT-0048 DEFECT B: a snapshot of the active read scope's cancel flag
@@ -244,6 +342,7 @@ pub fn check() CheckError!void {
 pub const CancelFlags = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     watchdog: ?*const std.atomic.Value(bool) = null,
+    statement: ?*const StatementCancel = null,
 
     /// True once either captured cancel source has been set (cross-thread safe).
     pub fn tripped(self: CancelFlags) bool {
@@ -252,6 +351,9 @@ pub const CancelFlags = struct {
         }
         if (self.watchdog) |flag| {
             if (flag.load(.acquire)) return true;
+        }
+        if (self.statement) |state| {
+            if (state.load(.acquire) == .cancelled) return true;
         }
         return false;
     }
@@ -278,8 +380,108 @@ pub const CancelFlags = struct {
 /// Both null when no read scope is installed on the calling thread.
 pub fn activeCancelFlags() CancelFlags {
     const s = t_active orelse return .{};
-    return .{ .cancel = s.cancel, .watchdog = s.watchdog_cancel };
+    return .{ .cancel = s.cancel, .watchdog = s.watchdog_cancel, .statement = s.statement_cancel };
 }
+
+// CANARY: REQ=REQ-AUDIT-WALK-LIMITS; FEATURE="VariableLengthPaths"; ASPECT=WalkLimits; STATUS=TESTED; TEST=tests/test_audit_query_review.zig; OWNER=execution; UPDATED=2026-12-22
+/// The limits of one variable-length walk. They hold without any client
+/// setting and in write statements too, where no read scope is installed.
+/// A server sets them with `GEODE_TRAVERSAL_MAX_EXPANSIONS` (partial paths
+/// expanded) and `GEODE_TRAVERSAL_MAX_QUEUE_MB` (partial paths held); zero or
+/// an unreadable value keeps the default.
+pub const default_walk_expansions: u64 = 1_000_000;
+pub const default_walk_queue_mb: u64 = 256;
+
+var g_test_walk_expansions = std.atomic.Value(u64).init(0);
+
+/// Test hook: force an expansion limit. Pass 0 to clear it.
+pub fn setWalkExpansionsForTest(expansions: u64) void {
+    g_test_walk_expansions.store(expansions, .release);
+}
+
+fn envCount(name: [*:0]const u8, default: u64) u64 {
+    const ptr = std.c.getenv(name) orelse return default;
+    const n = std.fmt.parseInt(u64, std.mem.span(ptr), 10) catch return default;
+    return if (n == 0) default else n;
+}
+
+var g_walk_expansions = std.atomic.Value(u64).init(0);
+var g_walk_queue_bytes = std.atomic.Value(u64).init(0);
+
+fn cached(slot: *std.atomic.Value(u64), name: [*:0]const u8, default: u64, unit: u64) u64 {
+    const have = slot.load(.acquire);
+    if (have != 0) return have;
+    const value = envCount(name, default) *| unit;
+    slot.store(value, .release);
+    return value;
+}
+
+/// About what a statement's arena keeps for each path a walk hands out: the
+/// scratch of looking at it (measured at some 300 bytes on a filtered count).
+pub fn keptPerPath(edges: usize) u64 {
+    return 256 + 16 * @as(u64, edges);
+}
+
+// The walk limits count over the whole statement, not per start node: the
+// walks of this thread's statement add up.
+threadlocal var t_statement_depth: u32 = 0;
+threadlocal var t_statement_expansions: u64 = 0;
+threadlocal var t_statement_queued: u64 = 0;
+
+/// Around each statement; a statement run inside another counts with it.
+pub fn beginStatementWalks() void {
+    if (t_statement_depth == 0) {
+        t_statement_expansions = 0;
+        t_statement_queued = 0;
+    }
+    t_statement_depth += 1;
+}
+
+pub fn endStatementWalks() void {
+    t_statement_depth -= 1;
+}
+
+/// What one walk has expanded and holds queued. The queued bytes are charged
+/// to the active read scope; `deinit` credits them back.
+pub const Walk = struct {
+    expansions: u64 = 0,
+    queued_bytes: u64 = 0,
+
+    pub fn deinit(self: *Walk) void {
+        self.release(self.queued_bytes);
+    }
+
+    /// Before a partial path is expanded: the limit and the cancel poll.
+    pub fn expand(self: *Walk) CheckError!void {
+        self.expansions += 1;
+        const total = if (t_statement_depth == 0) self.expansions else blk: {
+            t_statement_expansions += 1;
+            break :blk t_statement_expansions;
+        };
+        const forced = g_test_walk_expansions.load(.acquire);
+        const max = if (forced != 0) forced else cached(&g_walk_expansions, "GEODE_TRAVERSAL_MAX_EXPANSIONS", default_walk_expansions, 1);
+        if (total > max) return error.ReadQueryBudgetExceeded;
+        try check();
+    }
+
+    /// A partial path of `bytes` queued.
+    pub fn hold(self: *Walk, bytes: u64) CheckError!void {
+        self.queued_bytes +|= bytes;
+        t_statement_queued +|= bytes;
+        charge(bytes);
+        const total = if (t_statement_depth == 0) self.queued_bytes else t_statement_queued;
+        if (total > cached(&g_walk_queue_bytes, "GEODE_TRAVERSAL_MAX_QUEUE_MB", default_walk_queue_mb, 1024 * 1024)) {
+            return error.ReadQueryBudgetExceeded;
+        }
+        try check();
+    }
+
+    pub fn release(self: *Walk, bytes: u64) void {
+        self.queued_bytes -|= bytes;
+        t_statement_queued -|= bytes;
+        credit(bytes);
+    }
+};
 
 /// Pass-through observer allocator. Forwards every call to `inner` unchanged
 /// (returned memory IS `inner` memory — freeing it later via `inner` directly
@@ -290,6 +492,7 @@ pub fn activeCancelFlags() CancelFlags {
 /// `error.ReadQueryBudgetExceeded` when the scope tripped.
 pub const MeteredAllocator = struct {
     inner: std.mem.Allocator,
+    live_bytes: u64 = 0,
 
     pub fn allocator(self: *MeteredAllocator) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &vtable };
@@ -302,11 +505,21 @@ pub const MeteredAllocator = struct {
         .free = freeImpl,
     };
 
+    fn hold(self: *MeteredAllocator, n: u64) void {
+        self.live_bytes +|= n;
+        charge(n);
+    }
+
+    fn drop(self: *MeteredAllocator, n: u64) void {
+        self.live_bytes -|= n;
+        credit(n);
+    }
+
     fn allocImpl(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *MeteredAllocator = @ptrCast(@alignCast(ctx));
         if (exceeded()) return null; // backstop: no new memory once tripped
         const p = self.inner.rawAlloc(len, alignment, ret_addr) orelse return null;
-        charge(len);
+        self.hold(len);
         return p;
     }
 
@@ -315,9 +528,9 @@ pub const MeteredAllocator = struct {
         if (new_len > memory.len and exceeded()) return false;
         if (!self.inner.rawResize(memory, alignment, new_len, ret_addr)) return false;
         if (new_len > memory.len) {
-            charge(new_len - memory.len);
+            self.hold(new_len - memory.len);
         } else {
-            credit(memory.len - new_len);
+            self.drop(memory.len - new_len);
         }
         return true;
     }
@@ -327,16 +540,16 @@ pub const MeteredAllocator = struct {
         if (new_len > memory.len and exceeded()) return null;
         const p = self.inner.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
         if (new_len > memory.len) {
-            charge(new_len - memory.len);
+            self.hold(new_len - memory.len);
         } else {
-            credit(memory.len - new_len);
+            self.drop(memory.len - new_len);
         }
         return p;
     }
 
     fn freeImpl(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
         const self: *MeteredAllocator = @ptrCast(@alignCast(ctx));
-        credit(memory.len);
+        self.drop(memory.len);
         self.inner.rawFree(memory, alignment, ret_addr);
     }
 };

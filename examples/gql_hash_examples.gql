@@ -145,7 +145,7 @@ CREATE (block2:Block {
 -- Verify blockchain integrity
 MATCH path = (genesis:Block {index: 1})-[:NEXT*]->(latest:Block)
 WITH nodes(path) AS blocks
-UNWIND range(1, length(blocks)-1) AS i
+FOR i IN range(1, length(blocks)-1)
 WITH blocks[i-1] AS prev, blocks[i] AS curr
 WHERE hash_equals(
     curr.previous_hash,

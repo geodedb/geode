@@ -11,8 +11,7 @@ const write_shape = @import("write_shape.zig");
 const write_walk = @import("write_walk.zig");
 const ExecutionResult = execution.ExecutionResult;
 const ExecutionContext = execution.ExecutionContext;
-const valuesEqual = execution.valuesEqual;
-const executeQueryNoLimitWithContext = execution.executeQueryNoLimitWithContext;
+const executeSetOperand = execution.executeSetOperand;
 const executeQueryWithBindings = execution.executeQueryWithBindings;
 const sortRows = execution.sortRows;
 
@@ -22,6 +21,9 @@ const Env = value_types.Env;
 
 // GAP-0535: value ownership helpers (deep duplicate / free)
 const value_utilities = @import("value_utilities.zig");
+const distinct_set = @import("distinct_set.zig");
+const property_codec = @import("../property_value_codec.zig");
+const read_budget = @import("../read_budget.zig");
 
 /// GAP-0535: copy a value out of `part_result` into the combined result.
 /// When either side owns its value memory a deep duplicate is required:
@@ -75,12 +77,6 @@ fn ensureCombinedOwnership(
     }
     result.owns_value_memory = true;
 }
-
-/// Zero-length placeholder row used to pre-fill freshly grown rows arrays so
-/// an OOM unwind through `ExecutionResult.deinit` never walks undefined row
-/// slots (GAP-0535 review follow-up). `Allocator.free` on a zero-length
-/// slice is a no-op, so deinit handles these safely.
-const empty_row: []Value = @constCast(&[_]Value{});
 
 /// GAP-0535: free the values of a row being dropped from `result` (dedup /
 /// intersect / except / pagination) when the result owns its value memory.
@@ -166,231 +162,233 @@ pub fn exprIsReadOnly(e: ast.Expr) bool {
 // CANARY: REQ=REQ-EXEC-REFACTOR-002; FEATURE="ExecutionRefactoring"; ASPECT=SET_OPERATIONS; STATUS=EXEMPT; OWNER=refactor; UPDATED=2025-10-17
 // Extracted set operation functions from execution.zig for better modularity (M1 Phase 2)
 
-/// Compare two rows for equality
-pub fn rowsEqual(a: []Value, b: []Value) bool {
-    if (a.len != b.len) return false;
+// CANARY: REQ=REQ-AUDIT-QUERY-ENGINE; FEATURE="SetOperations"; ASPECT=HashedRows; STATUS=TESTED; TEST=tests/test_audit_query_engine.zig; OWNER=execution; UPDATED=2026-12-22
+/// The rows of a set operation by identity: `distinct_set`'s key (NULL equals
+/// NULL, numbers by exact value, strings by NFC form), with a stored list
+/// keyed as the list it reads as.
+pub const RowSet = struct {
+    arena: std.heap.ArenaAllocator,
+    map: std.StringHashMapUnmanaged(Copies) = .empty,
+    key: std.Io.Writer.Allocating,
 
-    for (a, b) |val_a, val_b| {
-        if (!valuesEqual(val_a, val_b)) return false;
+    /// A row's copies on each side; UNION and the DISTINCT forms use `left`
+    /// and `right` as "seen".
+    const Copies = struct { left: usize = 0, right: usize = 0 };
+
+    pub fn init(allocator: std.mem.Allocator) RowSet {
+        return .{ .arena = std.heap.ArenaAllocator.init(allocator), .key = .init(allocator) };
     }
 
-    return true;
+    pub fn deinit(self: *RowSet) void {
+        self.key.deinit();
+        self.arena.deinit();
+    }
+
+    /// `row`'s entry. Polls the read budget and the cancel flags.
+    pub fn copies(self: *RowSet, row: []const Value) !*Copies {
+        try read_budget.check();
+        const a = self.arena.allocator();
+        self.key.clearRetainingCapacity();
+        for (row) |cell| writeCell(&self.key.writer, a, cell) catch |err| switch (err) {
+            error.UnencodableValue => return error.UnencodableValue,
+            error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+        };
+        const entry = try self.map.getOrPut(a, self.key.written());
+        if (!entry.found_existing) {
+            entry.key_ptr.* = try a.dupe(u8, self.key.written());
+            entry.value_ptr.* = .{};
+        }
+        return entry.value_ptr;
+    }
+
+    fn writeCell(w: *std.Io.Writer, scratch: std.mem.Allocator, value: Value) distinct_set.WriteKeyError!void {
+        switch (value) {
+            .List => |items| {
+                try writeListHeader(w, items.len);
+                for (items) |item| try writeCell(w, scratch, item);
+            },
+            .ExtValue => |ext| if (ext == .List) {
+                try writeListHeader(w, ext.List.len);
+                for (ext.List) |item| try writeCell(w, scratch, property_codec.extValueToValue(item));
+            } else try distinct_set.writeGroupKeyPart(w, scratch, value),
+            else => try distinct_set.writeGroupKeyPart(w, scratch, value),
+        }
+    }
+
+    /// `distinct_set.writeKey`'s list prefix.
+    fn writeListHeader(w: *std.Io.Writer, len: usize) std.Io.Writer.Error!void {
+        try w.writeByte('L');
+        try w.writeInt(u32, @intCast(len), .little);
+    }
+};
+
+/// A copy of `row` for the combined result (GAP-0535: deep when owned).
+fn copyPartRow(allocator: std.mem.Allocator, result: *const ExecutionResult, part_owns: bool, row: []const Value) ![]Value {
+    const new_row = try allocator.alloc(Value, row.len);
+    var filled: usize = 0;
+    errdefer {
+        freeDroppedRowValues(allocator, result, new_row[0..filled]);
+        allocator.free(new_row);
+    }
+    for (row, new_row) |val, *out| {
+        out.* = try copyPartValue(allocator, result.owns_value_memory, part_owns, val);
+        filled += 1;
+    }
+    return new_row;
 }
 
-/// Execute INTERSECT query
-pub fn executeIntersect(allocator: std.mem.Allocator, intersect_query: ast.BinarySet, context: ExecutionContext) !ExecutionResult {
-    // Execute left and right queries
-    var left_result = try executeQueryNoLimitWithContext(allocator, intersect_query.left, context);
-    errdefer left_result.deinit(allocator);
+threadlocal var mismatch_buf: [512]u8 = undefined;
+threadlocal var mismatch_len: usize = 0;
 
-    var right_result = try executeQueryNoLimitWithContext(allocator, intersect_query.right, context);
-    defer right_result.deinit(allocator);
-
-    // Validate column count match
-    if (left_result.columns.len != right_result.columns.len) {
-        return error.UnionColumnCountMismatch;
-    }
-
-    var new_rows = try std.ArrayList([]Value).initCapacity(allocator, left_result.rows.len);
-
-    if (intersect_query.all) {
-        // INTERSECT ALL - keep minimum occurrence count for each row.
-        // GAP-0535 review follow-up: rows dropped here must NOT be freed
-        // mid-loop — every iteration re-scans left_result.rows for
-        // `count_in_left`, so a mid-loop free is a read-after-free (and
-        // wrong counts once the allocator recycles the bytes). Mark dropped
-        // rows and free them in one pass after all scans complete.
-        const dropped = try allocator.alloc(bool, left_result.rows.len);
-        defer allocator.free(dropped);
-        @memset(dropped, false);
-
-        for (left_result.rows, 0..) |row, row_idx| {
-            var count_in_left: usize = 0;
-            var count_in_right: usize = 0;
-
-            for (left_result.rows) |r| {
-                if (rowsEqual(row, r)) count_in_left += 1;
-            }
-
-            for (right_result.rows) |r| {
-                if (rowsEqual(row, r)) count_in_right += 1;
-            }
-
-            const min_count = @min(count_in_left, count_in_right);
-            var added_count: usize = 0;
-            for (new_rows.items) |r| {
-                if (rowsEqual(row, r)) added_count += 1;
-            }
-
-            if (added_count < min_count) {
-                const new_row = try allocator.alloc(Value, row.len);
-                for (row, 0..) |val, j| {
-                    new_row[j] = val;
-                }
-                try new_rows.append(allocator, new_row);
-            } else {
-                dropped[row_idx] = true;
-            }
-        }
-
-        // Post-loop pass: all occurrence scans are complete — now it is
-        // safe to free the dropped rows' values when owned.
-        for (left_result.rows, 0..) |row, row_idx| {
-            if (dropped[row_idx]) freeDroppedRowValues(allocator, &left_result, row);
-        }
-    } else {
-        // INTERSECT DISTINCT - keep only unique rows present in both
-        for (left_result.rows) |row| {
-            var found_in_right = false;
-            for (right_result.rows) |right_row| {
-                if (rowsEqual(row, right_row)) {
-                    found_in_right = true;
-                    break;
-                }
-            }
-
-            if (found_in_right) {
-                var already_added = false;
-                for (new_rows.items) |existing_row| {
-                    if (rowsEqual(row, existing_row)) {
-                        already_added = true;
-                        break;
-                    }
-                }
-
-                if (!already_added) {
-                    const new_row = try allocator.alloc(Value, row.len);
-                    for (row, 0..) |val, j| {
-                        new_row[j] = val;
-                    }
-                    try new_rows.append(allocator, new_row);
-                } else {
-                    // GAP-0535: dropped duplicate — free values when owned
-                    freeDroppedRowValues(allocator, &left_result, row);
-                }
-            } else {
-                // GAP-0535: row not in both sets — free values when owned
-                freeDroppedRowValues(allocator, &left_result, row);
-            }
-        }
-    }
-
-    // Free old result rows
-    for (left_result.rows) |row| {
-        allocator.free(row);
-    }
-    allocator.free(left_result.rows);
-
-    // Set new intersected rows
-    left_result.rows = try new_rows.toOwnedSlice(allocator);
-    return left_result;
+/// The last refused combination's message, naming both operands' columns.
+pub fn columnMismatchMessage() []const u8 {
+    return if (mismatch_len == 0) "set operation column mismatch" else mismatch_buf[0..mismatch_len];
 }
 
-/// Execute EXCEPT query
-pub fn executeExcept(allocator: std.mem.Allocator, except_query: ast.BinarySet, context: ExecutionContext) !ExecutionResult {
-    // Execute left and right queries
-    var left_result = try executeQueryNoLimitWithContext(allocator, except_query.left, context);
-    errdefer left_result.deinit(allocator);
+fn refuseColumns(comptime what: []const u8, left: []const []const u8, right: []const []const u8) void {
+    var w = std.Io.Writer.fixed(&mismatch_buf);
+    // A list longer than the buffer is cut short.
+    writeMismatch(&w, what, left, right) catch {};
+    mismatch_len = w.end;
+}
 
-    var right_result = try executeQueryNoLimitWithContext(allocator, except_query.right, context);
-    defer right_result.deinit(allocator);
+fn writeMismatch(w: *std.Io.Writer, what: []const u8, left: []const []const u8, right: []const []const u8) std.Io.Writer.Error!void {
+    try w.print("{s}: left has (", .{what});
+    for (left, 0..) |name, i| try w.print("{s}{s}", .{ if (i == 0) "" else ", ", name });
+    try w.writeAll("), right has (");
+    for (right, 0..) |name, i| try w.print("{s}{s}", .{ if (i == 0) "" else ", ", name });
+    try w.writeAll(")");
+}
 
-    // Validate column count match
-    if (left_result.columns.len != right_result.columns.len) {
+// CANARY: REQ=REQ-AUDIT-QUERY-ENGINE; FEATURE="SetOperations"; ASPECT=ColumnNames; STATUS=TESTED; TEST=tests/test_audit_query_review.zig; OWNER=execution; UPDATED=2026-12-22
+/// The operands of a set operation are column name-equal and combine by name
+/// (ISO/IEC 39075:2024 14.2 SR 10): orders `part`'s cells as `left` names them.
+fn alignColumns(allocator: std.mem.Allocator, left: []const []const u8, part: *ExecutionResult) !void {
+    const right = part.columns;
+    if (right.len != left.len) {
+        refuseColumns("set operation column count mismatch", left, right);
         return error.UnionColumnCountMismatch;
     }
-
-    var new_rows = try std.ArrayList([]Value).initCapacity(allocator, left_result.rows.len);
-
-    if (except_query.all) {
-        // EXCEPT ALL - remove one occurrence for each match in right.
-        // GAP-0535 review follow-up: rows dropped here must NOT be freed
-        // mid-loop — every iteration re-scans left_result.rows for
-        // `count_in_left`, so a mid-loop free is a read-after-free (and
-        // wrong counts once the allocator recycles the bytes). Mark dropped
-        // rows and free them in one pass after all scans complete.
-        const dropped = try allocator.alloc(bool, left_result.rows.len);
-        defer allocator.free(dropped);
-        @memset(dropped, false);
-
-        for (left_result.rows, 0..) |row, row_idx| {
-            var count_in_right: usize = 0;
-            for (right_result.rows) |right_row| {
-                if (rowsEqual(row, right_row)) count_in_right += 1;
+    const from = try allocator.alloc(usize, left.len);
+    defer allocator.free(from);
+    const taken = try allocator.alloc(bool, left.len);
+    defer allocator.free(taken);
+    @memset(taken, false);
+    var in_order = true;
+    for (left, from, 0..) |name, *source, i| {
+        // The same position first, so a repeated name keeps its place.
+        var found: ?usize = if (!taken[i] and std.mem.eql(u8, right[i], name)) i else null;
+        if (found == null) for (right, 0..) |other, j| {
+            if (!taken[j] and std.mem.eql(u8, other, name)) {
+                found = j;
+                break;
             }
+        };
+        source.* = found orelse {
+            refuseColumns("set operation column names differ (name them alike with AS)", left, right);
+            return error.UnionColumnNameMismatch;
+        };
+        taken[source.*] = true;
+        in_order = in_order and source.* == i;
+    }
+    if (in_order) return;
+    const cells = try allocator.alloc(Value, left.len);
+    defer allocator.free(cells);
+    for (part.rows) |row| {
+        @memcpy(cells, row);
+        for (row, from) |*out, source| out.* = cells[source];
+    }
+}
 
-            var count_in_new: usize = 0;
-            for (new_rows.items) |new_row| {
-                if (rowsEqual(row, new_row)) count_in_new += 1;
-            }
+/// Combines the next operand's rows into `result` (ISO/IEC 39075:2024 14.2
+/// GR 2), in hashed time. Kept rows keep their order; added rows follow.
+fn applySetOperation(
+    allocator: std.mem.Allocator,
+    result: *ExecutionResult,
+    part_result: *ExecutionResult,
+    operation: ast.SetOperation,
+    all: bool,
+) !void {
+    try alignColumns(allocator, result.columns, part_result);
+    if (operation == .union_op) {
+        // SONNY-6613: the rows copied from the arm by reference hold the
+        // paths (and nodes and relationships) its tracker owns.
+        result.takeOwnedGraphEntities(part_result);
+        // GAP-0535 review follow-up: combined owns = any-part-owns.
+        try ensureCombinedOwnership(allocator, result, part_result.owns_value_memory);
+    }
 
-            var count_in_left: usize = 0;
-            for (left_result.rows) |r| {
-                if (rowsEqual(row, r)) count_in_left += 1;
-            }
+    var set = RowSet.init(allocator);
+    defer set.deinit();
+    const keep = try allocator.alloc(bool, result.rows.len);
+    defer allocator.free(keep);
+    var added: std.ArrayList([]Value) = .empty;
+    defer added.deinit(allocator);
+    errdefer for (added.items) |row| {
+        freeDroppedRowValues(allocator, result, row);
+        allocator.free(row);
+    };
 
-            if (count_in_new < count_in_left - count_in_right) {
-                const new_row = try allocator.alloc(Value, row.len);
-                for (row, 0..) |val, j| {
-                    new_row[j] = val;
-                }
-                try new_rows.append(allocator, new_row);
-            } else {
-                dropped[row_idx] = true;
+    if (operation == .union_op) {
+        for (result.rows, keep) |row, *k| {
+            if (all) {
+                try read_budget.check();
+                k.* = true;
+                continue;
             }
+            const c = try set.copies(row);
+            k.* = c.left == 0;
+            c.left = 1;
         }
-
-        // Post-loop pass: all occurrence scans are complete — now it is
-        // safe to free the dropped rows' values when owned.
-        for (left_result.rows, 0..) |row, row_idx| {
-            if (dropped[row_idx]) freeDroppedRowValues(allocator, &left_result, row);
+        try added.ensureTotalCapacity(allocator, part_result.rows.len);
+        for (part_result.rows) |row| {
+            if (all) {
+                try read_budget.check();
+            } else {
+                const c = try set.copies(row);
+                if (c.left != 0) continue;
+                c.left = 1;
+            }
+            added.appendAssumeCapacity(try copyPartRow(allocator, result, part_result.owns_value_memory, row));
         }
     } else {
-        // EXCEPT DISTINCT - remove all occurrences of rows that appear in right
-        for (left_result.rows) |row| {
-            var found_in_right = false;
-            for (right_result.rows) |right_row| {
-                if (rowsEqual(row, right_row)) {
-                    found_in_right = true;
-                    break;
-                }
-            }
-
-            if (!found_in_right) {
-                var already_added = false;
-                for (new_rows.items) |existing_row| {
-                    if (rowsEqual(row, existing_row)) {
-                        already_added = true;
-                        break;
-                    }
-                }
-
-                if (!already_added) {
-                    const new_row = try allocator.alloc(Value, row.len);
-                    for (row, 0..) |val, j| {
-                        new_row[j] = val;
-                    }
-                    try new_rows.append(allocator, new_row);
-                } else {
-                    // GAP-0535: dropped duplicate — free values when owned
-                    freeDroppedRowValues(allocator, &left_result, row);
-                }
+        for (part_result.rows) |row| (try set.copies(row)).right += 1;
+        if (operation == .except and all) {
+            for (result.rows) |row| (try set.copies(row)).left += 1;
+        }
+        for (result.rows, keep) |row, *k| {
+            const c = try set.copies(row);
+            if (operation == .intersect) {
+                k.* = c.right > 0;
+                if (k.*) c.right = if (all) c.right - 1 else 0;
+            } else if (all) {
+                // The first M - N of the M copies on the left.
+                k.* = c.left > c.right;
+                c.left -= 1;
             } else {
-                // GAP-0535: row appears in right side — free values when owned
-                freeDroppedRowValues(allocator, &left_result, row);
+                k.* = c.right == 0;
+                c.right = 1;
             }
         }
     }
 
-    // Free old result rows
-    for (left_result.rows) |row| {
-        allocator.free(row);
+    var kept: usize = 0;
+    for (keep) |k| kept += @intFromBool(k);
+    const rows = try allocator.alloc([]Value, kept + added.items.len);
+    var next: usize = 0;
+    for (result.rows, keep) |row, k| {
+        if (k) {
+            rows[next] = row;
+            next += 1;
+        } else {
+            freeDroppedRowValues(allocator, result, row);
+            allocator.free(row);
+        }
     }
-    allocator.free(left_result.rows);
-
-    // Set new excepted rows
-    left_result.rows = try new_rows.toOwnedSlice(allocator);
-    return left_result;
+    @memcpy(rows[next..], added.items);
+    added.clearRetainingCapacity();
+    allocator.free(result.rows);
+    result.rows = rows;
 }
 
 /// Execute UNION query with context
@@ -405,18 +403,27 @@ pub fn executeUnionWithContext(allocator: std.mem.Allocator, union_query: ast.Un
     // or shared bindings from the first arm) fall through to the serial
     // path below.
     // CANARY: REQ=REQ-PERF-QPS-0814; FEATURE="ParallelUnionArms"; ASPECT=ForkJoin; STATUS=TESTED; TEST=tests/test_gap0814_union_parallelism.zig; OWNER=performance; UPDATED=2026-04-20
+    // A read-only composite query runs under one read scope, so combining
+    // the operands' rows is cancellable too.
+    var read_only = queryIsReadOnly(union_query.first);
+    for (union_query.tails) |part| read_only = read_only and queryIsReadOnly(part.query);
+    var scope = read_budget.Scope.init();
+    const scoped = read_only and read_budget.beginStatementScope(&scope);
+    defer if (scoped) read_budget.endScope(&scope);
+
     if (unionArmsAreParallelEligible(union_query, context)) {
         if (try tryParallelUnion(allocator, union_query, context)) |parallel_result| {
             var result = parallel_result;
             errdefer result.deinit(allocator);
-            try applyUnionPagination(allocator, &result, union_query, context);
+            try applyPaging(allocator, &result, union_query, context);
             return result;
         }
     }
 
     // Execute first query with context (for graph isolation)
-    var result = try executeQueryNoLimitWithContext(allocator, union_query.first, context);
+    var result = try executeSetOperand(allocator, union_query.first, context);
     errdefer result.deinit(allocator);
+    try applyInnerWindows(allocator, &result, union_query, 0, context);
 
     // Extract variable bindings from first query (if any) to pass to subsequent UNION parts
     // This allows SELECT in UNION to access variables from CREATE in first query
@@ -426,381 +433,41 @@ pub fn executeUnionWithContext(allocator: std.mem.Allocator, union_query: ast.Un
     // dropped here.
     const shared_bindings = if (write_shape.unionTailsRunOverBindings(union_query.first)) result.variable_bindings else null;
 
-    // Execute and append results from tail queries
-    for (union_query.tails) |part| {
-        // Determine the operation type
-        const operation = part.operation;
-
-        if (operation == .union_op) {
-            if (part.all) {
-                // UNION ALL - append all rows
-                // Use shared bindings if available (for accessing CREATE variables in SELECT)
-                var part_result = if (shared_bindings) |bindings|
-                    try executeQueryWithBindings(allocator, part.query, bindings)
-                else
-                    try executeQueryNoLimitWithContext(allocator, part.query, context);
-                defer part_result.deinit(allocator);
-                // SONNY-6613: the rows copied from the arm by reference hold the
-                // paths (and nodes and relationships) its tracker owns.
-                result.takeOwnedGraphEntities(&part_result);
-
-                // Validate column count match
-                if (part_result.columns.len != result.columns.len) {
-                    return error.UnionColumnCountMismatch;
-                }
-
-                // GAP-0535 review follow-up: combined owns = any-part-owns.
-                try ensureCombinedOwnership(allocator, &result, part_result.owns_value_memory);
-
-                // Append rows to result without ever exposing undefined row
-                // slots: `copyPartValue` below is fallible, and an OOM unwind
-                // runs `errdefer result.deinit`, which iterates result.rows.
-                // Pre-fill the grown tail with empty rows and only install
-                // each new row once it is fully built (GAP-0535 follow-up).
-                const old_rows = result.rows;
-                const old_len = old_rows.len;
-                const combined = try allocator.alloc([]Value, old_len + part_result.rows.len);
-
-                // Copy old rows (transfer ownership)
-                for (old_rows, 0..) |row, i| {
-                    combined[i] = row;
-                }
-                @memset(combined[old_len..], empty_row);
-                result.rows = combined;
-
-                // Free the old rows array (but not the rows themselves - they're transferred)
-                allocator.free(old_rows);
-
-                // Copy new rows (need to duplicate since part_result will be freed)
-                for (part_result.rows, 0..) |row, i| {
-                    // Need to duplicate the row data (GAP-0535: deep when owned)
-                    const new_row = try allocator.alloc(Value, row.len);
-                    var filled: usize = 0;
-                    errdefer {
-                        // Partially-built row: free what was duplicated and
-                        // the row buffer itself — it was never installed, so
-                        // result.deinit will not see it.
-                        if (result.owns_value_memory) {
-                            for (new_row[0..filled]) |val| {
-                                value_utilities.freeValue(allocator, val);
-                            }
-                        }
-                        allocator.free(new_row);
-                    }
-                    for (row, 0..) |val, j| {
-                        new_row[j] = try copyPartValue(allocator, result.owns_value_memory, part_result.owns_value_memory, val);
-                        filled = j + 1;
-                    }
-                    combined[old_len + i] = new_row;
-                }
-            } else {
-                // UNION DISTINCT - deduplicate rows
-                var part_result = if (shared_bindings) |bindings|
-                    try executeQueryWithBindings(allocator, part.query, bindings)
-                else
-                    try executeQueryNoLimitWithContext(allocator, part.query, context);
-                defer part_result.deinit(allocator);
-                // SONNY-6613: the rows copied from the arm by reference hold the
-                // paths (and nodes and relationships) its tracker owns.
-                result.takeOwnedGraphEntities(&part_result);
-
-                // Validate column count match
-                if (part_result.columns.len != result.columns.len) {
-                    return error.UnionColumnCountMismatch;
-                }
-
-                // GAP-0535 review follow-up: combined owns = any-part-owns.
-                try ensureCombinedOwnership(allocator, &result, part_result.owns_value_memory);
-
-                // Build a combined result with deduplication
-                var new_rows = try std.ArrayList([]Value).initCapacity(allocator, result.rows.len + part_result.rows.len);
-
-                // Add existing rows
-                for (result.rows) |row| {
-                    var is_duplicate = false;
-
-                    // Check if this row already exists in new_rows
-                    for (new_rows.items) |existing_row| {
-                        if (rowsEqual(row, existing_row)) {
-                            is_duplicate = true;
-                            break;
-                        }
-                    }
-
-                    if (!is_duplicate) {
-                        // Duplicate the row since we're building a new array
-                        const new_row = try allocator.alloc(Value, row.len);
-                        for (row, 0..) |val, j| {
-                            new_row[j] = val;
-                        }
-                        try new_rows.append(allocator, new_row);
-                    } else {
-                        // GAP-0535: dropped duplicate — free its values when owned
-                        freeDroppedRowValues(allocator, &result, row);
-                    }
-                }
-
-                // Add new rows from part_result that aren't duplicates
-                for (part_result.rows) |row| {
-                    var is_duplicate = false;
-
-                    // Check if this row already exists
-                    for (new_rows.items) |existing_row| {
-                        if (rowsEqual(row, existing_row)) {
-                            is_duplicate = true;
-                            break;
-                        }
-                    }
-
-                    if (!is_duplicate) {
-                        // Duplicate the row since part_result will be freed
-                        // (GAP-0535: deep when owned)
-                        const new_row = try allocator.alloc(Value, row.len);
-                        for (row, 0..) |val, j| {
-                            new_row[j] = try copyPartValue(allocator, result.owns_value_memory, part_result.owns_value_memory, val);
-                        }
-                        try new_rows.append(allocator, new_row);
-                    }
-                }
-
-                // Free old result rows
-                for (result.rows) |row| {
-                    allocator.free(row);
-                }
-                allocator.free(result.rows);
-
-                // Set new deduplicated rows
-                result.rows = try new_rows.toOwnedSlice(allocator);
-            }
-        } else if (operation == .intersect) {
-            // INTERSECT - keep only rows that appear in both result sets
-            var part_result = if (shared_bindings) |bindings|
-                try executeQueryWithBindings(allocator, part.query, bindings)
-            else
-                try executeQueryNoLimitWithContext(allocator, part.query, context);
-            defer part_result.deinit(allocator);
-
-            // Validate column count match
-            if (part_result.columns.len != result.columns.len) {
-                return error.UnionColumnCountMismatch;
-            }
-
-            var new_rows = try std.ArrayList([]Value).initCapacity(allocator, result.rows.len);
-
-            if (part.all) {
-                // INTERSECT ALL - keep minimum occurrence count for each row.
-                // GAP-0535 review follow-up: rows dropped here must NOT be
-                // freed mid-loop — every iteration re-scans result.rows for
-                // `count_in_result`, so a mid-loop free is a read-after-free
-                // (and wrong counts once the allocator recycles the bytes).
-                // Mark dropped rows and free them after all scans complete.
-                const dropped = try allocator.alloc(bool, result.rows.len);
-                defer allocator.free(dropped);
-                @memset(dropped, false);
-
-                for (result.rows, 0..) |row, row_idx| {
-                    // Count occurrences in both result sets
-                    var count_in_result: usize = 0;
-                    var count_in_part: usize = 0;
-
-                    for (result.rows) |r| {
-                        if (rowsEqual(row, r)) count_in_result += 1;
-                    }
-
-                    for (part_result.rows) |r| {
-                        if (rowsEqual(row, r)) count_in_part += 1;
-                    }
-
-                    // Add minimum count to result
-                    const min_count = @min(count_in_result, count_in_part);
-                    var added_count: usize = 0;
-                    for (new_rows.items) |r| {
-                        if (rowsEqual(row, r)) added_count += 1;
-                    }
-
-                    if (added_count < min_count) {
-                        const new_row = try allocator.alloc(Value, row.len);
-                        for (row, 0..) |val, j| {
-                            new_row[j] = val;
-                        }
-                        try new_rows.append(allocator, new_row);
-                    } else {
-                        dropped[row_idx] = true;
-                    }
-                }
-
-                // Post-loop pass: all occurrence scans are complete — now it
-                // is safe to free the dropped rows' values when owned.
-                for (result.rows, 0..) |row, row_idx| {
-                    if (dropped[row_idx]) freeDroppedRowValues(allocator, &result, row);
-                }
-            } else {
-                // INTERSECT DISTINCT - keep only unique rows present in both
-                for (result.rows) |row| {
-                    var found_in_part = false;
-                    for (part_result.rows) |part_row| {
-                        if (rowsEqual(row, part_row)) {
-                            found_in_part = true;
-                            break;
-                        }
-                    }
-
-                    if (found_in_part) {
-                        // Check if already added (for distinctness)
-                        var already_added = false;
-                        for (new_rows.items) |existing_row| {
-                            if (rowsEqual(row, existing_row)) {
-                                already_added = true;
-                                break;
-                            }
-                        }
-
-                        if (!already_added) {
-                            const new_row = try allocator.alloc(Value, row.len);
-                            for (row, 0..) |val, j| {
-                                new_row[j] = val;
-                            }
-                            try new_rows.append(allocator, new_row);
-                        } else {
-                            // GAP-0535: dropped duplicate — free values when owned
-                            freeDroppedRowValues(allocator, &result, row);
-                        }
-                    } else {
-                        // GAP-0535: row not in both sets — free values when owned
-                        freeDroppedRowValues(allocator, &result, row);
-                    }
-                }
-            }
-
-            // Free old result rows
-            for (result.rows) |row| {
-                allocator.free(row);
-            }
-            allocator.free(result.rows);
-
-            // Set new intersected rows
-            result.rows = try new_rows.toOwnedSlice(allocator);
-        } else if (operation == .except) {
-            // EXCEPT - keep rows from left that don't appear in right
-            var part_result = if (shared_bindings) |bindings|
-                try executeQueryWithBindings(allocator, part.query, bindings)
-            else
-                try executeQueryNoLimitWithContext(allocator, part.query, context);
-            defer part_result.deinit(allocator);
-
-            // Validate column count match
-            if (part_result.columns.len != result.columns.len) {
-                return error.UnionColumnCountMismatch;
-            }
-
-            var new_rows = try std.ArrayList([]Value).initCapacity(allocator, result.rows.len);
-
-            if (part.all) {
-                // EXCEPT ALL - remove one occurrence for each match in right.
-                // GAP-0535 review follow-up: rows dropped here must NOT be
-                // freed mid-loop — every iteration re-scans result.rows for
-                // `count_in_result`, so a mid-loop free is a read-after-free
-                // (and wrong counts once the allocator recycles the bytes —
-                // deterministically reproduced by the PoisonAllocator test in
-                // tests/test_gap0535_result_ownership.zig). Mark dropped rows
-                // and free them after all scans complete.
-                const dropped = try allocator.alloc(bool, result.rows.len);
-                defer allocator.free(dropped);
-                @memset(dropped, false);
-
-                for (result.rows, 0..) |row, row_idx| {
-                    var count_in_part: usize = 0;
-                    for (part_result.rows) |part_row| {
-                        if (rowsEqual(row, part_row)) count_in_part += 1;
-                    }
-
-                    var count_in_new: usize = 0;
-                    for (new_rows.items) |new_row| {
-                        if (rowsEqual(row, new_row)) count_in_new += 1;
-                    }
-
-                    // Add if we haven't reached the exclusion limit
-                    var count_in_result: usize = 0;
-                    for (result.rows) |r| {
-                        if (rowsEqual(row, r)) count_in_result += 1;
-                    }
-
-                    if (count_in_new < count_in_result - count_in_part) {
-                        const new_row = try allocator.alloc(Value, row.len);
-                        for (row, 0..) |val, j| {
-                            new_row[j] = val;
-                        }
-                        try new_rows.append(allocator, new_row);
-                    } else {
-                        dropped[row_idx] = true;
-                    }
-                }
-
-                // Post-loop pass: all occurrence scans are complete — now it
-                // is safe to free the dropped rows' values when owned.
-                for (result.rows, 0..) |row, row_idx| {
-                    if (dropped[row_idx]) freeDroppedRowValues(allocator, &result, row);
-                }
-            } else {
-                // EXCEPT DISTINCT - remove all occurrences of rows that appear in right
-                for (result.rows) |row| {
-                    var found_in_part = false;
-                    for (part_result.rows) |part_row| {
-                        if (rowsEqual(row, part_row)) {
-                            found_in_part = true;
-                            break;
-                        }
-                    }
-
-                    if (!found_in_part) {
-                        // Check if already added (for distinctness)
-                        var already_added = false;
-                        for (new_rows.items) |existing_row| {
-                            if (rowsEqual(row, existing_row)) {
-                                already_added = true;
-                                break;
-                            }
-                        }
-
-                        if (!already_added) {
-                            const new_row = try allocator.alloc(Value, row.len);
-                            for (row, 0..) |val, j| {
-                                new_row[j] = val;
-                            }
-                            try new_rows.append(allocator, new_row);
-                        } else {
-                            // GAP-0535: dropped duplicate — free values when owned
-                            freeDroppedRowValues(allocator, &result, row);
-                        }
-                    } else {
-                        // GAP-0535: excluded row — free its values when owned
-                        freeDroppedRowValues(allocator, &result, row);
-                    }
-                }
-            }
-
-            // Free old result rows
-            for (result.rows) |row| {
-                allocator.free(row);
-            }
-            allocator.free(result.rows);
-
-            // Set new excepted rows
-            result.rows = try new_rows.toOwnedSlice(allocator);
-        }
+    // Execute and combine results from tail queries
+    for (union_query.tails, 1..) |part, operands| {
+        var part_result = if (shared_bindings) |bindings|
+            try executeQueryWithBindings(allocator, part.query, bindings)
+        else
+            try executeSetOperand(allocator, part.query, context);
+        defer part_result.deinit(allocator);
+        try applySetOperation(allocator, &result, &part_result, part.operation, part.all);
+        try applyInnerWindows(allocator, &result, union_query, operands, context);
     }
 
-    try applyUnionPagination(allocator, &result, union_query, context);
+    try applyPaging(allocator, &result, union_query, context);
     return result;
 }
 
-/// Apply ORDER BY / OFFSET / LIMIT from a UNION query to the combined result.
-/// Extracted from `executeUnionWithContext` so the parallel fork-join path
-/// (GAP-0814 Task 5.1) can share the pagination logic.
-fn applyUnionPagination(
+/// The ORDER BY and page clauses of the parenthesised groups that end after
+/// `tails` tails.
+fn applyInnerWindows(
     allocator: std.mem.Allocator,
     result: *ExecutionResult,
     union_query: ast.UnionQuery,
+    tails: usize,
+    context: ExecutionContext,
+) !void {
+    for (union_query.inner_windows) |window| {
+        if (window.after_tails == tails) try applyPaging(allocator, result, window, context);
+    }
+}
+
+/// Apply ORDER BY / OFFSET / LIMIT (`paging`: an `ast.UnionQuery` or
+/// `ast.SetWindow`) to the combined rows.
+fn applyPaging(
+    allocator: std.mem.Allocator,
+    result: *ExecutionResult,
+    union_query: anytype,
     context: ExecutionContext,
 ) !void {
     // Apply ORDER BY from the union query to the entire result
@@ -877,30 +544,18 @@ fn applyUnionPagination(
                 try result.flags.append(allocator, flag);
             }
 
-            // Sort rows lexicographically when using LexJSON tie-breaker
-            if (result.rows.len > 1) {
-                // Simple bubble sort for now (could optimize later)
-                var i: usize = 0;
-                while (i < result.rows.len - 1) : (i += 1) {
-                    var j: usize = 0;
-                    while (j < result.rows.len - i - 1) : (j += 1) {
-                        // Compare first column values lexicographically
-                        if (result.rows[j].len > 0 and result.rows[j + 1].len > 0) {
-                            const val1 = result.rows[j][0];
-                            const val2 = result.rows[j + 1][0];
-
-                            // Compare integer values
-                            if (val1 == .Int and val2 == .Int) {
-                                if (val1.Int > val2.Int) {
-                                    // Swap
-                                    const temp = result.rows[j];
-                                    result.rows[j] = result.rows[j + 1];
-                                    result.rows[j + 1] = temp;
-                                }
-                            }
-                        }
-                    }
+            // Each run of rows whose first column is an integer is ordered
+            // by it.
+            var start: usize = 0;
+            while (start < result.rows.len) {
+                var end = start;
+                while (end < result.rows.len and startsWithInt(result.rows[end])) end += 1;
+                if (end == start) {
+                    start += 1;
+                    continue;
                 }
+                std.mem.sort([]Value, result.rows[start..end], {}, lessByFirstInt);
+                start = end;
             }
         }
 
@@ -921,6 +576,14 @@ fn applyUnionPagination(
     }
 }
 
+fn startsWithInt(row: []const Value) bool {
+    return row.len > 0 and row[0] == .Int;
+}
+
+fn lessByFirstInt(_: void, a: []Value, b: []Value) bool {
+    return a[0].Int < b[0].Int;
+}
+
 /// GAP-0814 Task 5.1: decide if a UNION chain's arms can safely run in parallel.
 /// Only pure `UNION` / `UNION ALL` chains are eligible — if any tail is an
 /// intersect or except operation, that tail's semantics depend on the
@@ -938,6 +601,8 @@ fn applyUnionPagination(
 /// CANARY: REQ=REQ-PERF-QPS-0814; FEATURE="ParallelUnionArms"; ASPECT=CostModelThreshold; STATUS=TESTED; TEST=tests/test_gap0814_union_parallelism.zig; OWNER=performance; UPDATED=2026-04-20
 fn unionArmsAreParallelEligible(union_query: ast.UnionQuery, context: ExecutionContext) bool {
     if (union_query.tails.len == 0) return false;
+    // A parenthesised group's paging applies between arms: serial.
+    if (union_query.inner_windows.len > 0) return false;
 
     // SONNY-1330: never fan out from a thread that is ITSELF a parallel-UNION
     // arm. `beginReadOnlyHydration` is threadlocal, so freshly spawned inner
@@ -954,7 +619,7 @@ fn unionArmsAreParallelEligible(union_query: ast.UnionQuery, context: ExecutionC
     // (or any CREATE-then-RETURN-then-UNION chain), subsequent arms
     // expect to see arm-0's bindings via the shared-bindings branch in
     // the serial path below.  The parallel runner uses
-    // `executeQueryNoLimitWithContext` which deliberately does NOT
+    // `executeSetOperand` which deliberately does NOT
     // forward bindings (each arm runs in its own thread/context), so
     // the tails would resolve free identifiers (`b`, `c`, …) to NULL
     // and silently produce wrong rows.  Repro:
@@ -1023,13 +688,12 @@ fn predictArmRowCount(q: ast.Query, graph: []const u8) ?usize {
     const head = chain.head orelse return null;
     if (head.labels.len != 1) return null;
 
-    // Too complex to predict row-count cheaply: a WHERE, UNWIND, LET, CTE
+    // Too complex to predict row-count cheaply: a WHERE, LET, CTE
     // pattern, CALL, subquery, chain-follow-on, or CREATE-after-MATCH can
     // all drastically change the emit count. Bail so the caller treats
     // this arm as "expensive" and keeps parallel.
     if (q.where_clause != null) return null;
     if (q.filter_clause != null) return null;
-    if (q.unwind_clause != null) return null;
     if (q.let_bindings.len != 0) return null;
     if (q.inline_let_bindings.len != 0) return null;
     if (q.cte_list != null) return null;
@@ -1064,10 +728,15 @@ const ArmJob = struct {
     /// undone and checked with the statement's. The arms are read-only today
     /// (`unionArmsAreParallelEligible`); the record must not depend on that.
     undo_record: ?*statement_undo.Record = null,
+    /// The statement's cancel sources: they are per thread, and a spawned arm
+    /// polls them too.
+    cancel_sources: read_budget.CancelFlags = .{},
 
     fn runnerEntry(self: *ArmJob) void {
         if (self.spawned) statement_undo.attach(self.undo_record);
         defer if (self.spawned) statement_undo.detach();
+        if (self.spawned) read_budget.installCancelSources(self.cancel_sources);
+        defer if (self.spawned) read_budget.installCancelSources(.{});
         // CANARY: REQ=REQ-SONNY-3316-LIMIT-RELAY; FEATURE="ParallelUnionArms"; ASPECT=ArmLimitRelay; STATUS=TESTED; TEST=tests/test_sonny3316_limit_relay.zig; OWNER=execution; UPDATED=2026-09-28
         // SONNY-3316 (round 16, I4): the statement relay (a limit error a
         // WHERE, a cell or an aggregate swallowed, recorded by `eval`, and an
@@ -1095,7 +764,7 @@ const ArmJob = struct {
 
     fn runArm(self: *ArmJob) void {
         // Each thread gets its own threadlocal active context via
-        // `executeQueryNoLimitWithContext` -> `executeQueryWithContext`
+        // `executeSetOperand` -> `executeQueryWithContext`
         // which pushes/pops `g_active_context`. No shared mutable state.
         //
         // SONNY-1330: …except the four bounded caches (`nodes`, `edges`,
@@ -1106,7 +775,7 @@ const ArmJob = struct {
         // hydration disabled on this thread; a miss records `needs_hydration`
         // and the caller throws EVERY arm away and re-runs the UNION serially.
         const scope = graph_store.node_cache_mod.beginReadOnlyHydration();
-        self.result = executeQueryNoLimitWithContext(self.allocator, self.query, self.context) catch |err| {
+        self.result = executeSetOperand(self.allocator, self.query, self.context) catch |err| {
             self.needs_hydration = graph_store.node_cache_mod.endReadOnlyHydration(scope);
             // A suppressed hydration is the LIKELY cause of this error (a
             // `try`-ing caller propagates `error.CacheHydrationSuppressed`, and
@@ -1211,9 +880,10 @@ fn tryParallelUnion(
     // Arm 0: the first query. Arms 1..N: each tail's query (preserves
     // original left-to-right order so UNION DISTINCT merge is stable).
     const undo_record = statement_undo.current(); // SONNY-6362
-    jobs[0] = .{ .query = union_query.first, .context = context, .allocator = arm_allocator, .undo_record = undo_record };
+    const cancel_sources = read_budget.cancelSources();
+    jobs[0] = .{ .query = union_query.first, .context = context, .allocator = arm_allocator, .undo_record = undo_record, .cancel_sources = cancel_sources };
     for (union_query.tails, 0..) |tail, i| {
-        jobs[i + 1] = .{ .query = tail.query, .context = context, .allocator = arm_allocator, .undo_record = undo_record };
+        jobs[i + 1] = .{ .query = tail.query, .context = context, .allocator = arm_allocator, .undo_record = undo_record, .cancel_sources = cancel_sources };
     }
 
     // Spawn a thread for every arm except the last, which we run on the
@@ -1333,93 +1003,7 @@ fn tryParallelUnion(
         var part_result = jobs[job_idx].result.?;
         jobs[job_idx].result = null;
         defer part_result.deinit(allocator);
-        // SONNY-6613: the rows copied from the arm by reference hold the
-        // paths (and nodes and relationships) its tracker owns.
-        result.takeOwnedGraphEntities(&part_result);
-
-        if (part_result.columns.len != result.columns.len) {
-            return error.UnionColumnCountMismatch;
-        }
-
-        // GAP-0535 review follow-up: combined owns = any-part-owns.
-        try ensureCombinedOwnership(allocator, &result, part_result.owns_value_memory);
-
-        if (tail.all) {
-            // UNION ALL — append all rows, duplicating values since
-            // part_result will free them on deinit (GAP-0535: deep when owned).
-            // OOM safety (review follow-up): never expose undefined row slots
-            // to an unwinding `errdefer result.deinit` — pre-fill the grown
-            // tail with empty rows and only install fully-built rows.
-            const old_rows = result.rows;
-            const old_len = old_rows.len;
-            const combined = try allocator.alloc([]Value, old_len + part_result.rows.len);
-            for (old_rows, 0..) |row, i| combined[i] = row;
-            @memset(combined[old_len..], empty_row);
-            result.rows = combined;
-            allocator.free(old_rows);
-            for (part_result.rows, 0..) |row, i| {
-                const new_row = try allocator.alloc(Value, row.len);
-                var filled: usize = 0;
-                errdefer {
-                    if (result.owns_value_memory) {
-                        for (new_row[0..filled]) |val| {
-                            value_utilities.freeValue(allocator, val);
-                        }
-                    }
-                    allocator.free(new_row);
-                }
-                for (row, 0..) |val, j| {
-                    new_row[j] = try copyPartValue(allocator, result.owns_value_memory, part_result.owns_value_memory, val);
-                    filled = j + 1;
-                }
-                combined[old_len + i] = new_row;
-            }
-        } else {
-            // UNION DISTINCT — deduplicate across accumulator + incoming arm.
-            var new_rows = try std.ArrayList([]Value).initCapacity(
-                allocator,
-                result.rows.len + part_result.rows.len,
-            );
-
-            for (result.rows) |row| {
-                var is_duplicate = false;
-                for (new_rows.items) |existing_row| {
-                    if (rowsEqual(row, existing_row)) {
-                        is_duplicate = true;
-                        break;
-                    }
-                }
-                if (!is_duplicate) {
-                    const new_row = try allocator.alloc(Value, row.len);
-                    for (row, 0..) |val, j| new_row[j] = val;
-                    try new_rows.append(allocator, new_row);
-                } else {
-                    // GAP-0535: dropped duplicate — free values when owned
-                    freeDroppedRowValues(allocator, &result, row);
-                }
-            }
-
-            for (part_result.rows) |row| {
-                var is_duplicate = false;
-                for (new_rows.items) |existing_row| {
-                    if (rowsEqual(row, existing_row)) {
-                        is_duplicate = true;
-                        break;
-                    }
-                }
-                if (!is_duplicate) {
-                    const new_row = try allocator.alloc(Value, row.len);
-                    for (row, 0..) |val, j| new_row[j] = try copyPartValue(allocator, result.owns_value_memory, part_result.owns_value_memory, val);
-                    try new_rows.append(allocator, new_row);
-                }
-            }
-
-            // Free the old accumulator rows — we've copied anything we needed.
-            for (result.rows) |row| allocator.free(row);
-            allocator.free(result.rows);
-
-            result.rows = try new_rows.toOwnedSlice(allocator);
-        }
+        try applySetOperation(allocator, &result, &part_result, .union_op, tail.all);
     }
 
     // Clear any remaining job results (should be none after the merge loop).

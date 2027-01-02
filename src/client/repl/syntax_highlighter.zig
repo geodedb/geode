@@ -46,7 +46,7 @@ pub const TokenType = enum {
 /// GQL keywords for highlighting
 const gql_keywords = [_][]const u8{
     "MATCH",   "RETURN",   "WHERE",     "CREATE",        "DELETE",    "SET",     "REMOVE",
-    "WITH",    "UNWIND",   "MERGE",     "CALL",          "UNION",     "ORDER",   "BY",
+    "WITH",    "FOR",      "MERGE",     "CALL",          "UNION",     "ORDER",   "BY",
     "LIMIT",   "SKIP",     "DISTINCT",  "AS",            "AND",       "OR",      "NOT",
     "XOR",     "IN",       "STARTS",    "ENDS",          "CONTAINS",  "IS",      "NULL",
     "TRUE",    "FALSE",    "CASE",      "WHEN",          "THEN",      "ELSE",    "END",

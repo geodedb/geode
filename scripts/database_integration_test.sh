@@ -313,11 +313,11 @@ echo
 echo -e "${BLUE}=== Performance and Stress Tests ===${NC}"
 
 run_test "Large result set" \
-    "./zig-out/bin/geode query 'UNWIND range(1, 1000) AS i RETURN i AS number LIMIT 10' --server 127.0.0.1:3141 --insecure" \
+    "./zig-out/bin/geode query 'FOR i IN range(1, 1000) RETURN i AS number LIMIT 10' --server 127.0.0.1:3141 --insecure" \
     '"number":'
 
 run_test "Complex aggregation" \
-    "./zig-out/bin/geode query 'UNWIND range(1, 100) AS i WITH i WHERE i % 2 = 0 RETURN count(i) AS even_count' --server 127.0.0.1:3141 --insecure" \
+    "./zig-out/bin/geode query 'FOR i IN range(1, 100) WITH i WHERE i % 2 = 0 RETURN count(i) AS even_count' --server 127.0.0.1:3141 --insecure" \
     '"even_count":'
 
 run_test "Nested queries" \

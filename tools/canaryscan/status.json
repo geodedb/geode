@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-18T08:05:10.377807312Z",
+  "generated_at": "2026-12-23T02:32:17.220049845Z",
   "requirements": [
     {
       "id": "GAP-0284",
@@ -2494,6 +2494,44 @@
       ]
     },
     {
+      "id": "REQ-AUDIT-CHAIN-EMPTY-TABLE",
+      "features": [
+        {
+          "feature": "LinearComposition",
+          "aspect": "NoIncomingRow",
+          "status": "TESTED",
+          "files": [
+            "src/execution/query_execution.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "engine",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-CHAIN-WHOLE-TABLE",
+      "features": [
+        {
+          "feature": "LinearComposition",
+          "aspect": "EveryClauseApplied",
+          "status": "TESTED",
+          "files": [
+            "src/execution/query_execution.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "engine",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
       "id": "REQ-AUDIT-CLI-001",
       "features": [
         {
@@ -2547,6 +2585,295 @@
           "benches": [],
           "owner": "audit",
           "updated": "2025-09-30"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-EXISTS-FOR",
+      "features": [
+        {
+          "feature": "ExistsSubquery",
+          "aspect": "NestedQueryStartingWithFor",
+          "status": "TESTED",
+          "files": [
+            "src/gql/parser.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "parser",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-FILTER-BEFORE-WRITE",
+      "features": [
+        {
+          "feature": "FilterStatement",
+          "aspect": "MatchFilterWrite",
+          "status": "TESTED",
+          "files": [
+            "src/gql/parser.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "parser",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-FOR-AFTER-WITH",
+      "features": [
+        {
+          "feature": "ForStatement",
+          "aspect": "WithBeforeFor",
+          "status": "TESTED",
+          "files": [
+            "src/execution/query_execution.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "engine",
+          "updated": "2026-12-22"
+        },
+        {
+          "feature": "WithClause",
+          "aspect": "WhereBeforeWith",
+          "status": "TESTED",
+          "files": [
+            "src/execution/query_execution.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "engine",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-FOR-BUDGET",
+      "features": [
+        {
+          "feature": "ForStatement",
+          "aspect": "BudgetAndCancel",
+          "status": "TESTED",
+          "files": [
+            "src/execution/statement_handlers.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "engine",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-FOR-CALL-SUBQUERY",
+      "features": [
+        {
+          "feature": "CallSubquery",
+          "aspect": "PerIncomingRow",
+          "status": "TESTED",
+          "files": [
+            "src/execution/query_execution.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "engine",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-FOR-LIST-ONLY",
+      "features": [
+        {
+          "feature": "ForStatement",
+          "aspect": "ElementsOfAList",
+          "status": "TESTED",
+          "files": [
+            "src/execution/statement_handlers.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "engine",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-FOR-MATCH-WRITE",
+      "features": [
+        {
+          "feature": "ForStatement",
+          "aspect": "MatchesBeforeWrites",
+          "status": "TESTED",
+          "files": [
+            "src/execution/match_operations.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "engine",
+          "updated": "2026-12-22"
+        },
+        {
+          "feature": "ForStatement",
+          "aspect": "ClusterWrites",
+          "status": "TESTED",
+          "files": [
+            "tests/test_cluster_replicable_mutations.zig"
+          ],
+          "tests": [
+            "tests/test_cluster_replicable_mutations.zig"
+          ],
+          "benches": [],
+          "owner": "distributed",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-FOR-PAGE",
+      "features": [
+        {
+          "feature": "ForStatement",
+          "aspect": "OrderByAndPageStatement",
+          "status": "TESTED",
+          "files": [
+            "src/execution/statement_handlers.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "engine",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-FOR-REBINDING",
+      "features": [
+        {
+          "feature": "ForStatement",
+          "aspect": "NewVariables",
+          "status": "TESTED",
+          "files": [
+            "src/execution/scope_check.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "engine",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-FOR-SET-OPERAND",
+      "features": [
+        {
+          "feature": "ForStatement",
+          "aspect": "SetOperand",
+          "status": "TESTED",
+          "files": [
+            "src/gql/parser.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "parser",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-FOR-STEPS",
+      "features": [
+        {
+          "feature": "ForStatement",
+          "aspect": "FilterAndLetExecution",
+          "status": "TESTED",
+          "files": [
+            "src/execution/statement_handlers.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "engine",
+          "updated": "2026-12-22"
+        },
+        {
+          "feature": "ForStatement",
+          "aspect": "FilterAndLet",
+          "status": "TESTED",
+          "files": [
+            "src/gql/parser.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "parser",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-LIST-PAREN",
+      "features": [
+        {
+          "feature": "ListValueConstructor",
+          "aspect": "ParenthesizedFirstElement",
+          "status": "TESTED",
+          "files": [
+            "src/gql/parser.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "parser",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-NO-UNWIND",
+      "features": [
+        {
+          "feature": "Lexer",
+          "aspect": "ClauseRefusal",
+          "status": "TESTED",
+          "files": [
+            "src/gql/parser.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "parser",
+          "updated": "2026-12-22"
         }
       ]
     },
@@ -2642,6 +2969,67 @@
           "benches": [],
           "owner": "audit",
           "updated": "2026-01-15"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-QUERY-ENGINE",
+      "features": [
+        {
+          "feature": "PathModes",
+          "aspect": "WholePath",
+          "status": "TESTED",
+          "files": [
+            "src/execution.zig"
+          ],
+          "tests": [
+            "tests/test_audit_query_engine.zig"
+          ],
+          "benches": [],
+          "owner": "execution",
+          "updated": "2026-12-22"
+        },
+        {
+          "feature": "ProcedureCall",
+          "aspect": "ReadCancelScope",
+          "status": "TESTED",
+          "files": [
+            "src/execution/procedure_registry.zig"
+          ],
+          "tests": [
+            "tests/test_audit_query_engine.zig"
+          ],
+          "benches": [],
+          "owner": "execution",
+          "updated": "2026-12-22"
+        },
+        {
+          "feature": "SetOperations",
+          "aspect": "HashedRows",
+          "status": "TESTED",
+          "files": [
+            "src/execution/set_operations.zig"
+          ],
+          "tests": [
+            "tests/test_audit_query_engine.zig"
+          ],
+          "benches": [],
+          "owner": "execution",
+          "updated": "2026-12-22"
+        },
+        {
+          "feature": "SetOperations",
+          "aspect": "AuditRegression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_audit_query_engine.zig"
+          ],
+          "tests": [
+            "tests/test_audit_query_engine.zig"
+          ],
+          "benches": [],
+          "owner": "execution",
+          "updated": "2026-12-22"
         }
       ]
     },
@@ -2795,6 +3183,25 @@
           "benches": [],
           "owner": "audit",
           "updated": "2026-11-12"
+        }
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-UNWIND-REMOVED",
+      "features": [
+        {
+          "feature": "ForStatement",
+          "aspect": "UnwindRemoved",
+          "status": "TESTED",
+          "files": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "tests": [
+            "tests/test_audit_unwind_removed.zig"
+          ],
+          "benches": [],
+          "owner": "parser",
+          "updated": "2026-12-22"
         }
       ]
     },
@@ -6777,7 +7184,7 @@
           ],
           "benches": [],
           "owner": "cdc",
-          "updated": "2026-11-15"
+          "updated": "2026-12-04"
         }
       ]
     },
@@ -6806,14 +7213,16 @@
         {
           "feature": "CDCProcedures",
           "aspect": "GetEvents",
-          "status": "STUB",
+          "status": "TESTED",
           "files": [
             "src/execution/storage_dispatch.zig"
           ],
-          "tests": [],
+          "tests": [
+            "tests/test_sonny7111_cdc_tenant_binding.zig"
+          ],
           "benches": [],
           "owner": "cdc",
-          "updated": "2026-11-15"
+          "updated": "2026-12-04"
         }
       ]
     },
@@ -31707,7 +32116,7 @@
             "BenchmarkCANARY_REQ_GQL_FTS_STORAGE_PERF_001_FtsStorageVarianceEnvelope"
           ],
           "owner": "storage",
-          "updated": "2026-05-31"
+          "updated": "2026-11-22"
         },
         {
           "feature": "FtsStorageBackend",
@@ -36321,7 +36730,7 @@
             "BenchmarkCANARY_REQ_GQL_TS_STORAGE_PERF_001_TsStorageVarianceEnvelope"
           ],
           "owner": "storage",
-          "updated": "2026-05-31"
+          "updated": "2026-11-22"
         },
         {
           "feature": "TimeseriesStorageBackend",
@@ -36659,25 +37068,6 @@
           "benches": [],
           "owner": "unicode",
           "updated": "2025-09-27"
-        }
-      ]
-    },
-    {
-      "id": "REQ-GQL-UNWIND-001",
-      "features": [
-        {
-          "feature": "UNWIND Clause",
-          "aspect": "Execution",
-          "status": "TESTED",
-          "files": [
-            "src/execution/query_execution.zig"
-          ],
-          "tests": [
-            "geodetestlab/specs/gql_query_comprehensive.yml"
-          ],
-          "benches": [],
-          "owner": "execution",
-          "updated": "2026-01-25"
         }
       ]
     },
@@ -43518,7 +43908,7 @@
         },
         {
           "feature": "MultiGraphIsolation",
-          "aspect": "UnwindFiltering",
+          "aspect": "ForFiltering",
           "status": "IMPL",
           "files": [
             "tests/test_gap_0193_priority_categories.zig"
@@ -51767,6 +52157,20 @@
           "benches": [],
           "owner": "storage",
           "updated": "2026-06-11"
+        },
+        {
+          "feature": "High-Concurrency Mutations",
+          "aspect": "MergeReaderSnapshot",
+          "status": "TESTED",
+          "files": [
+            "src/graph_store.zig"
+          ],
+          "tests": [
+            "test-merge-prop-index-concurrent"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-12-21"
         }
       ]
     },
@@ -54261,6 +54665,81 @@
           "benches": [],
           "owner": "security",
           "updated": "2026-04-16"
+        }
+      ]
+    },
+    {
+      "id": "REQ-RLS-SESSION-ROW-CONDITIONS",
+      "features": [
+        {
+          "feature": "GPS Row Conditions",
+          "aspect": "MatchRowFilter",
+          "status": "TESTED",
+          "files": [
+            "src/execution/match_operations.zig"
+          ],
+          "tests": [
+            "tests/test_rls_session_row_conditions.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-10-11"
+        },
+        {
+          "feature": "GPS Row Conditions",
+          "aspect": "RowPolicyApplicability",
+          "status": "TESTED",
+          "files": [
+            "src/security/gps.zig"
+          ],
+          "tests": [
+            "tests/test_rls_session_row_conditions.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-10-11"
+        },
+        {
+          "feature": "GPS Row Conditions",
+          "aspect": "RowPolicyVerdict",
+          "status": "TESTED",
+          "files": [
+            "src/security/gps.zig"
+          ],
+          "tests": [
+            "tests/test_rls_session_row_conditions.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-10-11"
+        },
+        {
+          "feature": "GPS Row Conditions",
+          "aspect": "ReadOnlyRowConditions",
+          "status": "TESTED",
+          "files": [
+            "src/security/policy_catalog.zig"
+          ],
+          "tests": [
+            "tests/test_rls_session_row_conditions.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-10-11"
+        },
+        {
+          "feature": "GPS Row Conditions",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_rls_session_row_conditions.zig"
+          ],
+          "tests": [
+            "tests/test_rls_session_row_conditions.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-10-11"
         }
       ]
     },
@@ -57842,6 +58321,25 @@
       ]
     },
     {
+      "id": "REQ-SONNY-2439-FTS-VARIANCE-ROBUST",
+      "features": [
+        {
+          "feature": "Perf Gates",
+          "aspect": "FtsVarianceEnvelopeUnderContention",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny2439_fts_variance_contention.zig"
+          ],
+          "tests": [
+            "tests/test_sonny2439_fts_variance_contention.zig"
+          ],
+          "benches": [],
+          "owner": "performance",
+          "updated": "2026-11-22"
+        }
+      ]
+    },
+    {
       "id": "REQ-SONNY-2439-PERF-METHODOLOGY",
       "features": [
         {
@@ -58186,6 +58684,20 @@
       "features": [
         {
           "feature": "EngineDirectExtendedValueOwnership",
+          "aspect": "FleSingletonsProcessAllocator",
+          "status": "TESTED",
+          "files": [
+            "src/fle_integration.zig"
+          ],
+          "tests": [
+            "src/fle_integration.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-10-27"
+        },
+        {
+          "feature": "EngineDirectExtendedValueOwnership",
           "aspect": "PredicateScratchArena",
           "status": "TESTED",
           "files": [
@@ -58196,7 +58708,7 @@
           ],
           "benches": [],
           "owner": "engine",
-          "updated": "2026-09-25"
+          "updated": "2026-10-27"
         },
         {
           "feature": "EngineDirectExtendedValueOwnership",
@@ -61585,20 +62097,6 @@
       "features": [
         {
           "feature": "FullText",
-          "aspect": "DefaultGraphProcedures",
-          "status": "TESTED",
-          "files": [
-            "src/execution/procedure_access.zig"
-          ],
-          "tests": [
-            "tests/test_sonny2790_fts_graph_lock.zig"
-          ],
-          "benches": [],
-          "owner": "index",
-          "updated": "2026-09-26"
-        },
-        {
-          "feature": "FullText",
           "aspect": "Regression",
           "status": "TESTED",
           "files": [
@@ -61609,7 +62107,7 @@
           ],
           "benches": [],
           "owner": "index",
-          "updated": "2026-09-26"
+          "updated": "2026-12-04"
         }
       ]
     },
@@ -62701,6 +63199,109 @@
           "benches": [],
           "owner": "security",
           "updated": "2026-11-12"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-2822-UPDATE-COUNTS",
+      "features": [
+        {
+          "feature": "WireProtocol",
+          "aspect": "ProgramUpdateCounts",
+          "status": "TESTED",
+          "files": [
+            "src/execution.zig"
+          ],
+          "tests": [
+            "tests/test_sonny2822_update_counts.zig"
+          ],
+          "benches": [],
+          "owner": "execution",
+          "updated": "2026-11-22"
+        },
+        {
+          "feature": "WireProtocol",
+          "aspect": "UpdateCountsMessage",
+          "status": "TESTED",
+          "files": [
+            "src/proto/schema.zig"
+          ],
+          "tests": [
+            "tests/test_sonny2822_update_counts.zig"
+          ],
+          "benches": [],
+          "owner": "transport",
+          "updated": "2026-11-22"
+        },
+        {
+          "feature": "WireProtocol",
+          "aspect": "FinalPageUpdateCounts",
+          "status": "TESTED",
+          "files": [
+            "src/server/proto_util.zig"
+          ],
+          "tests": [
+            "tests/test_sonny2822_update_counts.zig"
+          ],
+          "benches": [],
+          "owner": "transport",
+          "updated": "2026-11-22"
+        },
+        {
+          "feature": "WireProtocol",
+          "aspect": "FastPathUpdateCounts",
+          "status": "TESTED",
+          "files": [
+            "src/server/quic_connection_handler.zig"
+          ],
+          "tests": [
+            "tests/test_sonny2822_update_counts.zig"
+          ],
+          "benches": [],
+          "owner": "transport",
+          "updated": "2026-11-22"
+        },
+        {
+          "feature": "WireProtocol",
+          "aspect": "CreatedNodeLabels",
+          "status": "TESTED",
+          "files": [
+            "src/statement_undo.zig"
+          ],
+          "tests": [
+            "tests/test_sonny2822_update_counts.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-22"
+        },
+        {
+          "feature": "WireProtocol",
+          "aspect": "StatementUpdateCounts",
+          "status": "TESTED",
+          "files": [
+            "src/update_counts.zig"
+          ],
+          "tests": [
+            "tests/test_sonny2822_update_counts.zig"
+          ],
+          "benches": [],
+          "owner": "execution",
+          "updated": "2026-11-22"
+        },
+        {
+          "feature": "WireProtocol",
+          "aspect": "UpdateCountsWireMatrix",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny2822_update_counts.zig"
+          ],
+          "tests": [
+            "tests/test_sonny2822_update_counts.zig"
+          ],
+          "benches": [],
+          "owner": "transport",
+          "updated": "2026-11-22"
         }
       ]
     },
@@ -64373,6 +64974,20 @@
         },
         {
           "feature": "DistributedCluster",
+          "aspect": "DrainLogsDuringQuery",
+          "status": "TESTED",
+          "files": [
+            "tests/test_cluster_replicable_mutations.zig"
+          ],
+          "tests": [
+            "tests/test_cluster_replicable_mutations.zig"
+          ],
+          "benches": [],
+          "owner": "distributed",
+          "updated": "2026-10-30"
+        },
+        {
+          "feature": "DistributedCluster",
           "aspect": "Regression",
           "status": "TESTED",
           "files": [
@@ -64384,6 +64999,20 @@
           "benches": [],
           "owner": "distributed",
           "updated": "2026-09-27"
+        },
+        {
+          "feature": "DistributedCluster",
+          "aspect": "LostResponseNoReplay",
+          "status": "TESTED",
+          "files": [
+            "tests/test_cluster_replicable_mutations.zig"
+          ],
+          "tests": [
+            "tests/test_cluster_replicable_mutations.zig"
+          ],
+          "benches": [],
+          "owner": "distributed",
+          "updated": "2026-10-30"
         }
       ]
     },
@@ -65344,25 +65973,6 @@
           "status": "TESTED",
           "files": [
             "src/execution/match_operations.zig"
-          ],
-          "tests": [
-            "tests/test_sonny3139_write_shapes.zig"
-          ],
-          "benches": [],
-          "owner": "engine",
-          "updated": "2026-09-27"
-        }
-      ]
-    },
-    {
-      "id": "REQ-SONNY-3144-UNWIND-WRITES",
-      "features": [
-        {
-          "feature": "WriteShapeValidator",
-          "aspect": "UnwindEach",
-          "status": "TESTED",
-          "files": [
-            "src/execution/query_execution.zig"
           ],
           "tests": [
             "tests/test_sonny3139_write_shapes.zig"
@@ -67143,6 +67753,20 @@
         },
         {
           "feature": "IdMap",
+          "aspect": "StoragePinOnNodeHydration",
+          "status": "TESTED",
+          "files": [
+            "src/graph_store.zig"
+          ],
+          "tests": [
+            "tests/test_sonny3314_idmap_holders.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-12-21"
+        },
+        {
+          "feature": "IdMap",
           "aspect": "DropWaitsForHydration",
           "status": "TESTED",
           "files": [
@@ -68297,6 +68921,39 @@
       ]
     },
     {
+      "id": "REQ-SONNY-4878-ROW-DENY-UNKNOWN",
+      "features": [
+        {
+          "feature": "GPS Row Conditions",
+          "aspect": "ThreeValuedEval",
+          "status": "TESTED",
+          "files": [
+            "src/security/policy_expression.zig"
+          ],
+          "tests": [
+            "tests/test_sonny4878_row_deny_unknown.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-11-11"
+        },
+        {
+          "feature": "GPS Row Conditions",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny4878_row_deny_unknown.zig"
+          ],
+          "tests": [
+            "tests/test_sonny4878_row_deny_unknown.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-11-11"
+        }
+      ]
+    },
+    {
       "id": "REQ-SONNY-6264-VARLEN-PATH-COUNT",
       "features": [
         {
@@ -69009,6 +69666,25 @@
       ]
     },
     {
+      "id": "REQ-SONNY-6291-AUTH-PROCEDURES",
+      "features": [
+        {
+          "feature": "Auth procedure safety",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6291_auth_procedures.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6291_auth_procedures.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-11-11"
+        }
+      ]
+    },
+    {
       "id": "REQ-SONNY-6292-CUSTOM-ROLE-GRANT-REFUSED",
       "features": [
         {
@@ -69038,6 +69714,44 @@
           "benches": [],
           "owner": "security",
           "updated": "2026-11-12"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6292-CUSTOM-ROLE-MEMBERSHIP",
+      "features": [
+        {
+          "feature": "Custom role membership refusal",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6292_custom_role_refusal.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6292_custom_role_refusal.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-11-11"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6293-CHECKED-AUTH-DELETE",
+      "features": [
+        {
+          "feature": "Checked security record deletion",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6293_checked_auth_delete.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6293_checked_auth_delete.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-11-11"
         }
       ]
     },
@@ -69103,7 +69817,7 @@
           ],
           "benches": [],
           "owner": "catalog",
-          "updated": "2026-11-11"
+          "updated": "2026-12-04"
         },
         {
           "feature": "SchemaCatalog",
@@ -69278,6 +69992,81 @@
       ]
     },
     {
+      "id": "REQ-SONNY-6300",
+      "features": [
+        {
+          "feature": "Restore jobs",
+          "aspect": "JobWire",
+          "status": "TESTED",
+          "files": [
+            "src/proto/schema.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6300_restore_jobs.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-11"
+        },
+        {
+          "feature": "Restore jobs",
+          "aspect": "WorkerLifetime",
+          "status": "TESTED",
+          "files": [
+            "src/server/restore_jobs.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6300_restore_jobs.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-11"
+        },
+        {
+          "feature": "Restore jobs",
+          "aspect": "SharedTransport",
+          "status": "TESTED",
+          "files": [
+            "src/server/restore_service.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6300_restore_transport.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-11"
+        },
+        {
+          "feature": "Restore jobs",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6300_restore_jobs.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6300_restore_jobs.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-11"
+        },
+        {
+          "feature": "Restore jobs",
+          "aspect": "TransportRegression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6300_restore_transport.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6300_restore_transport.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-11"
+        }
+      ]
+    },
+    {
       "id": "REQ-SONNY-6300-STAGED-RESTORE-ONLY",
       "features": [
         {
@@ -69318,7 +70107,7 @@
           ],
           "benches": [],
           "owner": "storage",
-          "updated": "2026-11-12"
+          "updated": "2026-11-24"
         }
       ]
     },
@@ -81118,6 +81907,25 @@
       ]
     },
     {
+      "id": "REQ-SONNY-6613-LEADING-FOR",
+      "features": [
+        {
+          "feature": "ForStatement",
+          "aspect": "StatementLeadingWrite",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6613_leading_for_write.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6613_leading_for_write.zig"
+          ],
+          "benches": [],
+          "owner": "engine",
+          "updated": "2026-12-22"
+        }
+      ]
+    },
+    {
       "id": "REQ-SONNY-6613-LEADING-LET",
       "features": [
         {
@@ -81125,48 +81933,28 @@
           "aspect": "StatementLeading",
           "status": "TESTED",
           "files": [
-            "src/gql/parser.zig",
-            "tests/test_sonny6613_leading_let_unwind.zig"
-          ],
-          "tests": [
-            "tests/test_sonny6613_leading_let_unwind.zig"
-          ],
-          "benches": [],
-          "owner": "parser",
-          "updated": "2026-11-15"
-        }
-      ]
-    },
-    {
-      "id": "REQ-SONNY-6613-LEADING-UNWIND",
-      "features": [
-        {
-          "feature": "Unwind",
-          "aspect": "StatementLeading",
-          "status": "TESTED",
-          "files": [
             "src/gql/parser.zig"
           ],
           "tests": [
-            "tests/test_sonny6613_leading_let_unwind.zig"
+            "tests/test_sonny6613_leading_let.zig"
           ],
           "benches": [],
           "owner": "parser",
           "updated": "2026-11-15"
         },
         {
-          "feature": "Unwind",
-          "aspect": "StatementLeadingWrite",
+          "feature": "LetStatement",
+          "aspect": "StatementLeading",
           "status": "TESTED",
           "files": [
-            "tests/test_sonny6613_leading_unwind_write.zig"
+            "tests/test_sonny6613_leading_let.zig"
           ],
           "tests": [
-            "tests/test_sonny6613_leading_unwind_write.zig"
+            "tests/test_sonny6613_leading_let.zig"
           ],
           "benches": [],
-          "owner": "engine",
-          "updated": "2026-11-15"
+          "owner": "parser",
+          "updated": "2026-12-22"
         }
       ]
     },
@@ -81793,6 +82581,20 @@
         },
         {
           "feature": "DistributedCluster",
+          "aspect": "HydrationsDuringApplyCounted",
+          "status": "TESTED",
+          "files": [
+            "src/graph_store.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6631_apply_hydration_off_mutex.zig"
+          ],
+          "benches": [],
+          "owner": "distributed",
+          "updated": "2026-11-24"
+        },
+        {
+          "feature": "DistributedCluster",
           "aspect": "Regression",
           "status": "TESTED",
           "files": [
@@ -81803,7 +82605,7 @@
           ],
           "benches": [],
           "owner": "distributed",
-          "updated": "2026-11-15"
+          "updated": "2026-11-24"
         }
       ]
     },
@@ -81918,6 +82720,20 @@
           "benches": [],
           "owner": "distributed",
           "updated": "2026-11-15"
+        },
+        {
+          "feature": "DistributedCluster",
+          "aspect": "AssignmentsDuringApplyCounted",
+          "status": "TESTED",
+          "files": [
+            "src/storage/graph_storage_adapter.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6631_apply_hydration_off_mutex.zig"
+          ],
+          "benches": [],
+          "owner": "distributed",
+          "updated": "2026-11-24"
         },
         {
           "feature": "DistributedCluster",
@@ -83374,6 +84190,20 @@
       "features": [
         {
           "feature": "TDEFileLevelEncryption",
+          "aspect": "WholeSnapshotSealsCounted",
+          "status": "TESTED",
+          "files": [
+            "src/distributed/raft_tde_storage.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6670_tde_staged_snapshot.zig"
+          ],
+          "benches": [],
+          "owner": "distributed",
+          "updated": "2026-11-24"
+        },
+        {
+          "feature": "TDEFileLevelEncryption",
           "aspect": "StagedSealedSegments",
           "status": "TESTED",
           "files": [
@@ -83398,7 +84228,7 @@
           ],
           "benches": [],
           "owner": "distributed",
-          "updated": "2026-11-16"
+          "updated": "2026-11-24"
         }
       ]
     },
@@ -84164,6 +84994,936 @@
           "benches": [],
           "owner": "execution",
           "updated": "2026-11-18"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6747-WRITE-NOT-READ-BUDGETED",
+      "features": [
+        {
+          "feature": "ReadExecutorBudget",
+          "aspect": "WriteExempt",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6747_write_not_read_budgeted.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6747_write_not_read_budgeted.zig"
+          ],
+          "benches": [],
+          "owner": "execution",
+          "updated": "2026-11-18"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6749-NO-BUILD-DURING-RESTORE",
+      "features": [
+        {
+          "feature": "Raft Snapshot Persistence",
+          "aspect": "FirstTouchRefusedMidRestore",
+          "status": "TESTED",
+          "files": [
+            "src/graph_store.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6749_restore_hydration_race.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-18"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6749-NO-OPEN-DURING-SWAP",
+      "features": [
+        {
+          "feature": "Raft Snapshot Persistence",
+          "aspect": "EngineOpenRefusedMidSwap",
+          "status": "TESTED",
+          "files": [
+            "src/storage/graph_storage_adapter.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6749_restore_hydration_race.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-18"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6749-RESTORE-HYDRATION-RACE",
+      "features": [
+        {
+          "feature": "Raft Snapshot Persistence",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6749_restore_hydration_race.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6749_restore_hydration_race.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-18"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6753-GRPC-SHUTDOWN-CANCEL",
+      "features": [
+        {
+          "feature": "GrpcServerLifecycle",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6753_grpc_shutdown_cancel.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6753_grpc_shutdown_cancel.zig"
+          ],
+          "benches": [],
+          "owner": "transport",
+          "updated": "2026-11-18"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6757-GRPC-HANDSHAKE-LEAK",
+      "features": [
+        {
+          "feature": "GrpcServerLifecycle",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6757_grpc_handshake_leak.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6757_grpc_handshake_leak.zig"
+          ],
+          "benches": [],
+          "owner": "transport",
+          "updated": "2026-11-18"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6758-TXN-UNDO-LOG-CLOSE",
+      "features": [
+        {
+          "feature": "TransactionManagement",
+          "aspect": "ShutdownClose",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6758_txn_undo_log_close.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6758_txn_undo_log_close.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-18"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6759-GRPC-DISCONNECT-CANCEL",
+      "features": [
+        {
+          "feature": "GrpcServerLifecycle",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6759_grpc_disconnect_cancel.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6759_grpc_disconnect_cancel.zig"
+          ],
+          "benches": [],
+          "owner": "transport",
+          "updated": "2026-11-18"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6844-SUPERSEDED-PROPOSAL",
+      "features": [
+        {
+          "feature": "DistributedCluster",
+          "aspect": "ProposalIdentityDecision",
+          "status": "TESTED",
+          "files": [
+            "src/distributed/cluster.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6844_superseded_proposal.zig"
+          ],
+          "benches": [],
+          "owner": "distributed",
+          "updated": "2026-11-20"
+        },
+        {
+          "feature": "DistributedCluster",
+          "aspect": "WaitChecksProposalTerm",
+          "status": "TESTED",
+          "files": [
+            "src/distributed/cluster.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6844_superseded_proposal.zig"
+          ],
+          "benches": [],
+          "owner": "distributed",
+          "updated": "2026-11-20"
+        },
+        {
+          "feature": "DistributedCluster",
+          "aspect": "ProposalCarriesTerm",
+          "status": "TESTED",
+          "files": [
+            "src/distributed/raft_consensus.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6844_superseded_proposal.zig"
+          ],
+          "benches": [],
+          "owner": "distributed",
+          "updated": "2026-11-20"
+        },
+        {
+          "feature": "DistributedCluster",
+          "aspect": "ProposalTermChecked",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6844_superseded_proposal.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6844_superseded_proposal.zig"
+          ],
+          "benches": [],
+          "owner": "distributed",
+          "updated": "2026-11-20"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6924-SCAN-NODE-READ-SHARD-EXCLUSION",
+      "features": [
+        {
+          "feature": "NodeScanStream",
+          "aspect": "ScanReadsUnderShardLock",
+          "status": "TESTED",
+          "files": [
+            "src/server/node_scan_stream.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6924_scan_node_read_shard_exclusion.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-22"
+        },
+        {
+          "feature": "NodeScanStream",
+          "aspect": "NodeShardReadLock",
+          "status": "TESTED",
+          "files": [
+            "src/storage/graph_storage_adapter.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6924_scan_node_read_shard_exclusion.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-22"
+        },
+        {
+          "feature": "NodeScanStream",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6924_scan_node_read_shard_exclusion.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6924_scan_node_read_shard_exclusion.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-22"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6941-EXPLAIN-INDEX-SEEK",
+      "features": [
+        {
+          "feature": "EXPLAIN",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6941_explain_index_seek.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6941_explain_index_seek.zig"
+          ],
+          "benches": [],
+          "owner": "engine",
+          "updated": "2026-11-23"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6941-LEGACY-START-SEEK",
+      "features": [
+        {
+          "feature": "EXPLAIN",
+          "aspect": "LegacyExecutorSeek",
+          "status": "TESTED",
+          "files": [
+            "src/execution/match_operations.zig",
+            "src/execution/planned_read_runtime.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6941_explain_index_seek.zig"
+          ],
+          "benches": [],
+          "owner": "engine",
+          "updated": "2026-11-23"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6942-STATEMENT-SHARD-TXNS",
+      "features": [
+        {
+          "feature": "TransactionManagement",
+          "aspect": "StatementShardTxns",
+          "status": "TESTED",
+          "files": [
+            "src/storage/graph_storage_adapter.zig",
+            "tests/test_sonny6942_detach_delete_shards.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6942_detach_delete_shards.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-23"
+        },
+        {
+          "feature": "TransactionManagement",
+          "aspect": "StatementThreads",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6942_statement_threads.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6942_statement_threads.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-23"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-6956-RESTORE-SYNC-SCOPE",
+      "features": [
+        {
+          "feature": "Backup Restore",
+          "aspect": "SyncOwnFilesOnly",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny6956_restore_sync_scope.zig"
+          ],
+          "tests": [
+            "tests/test_sonny6956_restore_sync_scope.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-11-24"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-7102-CDC-STRICT-REFUSED",
+      "features": [
+        {
+          "feature": "CDCProcedures",
+          "aspect": "RefusedUnderStrictTenancy",
+          "status": "TESTED",
+          "files": [
+            "src/execution/storage_dispatch.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7102_tenant_scope_fail_closed.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "CDCProcedures",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny7102_tenant_scope_fail_closed.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7102_tenant_scope_fail_closed.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-12-04"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-7102-STRICT-PRODUCTION-DEFAULT",
+      "features": [
+        {
+          "feature": "StrictTenancyAutoDefault",
+          "aspect": "ProductionDefault",
+          "status": "TESTED",
+          "files": [
+            "src/execution/tenancy.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7102_strict_default.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "StrictTenancyAutoDefault",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny7102_strict_default.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7102_strict_default.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-12-04"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-7102-TENANT-BINDING",
+      "features": [
+        {
+          "feature": "TenantBinding",
+          "aspect": "ServerVerifiedHelloTenant",
+          "status": "TESTED",
+          "files": [
+            "src/security/tenant_binding.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7102_tenant_binding.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "TenantBinding",
+          "aspect": "QuicHello",
+          "status": "TESTED",
+          "files": [
+            "src/server/quic_connection_handler.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7102_tenant_binding.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "TenantBinding",
+          "aspect": "GrpcHandshake",
+          "status": "TESTED",
+          "files": [
+            "src/transport/grpc_server.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7102_tenant_binding.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "TenantBinding",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny7102_tenant_binding.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7102_tenant_binding.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-12-04"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-7102-TENANT-BINDING-GRANTS",
+      "features": [
+        {
+          "feature": "TenantBinding",
+          "aspect": "GrantProcedures",
+          "status": "TESTED",
+          "files": [
+            "src/execution/tenant_dispatch.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7102_tenant_binding.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "TenantBinding",
+          "aspect": "DurableGrants",
+          "status": "TESTED",
+          "files": [
+            "src/security/tenant_registry.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7102_tenant_binding.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-12-04"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-7103-EMBEDDING-SPACE-PINNING",
+      "features": [
+        {
+          "feature": "VectorKnn",
+          "aspect": "QueryDimensionPinned",
+          "status": "TESTED",
+          "files": [
+            "src/eval.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_embedding_pin_wire.zig"
+          ],
+          "benches": [],
+          "owner": "eval",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "VectorIndex",
+          "aspect": "PinPersisted",
+          "status": "TESTED",
+          "files": [
+            "src/execution.zig",
+            "src/index/index_manager.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_embedding_space_pinning.zig"
+          ],
+          "benches": [],
+          "owner": "index",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "VectorIndex",
+          "aspect": "PinAtCreate",
+          "status": "TESTED",
+          "files": [
+            "src/execution.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_embedding_space_pinning.zig"
+          ],
+          "benches": [],
+          "owner": "index",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "VectorIndex",
+          "aspect": "ListVectorPin",
+          "status": "TESTED",
+          "files": [
+            "src/execution/property_mutation.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_embedding_space_pinning.zig"
+          ],
+          "benches": [],
+          "owner": "index",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "VectorIndex",
+          "aspect": "DeclaredDimension",
+          "status": "TESTED",
+          "files": [
+            "src/gql/parser.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_embedding_space_pinning.zig"
+          ],
+          "benches": [],
+          "owner": "index",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "VectorIndex",
+          "aspect": "PinFromCatalog",
+          "status": "TESTED",
+          "files": [
+            "src/index/index_manager.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_embedding_space_pinning.zig"
+          ],
+          "benches": [],
+          "owner": "index",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "VectorIndex",
+          "aspect": "IndexedPinCheck",
+          "status": "TESTED",
+          "files": [
+            "src/index/index_manager.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_embedding_space_pinning.zig"
+          ],
+          "benches": [],
+          "owner": "index",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "SchemaCatalog",
+          "aspect": "DimensionField",
+          "status": "TESTED",
+          "files": [
+            "src/schema/catalog.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_embedding_space_pinning.zig"
+          ],
+          "benches": [],
+          "owner": "catalog",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "SchemaCatalog",
+          "aspect": "DimensionTrailer",
+          "status": "TESTED",
+          "files": [
+            "src/schema/catalog.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_embedding_space_pinning.zig"
+          ],
+          "benches": [],
+          "owner": "catalog",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "SchemaCatalog",
+          "aspect": "PinPersisted",
+          "status": "TESTED",
+          "files": [
+            "src/schema/catalog.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_embedding_space_pinning.zig"
+          ],
+          "benches": [],
+          "owner": "catalog",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "VectorIndex",
+          "aspect": "WirePathMatrix",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny7103_embedding_pin_wire.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_embedding_pin_wire.zig"
+          ],
+          "benches": [],
+          "owner": "index",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "VectorIndex",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny7103_embedding_space_pinning.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_embedding_space_pinning.zig"
+          ],
+          "benches": [],
+          "owner": "index",
+          "updated": "2026-12-04"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-7103-FTS-MULTI-GRAPH",
+      "features": [
+        {
+          "feature": "FullText",
+          "aspect": "CreateInSessionGraph",
+          "status": "TESTED",
+          "files": [
+            "src/execution.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_fts_multi_graph.zig"
+          ],
+          "benches": [],
+          "owner": "fts",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "FullText",
+          "aspect": "SessionGraphProcedures",
+          "status": "TESTED",
+          "files": [
+            "src/execution/fts_dispatch.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_fts_multi_graph.zig"
+          ],
+          "benches": [],
+          "owner": "fts",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "FullText",
+          "aspect": "HitInSearchedGraph",
+          "status": "TESTED",
+          "files": [
+            "src/execution/fts_dispatch.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_fts_multi_graph.zig"
+          ],
+          "benches": [],
+          "owner": "fts",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "FullText",
+          "aspect": "RowGraphScope",
+          "status": "TESTED",
+          "files": [
+            "src/execution/fts_index_ops.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_fts_multi_graph.zig"
+          ],
+          "benches": [],
+          "owner": "fts",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "FullText",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny7103_fts_multi_graph.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_fts_multi_graph.zig"
+          ],
+          "benches": [],
+          "owner": "fts",
+          "updated": "2026-12-04"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-7103-KNN-DELETE-LIVENESS",
+      "features": [
+        {
+          "feature": "VectorKnn",
+          "aspect": "IndexHitLiveness",
+          "status": "TESTED",
+          "files": [
+            "src/eval.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_knn_delete_liveness.zig"
+          ],
+          "benches": [],
+          "owner": "eval",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "VectorKnn",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny7103_knn_delete_liveness.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7103_knn_delete_liveness.zig"
+          ],
+          "benches": [],
+          "owner": "eval",
+          "updated": "2026-12-04"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-7109-FULL-LABEL-DELETE-CRASH",
+      "features": [
+        {
+          "feature": "CrashRecovery",
+          "aspect": "RecoveredNodeCountReconcile",
+          "status": "TESTED",
+          "files": [
+            "src/storage/graph_storage_adapter.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7109_full_label_delete_crash.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-12-07"
+        },
+        {
+          "feature": "CrashRecovery",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny7109_full_label_delete_crash.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7109_full_label_delete_crash.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-12-07"
+        },
+        {
+          "feature": "CrashRecovery",
+          "aspect": "WireSigkillAfterDelete",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny7109_full_label_delete_crash_wire.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7109_full_label_delete_crash_wire.zig"
+          ],
+          "benches": [],
+          "owner": "storage",
+          "updated": "2026-12-07"
+        }
+      ]
+    },
+    {
+      "id": "REQ-SONNY-7111-CDC-TENANT-BOUND",
+      "features": [
+        {
+          "feature": "CDC Engine",
+          "aspect": "TenantCapture",
+          "status": "TESTED",
+          "files": [
+            "src/execution/cdc_capture.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7111_cdc_tenant_binding.zig"
+          ],
+          "benches": [],
+          "owner": "streaming",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "CDCProcedures",
+          "aspect": "SessionTenantBinding",
+          "status": "TESTED",
+          "files": [
+            "src/execution/storage_dispatch.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7111_cdc_tenant_binding.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "CDC Engine",
+          "aspect": "QuicFastPathDecline",
+          "status": "TESTED",
+          "files": [
+            "src/server/quic_connection_handler.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7111_cdc_tenant_binding.zig"
+          ],
+          "benches": [],
+          "owner": "transport",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "CDC Engine",
+          "aspect": "TenantStream",
+          "status": "TESTED",
+          "files": [
+            "src/streaming/cdc_tenant_stream.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7111_cdc_tenant_binding.zig"
+          ],
+          "benches": [],
+          "owner": "streaming",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "CDC Engine",
+          "aspect": "CommitHooks",
+          "status": "TESTED",
+          "files": [
+            "src/txn_undo_log.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7111_cdc_tenant_binding.zig"
+          ],
+          "benches": [],
+          "owner": "streaming",
+          "updated": "2026-12-04"
+        },
+        {
+          "feature": "CDCProcedures",
+          "aspect": "Regression",
+          "status": "TESTED",
+          "files": [
+            "tests/test_sonny7111_cdc_tenant_binding.zig"
+          ],
+          "tests": [
+            "tests/test_sonny7111_cdc_tenant_binding.zig"
+          ],
+          "benches": [],
+          "owner": "security",
+          "updated": "2026-12-04"
         }
       ]
     },
@@ -89258,8 +91018,8 @@
       "COMPLETE": 2,
       "EXEMPT": 209,
       "IMPL": 563,
-      "STUB": 18,
-      "TESTED": 4427
+      "STUB": 17,
+      "TESTED": 4537
     },
     "by_aspect": {
       "2PC": 3,
@@ -89411,6 +91171,7 @@
       "ArithmeticRounding": 1,
       "ArmLimitRelay": 1,
       "ArrayLiteralDimensionCap": 1,
+      "AssignmentsDuringApplyCounted": 1,
       "AstMissSingleFlight": 1,
       "AsteriskProjection": 1,
       "AsyncConnection": 1,
@@ -89431,6 +91192,7 @@
       "AuditKeyPairComplete": 1,
       "AuditLog": 1,
       "AuditLogging": 5,
+      "AuditRegression": 1,
       "AuditSeedEpochsAndHmacStartup": 1,
       "AuditTrail": 1,
       "AuditTransports": 1,
@@ -89552,6 +91314,7 @@
       "BridgeAndDrainReady": 1,
       "BridgeContract": 1,
       "BridgeLeverage": 1,
+      "BudgetAndCancel": 1,
       "Build": 1,
       "BuildAfterDropRecheck": 1,
       "BuildConfig": 1,
@@ -89723,6 +91486,7 @@
       "ClassifierImport": 1,
       "ClassifierUnused": 1,
       "ClauseGroups": 1,
+      "ClauseRefusal": 1,
       "Cleanup": 2,
       "CleanupExpiredEvents": 1,
       "CleanupOwnDirectory": 1,
@@ -89764,6 +91528,7 @@
       "ClusterMergePrePass": 1,
       "ClusterPort": 1,
       "ClusterSetPrePass": 1,
+      "ClusterWrites": 1,
       "CoarseGraphVisibilityGate": 2,
       "CodeQuality": 1,
       "ColdRestoreRoundTrip": 1,
@@ -89788,6 +91553,7 @@
       "CommitAwarePostProposeWait": 1,
       "CommitBeforeRelease": 1,
       "CommitDeferRebuilds": 1,
+      "CommitHooks": 1,
       "CommitPhase": 1,
       "CommitStatement": 1,
       "CommitTransaction": 2,
@@ -89938,6 +91704,7 @@
       "CreateExecution": 1,
       "CreateForBatchWithTracking": 1,
       "CreateIdempotency": 1,
+      "CreateInSessionGraph": 1,
       "CreateIndexGraph": 1,
       "CreateIndexRefused": 1,
       "CreateMultiActionPolicy": 1,
@@ -89969,6 +91736,7 @@
       "CreateUserPolicy": 1,
       "CreateUserWriteThrough": 1,
       "CreatedAtPreservedOnAlter": 1,
+      "CreatedNodeLabels": 1,
       "CreationWindowConcurrency": 1,
       "CreationWindowLockUnification": 1,
       "CrossConnectionReuse": 1,
@@ -90060,6 +91828,7 @@
       "DecisionLayer": 1,
       "DecisionLogic": 1,
       "DecisionTypes": 1,
+      "DeclaredDimension": 1,
       "DecodeEmptyGraphAsDefault": 1,
       "DecryptAdminAllowed": 1,
       "DecryptExplicitPolicyGrants": 1,
@@ -90078,7 +91847,6 @@
       "DefaultDataDirScoping": 2,
       "DefaultDeny": 1,
       "DefaultFastPathClusterBypass": 1,
-      "DefaultGraphProcedures": 1,
       "DefaultLaneFallbackLatency": 1,
       "DefaultSimpleCreateFastPath": 1,
       "DefenseInDepth": 1,
@@ -90130,6 +91898,8 @@
       "DimValidationRegistration": 1,
       "DimValidationRehydrate": 1,
       "DimValidationUnregister": 1,
+      "DimensionField": 1,
+      "DimensionTrailer": 1,
       "DimensionWriteCheck": 1,
       "DirectCreateUser": 1,
       "DirectNodeIdFallback": 1,
@@ -90182,6 +91952,7 @@
       "DotProductIsFloat": 1,
       "DoubleFreeFix": 3,
       "DownReversalSafety": 1,
+      "DrainLogsDuringQuery": 1,
       "DrainReadyMessages": 1,
       "DrainedConnectionCancelsEveryStream": 1,
       "DriftPolicyOutcomeStrict": 1,
@@ -90244,6 +92015,7 @@
       "DurableDroppedNames": 1,
       "DurableExistenceCheck": 1,
       "DurableFleRoleGrants": 1,
+      "DurableGrants": 1,
       "DurableOrError": 1,
       "DurablePersistTestSuite": 1,
       "DurableRecoveryDigests": 1,
@@ -90298,6 +92070,7 @@
       "EffectfulPreambleGate": 1,
       "Eigenvector": 1,
       "ElementIdUnadvertised": 1,
+      "ElementsOfAList": 1,
       "Elimination": 1,
       "EmbeddedOrderKeyDefault": 1,
       "EmbeddedTcpAuthGate": 1,
@@ -90336,6 +92109,7 @@
       "Engine": 14,
       "EngineAbortCounters": 1,
       "EngineBatch2": 1,
+      "EngineOpenRefusedMidSwap": 1,
       "EngineShardOfPublicId": 1,
       "EngineStateOnly": 1,
       "EnhancedPolicy": 1,
@@ -90391,6 +92165,7 @@
       "EventLogging": 2,
       "EventProcessing": 1,
       "EventSimulation": 1,
+      "EveryClauseApplied": 1,
       "EveryDetailKey": 1,
       "EveryExpressionVariant": 1,
       "EveryFleKeyPathChecksKcv": 1,
@@ -90436,7 +92211,7 @@
       "ExecuteRequestSchema": 1,
       "ExecuteWithGraph": 1,
       "ExecuteWithRetry": 1,
-      "Execution": 21,
+      "Execution": 20,
       "ExecutionContext": 3,
       "ExecutionContextField": 1,
       "ExecutionContextIdempotencyKey": 1,
@@ -90538,6 +92313,7 @@
       "FastPathFence": 1,
       "FastPathGate": 1,
       "FastPathNodeWriteMaintenance": 1,
+      "FastPathUpdateCounts": 1,
       "FastPathsReturnFullSortPrefix": 1,
       "FeatureFlag": 2,
       "FeatureFlags": 1,
@@ -90556,12 +92332,15 @@
       "FileMetadata": 1,
       "FileOutput": 1,
       "FileReading": 1,
+      "FilterAndLet": 1,
+      "FilterAndLetExecution": 1,
       "FilterFix": 2,
       "FilterYieldColumns": 1,
       "FilteredTarget": 1,
       "Filtering": 2,
       "FinalAggregate": 1,
       "FinalBatch": 1,
+      "FinalPageUpdateCounts": 1,
       "FinalPagination": 1,
       "FinalSort": 3,
       "FinalSorting": 1,
@@ -90577,15 +92356,18 @@
       "FirstStreamSchedulerLatency": 2,
       "FirstStreamSchedulerLostWake": 1,
       "FirstStreamSchedulerLostWakeBuild": 1,
+      "FirstTouchRefusedMidRestore": 1,
       "FlagParsing": 3,
       "FlaggerCompleteness": 1,
       "FlagsKept": 1,
       "FleLeakRegression": 1,
       "FleRoleBoundToPrincipal": 1,
+      "FleSingletonsProcessAllocator": 1,
       "FloatSupport": 1,
       "FlowControl": 1,
       "FollowerRemovedTextRebuild": 1,
       "ForAndSubqueryStages": 1,
+      "ForFiltering": 1,
       "ForeignShardWriteCounter": 1,
       "ForgetResidentStateAfterSwap": 1,
       "ForkJoin": 1,
@@ -90608,6 +92390,7 @@
       "FtsApplyHook": 1,
       "FtsApplySymmetry": 1,
       "FtsStrictTenancyFailClosed": 1,
+      "FtsVarianceEnvelopeUnderContention": 1,
       "FullCheckpointFailureLogLimit": 1,
       "FullLengthConstantTimeCompare": 1,
       "FullRecordEventHash": 1,
@@ -90713,6 +92496,7 @@
       "GrantOnlyPrincipal": 1,
       "GrantPersistCallbacks": 1,
       "GrantPlaintextDispatch": 1,
+      "GrantProcedures": 1,
       "GrantRevokeFleRole": 1,
       "GrantRevokeRefusals": 1,
       "GrantUserGraphPermission": 1,
@@ -90778,6 +92562,7 @@
       "GrpcHandler": 10,
       "GrpcHandlerWire": 1,
       "GrpcHandlerWiring": 1,
+      "GrpcHandshake": 1,
       "GrpcHandshakeEnforcement": 1,
       "GrpcHandshakeRefusal": 1,
       "GrpcHello": 1,
@@ -90830,6 +92615,7 @@
       "HasGraphGrant": 2,
       "HasGraphGrantLocked": 1,
       "HashBeforeStore": 1,
+      "HashedRows": 1,
       "HavingCountDistinctFilter": 1,
       "HeadElement": 1,
       "HealthLivenessFromRaftTraffic": 1,
@@ -90859,6 +92645,7 @@
       "HintExtraction": 1,
       "HistogramMaintenance": 1,
       "HitCounter": 1,
+      "HitInSearchedGraph": 1,
       "HmacKeyFileVsTdeKeyExplained": 1,
       "HolderYieldsToReplicatedDrop": 1,
       "HomogeneousDetection": 1,
@@ -90883,6 +92670,7 @@
       "HydrateWithoutCompletionPersist": 1,
       "Hydration": 1,
       "HydrationTolerance": 1,
+      "HydrationsDuringApplyCounted": 1,
       "IMPL": 9,
       "INDEX_CATALOG": 1,
       "INFRA": 1,
@@ -90922,6 +92710,7 @@
       "IndexDdlAndConfigureFieldSerialized": 1,
       "IndexGraphField": 1,
       "IndexGraphScope": 1,
+      "IndexHitLiveness": 1,
       "IndexIntegration": 2,
       "IndexKeyGate": 1,
       "IndexMaintenance": 4,
@@ -90940,6 +92729,7 @@
       "IndexStorage": 1,
       "IndexVector": 1,
       "IndexedFieldLookup": 1,
+      "IndexedPinCheck": 1,
       "IndexerNormalize": 1,
       "Indexing": 1,
       "Infrastructure": 1,
@@ -91002,6 +92792,7 @@
       "IterativeChains": 2,
       "IterativeWalkers": 3,
       "Jan2026Fixes": 1,
+      "JobWire": 1,
       "JoinAuditTextUnambiguous": 1,
       "JoinKind": 1,
       "JsonAndSchedulerLatencyBoundsBatched": 1,
@@ -91095,6 +92886,7 @@
       "LegacyBlake2bVerify": 1,
       "LegacyCheckTimingEqualised": 1,
       "LegacyCleanup": 1,
+      "LegacyExecutorSeek": 1,
       "LegacyRemoval": 1,
       "LegacyRoleMapping": 1,
       "LegacyVarianceEnvelope": 1,
@@ -91136,6 +92928,7 @@
       "ListPropertySize": 1,
       "ListRoles": 1,
       "ListSlice": 1,
+      "ListVectorPin": 1,
       "ListenErrorOwnership": 1,
       "ListenerCertProbe": 1,
       "ListenerOwnsProviderLifetime": 1,
@@ -91184,6 +92977,7 @@
       "LosslessEngineFileSnapshot": 1,
       "LostAcknowledgement": 1,
       "LostChunkHook": 1,
+      "LostResponseNoReplay": 1,
       "LowestHolderEntry": 1,
       "MAGIC_NUMBERS": 2,
       "MATCH": 1,
@@ -91236,6 +93030,7 @@
       "MatchCreateRows": 1,
       "MatchExecution": 1,
       "MatchExprEval": 1,
+      "MatchFilterWrite": 1,
       "MatchFiltering": 3,
       "MatchGuard": 1,
       "MatchLabelDeny": 1,
@@ -91245,9 +93040,11 @@
       "MatchQueryWithParams": 1,
       "MatchRLSPrincipalUsername": 1,
       "MatchRelationshipProperties": 1,
+      "MatchRowFilter": 1,
       "MatchSetResolution": 1,
       "MatchedMergeSetKeepsLeader": 1,
       "MatchedNodeShard": 1,
+      "MatchesBeforeWrites": 1,
       "MaterializeCapNeedsLimit": 1,
       "MaterializeKnownOnly": 1,
       "MaterializeLimitFails": 1,
@@ -91290,6 +93087,7 @@
       "MergeOptimization": 1,
       "MergePath": 1,
       "MergePrePass": 1,
+      "MergeReaderSnapshot": 1,
       "MergeStatementUndo": 1,
       "MerkleOfServerLog": 1,
       "MetaCommand": 1,
@@ -91379,11 +93177,13 @@
       "NestedArgErrorPropagation": 1,
       "NestedDepthLimit": 1,
       "NestedMap": 1,
+      "NestedQueryStartingWithFor": 1,
       "NestedTreeRefusal": 1,
       "NestedValues": 1,
       "NestingAndLinkBounds": 1,
       "NetworkTests": 1,
       "NeverEqual": 1,
+      "NewVariables": 1,
       "NewlineOnEmptyInput": 1,
       "Next": 1,
       "NextAsWithChain": 1,
@@ -91422,6 +93222,7 @@
       "NoGroupedReturn": 1,
       "NoInMemoryFallback": 1,
       "NoInPlaceRestoreOneSyncTimeouts": 1,
+      "NoIncomingRow": 1,
       "NoKeyBeforeVerify": 1,
       "NoKeyFromKeyId": 1,
       "NoKeyNoFile": 1,
@@ -91480,6 +93281,7 @@
       "NodeProperties": 1,
       "NodePropertyWrite": 1,
       "NodeScanPushedPages": 1,
+      "NodeShardReadLock": 1,
       "NodeTenantTag": 1,
       "NodeWithLabelsAndName": 1,
       "NodesByGraph": 1,
@@ -91591,6 +93393,7 @@
       "OrderAndPage": 1,
       "OrderByAfterAggregation": 1,
       "OrderByAndLimit": 1,
+      "OrderByAndPageStatement": 1,
       "OrderByEnforcement": 1,
       "OrderByLimit": 1,
       "OrderByParsing": 1,
@@ -91642,6 +93445,7 @@
       "ParameterBindingParity": 1,
       "ParameterHandling": 1,
       "Parentheses": 1,
+      "ParenthesizedFirstElement": 1,
       "ParityTesting": 1,
       "ParkedWorkerWake": 1,
       "ParseAttrPredicate": 1,
@@ -91736,6 +93540,7 @@
       "PerDocumentCache": 1,
       "PerGraphIndex": 1,
       "PerGroupAggregates": 1,
+      "PerIncomingRow": 1,
       "PerLabelBackfillFromPostings": 1,
       "PerMapHolders": 1,
       "PerRequestInstall": 1,
@@ -91786,6 +93591,9 @@
       "PhraseSearch": 1,
       "PhysicalOperator": 1,
       "PiAndE": 1,
+      "PinAtCreate": 1,
+      "PinFromCatalog": 1,
+      "PinPersisted": 2,
       "PinnedBulkLookup": 1,
       "PinnedReaderLookups": 1,
       "Pins": 1,
@@ -91924,6 +93732,7 @@
       "ProcessMetrics+DbClient": 1,
       "ProcessRefusal": 1,
       "ProducerSending": 1,
+      "ProductionDefault": 1,
       "ProductionFailClosed": 1,
       "ProductionGuard": 1,
       "ProductionIntegration": 1,
@@ -91938,6 +93747,7 @@
       "ProgramGraph": 1,
       "ProgramGraphGate": 1,
       "ProgramReadGate": 1,
+      "ProgramUpdateCounts": 1,
       "ProgramWriteLock": 1,
       "ProgressPrintedOncePerStep": 1,
       "ProgressTracking": 1,
@@ -91963,6 +93773,9 @@
       "PropertyStorage": 2,
       "PropertyStorageFootprint": 1,
       "PropertyWriteFaultSeam": 1,
+      "ProposalCarriesTerm": 1,
+      "ProposalIdentityDecision": 1,
+      "ProposalTermChecked": 1,
       "ProposeAndReplicate": 1,
       "ProposeFence": 1,
       "ProposeWithTenant": 1,
@@ -92028,6 +93841,7 @@
       "Query": 3,
       "QueryCommand": 2,
       "QueryDelete": 1,
+      "QueryDimensionPinned": 1,
       "QueryDispatch": 2,
       "QueryExec": 1,
       "QueryExecuteSpan": 1,
@@ -92054,7 +93868,7 @@
       "QuicBatchRoute": 1,
       "QuicCommit": 1,
       "QuicE2E": 1,
-      "QuicFastPathDecline": 2,
+      "QuicFastPathDecline": 3,
       "QuicFastPathGateBehaviour": 1,
       "QuicFrameLatencyVarianceEnvelope": 1,
       "QuicGate": 1,
@@ -92063,7 +93877,7 @@
       "QuicHandler": 10,
       "QuicHandlerRegression": 1,
       "QuicHandlerWiring": 1,
-      "QuicHello": 1,
+      "QuicHello": 2,
       "QuicPerMessage": 2,
       "QuicProfileSettle": 1,
       "QuicProfileTxn": 1,
@@ -92116,6 +93930,7 @@
       "ReadBodyOverWholeTable": 1,
       "ReadBudgetOverGrpc": 1,
       "ReadBudgetPoll": 2,
+      "ReadCancelScope": 1,
       "ReadFallsBackDuringBuild": 1,
       "ReadGateDecide": 1,
       "ReadGraphList": 2,
@@ -92130,6 +93945,7 @@
       "ReadOnlyForMutatingDenied": 1,
       "ReadOnlyPlanCacheAdmission": 1,
       "ReadOnlyRegistryProbe": 1,
+      "ReadOnlyRowConditions": 1,
       "ReadWriteAllowsMutating": 1,
       "ReadWriteDeadlock": 1,
       "ReadWritePermissiveSingleTenant": 1,
@@ -92164,6 +93980,7 @@
       "RecordKinds": 1,
       "RecordTenantIdentity": 1,
       "RecordsRestoredWhenUnsealed": 1,
+      "RecoveredNodeCountReconcile": 1,
       "RecursiveCheck": 1,
       "RedReproduction": 1,
       "RedactionOnDenial": 1,
@@ -92191,12 +94008,13 @@
       "RefusedConnectKeepsSession": 1,
       "RefusedDropFailsApply": 1,
       "RefusedReplicatedDropHaltsApply": 1,
+      "RefusedUnderStrictTenancy": 1,
       "RegistryArmedFromCatalog": 1,
       "RegistryHeaderSkipsLostEntry": 1,
       "RegistryInit": 1,
       "RegistryPreallocation": 1,
       "RegistrySwap": 1,
-      "Regression": 438,
+      "Regression": 458,
       "Regression+Stress": 1,
       "RegressionTest": 3,
       "RegressionTesting": 2,
@@ -92358,7 +94176,10 @@
       "RoutingCorrectness": 1,
       "RowBuilding": 1,
       "RowFiltering": 1,
+      "RowGraphScope": 1,
       "RowInvariantKnnEvaluatedOnce": 1,
+      "RowPolicyApplicability": 1,
+      "RowPolicyVerdict": 1,
       "RowScopeFailsClosed": 1,
       "RowScopeFreesHopScope": 1,
       "RowScopeInterface": 1,
@@ -92397,6 +94218,7 @@
       "Scalability": 1,
       "ScaleConversion": 1,
       "ScanEnumeratesFullNodeSet": 1,
+      "ScanReadsUnderShardLock": 1,
       "ScanRespectsSessionGraph": 1,
       "ScanSource": 1,
       "SchedulerNonBlockingCleanup": 1,
@@ -92504,6 +94326,7 @@
       "ServerUnpack": 1,
       "ServerUserStore": 1,
       "ServerValidation": 2,
+      "ServerVerifiedHelloTenant": 1,
       "ServerWriteCongestionDeadline": 1,
       "ServerWriteWouldBlockRetry": 1,
       "ServingLoopNoSpin": 1,
@@ -92513,6 +94336,7 @@
       "SessionGraphBound": 1,
       "SessionGraphGate": 1,
       "SessionGraphOnly": 1,
+      "SessionGraphProcedures": 1,
       "SessionIsolation": 1,
       "SessionManagement": 2,
       "SessionParamPrefixDeclaration": 1,
@@ -92521,6 +94345,7 @@
       "SessionSetGraph": 1,
       "SessionSlot": 1,
       "SessionState": 2,
+      "SessionTenantBinding": 1,
       "SessionTimeout": 1,
       "SessionToken": 1,
       "SessionTxnEnd": 1,
@@ -92532,6 +94357,7 @@
       "SetGuardrail": 1,
       "SetLabel": 1,
       "SetOpDistinctDedupVarianceEnvelope": 1,
+      "SetOperand": 1,
       "SetPath": 1,
       "SetPrePass": 1,
       "SetPrePassLabels": 1,
@@ -92559,6 +94385,7 @@
       "SharedPlanConcurrentHits": 1,
       "SharedPredicate": 1,
       "SharedProjection": 2,
+      "SharedTransport": 1,
       "SharedTypes": 1,
       "SharedUtility": 1,
       "SharedVerifyOrRecord": 1,
@@ -92594,6 +94421,7 @@
       "ShowTypeClusterStatus": 1,
       "ShowTypeGrantsFor": 1,
       "Shutdown": 2,
+      "ShutdownClose": 1,
       "ShutdownSnapshotWrite": 1,
       "ShutdownStopsRaftBeforeFlush": 1,
       "SignalBasedInterrupt": 1,
@@ -92734,9 +94562,12 @@
       "StatementScopedRecord": 1,
       "StatementScratch": 1,
       "StatementSeal": 1,
+      "StatementShardTxns": 1,
+      "StatementThreads": 1,
       "StatementUndoRecord": 1,
       "StatementUndoRegression": 1,
       "StatementUndoReplay": 1,
+      "StatementUpdateCounts": 1,
       "StatementWindow": 1,
       "StaticRefusal": 1,
       "StatisticalAnalysis": 1,
@@ -92758,6 +94589,7 @@
       "StorageIntegration": 1,
       "StorageIsolation": 1,
       "StorageLookupResidual": 1,
+      "StoragePinOnNodeHydration": 1,
       "StorageProcedures": 1,
       "StorageTests": 1,
       "StorageWAL": 1,
@@ -92829,6 +94661,7 @@
       "SuppressOutput": 1,
       "SwallowedTypeErrorRelay": 1,
       "SwapPinnedReader": 1,
+      "SyncOwnFilesOnly": 1,
       "SyncStagedSnapshotUnlocked": 1,
       "SyntaxHighlight": 1,
       "SyntaxValidation": 1,
@@ -92852,6 +94685,7 @@
       "Temporal": 1,
       "TemporalArgumentBridge": 1,
       "TemporalLiteralFormat": 1,
+      "TenantCapture": 1,
       "TenantEnvelope": 1,
       "TenantFilterTest": 1,
       "TenantFilteredResults": 1,
@@ -92864,6 +94698,7 @@
       "TenantRegistryVarianceEnvelope": 1,
       "TenantScopedMergeLookup": 1,
       "TenantScopedProfile": 1,
+      "TenantStream": 1,
       "Test": 5,
       "TestAutomation": 1,
       "TestCleanup": 1,
@@ -92894,6 +94729,7 @@
       "ThreadSafeArmAllocator": 1,
       "ThreadTxn": 1,
       "ThreadedRead": 1,
+      "ThreeValuedEval": 1,
       "ThreeValuedLogic": 1,
       "Throughput": 2,
       "Throughput+ReshardCorrectness": 1,
@@ -92935,6 +94771,7 @@
       "TransportParitySmokeWiring": 1,
       "TransportProfile": 1,
       "TransportProgramGate": 1,
+      "TransportRegression": 1,
       "TransportSend": 1,
       "TraversalBuffers": 1,
       "TrendAppend": 1,
@@ -93042,8 +94879,7 @@
       "UnsupportedRefused": 1,
       "UnsupportedSignal": 2,
       "UnsupportedVersion": 1,
-      "UnwindEach": 1,
-      "UnwindFiltering": 1,
+      "UnwindRemoved": 1,
       "UnwrapFromEnvelope": 1,
       "UnwrapKeyAdminAllowed": 1,
       "UnwrapKeyExplicitPolicyGrants": 1,
@@ -93052,6 +94888,8 @@
       "UnwrapKeyReadWriteDenied": 1,
       "UnwrapKeyUnauthenticated": 1,
       "UpdateCodec": 1,
+      "UpdateCountsMessage": 1,
+      "UpdateCountsWireMatrix": 1,
       "UpdateValidation": 1,
       "UpgradeAtLogin": 1,
       "UpgradeMarkerRefusesTransplant": 1,
@@ -93135,6 +94973,7 @@
       "VoteDurableBeforeReply": 1,
       "VoteSurvivesRestart": 1,
       "VulkanCompute": 1,
+      "WaitChecksProposalTerm": 1,
       "WaitForApplied": 1,
       "WalDirClosedOnce": 1,
       "WalDirHandleClosed": 1,
@@ -93144,6 +94983,7 @@
       "WatchesBoundListener": 1,
       "WebhookSink": 1,
       "WellFormed": 1,
+      "WhereBeforeWith": 1,
       "WhereClause": 4,
       "WhereEnvLifetime": 1,
       "WhereErrorsFailTheQuery": 1,
@@ -93151,20 +94991,24 @@
       "WhereFilterHonored": 1,
       "WherePassthrough": 1,
       "WherePredicatePushdown": 1,
+      "WholePath": 1,
       "WholeProgram": 1,
+      "WholeSnapshotSealsCounted": 1,
       "WildcardScopeMatchesGraph": 1,
       "Wire": 3,
       "WireCallbacks": 1,
       "WireCode": 1,
       "WireEncoding": 1,
       "WireField": 1,
-      "WirePathMatrix": 2,
+      "WirePathMatrix": 3,
       "WireProcedure": 1,
       "WireProtocolCompatibility": 1,
       "WireRegression": 2,
       "WireRoundTrip": 1,
+      "WireSigkillAfterDelete": 1,
       "WithAgg": 1,
       "WithAggregation": 2,
+      "WithBeforeFor": 1,
       "WithBindingDoubleFree": 1,
       "WithBindingResultLeak": 1,
       "WithFiltering": 1,
@@ -93176,6 +95020,7 @@
       "WithWhere": 1,
       "WkbToGeoJson": 1,
       "WordCount": 1,
+      "WorkerLifetime": 1,
       "WorkerRoundTrip": 1,
       "Wrapper": 1,
       "WriteBlocked": 1,
@@ -93188,6 +95033,7 @@
       "WriteChokepointLabels": 1,
       "WriteConflictSqlstate": 1,
       "WriteDoesNotFullRebuild": 1,
+      "WriteExempt": 1,
       "WriteGate": 1,
       "WriteHarnessStoresOnTmpfs": 1,
       "WriteHolder": 1,

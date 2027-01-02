@@ -4,7 +4,7 @@
 //
 //   1. an initial WITH (`WITH [5, 6] AS ids MATCH ... SET ...`): each item's
 //      value was bound for the rest of the part and never freed;
-//   2. an UNWIND before a write (`UNWIND [5, 6] AS u MATCH ... SET ...`): the
+//   2. a FOR before a write (`FOR u IN [5, 6] MATCH ... SET ...`): the
 //      evaluated list was never freed;
 //   3. a WITH after the MATCH, before a write (`MATCH (n) WITH n, <computed>
 //      AS k ... SET ...`): what the WITH stage's items computed was never
@@ -196,8 +196,8 @@ test "SONNY-3148: an initial WITH frees the values it bound, and a RETURN of one
             .{ .query = "MERGE (m:M {g: 'Q'}) RETURN m.g AS g", .want = &.{"Q"} },
             .{ .query = "MATCH (m:M) WHERE m.g = 'Q' RETURN count(*) AS c", .want = &.{"1"} },
         } },
-        // A list the UNWIND reads from the WITH, returned element by element.
-        .{ .query = "WITH [[5, 6], [7]] AS ls UNWIND ls AS u MATCH (n:G) WHERE n.i IN u SET n.x = 1 RETURN u AS u, n.i AS i", .want = &.{ "[5;6]|5", "[5;6]|6", "[7]|7" }, .checks = &gx(&.{ "5", "6", "7" }) },
+        // A list the FOR reads from the WITH, returned element by element.
+        .{ .query = "WITH [[5, 6], [7]] AS ls FOR u IN ls MATCH (n:G) WHERE n.i IN u SET n.x = 1 RETURN u AS u, n.i AS i", .want = &.{ "[5;6]|5", "[5;6]|6", "[7]|7" }, .checks = &gx(&.{ "5", "6", "7" }) },
         // A parameter bound by the WITH is the caller's: not freed.
         .{ .query = "WITH $rows AS rows MATCH (n:G) WHERE n.i = 5 SET n.x = 1 RETURN size(rows) AS c, rows AS r", .rows_param = true, .want = &.{"3|[{id:1;name:n1};{id:2;name:n2};{id:3;name:n3}]"}, .checks = &gx(&.{"5"}) },
         // No row: nothing runs.
@@ -208,24 +208,24 @@ test "SONNY-3148: an initial WITH frees the values it bound, and a RETURN of one
 }
 
 // ---------------------------------------------------------------------------
-// 2. An UNWIND before a write.
+// 2. A FOR before a write.
 
-test "SONNY-3148: an UNWIND before a write frees the list it evaluated, and a RETURN of an element or of the list returns a copy" {
-    try runShapes("UNWIND", &.{
-        .{ .query = "WITH $rows AS rows UNWIND rows AS r CREATE (:U {id: r.id})", .rows_param = true, .checks = &.{
+test "SONNY-3148: a FOR before a write frees the list it evaluated, and a RETURN of an element or of the list returns a copy" {
+    try runShapes("FOR", &.{
+        .{ .query = "WITH $rows AS rows FOR r IN rows CREATE (:U {id: r.id})", .rows_param = true, .checks = &.{
             .{ .query = "MATCH (u:U) RETURN u.id", .want = &.{ "1", "2", "3" } },
         } },
-        .{ .query = "WITH $rows AS rows UNWIND rows AS r CREATE (:U {id: r.id, name: r.name})", .rows_param = true, .checks = &.{
+        .{ .query = "WITH $rows AS rows FOR r IN rows CREATE (:U {id: r.id, name: r.name})", .rows_param = true, .checks = &.{
             .{ .query = "MATCH (u:U) RETURN u.id, u.name", .want = &.{ "1|n1", "2|n2", "3|n3" } },
         } },
-        .{ .query = "WITH 1 AS one UNWIND [5, 6, 7] AS u MATCH (n:G) WHERE n.i = u SET n.x = 1", .checks = &gx(&.{ "5", "6", "7" }) },
-        .{ .query = "WITH [5, 6] AS l UNWIND l AS u MATCH (n:G) WHERE n.i = u SET n.x = 1", .checks = &gx(&.{ "5", "6" }) },
-        .{ .query = "WITH [5, 6] AS l UNWIND l AS u MATCH (n:G) WHERE n.i = u SET n.x = 1 RETURN u AS u, l AS l", .want = &.{ "5|[5;6]", "6|[5;6]" }, .checks = &gx(&.{ "5", "6" }) },
-        .{ .query = "WITH 1 AS one UNWIND [[5, 6], [7]] AS u MATCH (n:G) WHERE n.i IN u SET n.x = 1 RETURN u AS u, n.i AS i", .want = &.{ "[5;6]|5", "[5;6]|6", "[7]|7" }, .checks = &gx(&.{ "5", "6", "7" }) },
-        .{ .query = "WITH 1 AS one UNWIND [toUpper('a'), toUpper('b')] AS u CREATE (:U {id: u})", .checks = &.{
+        .{ .query = "WITH 1 AS one FOR u IN [5, 6, 7] MATCH (n:G) WHERE n.i = u SET n.x = 1", .checks = &gx(&.{ "5", "6", "7" }) },
+        .{ .query = "WITH [5, 6] AS l FOR u IN l MATCH (n:G) WHERE n.i = u SET n.x = 1", .checks = &gx(&.{ "5", "6" }) },
+        .{ .query = "WITH [5, 6] AS l FOR u IN l MATCH (n:G) WHERE n.i = u SET n.x = 1 RETURN u AS u, l AS l", .want = &.{ "5|[5;6]", "6|[5;6]" }, .checks = &gx(&.{ "5", "6" }) },
+        .{ .query = "WITH 1 AS one FOR u IN [[5, 6], [7]] MATCH (n:G) WHERE n.i IN u SET n.x = 1 RETURN u AS u, n.i AS i", .want = &.{ "[5;6]|5", "[5;6]|6", "[7]|7" }, .checks = &gx(&.{ "5", "6", "7" }) },
+        .{ .query = "WITH 1 AS one FOR u IN [toUpper('a'), toUpper('b')] CREATE (:U {id: u})", .checks = &.{
             .{ .query = "MATCH (u:U) RETURN u.id", .want = &.{ "A", "B" } },
         } },
-        .{ .query = "WITH 1 AS one UNWIND [{k: 5}, {k: 6}] AS m MATCH (n:G) WHERE n.i = m.k SET n.x = 1 RETURN m AS m", .want = &.{ "{k:5}", "{k:6}" }, .checks = &gx(&.{ "5", "6" }) },
+        .{ .query = "WITH 1 AS one FOR m IN [{k: 5}, {k: 6}] MATCH (n:G) WHERE n.i = m.k SET n.x = 1 RETURN m AS m", .want = &.{ "{k:5}", "{k:6}" }, .checks = &gx(&.{ "5", "6" }) },
     });
 }
 

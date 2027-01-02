@@ -141,6 +141,7 @@ MATCH (n) RETURN count(n)
 -- Group by label
 MATCH (n)
 RETURN labels(n) AS label, count(n) AS count
+GROUP BY label
 ORDER BY count DESC
 
 -- Average property value
@@ -150,6 +151,7 @@ RETURN avg(p.age) AS average_age
 -- Collect values
 MATCH (p:Person)-[:KNOWS]->(f)
 RETURN p.name, collect(f.name) AS friends
+GROUP BY p.name
 ```
 
 ## Type Constructors

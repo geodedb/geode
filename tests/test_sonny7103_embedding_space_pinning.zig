@@ -20,7 +20,7 @@
 //      created with none records the dimension of its first vector.
 //   3. The recorded dimension survives a restart and the deletion of every
 //      vector, and the executor write paths (CREATE, MERGE property map,
-//      MERGE ON CREATE SET, MATCH ... SET n.p, SET n = {...}, UNWIND ...
+//      MERGE ON CREATE SET, MATCH ... SET n.p, SET n = {...}, FOR ...
 //      CREATE, and a numeric list literal, which the index and knn() take as
 //      a vector) refuse another dimension, store nothing, and accept the
 //      pinned one.
@@ -76,7 +76,7 @@ const write_paths = [_]WritePath{
     .{ .name = "CREATE, list literal", .q = "CREATE (:PE7103 {k: {k}, emb: {v}})" },
     .{ .name = "MERGE property map", .q = "MERGE (n:PE7103 {k: {k}, emb: vectorf32({v})})" },
     .{ .name = "MERGE ON CREATE SET", .q = "MERGE (n:PE7103 {k: {k}}) ON CREATE SET n.emb = vectorf32({v})" },
-    .{ .name = "UNWIND ... CREATE", .q = "UNWIND [1, 2] AS i CREATE (:PE7103 {k: {k} + i * 1000, emb: vectorf32({v})})" },
+    .{ .name = "FOR ... CREATE", .q = "FOR i IN [1, 2] CREATE (:PE7103 {k: {k} + i * 1000, emb: vectorf32({v})})" },
     .{ .name = "MATCH ... SET n.p", .q = "MATCH (n:PE7103) WHERE n.k = 0 SET n.emb = vectorf32({v}), n.w = {k}" },
     .{ .name = "MATCH ... SET n = {...}", .q = "MATCH (n:PE7103) WHERE n.k = 0 SET n = {k: 0, w: {k}, emb: vectorf32({v})}" },
     .{ .name = "MATCH ... SET n.p, list", .q = "MATCH (n:PE7103) WHERE n.k = 0 SET n.emb = {v}, n.w = {k}" },

@@ -214,7 +214,7 @@ const Walker = struct {
             // Statements that hold queries or statements, run as parts of
             // their own: a PROFILE's statement, a transaction body, a VALUES
             // continuation, a FOR body, the parts of a set operation.
-            .Query, .Union, .Intersect, .Except, .For, .Values, .Profile, .StartTransaction => w.payload(s, counts),
+            .Query, .Union, .For, .Values, .Profile, .StartTransaction => w.payload(s, counts),
             // SONNY-2751: the security DDL changes stored security state (the
             // `__geode_security` graph), not graph data. It counted as a read,
             // so a read-only request ran CREATE USER, GRANT or CREATE POLICY.
@@ -422,16 +422,16 @@ fn queryField(comptime name: []const u8) QueryField {
         .{ "remove_clauses", .write_update }, .{ "delete_items", .write_delete },                .{ "call_clause", .call },
         .{ "next_query", .part },             .{ "initial_call_subquery", .part_call_subquery }, .{ "for_statement", .part_for },
         .{ "cte_list", .nested },             .{ "let_bindings", .walk },                        .{ "inline_let_bindings", .walk },
-        .{ "optional_match", .walk },         .{ "match", .walk },                               .{ "unwind_clause", .walk },
-        .{ "where_clause", .walk },           .{ "filter_clause", .walk },                       .{ "with_clause", .walk },
-        .{ "group_by", .walk },               .{ "having", .walk },                              .{ "ret", .walk },
-        .{ "order_by", .walk },               .{ "limit", .walk },                               .{ "offset", .walk },
-        .{ "limit_param", .walk },            .{ "offset_param", .walk },                        .{ "path_variable", .walk },
-        .{ "has_recursive_cte", .walk },      .{ "is_initial_with", .walk },                     .{ "initial_with", .walk },
-        .{ "initial_where", .walk },          .{ "pre_with_where", .walk },                      .{ "with_where", .walk },
-        .{ "chained_write", .walk },          .{ "split_create", .walk },                        .{ "select_projection", .walk },
-        .{ "optional_where", .walk },         .{ "set_clause_ends", .walk },                     .{ "detach_delete", .walk },
-        .{ "match_clauses", .walk },          .{ "return_grouping", .walk },
+        .{ "optional_match", .walk },         .{ "match", .walk },                               .{ "where_clause", .walk },
+        .{ "filter_clause", .walk },          .{ "with_clause", .walk },                         .{ "group_by", .walk },
+        .{ "having", .walk },                 .{ "ret", .walk },                                 .{ "order_by", .walk },
+        .{ "limit", .walk },                  .{ "offset", .walk },                              .{ "limit_param", .walk },
+        .{ "offset_param", .walk },           .{ "path_variable", .walk },                       .{ "has_recursive_cte", .walk },
+        .{ "is_initial_with", .walk },        .{ "initial_with", .walk },                        .{ "initial_where", .walk },
+        .{ "pre_with_where", .walk },         .{ "with_where", .walk },                          .{ "chained_write", .walk },
+        .{ "split_create", .walk },           .{ "select_projection", .walk },                   .{ "optional_where", .walk },
+        .{ "set_clause_ends", .walk },        .{ "detach_delete", .walk },                       .{ "match_clauses", .walk },
+        .{ "return_grouping", .walk },
     };
     for (roles) |r| {
         if (std.mem.eql(u8, r[0], name)) return r[1];
@@ -532,6 +532,8 @@ const ExprFinder = struct {
 pub fn namesVariable(e: *const ast.Expr) bool {
     return switch (e.*) {
         .Ident, .PropertyAccess, .HasLabel => true,
+        // Their patterns name variables too, as plain strings.
+        .Exists, .PatternCount, .PatternComp, .ShortestPath => true,
         else => false,
     };
 }

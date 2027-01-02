@@ -28,6 +28,9 @@ const catalog_mod = @import("../schema/catalog.zig");
 // row-materialization boundary (right before g_path_rows_materialized ticks),
 // so a runaway/abandoned planned read aborts within one row of the trip.
 const read_budget = @import("../read_budget.zig");
+const read_shape = @import("read_shape.zig");
+const order_key_columns = @import("order_key_columns.zig");
+const row_region = @import("row_region.zig");
 
 // Task 1.5 / GAP-0806: interior-dupe scratch allocator resolver. Mirrors
 // `match_operations.scratchAllocatorOr` — when a per-query arena is installed
@@ -51,7 +54,8 @@ inline fn scratchOr(fallback: std.mem.Allocator) std.mem.Allocator {
 /// the write budget's detached-box estimate (a tripwire, not a ledger); the
 /// arena releases nothing until the statement ends, so nothing is credited.
 fn chargeScratchInterior(graph_name: []const u8, labels: []const []const u8, props: *const graph_store.CompactPropertyMap, label: ?[]const u8) void {
-    if (query_arena.currentScratchAllocator() == null) return;
+    // A row region's arena is metered.
+    if (query_arena.currentScratchAllocator() == null or row_region.active()) return;
     var total: u64 = graph_name.len;
     if (label) |l| total += l.len;
     for (labels) |l| total += l.len + @sizeOf([]const u8);
@@ -103,7 +107,6 @@ pub const OpKind = enum {
     CallSubquery,
     Create,
     Merge,
-    Unwind,
     Set,
     Remove,
     Delete,
@@ -671,7 +674,14 @@ fn executeProfiledInScope(
             else => unreachable,
         } orelse unreachable;
 
-        const with_stage = stripWithExecutionModifiers(with_clause);
+        var with_stage = stripWithExecutionModifiers(with_clause);
+        var with_order: ?ast.OrderBy = if (with_clause.order_by) |o| o.* else null;
+        var extended = if (with_order == null or with_clause.distinct) null else try order_key_columns.extend(allocator, result.columns, with_stage.items, q.withStageGroupBy(), execution.withStageHaving(q.*), with_order.?);
+        defer if (extended) |*e| e.deinit();
+        if (extended) |e| {
+            with_stage.items = e.items;
+            with_order = e.order;
+        }
         const input_rows = result.rows.len;
         const start_ns = nowNs();
         // SONNY-2667: a HAVING without a GROUP BY is a WHERE after RETURN, so it
@@ -691,9 +701,9 @@ fn executeProfiledInScope(
             const op_index = nextOpIndex(trace.ops, .Distinct, &distinct_occurrence) orelse unreachable;
             try applyDistinctStage(allocator, &result, &trace.ops[op_index]);
         }
-        if (with_clause.order_by) |order_ptr| {
+        if (with_order) |order| {
             const op_index = nextOpIndex(trace.ops, .Sort, &sort_occurrence) orelse unreachable;
-            try applySortStage(allocator, &result, order_ptr.*, with_clause.items, &trace.ops[op_index]);
+            try applySortStage(allocator, &result, order, with_stage.items, &trace.ops[op_index]);
         }
         if (with_clause.limit != null or with_clause.offset != null or with_clause.limit_param != null or with_clause.offset_param != null) {
             const op_index = nextOpIndex(trace.ops, .Limit, &limit_occurrence) orelse unreachable;
@@ -709,6 +719,7 @@ fn executeProfiledInScope(
                 &trace.ops[op_index],
             );
         }
+        if (extended) |e| try order_key_columns.drop(allocator, &result, e.count);
         if (withStageWhere(q) != null) {
             const op_index = nextOpIndex(trace.ops, .Filter, &filter_occurrence) orelse unreachable;
             try applyResultFilters(
@@ -748,6 +759,7 @@ fn executeProfiledInScope(
         // `result` takes it over below.
         var projected_taken = false;
         errdefer if (!projected_taken) projected.deinit(allocator);
+        try result_utils.nameReturnColumns(allocator, &projected, q.ret.items);
         // GAP-0535: the final projection is the result handed to the caller —
         // make it fully OWN its row values (adopt provably-fresh call results,
         // deep-duplicate everything else) so ExecutionResult.deinit is
@@ -1530,16 +1542,30 @@ const VarLenExec = struct {
     param_names: []const []const u8,
     param_values: []const Value,
     rows: *std.ArrayList([]Value),
+    /// SKIP + LIMIT when the rows are returned as found: the walk stops there.
+    max_rows: ?usize,
     owned_entities: *OwnedGraphEntities,
 
-    const max_iterations: u64 = 10_000;
-    const max_queue_size: usize = 5_000;
+    /// About what a queued path of `depth` steps holds.
+    fn itemBytes(depth: u32) u64 {
+        return @sizeOf(VarLenBfsItem) + 24 * (@as(u64, depth) + 1);
+    }
+
+    /// Whether a path at `slot` can be extended.
+    fn expandable(self: *VarLenExec, slot: u64) !bool {
+        const edges = try collectHopEdges(self.allocator, self.adapter, self.graph_name, slot, self.dir);
+        defer self.allocator.free(edges);
+        return edges.len > 0;
+    }
 
     /// Emit one endpoint row for a qualifying path, applying the endpoint
     /// label/prop filter first (mirrors the oracle's right-node filter at
     /// emission time). The shared seed node is bound once per seed; the
     /// endpoint node is materialized per row.
     fn emit(self: *VarLenExec, seed_node: *graph_store.Node, endpoint_slot: u64) !void {
+        // As `PathIterator`: what an emitted path leaves in the arena.
+        read_budget.charge(read_budget.keptPerPath(self.max_len));
+        try read_budget.check();
         if (!try nodeMatchesPatternBySlot(self.allocator, self.adapter, self.graph_name, endpoint_slot, self.hop.right, self.param_names, self.param_values, self.context)) {
             return;
         }
@@ -1569,10 +1595,15 @@ const VarLenExec = struct {
         try appendRow(self.allocator, self.rows, row);
     }
 
-    fn cloneNodeSet(self: *VarLenExec, src: *const std.AutoHashMapUnmanaged(u64, void)) !std.AutoHashMapUnmanaged(u64, void) {
+    fn hasEnoughRows(self: *const VarLenExec) bool {
+        const max = self.max_rows orelse return false;
+        return self.rows.items.len >= max;
+    }
+
+    fn cloneNodeSet(heap: std.mem.Allocator, src: *const std.AutoHashMapUnmanaged(u64, void)) !std.AutoHashMapUnmanaged(u64, void) {
         var dst: std.AutoHashMapUnmanaged(u64, void) = .empty;
-        errdefer dst.deinit(self.allocator);
-        try dst.ensureTotalCapacity(self.allocator, src.count() + 1);
+        errdefer dst.deinit(heap);
+        try dst.ensureTotalCapacity(heap, src.count() + 1);
         var it = src.keyIterator();
         while (it.next()) |k| dst.putAssumeCapacity(k.*, {});
         return dst;
@@ -1592,17 +1623,18 @@ const VarLenExec = struct {
         const seed_node = try materializeNode(self.allocator, self.graph_name, seed_slot);
         try self.owned_entities.adoptNode(seed_node);
 
+        const heap = read_budget.walk_heap;
         var queue: std.ArrayList(VarLenBfsItem) = .empty;
         var front: usize = 0;
         defer {
-            for (queue.items[front..]) |*it| it.node_set.deinit(self.allocator);
-            queue.deinit(self.allocator);
+            for (queue.items[front..]) |*it| it.node_set.deinit(heap);
+            queue.deinit(heap);
         }
         var seed_set: std.AutoHashMapUnmanaged(u64, void) = .empty;
         {
-            errdefer seed_set.deinit(self.allocator);
-            try seed_set.put(self.allocator, seed_slot, {});
-            try queue.append(self.allocator, .{ .last = seed_slot, .depth = 0, .node_set = seed_set });
+            errdefer seed_set.deinit(heap);
+            try seed_set.put(heap, seed_slot, {});
+            try queue.append(heap, .{ .last = seed_slot, .depth = 0, .node_set = seed_set });
         }
 
         // pending_zero_path: min_len==0 emits the seed itself (0-length path).
@@ -1610,18 +1642,26 @@ const VarLenExec = struct {
             try self.emit(seed_node, seed_slot);
         }
 
-        var iteration_count: u64 = 0;
-        while (front < queue.items.len) {
-            iteration_count += 1;
-            const queue_len = queue.items.len - front;
-            if (iteration_count > max_iterations or queue_len > max_queue_size) break;
+        // As `execution.PathIterator`: no partial answer.
+        var walk: read_budget.Walk = .{};
+        defer walk.deinit();
+        while (front < queue.items.len and !self.hasEnoughRows()) {
+            try walk.expand();
 
             var current = queue.items[front];
             front += 1;
             // SONNY-6498: the dequeued path's node set, when expanding it
             // fails (the queue's defer frees only what is still queued).
-            errdefer current.node_set.deinit(self.allocator);
+            errdefer current.node_set.deinit(heap);
             const depth = current.depth;
+            walk.release(itemBytes(depth));
+            // The consumed slots are reclaimed: the queue holds what is left.
+            if (front > queue.items.len / 2) {
+                const left = queue.items.len - front;
+                std.mem.copyForwards(VarLenBfsItem, queue.items[0..left], queue.items[front..]);
+                queue.items.len = left;
+                front = 0;
+            }
 
             // At max depth: never expand further. Emit if depth>=min_len
             // (mirrors the oracle's dequeue early-return branch; for max>=1 this
@@ -1631,7 +1671,7 @@ const VarLenExec = struct {
                 if (depth >= self.min_len) {
                     try self.emit(seed_node, current.last);
                 }
-                current.node_set.deinit(self.allocator);
+                current.node_set.deinit(heap);
                 continue;
             }
 
@@ -1654,17 +1694,24 @@ const VarLenExec = struct {
                 if (meets_min) {
                     try self.emit(seed_node, next);
                 }
-                if (!reached_max) {
-                    var new_set = try self.cloneNodeSet(&current.node_set);
-                    errdefer new_set.deinit(self.allocator);
-                    try new_set.put(self.allocator, next, {});
-                    try queue.append(self.allocator, .{ .last = next, .depth = new_depth, .node_set = new_set });
+                if (!reached_max and try self.expandable(next)) {
+                    try walk.hold(itemBytes(new_depth));
+                    var new_set = try cloneNodeSet(heap, &current.node_set);
+                    errdefer new_set.deinit(heap);
+                    try new_set.put(heap, next, {});
+                    try queue.append(heap, .{ .last = next, .depth = new_depth, .node_set = new_set });
                 }
             }
-            current.node_set.deinit(self.allocator);
+            current.node_set.deinit(heap);
         }
     }
 };
+
+fn varLenRowLimit(q: *const ast.Query, context: ExecutionContext) !?usize {
+    if (q.order_by != null or q.ret.distinct or q.returnStageGroupBy() != null or hasAggregationItems(q.ret.items)) return null;
+    const window = try execution.queryWindow(q.*, context);
+    return (window.limit orelse return null) +| window.start;
+}
 
 fn executeVarLengthEndpoint(
     allocator: std.mem.Allocator,
@@ -1733,10 +1780,12 @@ fn executeVarLengthEndpoint(
         .param_names = param_names,
         .param_values = param_values,
         .rows = &rows,
+        .max_rows = try varLenRowLimit(q, context),
         .owned_entities = owned_entities,
     };
 
     for (start_slots) |seed_slot| {
+        if (exec.hasEnoughRows()) break;
         try exec.runSeed(seed_slot);
     }
 
@@ -1860,6 +1909,12 @@ fn slotPropertyAsHashKey(
     return key.written();
 }
 
+// CANARY: REQ=REQ-AUDIT-ELEMENT-MEMORY; FEATURE="NodeProduct"; ASPECT=NodeReadOnce; STATUS=TESTED; TEST=tests/test_audit_query_review_server.zig; OWNER=engine; UPDATED=2026-12-24
+/// The nodes a product of node patterns has read, by slot: a node is read once
+/// and every row shares it. It was read again for every combination, and a
+/// product a WHERE rejected entirely still held 2 KB of each.
+const ProductNodes = std.AutoHashMapUnmanaged(u64, *graph_store.Node);
+
 fn materializeMultiChainRow(
     allocator: std.mem.Allocator,
     q: *const ast.Query,
@@ -1871,14 +1926,19 @@ fn materializeMultiChainRow(
     param_values: []const Value,
     rows: *std.ArrayList([]Value),
     owned_entities: *OwnedGraphEntities,
+    nodes: *ProductNodes,
 ) !void {
     const binding_values = try allocator.alloc(Value, plan.binding_names.len);
     defer allocator.free(binding_values);
     for (binding_values) |*v| v.* = .{ .Null = {} };
 
     for (slot_ids, binding_indices) |slot_id, bind_idx| {
-        const node = try materializeNode(allocator, plan.graph_name, slot_id);
-        try owned_entities.adoptNode(node);
+        const node = nodes.get(slot_id) orelse read: {
+            const node = try materializeNode(allocator, plan.graph_name, slot_id);
+            try owned_entities.adoptNode(node);
+            try nodes.put(allocator, slot_id, node);
+            break :read node;
+        };
         if (bind_idx < binding_values.len) {
             binding_values[bind_idx] = .{ .Node = node };
         }
@@ -1913,6 +1973,7 @@ fn nestedLoopCartesian(
     param_values: []const Value,
     rows: *std.ArrayList([]Value),
     owned_entities: *OwnedGraphEntities,
+    nodes: *ProductNodes,
     slot_combo: []u64,
     depth: usize,
     cap: ?usize,
@@ -1920,13 +1981,13 @@ fn nestedLoopCartesian(
     // GAP residual: early-exit at offset+limit on the pure-cartesian path.
     if (cap) |c| if (rows.items.len >= c) return;
     if (depth == all_slots.len) {
-        try materializeMultiChainRow(allocator, q, context, plan, slot_combo, chain_binding_indices, param_names, param_values, rows, owned_entities);
+        try materializeMultiChainRow(allocator, q, context, plan, slot_combo, chain_binding_indices, param_names, param_values, rows, owned_entities, nodes);
         return;
     }
     for (all_slots[depth]) |slot_id| {
         if (cap) |c| if (rows.items.len >= c) return;
         slot_combo[depth] = slot_id;
-        try nestedLoopCartesian(allocator, q, context, plan, all_slots, chain_binding_indices, param_names, param_values, rows, owned_entities, slot_combo, depth + 1, cap);
+        try nestedLoopCartesian(allocator, q, context, plan, all_slots, chain_binding_indices, param_names, param_values, rows, owned_entities, nodes, slot_combo, depth + 1, cap);
     }
 }
 
@@ -1955,6 +2016,8 @@ fn executeMultiChainHashJoin(
     }
 
     const n_chains = q.match.chains.len;
+    var nodes: ProductNodes = .empty;
+    defer nodes.deinit(allocator);
 
     // Collect chain variables (may be null for anonymous patterns).
     const chain_vars = try allocator.alloc(?[]const u8, n_chains);
@@ -2078,7 +2141,7 @@ fn executeMultiChainHashJoin(
                 for (matching.items) |slot_a| {
                     const slot_ids = [2]u64{ slot_a, slot_b };
                     const bind_ids = [2]usize{ bind_a, bind_b };
-                    try materializeMultiChainRow(allocator, q, context, plan, &slot_ids, &bind_ids, param_names, param_values, &rows, owned_entities);
+                    try materializeMultiChainRow(allocator, q, context, plan, &slot_ids, &bind_ids, param_names, param_values, &rows, owned_entities, &nodes);
                 }
             }
         } else {
@@ -2089,7 +2152,7 @@ fn executeMultiChainHashJoin(
                     if (materialize_cap) |cap| if (rows.items.len >= cap) break :outer;
                     const slot_ids = [2]u64{ slot_a, slot_b };
                     const bind_ids = [2]usize{ bind_a, bind_b };
-                    try materializeMultiChainRow(allocator, q, context, plan, &slot_ids, &bind_ids, param_names, param_values, &rows, owned_entities);
+                    try materializeMultiChainRow(allocator, q, context, plan, &slot_ids, &bind_ids, param_names, param_values, &rows, owned_entities, &nodes);
                 }
             }
         }
@@ -2097,7 +2160,7 @@ fn executeMultiChainHashJoin(
         // N-chain (>2): recursive nested-loop cartesian.
         const slot_combo = try allocator.alloc(u64, n_chains);
         defer allocator.free(slot_combo);
-        try nestedLoopCartesian(allocator, q, context, plan, all_slots, chain_binding_indices, param_names, param_values, &rows, owned_entities, slot_combo, 0, materialize_cap);
+        try nestedLoopCartesian(allocator, q, context, plan, all_slots, chain_binding_indices, param_names, param_values, &rows, owned_entities, &nodes, slot_combo, 0, materialize_cap);
     }
 
     const tracked = owned_entities.nodes.items.len > 0 or owned_entities.edges.items.len > 0;
@@ -2355,7 +2418,7 @@ fn analyzeExpressionsForProjection(
     if (q.call_clause != null or q.initial_call_subquery != null or
         q.next_query != null or q.cte_list != null or
         q.create_pattern != null or q.merge_statement != null or
-        q.unwind_clause != null or q.for_statement != null)
+        q.for_statement != null)
     {
         failed.* = true;
         return;
@@ -3340,18 +3403,10 @@ fn resolveExternalNodeId(
 }
 
 fn buildColumns(allocator: std.mem.Allocator, items: []const ast.ReturnItem) !struct { columns: [][]const u8, buffer: []u8 } {
-    var names = try std.ArrayList([]const u8).initCapacity(allocator, items.len);
-    defer names.deinit(allocator);
+    const names = try result_utils.generateUniqueColumnNames(allocator, items);
+    defer result_utils.freeColumnNames(allocator, names);
 
-    for (items) |item| {
-        const name = item.alias orelse switch (item.expr) {
-            .Ident => |ident| ident.orig,
-            else => "column",
-        };
-        try names.append(allocator, name);
-    }
-
-    const columns = try execution.allocateColumnStrings(allocator, names.items);
+    const columns = try execution.allocateColumnStrings(allocator, names);
     return .{ .columns = columns.columns, .buffer = columns.buffer };
 }
 
@@ -3409,11 +3464,21 @@ fn buildBindingRow(
     const row = try allocator.alloc(Value, total_values);
     errdefer allocator.free(row);
 
-    for (binding_values, 0..) |value, idx| {
-        row[idx] = value;
-    }
-    for (q.inline_let_bindings, 0..) |binding, idx| {
-        row[binding_values.len + idx] = try eval.evalExpr(allocator, binding.value, env);
+    @memcpy(row[0..binding_values.len], binding_values);
+    if (q.inline_let_bindings.len == 0) return row;
+
+    // Each definition reads the ones before it, as after any other MATCH
+    // (`match_operations`).
+    const names = try allocator.alloc([]const u8, total_values);
+    defer allocator.free(names);
+    @memcpy(names[0..binding_values.len], env.names[0..binding_values.len]);
+    var extended = env;
+    extended.owned = false;
+    for (q.inline_let_bindings, binding_values.len..) |binding, at| {
+        extended.names = names[0..at];
+        extended.values = row[0..at];
+        names[at] = binding.variable;
+        row[at] = try eval.evalExpr(value_utilities.lentAllocator(allocator), binding.value, extended);
     }
 
     return row;
@@ -3478,8 +3543,8 @@ fn applyResultFilters(
             .allocator = allocator,
             .exec_context = @constCast(&context),
         };
-        const passes_where = if (where_expr) |expr| truthyPredicate(try eval.evalExpr(value_utilities.lentAllocator(allocator), expr, env)) else true;
-        k.* = passes_where and if (filter_expr) |expr| truthyPredicate(try eval.evalExpr(value_utilities.lentAllocator(allocator), expr, env)) else true;
+        const passes_where = if (where_expr) |expr| truthyPredicate(try eval.evalCondition(expr, env)) else true;
+        k.* = passes_where and if (filter_expr) |expr| truthyPredicate(try eval.evalCondition(expr, env)) else true;
     }
     for (result.rows, keep) |row, k| {
         if (k) filtered_rows.appendAssumeCapacity(row);
@@ -3683,7 +3748,7 @@ fn ensureBinding(
 
     try names.ensureUnusedCapacity(allocator, 1);
     try kinds.ensureUnusedCapacity(allocator, 1);
-    names.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "__planned_{s}_{d}", .{ prefix, ordinal }));
+    names.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "\x00planned_{s}_{d}", .{ prefix, ordinal }));
     kinds.appendAssumeCapacity(kind);
     return names.items.len - 1;
 }
@@ -4046,15 +4111,11 @@ fn appendLegacyPlanOps(
         try appendLegacyPlanOps(allocator, ops, call_subquery);
     }
 
-    if (q.unwind_clause != null) {
-        try ops.append(allocator, .{ .kind = .Unwind });
-    }
-
     if (q.path_variable != null) {
         try ops.append(allocator, .{ .kind = .PathCapture });
     }
 
-    if (q.match.chains.len == 0 and q.unwind_clause == null and q.initial_call_subquery == null) {
+    if (q.match.chains.len == 0 and q.initial_call_subquery == null) {
         try ops.append(allocator, .{ .kind = .ConstProjection, .est_rows = 1 });
     }
 
@@ -4170,7 +4231,14 @@ fn appendLegacyPlanOps(
 
 fn isAllSimpleNodeMultiChain(q: *const ast.Query) bool {
     if (q.match.chains.len < 2) return false;
+    // A path over one node is bound by the join over bindings only; the hash
+    // join here joins node slots and read the path NULL.
+    if (q.path_variable != null) return false;
+    // Nor does it apply a WITH: the RETURN was evaluated over the slots, so
+    // the WITH's names read NULL.
+    if (q.with_clause != null and !q.is_initial_with) return false;
     for (q.match.chains) |chain| {
+        if (chain.name != null) return false;
         if (chain.is_optional or chain.is_shortest or chain.path_mode != .walk) return false;
         if (chain.hops.len > 0) return false;
         // SONNY-6498: a property value that reads another chain's variable
@@ -4200,17 +4268,19 @@ pub fn isStorageNativeReadShape(q: *const ast.Query) bool {
 }
 
 fn isStorageNativeQuery(q: *const ast.Query) bool {
-    if (q.next_query != null) return false;
+    if (q.next_query != null or !read_shape.covers(.planned, q.*)) return false;
     // SONNY-6335 (3): an inline map on an FLE-encrypted field compares as
     // WHERE reads it, in the executor (`propsMatch` compares stored bytes).
     if (pattern_helpers.patternMapsNameEncryptedField(q.match)) return false;
+    // `propsMatch` reads a property map with no variable bound.
+    if (pattern_helpers.propertiesReadPattern(q.match)) return false;
     // A `WITH … FOR …` shape must NOT be served as a plain WITH projection —
     // the storage-native path would drop the FOR body entirely (write loss for
     // `WITH … FOR … CREATE`, and a collapsed one-row result for a read-bodied
     // FOR). Route it to the executeForWithBindings path instead. Mirrors the 4
     // sibling gates (:2157/:3680/:3848/:3932).
     if (q.for_statement != null) return false;
-    if (q.unwind_clause != null or q.create_pattern != null) return false;
+    if (q.create_pattern != null) return false;
     if (q.call_clause != null or q.initial_call_subquery != null or q.merge_statement != null) return false;
     if (q.path_variable != null or q.has_recursive_cte) return false;
     if (q.set_clauses.len != 0 or q.remove_clauses.len != 0 or q.delete_items.len != 0) return false;
@@ -4338,7 +4408,7 @@ fn coveredOptionalLeftOuter(q: *const ast.Query) bool {
     // Structural rejects (mirror isStorageNativeQuery's early guards so this
     // predicate is self-contained and safe to call standalone).
     if (q.next_query != null) return false;
-    if (q.unwind_clause != null or q.create_pattern != null) return false;
+    if (q.create_pattern != null) return false;
     if (q.call_clause != null or q.initial_call_subquery != null or q.merge_statement != null) return false;
     if (q.path_variable != null or q.has_recursive_cte) return false;
     if (q.set_clauses.len != 0 or q.remove_clauses.len != 0 or q.delete_items.len != 0) return false;
@@ -4422,7 +4492,7 @@ fn coveredVarLengthEndpoint(q: *const ast.Query) bool {
     // Structural rejects (mirror coveredOptionalLeftOuter so this predicate is
     // self-contained and safe to call standalone).
     if (q.next_query != null) return false;
-    if (q.unwind_clause != null or q.create_pattern != null) return false;
+    if (q.create_pattern != null) return false;
     if (q.call_clause != null or q.initial_call_subquery != null or q.merge_statement != null) return false;
     if (q.path_variable != null or q.has_recursive_cte) return false;
     if (q.set_clauses.len != 0 or q.remove_clauses.len != 0 or q.delete_items.len != 0) return false;

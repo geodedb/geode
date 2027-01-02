@@ -151,7 +151,7 @@ RETURN s1.hostname AS client,
 MATCH (s:Server)
 WITH s.zone AS zone, collect(s) AS servers
 RETURN zone,
-       count(servers) AS server_count,
+       size(servers) AS server_count,
        [s IN servers | s.ip_address] AS ip_addresses,
        [s IN servers | ip_netmask(s.ip_address, 24)] AS subnets
 ORDER BY server_count DESC;

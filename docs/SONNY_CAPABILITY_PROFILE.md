@@ -283,7 +283,7 @@ EXPLAIN/PROFILE support (`docs/DISTRIBUTED_QUERY_COORDINATION.md:10`).
 SONNY-7103 a vector index's dimension is pinned at `CREATE INDEX` (declared
 `WITH (dimension = N)`, else taken from the vectors it covers) or by its first
 vector, recorded in its catalog row beside the metric, and re-armed from the
-row after a restart: every write path (executor CREATE, MERGE, SET, UNWIND, the
+row after a restart: every write path (executor CREATE, MERGE, SET, FOR, the
 QUIC fast paths and `/*+BATCH*/` bulk MERGE) and knn()'s query vector refuse
 another dimension (22000), even with every vector deleted. A row from a catalog
 written before SONNY-7103 records no dimension; it is pinned from the index's

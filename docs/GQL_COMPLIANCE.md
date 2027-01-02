@@ -1,6 +1,6 @@
 # GQL ISO/IEC 39075:2024 Compliance Guide
 
-Geode passes **120/120 cases of its ISO/IEC 39075:2024 GQL conformance suite** (parse-only scope) (`tests/gql_iso_conformance.zig`), making it one of the most standards-aligned GQL implementations available. "100%" below refers to that named conformance suite — not a blanket claim of full ISO coverage; documented residual limits (e.g. recursive-CTE working-set model, no `SEARCH`/`CYCLE`, Cypher-only extensions intentionally excluded) are listed in this guide.
+Geode passes **120/120 cases of its ISO/IEC 39075:2024 GQL conformance suite** (parse-only scope) (`tests/gql_iso_conformance.zig`), making it one of the most standards-aligned GQL implementations available. "100%" below refers to that named conformance suite — not a blanket claim of full ISO coverage; documented residual limits (e.g. recursive-CTE working-set model, no `SEARCH`/`CYCLE`, Cypher-only forms such as `UNWIND` refused) are listed in this guide.
 
 ## 📊 Compliance Overview
 
@@ -97,7 +97,7 @@ a *delimited identifier* (`` `match` ``) may be any word. The lists are in
 
 Geode applies the rule to every name that binds or is referenced in a query
 — node, edge and path variables, `SET` / `REMOVE` / `DELETE` targets, `FOR`
-and `WITH ORDINALITY` / `OFFSET` variables, `UNWIND ... AS`, `LET`, `AS`
+and `WITH ORDINALITY` / `OFFSET` variables, `LET`, `AS`
 aliases (also on `YIELD` items), parameters (`$name`, session parameters),
 `VALUES` column names, CTE names and list-comprehension variables:
 
@@ -121,7 +121,7 @@ expression starts is still the construct it begins: a built-in call
 literal (`DURATION 'P1D'`), `LIST [...]`, or a niladic function
 (`CURRENT_DATE`, `SESSION_USER`, ...). Until SONNY-6564 the parser had the
 rule backwards: `RETURN MATCH` and `MATCH (match:X) RETURN match` parsed,
-while `SET` / `REMOVE` / `DELETE` / `FOR` / `UNWIND` / `LET` took only plain
+while `SET` / `REMOVE` / `DELETE` / `FOR` / `LET` took only plain
 identifiers, so `MATCH (type:T) SET type.x = 1` was a syntax error.
 
 **Documented non-conformances** (Geode extensions to 21.3 SR 18):
@@ -153,7 +153,9 @@ identifiers, so `MATCH (type:T) SET type.x = 1` was a syntax error.
    keys alone about 4,250 times in the harness specs, `n.value` 411 times, the
    labels `Product`, `Project` and `Next` about 120 times).
 3. **A delimited identifier may name a binding variable** (`` (`match`) ``):
-   21.3 makes a `<binding variable>` a `<regular identifier>`.
+   21.3 makes a `<binding variable>` a `<regular identifier>`. The one name
+   refused (0A000) as a variable or an alias is `` `*` ``: Geode reads it as the
+   `*` of `RETURN *`.
 4. **A double-quoted sequence where an expression starts is a string
    literal.** 21.3 makes a `<double quoted character sequence>` a
    `<delimited identifier>` as well as (21.2) a `<character string
@@ -359,6 +361,7 @@ OFFSET 20 LIMIT 10
 -- Grouping and aggregation
 MATCH (person:Person)-[:WORKS_AT]->(company:Company)
 RETURN company.name, COUNT(person) AS employees
+GROUP BY company.name
 ORDER BY employees DESC
 ```
 
@@ -373,7 +376,7 @@ before `NEXT` projects the rows the next statement continues from, with its
 (SONNY-6343).
 
 ```gql
-MATCH (n:Person) RETURN n.city AS city, count(*) AS c
+MATCH (n:Person) RETURN n.city AS city, count(*) AS c GROUP BY city
 NEXT MATCH (m:Person) WHERE m.city = city AND c > 1 RETURN m.name
 
 MATCH (n:Person) RETURN n.name AS name, n.age AS age ORDER BY age DESC LIMIT 3
@@ -388,12 +391,132 @@ level (it has no result table), and a `NEXT` after a `UNION`, `INTERSECT`,
 after `NEXT` (as after a `WITH`) instead of being refused (a known
 WITH-chain scoping defect). Covered by `zig build test-sonny6343-next-and-call`.
 
+### Set operation columns
+
+The operands of `UNION`, `EXCEPT` and `INTERSECT` must have the same set of
+column names, and cells are combined by name; the result keeps the left
+operand's column order (ISO/IEC 39075:2024 14.2 Syntax Rule 10, column
+name-equal; still to be confirmed by a conformance review). Different names are
+refused with 42000 and a message that lists both sides. A column without an
+alias has a derived name, the same on every executor: a property reference is
+named after the property (with the variable when two items share it), a
+variable after itself, a function call as written (`count(*)`, `sum(n.k)`,
+`count(DISTINCT n)`), and anything else `column`. Write the same alias on both
+sides where the expressions differ. The anchor and recursive term of a
+recursive CTE are still combined by position.
+
+Each operand owns its `ORDER BY`, `OFFSET` and `LIMIT`. Those after the last
+operand order and page the combined result: in the standard's grammar they are
+that operand's own, so put it in parentheses to page it alone. A parenthesised
+right operand holds one query.
+
+`WITH` (a Geode extension) groups implicitly: `WITH n.v AS k, count(*) AS c`
+groups by `k`. A `RETURN` mixing aggregates and other items needs `GROUP BY`.
+
+### Iterating a List with `FOR` (14.8)
+
+`FOR <variable> IN <list> [WITH ORDINALITY <v> | WITH OFFSET <v>]` makes one
+row per element, for each row it is given. It may start a statement, follow
+`MATCH`, `WITH`, `LET` or another `FOR`, stand before a write (`CREATE`,
+`INSERT`, `MERGE`, `MATCH ... SET` / `REMOVE` / `DELETE`), start any operand of
+`UNION`, `EXCEPT` and `INTERSECT`, and stand in a subquery (`EXISTS { FOR ...
+RETURN ... }` included) or in a CTE, its recursive term included.
+
+```gql
+FOR x IN [1, 2, 3] RETURN x;
+MATCH (n:Person) FOR tag IN n.tags RETURN n.name, tag;
+FOR x IN range(1, 4) CREATE (:Item {k: x});
+FOR x IN [1, 2, 3] FILTER x > 1 RETURN x;          -- 14.6 FILTER, not WHERE
+FOR x IN [1, 2, 3] FILTER x > 1 CREATE (:Item {k: x});
+FOR x IN [1, 2, 3] LET y = x * 10 FILTER y > 10 RETURN x, y;
+FOR x IN [1, 2] FOR y IN [x, 9] CREATE (:Item {x: x, y: y});
+FOR x IN [3, 1, 2] ORDER BY x LIMIT 2 CREATE (:Item {k: x});  -- 14.9
+FOR x IN [1, 2] MATCH (n:Item) FILTER n.k = x SET n.seen = true;
+FOR x IN [1, 2] RETURN x UNION ALL FOR x IN [2, 3] RETURN x;
+```
+
+- A NULL list and an empty list give no rows; a value that is no list is an
+  error (22G03).
+- 14.8 has no `WHERE`: `FOR x IN l WHERE ...` is 42000. Use `FILTER`, or
+  `WITH x WHERE ...`.
+- `ORDER BY`, `OFFSET` and `LIMIT` after the last operand of a set operation
+  apply to the whole operation.
+- Nulls sort first, with `ASC` and with `DESC`, in every `ORDER BY` (after
+  `RETURN`, `WITH` or `FOR`), unless `NULLS FIRST` or `NULLS LAST` says
+  otherwise. 16.17 SR 6 leaves the default to the implementation (IS001) but
+  wants the same one in every context.
+- A property map is a condition: `(n {k: v})` is `n.k = v` (16.3 SR 21), on a
+  quantified hop for every relationship of the path. A null value matches
+  nothing, not a stored null either (19.3); use `WHERE n.k IS NULL`. `MERGE`, a
+  Geode extension, refuses a null key (22004).
+- `FILTER` (14.6), `LET` (14.7), and `ORDER BY`, `OFFSET` and `LIMIT` (14.9)
+  may follow each `FOR`, any number, in any order, before a `RETURN`, a `MATCH`,
+  another `FOR` or a write. They run in the order written, and all of them
+  before the body writes anything. The page counts the rows of all the loops
+  before it. A condition that is NULL drops the row. An aggregate in one is
+  42803.
+- A `FOR`, and a `LET` after one, define new variables: a name the statement has
+  already bound is 42000.
+- The `MATCH` of `FOR ... MATCH ... <write>` is read for every row before
+  anything is written, as a `MATCH` with no `FOR` is: with one `:G` node, `FOR x
+  IN [1, 2, 3] MATCH (n:G) CREATE (:G {k: x})` creates three nodes. The writes
+  are then applied row by row, so a `MERGE` sees what an earlier row's `MERGE`
+  created, and a `SET` reads what an earlier row's `SET` wrote. (In a cluster see
+  [CLUSTER_WRITES.md](CLUSTER_WRITES.md).)
+- The list, the rows and the result count against the read or the write
+  budget (53200): one budget for the whole statement, however many rows a
+  `MATCH` or a `CALL { }` after the `FOR` runs for. What a row took to run is
+  freed after it; what the storage engine holds for the open transaction is not
+  counted, with or without a `FOR`.
+- Cancelling (57014): a `FOR` that writes stops between two rows and is undone,
+  and one that only reads between two rows of any step. A CANCEL frame (QUIC,
+  from another stream of the connection), a reset of the stream (gRPC) and
+  closing the connection all stop it.
+- Refused, never ignored: a write after `FOR ... WITH ...` (0A000; use `LET` and
+  `FILTER`); `LET $name` after a `FOR` (0A000); a `FILTER` between an `OPTIONAL
+  MATCH` and a write (0A000); a set operation in `EXISTS { FOR ... }` (0A000);
+  a `CALL { }` after a `FOR` followed by another `FOR` (0A000; write `WITH *`
+  between them) or by a write (0A000); and `FOR` as the first statement of
+  `COUNT { }` (42000).
+- `CALL` of a procedure after a `FOR`, or after a `MATCH`, `LET` or `WITH` that
+  follows one, runs once per row and extends the row with what it yields. A
+  name that a `CALL` yields or returns and the statement has already bound is
+  42000.
+
+**Names in a query.** A reference reads a variable that something before it
+binds, by its exact name; any other name is 42000, never NULL (20.12 SR 8). The
+message names the variable that differs only in case, if there is one. In `LET a
+= 1, b = a + 1` each definition reads the ones before it; one that reads its own
+name or a later one, a name defined twice, and a name that is bound already are
+42000 (14.7). An aggregate in a `LET` is 42803. A variable that holds a value
+cannot name an element of a pattern, in a subquery either (42000). After a
+`GROUP BY`, a sort key is made of grouping keys, returned names and aggregates;
+any other variable is 42000. A CTE's name can be read in every later part of its
+query, not in the later operands of a set operation, and no `LET`, `FOR` or
+pattern there, one in a subquery included, binds it again, nor does another CTE of its `WITH` (42000). `VALUES` has one distinct column name for
+each value of a row (42000 otherwise). A
+name that a `CALL` does not return, in its `YIELD` or, with no `YIELD`, in any
+later clause, is refused before the procedure runs. Known limits, refused with
+42000 although the name is bound: a `VALUES` column in the `FILTER` or `FOR`
+after `VALUES ... MATCH`, when a `LET` or `FOR` stands between (`VALUES (2) AS
+(v) MATCH (n) LET b = n.k FILTER b = v RETURN n`; write `FOR v IN [2] MATCH
+...`), and a name from before a `WITH * MATCH ... FOR` that a later `MATCH ...
+LET ... FILTER` passes on. The kind of an outer variable that a pattern in a
+subquery names is checked for each row, and a NULL passes: it matches nothing.
+Regression: `zig build test-audit-let-scope`, `test-audit-let-scope-server`.
+
+**`UNWIND` is not GQL.** It is Cypher's clause, and Geode refuses it with
+42000 in every position, naming `FOR x IN <list>`. `UNWIND` is an ordinary
+identifier (`MATCH (unwind:X) RETURN unwind`). Regression: `zig build
+test-audit-unwind-removed`.
+
 ### Common Table Expressions (`WITH [RECURSIVE]`)
 
-Geode executes both simple and recursive Common Table Expressions
-(ISO/IEC 39075:2024 §7.18). A CTE's result is bound under its name as a list
+Geode executes both simple and recursive Common Table Expressions. They are
+not in ISO/IEC 39075:2024 (its grammar has no `WITH` clause and no
+`RECURSIVE`); see [Geode extensions](#geode-extensions). A CTE's result is bound under its name as a list
 value (one map per produced row) and is reachable from the main query and, for
-recursive CTEs, from the recursive term via `UNWIND <cte> AS x`.
+recursive CTEs, from the recursive term via `FOR x IN <cte>`.
 
 ```gql
 -- Simple (non-recursive) CTE: body runs once, bound as a named list value.
@@ -401,13 +524,13 @@ WITH evens AS (RETURN 2 AS n)
 RETURN evens
 
 -- Recursive CTE: anchor seeds the working set; the recursive term self-
--- references it with UNWIND and is re-run to a fixpoint. A WHERE in the
+-- references it with FOR and is re-run to a fixpoint. A FILTER in the
 -- recursive term bounds the recursion (terminates by predicate). This yields
 -- n = 1..5:
 WITH RECURSIVE nums AS (
   RETURN 1 AS n
   UNION ALL
-  UNWIND nums AS prev WHERE prev.n < 5 RETURN prev.n + 1 AS n
+  FOR prev IN nums FILTER prev.n < 5 RETURN prev.n + 1 AS n
 )
 RETURN nums
 
@@ -417,7 +540,7 @@ RETURN nums
 WITH RECURSIVE reach AS (
   RETURN 2 AS node
   UNION
-  UNWIND reach AS r WHERE r.node < 4 RETURN r.node + 1 AS node
+  FOR r IN reach FILTER r.node < 4 RETURN r.node + 1 AS node
 )
 RETURN reach
 ```
@@ -429,7 +552,7 @@ the `test-recursive-cte` build step):
   against only the previous iteration's NEW rows (the delta working set),
   accumulating each iteration's output into the final result, until an iteration
   produces no new rows (or the iteration cap is reached).
-- **`WHERE` in the recursive term IS applied** — it bounds/terminates the
+- **`FILTER` in the recursive term IS applied** — it bounds/terminates the
   recursion by predicate (transitive closure, bounded depth).
 - **`UNION ALL` vs `UNION`** — `UNION ALL` keeps every produced row; `UNION`
   deduplicates against the accumulated set, which also terminates a cycle whose
@@ -443,12 +566,12 @@ the `test-recursive-cte` build step):
 Residual limits (not yet supported / not covered):
 
 - The recursive term operates on the working-set **list value** (consumed with
-  `UNWIND`), not directly on live graph nodes. Graph reachability is modeled by
+  `FOR`), not directly on live graph nodes. Graph reachability is modeled by
   encoding the successor relation (arithmetic / `CASE`) in the recursive term.
   Driving a recursive CTE off live `MATCH`-ed graph edges, and SQL-style
   `SEARCH` / `CYCLE` clauses, are not implemented.
 - Property access on the bound CTE value (`RETURN cte.col`) returns the list,
-  not per-row columns; use `UNWIND <cte> AS x` to project rows.
+  not per-row columns; use `FOR x IN <cte>` to project rows.
 - For arbitrary-depth graph traversal prefer variable-length path patterns
   (`MATCH (a)-[:REL*1..10]->(b)`) or `MATCH SHORTEST`.
 
@@ -491,6 +614,10 @@ CALL db.labels() YIELD label
 FILTER label <> 'Internal'
 RETURN label ORDER BY label
 ```
+
+A `YIELD` of a column the procedure does not return is 42000 (16.14). For a
+procedure that changes something the column is null instead: its columns are
+known only once it has run.
 
 `db.labels()`, `db.relationshipTypes()`, `db.propertyKeys()` and
 `SHOW TABLES` list the schema of the graph the session is on (its HELLO
@@ -619,6 +746,10 @@ Not supported: the ISO path search prefixes (`ALL SHORTEST`, `ANY SHORTEST`,
 `allShortestPaths(...)` in a pattern instead
 (`MATCH p = shortestPath((a)-[*]->(b)) RETURN p`).
 
+A `MATCH` whose `shortestPath` or `allShortestPaths` finds no path has no row,
+as any `MATCH` without a match (`count(*)` is 0); `OPTIONAL MATCH` keeps one
+row with null. As an expression (`RETURN shortestPath(...)`) it is null.
+
 ```text
 MATCH SHORTEST (a)-[*]->(b) RETURN a, b
 MATCH ANY SHORTEST (a)-[*]->(b) RETURN a, b
@@ -627,11 +758,32 @@ MATCH ANY SHORTEST (a)-[*]->(b) RETURN a, b
 **Implementation Details**:
 
 - Path modes stored in AST `Chain.path_mode` field
-- `expandVariableLengthPathsWithMode()` in execution.zig handles all modes
-- WALK allows full revisitation for graph exploration
-- TRAIL ensures edge uniqueness for traversal analysis
-- ACYCLIC prevents all cycles (default for backward compatibility)
-- SIMPLE enables cycle detection (start node can equal end node)
+- A written TRAIL, ACYCLIC or SIMPLE applies to the whole path: fixed-length,
+  variable-length and mixed chains, including `COUNT { }` / `EXISTS { }`
+  patterns (`execution.PathElements`, `zig build test-audit-query-engine`)
+- WALK allows full revisitation
+- TRAIL repeats no relationship; ACYCLIC repeats no node; SIMPLE repeats no
+  node except that the last node of the path may be its first
+- A pattern with no path mode keeps Geode's defaults: a variable-length
+  relationship is traversed acyclically, fixed-length hops are unrestricted
+- The mode belongs to one path pattern (16.3): each pattern of a
+  comma-separated list, and of each MATCH clause, takes its own, and a pattern
+  without one keeps the defaults above
+- ISO writes it after the path variable (`p = TRAIL (a)-[*]->(b)`); writing it
+  before (`TRAIL p = ...`) is a Geode extension
+
+**Variable-length walk limits** (both hold in read and write statements, and
+exceeding one fails the statement with 53200 rather than returning part of the
+result):
+
+| Server environment variable | Default | Bounds |
+|---|---|---|
+| `GEODE_TRAVERSAL_MAX_EXPANSIONS` | 1000000 | partial paths expanded by one walk from one start node |
+| `GEODE_TRAVERSAL_MAX_QUEUE_MB` | 256 | memory of the partial paths one walk holds |
+
+Zero or an unreadable value keeps the default. A node the walk cannot leave is
+not queued, and `LIMIT` and `EXISTS { }` stop the walk when they are answered.
+The held paths also count against `GEODE_READ_EXECUTOR_BUDGET_MB`.
 
 ## 🧪 Testing & Validation
 
@@ -696,6 +848,85 @@ See residual limits in this guide — not a blanket full-ISO claim
   - `src/gql/parser.zig` - Parser with complete syntax support
   - `src/gql/ast.zig` - AST structures for all GQL constructs
 
+## Geode Extensions
+
+ISO/IEC 39075:2024 is the language. Geode adds an element to it only when the
+product owner approves it, and this section is the list. Anything else that is
+not in the standard does not belong in Geode. Checked against the ISO grammar
+(`grammar/ISO_IEC_39075(en).bnf.txt`) on 2026-12-22.
+
+`CALL` is ISO (15.1): the `geode.*`, `algo.*` and `db.*` procedures are
+implementation-defined names in an ISO form, not additions to the language.
+
+### Documented extensions
+
+| Element | Described in |
+|---------|--------------|
+| Auth DDL: `CREATE` / `ALTER` / `DROP USER`, `CREATE` / `DROP ROLE`, `GRANT`, `REVOKE`, and the `SHOW` statements described there | [GQL_AUTH_DDL.md](GQL_AUTH_DDL.md) |
+| `CREATE CONSTRAINT`, `DROP CONSTRAINT` | [API_REFERENCE.md](API_REFERENCE.md) |
+| `CREATE INDEX ... USING fulltext`, `DROP INDEX` of such an index, `CALL geode.fts.*` | [FULLTEXT_SEARCH.md](FULLTEXT_SEARCH.md) |
+| `CALL geode.ts.*` | [TIMESERIES.md](TIMESERIES.md) |
+| `range(start, end[, step])` | [List Functions](#list-functions) |
+| `LIMIT` before `OFFSET` | [Query Composition](#query-composition) |
+| Identifier rules beyond 21.3: `PATH`, `VALUE`, `COUNT`, `AVG`, `TIMESTAMP` as binding names; any word as a label, type or property name; a delimited binding variable; `"..."` as a string literal | [Reserved Words and Identifiers](#reserved-words-and-identifiers-213-sonny-6564) |
+| Durations with both unit groups; `CAST` between `INTEGER` and `BOOLEAN` | [TYPE_QUICK_REFERENCE.md](TYPE_QUICK_REFERENCE.md), [TYPES_AND_FUNCTIONS.md](TYPES_AND_FUNCTIONS.md) |
+
+### Not yet approved
+
+Geode parses these today (an entry says where it then refuses one), they are
+not in the ISO grammar, and no document called them an extension before this
+list (at most a code comment or a keyword table did). Listing them here does not
+approve them. Do not build on them or suggest them where an ISO form exists.
+
+| Element | ISO form, where there is one |
+|---------|------------------------------|
+| `WITH` as a projection clause (`WITH a, count(*) AS c [WHERE ...]`) | `RETURN ... NEXT`, `LET`, `FILTER` |
+| `WITH [RECURSIVE] name AS (...)` (CTE) | quantified path patterns for traversal |
+| `MERGE [ON CREATE SET] [ON MATCH SET]` | none |
+| `CREATE (...)` for nodes and edges | `INSERT` (13.2) |
+| `BEGIN` | `START TRANSACTION` |
+| `EXPLAIN`, `PROFILE`, `EXPLAIN POLICY` | none |
+| `SHOW` statements that GQL_AUTH_DDL.md does not describe | none |
+| `CREATE INDEX` other than fulltext (btree, hash, vector, spatial, ...) | none |
+| Policy DDL: `CREATE` / `ALTER` / `DROP POLICY` | none |
+| `BACKUP`, `RESTORE` (parsed, then refused with 0A000) | none |
+| `VALUES` as a statement, `SCAN VALUES`, `INSERT VALUE` | none |
+| `LET $p = ...` at the start of a statement | `SESSION SET VALUE $p = ...` |
+| `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` | none |
+| `x IN [...]`, `x IN (subquery)` | `EXISTS { ... }` |
+| `COUNT { ... }` subquery | `VALUE { ... RETURN count(*) }` |
+| `^` and `%` operators | `POWER(a, b)`, `MOD(a, b)` |
+| List indexing `l[i]`, slices `l[a..b]`, list comprehensions, `any` / `all` / `none` / `single` list predicates | none |
+| `HAVING` after a `RETURN`; `GROUP BY` between a `WITH` and its `RETURN` | `HAVING` in `SELECT` (14.12) |
+| `-[:R*1..3]->` inside the brackets; `--(` | `-[:R]->{1,3}`; `-` |
+| `shortestPath(...)`, `allShortestPaths(...)` | `ANY SHORTEST`, `ALL SHORTEST` (16.6, not supported yet) |
+| Functions with no ISO name, such as `length`, `substring`, `replace`, `split`, `reverse`, `startsWith`, `icontains`, `size`, `head`, `last`, `tail`, `toInteger`, `toFloat`, `toString`, `toBoolean`, `id`, `type`, `valueType`, `labels`, `properties`, `keys`, `nodes`, `relationships`, `collect`, `rand`, `indegree`, `outdegree`, `st_point`, `ipaddr`, `url_host` | `char_length`, `cardinality`, `CAST`, `element_id`, `elements`, `collect_list` for some |
+| `!=` | `<>` |
+| `+` for strings and lists | `\|\|` |
+| `(n:A:B)`: labels joined with a colon | `(n:A&B)` |
+| Map projection (`n {.a, .b}`) | `RECORD { ... }` |
+| `EXISTS(n.prop)` | `n.prop IS NOT NULL` |
+| `USE GRAPH g` as a session command | `SESSION SET GRAPH g` |
+| `CREATE GRAPH g` with no type | `CREATE GRAPH g ANY` |
+| `CREATE SCHEMA s` with a bare name | `CREATE SCHEMA /s` |
+| `;` between the statements of one request | `NEXT`, or a request per statement |
+| `SELECT` as the result clause after a `FOR` | `RETURN` |
+| `PRIMARY KEY` and the column form in `CREATE GRAPH TYPE` | element type specifications (18.2, 18.3) |
+| Property annotations in `CREATE GRAPH TYPE`: `@encrypted`, `@searchable`, `@visible` and any other `@name`. Refused with 0A000, never applied: encrypted fields are set up with `CALL geode.fle.*` ([FIELD_LEVEL_ENCRYPTION.md](FIELD_LEVEL_ENCRYPTION.md)) | none |
+| `CALL { WITH x ... }`: the `WITH` that imports variables | `CALL (x) { ... }` (not supported yet) |
+| `countDistinct(x)` | `COUNT(DISTINCT x)` |
+| Pattern comprehensions (`[(a)-[:R]->(b) \| b.k]`) | `VALUE { MATCH ... RETURN COLLECT_LIST(...) }` |
+| `date('...')`, `datetime()`, `timestamp()` | `DATE '...'`, `CURRENT_TIMESTAMP`, `LOCAL_TIMESTAMP` |
+| The `/*+BATCH*/` hint | none |
+| `current_user()` | `SESSION_USER` |
+| Chained comparison (`a < b < c`); 19.3 compares two values | `a < b AND b < c` |
+| Vector types and functions (`vectorf32`, `vector_l2`, `knn`, ...) and the `UUID`, `JSON`, network and other extension types | none |
+
+`ASSERT`, `CSV`, `END_NODE`, `FOREACH`, `LOAD`, `PERIODIC` and `START_NODE`
+are marked as extensions or Cypher compatibility in
+`src/gql/language_metadata.zig`; the entries are editor completions, and they
+approve nothing.
+
 ## 🚫 Residual Limits — Intentionally Unsupported Statements (GAP-0871)
 
 These forms parse but are refused with a **stable, documented contract** — not
@@ -715,7 +946,7 @@ silently ignored and not a moving target:
   `WITH RECURSIVE` follows the working-set list-value model documented under
   [Common Table Expressions](#common-table-expressions-with-recursive) above:
   the recursive term operates on the accumulated working-set value (consumed
-  with `UNWIND`), cycle safety comes from the 100-iteration hard cap
+  with `FOR`), cycle safety comes from the 100-iteration hard cap
   (`RECURSIVE_CTE_MAX_ITERATIONS`), and depth/breadth ordering (`SEARCH`) or
   explicit cycle-mark columns (`CYCLE`) are unavailable. For arbitrary-depth
   graph traversal prefer variable-length path patterns

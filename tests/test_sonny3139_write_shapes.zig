@@ -17,7 +17,7 @@
 //     nothing, and never ran the SET after the WITH.
 //   - SONNY-3144 (I1): executors that never called the guard dropped a
 //     DELETE, a SET on a created relationship, a SET on an unbound variable,
-//     an UNWIND, a write before a procedure CALL, and a SET or REMOVE beside a
+//     a list iteration, a write before a procedure CALL, and a SET or REMOVE beside a
 //     MERGE.
 //   - SONNY-3145 (I2, I3): refusals after a CREATE, or after an earlier UNION
 //     part, had written.
@@ -275,26 +275,23 @@ const bypass_cases = [_]Case{
     .{ .write = "CREATE (z:Z {k: 1}) WITH z SET z.k = 2", .checks = &.{
         .{ .query = "MATCH (z:Z) RETURN z.k", .want = &.{"2"} },
     } },
-    // UNWIND before a write, once per element.
-    .{ .write = "WITH [1, 2, 3] AS l UNWIND l AS u CREATE (:U {u: u})", .checks = &.{
+    // FOR before a write, once per element.
+    .{ .write = "WITH [1, 2, 3] AS l FOR u IN l CREATE (:U {u: u})", .checks = &.{
         .{ .query = "MATCH (u:U) RETURN u.u", .want = &.{ "1", "2", "3" } },
     } },
-    // SONNY-6613: a statement may begin with UNWIND (a Geode extension), read
-    // as ISO/IEC 39075 14.8 `FOR u IN [1, 2, 3]`: it writes what that FOR
-    // writes, once per element, and answers no rows. (It was a syntax error,
-    // refused for that alone; tests/test_sonny6613_leading_unwind_write.zig.)
-    .{ .write = "UNWIND [1, 2, 3] AS u CREATE (:U {u: u})", .want = &.{}, .checks = &.{
+    // A leading FOR (ISO/IEC 39075 14.8) answers no rows without a RETURN
+    // (tests/test_sonny6613_leading_for_write.zig).
+    .{ .write = "FOR u IN [1, 2, 3] CREATE (:U {u: u})", .want = &.{}, .checks = &.{
         .{ .query = "MATCH (u:U) RETURN u.u", .want = &.{ "1", "2", "3" } },
     } },
-    .{ .write = "UNWIND [1, 2, 3] AS u CREATE (z:U {u: u}) DELETE z", .refused = error.WriteClauseNotApplied, .checks = &unchanged },
-    .{ .write = "FOR u IN [1, 2, 3] CREATE (:U {u: u})", .checks = &.{
-        .{ .query = "MATCH (u:U) RETURN u.u", .want = &.{ "1", "2", "3" } },
-    } },
-    .{ .write = "WITH 1 AS one UNWIND [5, 6, 7] AS u MATCH (n:G) WHERE n.i = u SET n.x = 1", .checks = &gx(&.{ "5", "6", "7" }) },
-    .{ .write = "WITH 1 AS one UNWIND [5, 6] AS u MATCH (n:G)-[:R]->(x:X) WHERE n.i = u SET x.x = 1 RETURN n.i AS i", .want = &.{ "5", "6" }, .checks = &.{
+    .{ .write = "FOR u IN [1, 2, 3] CREATE (z:U {u: u}) DELETE z", .refused = error.WriteClauseNotApplied, .checks = &unchanged },
+    .{ .write = "WITH 1 AS one FOR u IN [5, 6, 7] MATCH (n:G) WHERE n.i = u SET n.x = 1", .checks = &gx(&.{ "5", "6", "7" }) },
+    .{ .write = "WITH 1 AS one FOR u IN [5, 6] MATCH (n:G)-[:R]->(x:X) WHERE n.i = u SET x.x = 1 RETURN n.i AS i", .want = &.{ "5", "6" }, .checks = &.{
         .{ .query = "MATCH (x:X) WHERE x.x = 1 RETURN x.j", .want = &.{ "5", "6" } },
     } },
-    .{ .write = "WITH 1 AS one UNWIND [1, 2] AS u CREATE (:U {u: u}) RETURN count(*) AS c", .refused = error.WriteClauseNotApplied, .checks = &unchanged },
+    .{ .write = "WITH 1 AS one FOR u IN [1, 2] CREATE (:U {u: u}) RETURN count(*) AS c", .want = &.{"2"}, .checks = &.{
+        .{ .query = "MATCH (u:U) RETURN u.u", .want = &.{ "1", "2" } },
+    } },
     // A write before a procedure CALL.
     .{ .write = "MATCH (n:G) SET n.x = 1 CALL algo.pageRank.stream({iterations: 1}) YIELD nodeId, score RETURN count(*) AS c", .refused = error.WriteClauseNotApplied, .checks = &unchanged },
     .{ .write = "MATCH (q:Q) SET q.x = 1 DELETE q CALL algo.pageRank.stream({iterations: 1}) YIELD nodeId, score RETURN count(*) AS c", .refused = error.WriteClauseNotApplied, .checks = &unchanged },
@@ -325,11 +322,11 @@ const bypass_cases = [_]Case{
     .{ .write = "MATCH (a:G)-[r:R]->(x:X) WHERE x.j = 9 WITH r SET r:Foo", .refused = error.WriteClauseNotApplied, .checks = &unchanged },
 };
 
-test "SONNY-3144 (I1): every executor's write clauses, UNWIND, CALL and unbound targets are applied or refused before anything runs" {
+test "SONNY-3144 (I1): every executor's write clauses, FOR, CALL and unbound targets are applied or refused before anything runs" {
     try h.runCases("bypassing executors", &bypass_cases);
 }
 
-test "SONNY-3144 (I1): UNWIND of a parameter list after a WITH, before a CREATE, creates one node per element" {
+test "SONNY-3144 (I1): FOR over a parameter list after a WITH, before a CREATE, creates one node per element" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var f: h.Failures = .{ .arena = arena.allocator() };
@@ -349,16 +346,16 @@ test "SONNY-3144 (I1): UNWIND of a parameter list after a WITH, before a CREATE,
         const values = [_]h.Value{.{ .List = rows[0..] }};
         s.ctx.query_param_names = &names;
         s.ctx.query_param_values = &values;
-        var r = s.run("WITH $rows AS rows UNWIND rows AS r CREATE (:U {u: r.id, name: r.name})") catch |err| {
-            try f.add("[{s}] UNWIND $rows: error {s}", .{ @tagName(mode), @errorName(err) });
+        var r = s.run("WITH $rows AS rows FOR r IN rows CREATE (:U {u: r.id, name: r.name})") catch |err| {
+            try f.add("[{s}] FOR r IN $rows: error {s}", .{ @tagName(mode), @errorName(err) });
             continue;
         };
         r.deinit(aa);
         s.ctx.query_param_names = &.{};
         s.ctx.query_param_values = &.{};
-        try h.expectEffect(&s, &f, "effect", "UNWIND $rows CREATE", "MATCH (u:U) RETURN u.u, u.name", &.{ "1|n1", "2|n2", "3|n3" });
+        try h.expectEffect(&s, &f, "effect", "FOR r IN $rows CREATE", "MATCH (u:U) RETURN u.u, u.name", &.{ "1|n1", "2|n2", "3|n3" });
     }
-    try f.finish("UNWIND $rows");
+    try f.finish("FOR r IN $rows");
 }
 
 // ---------------------------------------------------------------------------
@@ -440,7 +437,7 @@ test "SONNY-3139: one table declares what every executor applies, and the valida
         .{ .src = "MATCH (n:G) WITH n WHERE n.i > 1 SET n.x = 1", .ok = true },
         .{ .src = "MATCH (n:G) WITH DISTINCT n ORDER BY n.i LIMIT $k SKIP 1 SET n.x = 1", .ok = true },
         .{ .src = "WITH 5 AS k MATCH (n:G) WHERE n.i = k SET n.x = 1", .ok = true },
-        .{ .src = "WITH $rows AS rows UNWIND rows AS r CREATE (:U {u: r})", .ok = true },
+        .{ .src = "WITH $rows AS rows FOR r IN rows CREATE (:U {u: r})", .ok = true },
         .{ .src = "MERGE (n:M {g: 'a'}) ON CREATE SET n.k = 1 ON MATCH SET n.k = 2", .ok = true },
         .{ .src = "MATCH (a:G), (b:G) MERGE (a)-[r:T]->(b) SET r.w = 1", .ok = true },
         .{ .src = "CREATE (n:Z) WITH n SET n.k = 1", .ok = true },

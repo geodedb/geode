@@ -14,8 +14,8 @@
 // before executing (`param_check` / `scope_check`), so the in-memory,
 // persisted (planned read), tenant-scoped and RLS-policy sessions all refuse
 // the same statements. The accepted cases pin what stays in scope: the
-// projected names, `WITH *`, variables a later MATCH, FOR, CALL ... YIELD or
-// UNWIND binds, parameters, list-comprehension, quantifier and
+// projected names, `WITH *`, variables a later MATCH, FOR or CALL ... YIELD
+// binds, parameters, list-comprehension, quantifier and
 // pattern-comprehension locals, and ORDER BY after RETURN reading a variable
 // the RETURN does not project (14.10 SR 4 c) i) 2) A) III) 1)).
 //

@@ -15,6 +15,7 @@ RETURN DISTINCT fof.name AS friend_of_friend
 MATCH (p:Person)
 OPTIONAL MATCH (p)<-[:KNOWS]-(follower:Person)
 RETURN p.name, COUNT(follower) AS influence_score
+GROUP BY p.name
 ORDER BY influence_score DESC
 LIMIT 10
 
@@ -25,6 +26,7 @@ WHERE user <> other
 MATCH (other)-[:PURCHASED]->(recommendation:Product)
 WHERE NOT EXISTS { MATCH (user)-[:PURCHASED]->(recommendation) }
 RETURN recommendation.name, recommendation.category, COUNT(*) AS score
+GROUP BY recommendation.name, recommendation.category
 ORDER BY score DESC
 LIMIT 20
 
@@ -34,6 +36,7 @@ WITH user, COLLECT(DISTINCT genre) AS preferred_genres
 MATCH (recommended:Movie)-[:HAS_GENRE]->(g:Genre)
 WHERE g IN preferred_genres AND NOT EXISTS { MATCH (user)-[:LIKES]->(recommended) }
 RETURN recommended.title, COUNT(g) AS genre_matches
+GROUP BY recommended.title
 ORDER BY genre_matches DESC
 LIMIT 10
 
@@ -79,6 +82,7 @@ RETURN p.name,
        direct_followers,
        COUNT(DISTINCT indirect) AS indirect_reach,
        direct_followers + COUNT(DISTINCT indirect) * 0.5 AS influence_score
+GROUP BY p.name, direct_followers
 ORDER BY influence_score DESC
 
 // Community detection (finding clusters)
@@ -89,6 +93,7 @@ WHERE n1 IN neighbors AND n2 IN neighbors
 RETURN p1.name AS person,
        SIZE(neighbors) AS degree,
        COUNT(DISTINCT n2) AS clustering_coefficient
+GROUP BY person, degree
 ORDER BY clustering_coefficient DESC
 
 // 6. Complex Business Queries
@@ -109,7 +114,7 @@ WHERE ALL(t IN relationships(path) WHERE
     t.timestamp > timestamp() - duration('PT1H'))
 RETURN path, destination,
        [t IN relationships(path) | t.amount] AS amounts,
-       SUM([t IN relationships(path) | t.amount]) AS total_transferred
+       REDUCE(total = 0, t IN relationships(path) | total + t.amount) AS total_transferred
 
 // 7. Data Modification Queries
 // Batch update with conditions

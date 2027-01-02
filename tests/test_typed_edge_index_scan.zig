@@ -6,7 +6,7 @@
 // EVERY node of the graph and expanded its outgoing adjacency
 // (hydrate-on-miss) — O(nodes+edges) engine reads + cache thrash. At 14.27M
 // nodes that is an effective hang for any legacy-executor typed-edge shape
-// (concrete-tenant sessions, DELETE/SET-carrying matches, UNWIND/CALL/CTE
+// (concrete-tenant sessions, DELETE/SET-carrying matches, FOR/CALL/CTE
 // statements with a typed rel and no node labels).
 //
 // The fix serves the enumeration from the ENGINE's per-shard edge_index

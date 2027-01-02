@@ -1,5 +1,6 @@
 const std = @import("std");
 const ast = @import("../gql/ast.zig");
+const scope_check = @import("scope_check.zig");
 const eval = @import("../eval.zig");
 const value_types = @import("../value_types.zig");
 
@@ -85,11 +86,31 @@ pub fn extractNodeId(args: []const *ast.Expr, arg_idx: usize, context: Execution
 /// SONNY-2755: the result column a YIELD item names: its alias, or else the
 /// identifier or property it projects.
 fn yieldColumnName(item: ast.ReturnItem) []const u8 {
-    return item.alias orelse switch (item.expr) {
+    return item.alias orelse yieldSourceName(item);
+}
+
+/// The procedure's column a YIELD item reads.
+fn yieldSourceName(item: ast.ReturnItem) []const u8 {
+    return switch (item.expr) {
         .Ident => |ident| ident.orig,
         .Member => |member| member.field,
         else => "column",
     };
+}
+
+/// Every column the YIELD reads is one of `columns`, what the procedure returns.
+pub fn requireYieldedColumns(columns: []const []const u8, yield_items: []const ast.ReturnItem) error{VariableNotInScope}!void {
+    for (yield_items) |item| {
+        const name = yieldSourceName(item);
+        for (columns) |column| {
+            if (std.mem.eql(u8, column, name)) break;
+        } else {
+            scope_check.describe(name, for (columns) |column| {
+                if (std.ascii.eqlIgnoreCase(column, name)) break column;
+            } else null);
+            return error.VariableNotInScope;
+        }
+    }
 }
 
 // CANARY: REQ=REQ-SONNY-2755-YIELD-COLUMNS; FEATURE="ProcedureYield"; ASPECT=DistinctYieldNames; STATUS=TESTED; TEST=tests/test_sonny2755_yield_duplicate_columns.zig; OWNER=security; UPDATED=2026-09-25
@@ -108,8 +129,9 @@ pub fn requireDistinctYieldNames(yield_items: []const ast.ReturnItem) error{Dupl
 }
 
 // CANARY: REQ=REQ-SONNY-2755-YIELD-COLUMNS; FEATURE="ProcedureYield"; ASPECT=FilterYieldColumns; STATUS=TESTED; TEST=tests/test_sonny2755_yield_duplicate_columns.zig; OWNER=security; UPDATED=2026-09-25
-/// Keep the result columns a YIELD names, in the YIELD's order. A name that
-/// is not a result column is dropped. Takes ownership of `result`: the
+/// Keep the result columns a YIELD names, in the YIELD's order, under the
+/// procedure's names (the caller gives them the YIELD's aliases). A name that
+/// is not a result column is dropped (`requireYieldedColumns` refuses it). Takes ownership of `result`: the
 /// returned result holds what is kept, what is not is freed, and on an error
 /// `result` is freed.
 ///
@@ -134,7 +156,7 @@ pub fn filterYieldColumns(allocator: std.mem.Allocator, result: ExecutionResult,
     var kept = try std.ArrayList(usize).initCapacity(allocator, yield_items.len);
     defer kept.deinit(allocator);
     for (yield_items) |item| {
-        const name = yieldColumnName(item);
+        const name = yieldSourceName(item);
         for (source.columns, 0..) |column, idx| {
             if (!std.mem.eql(u8, name, column)) continue;
             // Distinct names pick distinct columns; a column in the result

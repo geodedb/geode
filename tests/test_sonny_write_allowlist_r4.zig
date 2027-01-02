@@ -512,7 +512,7 @@ const profile_repros = [_][]const u8{
     "PROFILE MATCH (n:G) WHERE n.i IN (MATCH (q:Q) SET q.c = coalesce(q.c, 0) + 1 RETURN q.i) RETURN count(*) AS c",
     "PROFILE MATCH (n:G) SET n.x = 1, nn.y = 2",
     "PROFILE MATCH (a:G) WHERE a.i = 5 MERGE (a)-[r:T]->(b:B {k: 1}) ON CREATE SET b.x = 1",
-    "PROFILE WITH 1 AS one UNWIND [5, 99] AS u OPTIONAL MATCH (n:G) WHERE n.i = u SET n.x = 1",
+    "PROFILE WITH 1 AS one FOR u IN [5, 99] OPTIONAL MATCH (n:G) WHERE n.i = u SET n.x = 1",
 };
 
 test "C1: the planned runtime declines a query that writes, and a PROFILE'd write outside the allowlist is refused before it runs, in every session" {

@@ -333,9 +333,9 @@ test "nested FOR aggregates over the rows of both loops" {
             try expectRows(try h.rowList("FOR x IN [[1, 2], [3]] FOR y IN x RETURN y"), &.{ "1", "2", "3" });
             try expectRows(try h.rowSet("FOR a IN [1, 2] FOR b IN [10, 20] RETURN a, sum(b) AS s GROUP BY a"), &.{ "1|30", "2|30" });
             try expectRows(try h.rowSet("FOR x IN [[1, 2], []] FOR y IN x RETURN count(*) AS c"), &.{"2"});
-            // Only a RETURN may follow a nested FOR: a write body runs once
-            // per element of one list.
-            try testing.expectError(error.UnexpectedToken, geode.parseGqlOptions("FOR x IN [[1]] FOR y IN x CREATE (:T {v: y})", h.arena.allocator(), .{}));
+            // A write after nested FORs runs once per row of both.
+            _ = try h.exec("FOR x IN [[1, 2], [3]] FOR y IN x CREATE (:ForAggN {v: y})");
+            try expectRows(try h.rowSet("MATCH (n:ForAggN) RETURN n.v AS v"), &.{ "1", "2", "3" });
         }
     }.run);
 }

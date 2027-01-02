@@ -152,6 +152,7 @@ ON MATCH SET p.accessed = datetime()
 EXPLAIN MATCH (p:Person)-[:WORKS_FOR]->(c:Company)
 WHERE p.age > 25
 RETURN c.name, count(p) AS employee_count
+GROUP BY c.name
 ORDER BY employee_count DESC
 LIMIT 10
 ```

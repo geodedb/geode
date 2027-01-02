@@ -231,8 +231,8 @@ fn crashAndReopen(sc: Scenario) !*Reopened {
 }
 
 // range() is half-open in Geode (SONNY-6466): 40 A nodes, 25 B nodes.
-const seed_a = "UNWIND range(0, 40) AS i CREATE (:A7109 {k: i})";
-const seed_b = "UNWIND range(0, 25) AS i CREATE (:B7109 {k: i})";
+const seed_a = "FOR i IN range(0, 40) CREATE (:A7109 {k: i})";
+const seed_b = "FOR i IN range(0, 25) CREATE (:B7109 {k: i})";
 const delete_a = "MATCH (n:A7109) DETACH DELETE n";
 
 test "SONNY-7109: a checkpoint killed after its page flush, right after a full-label DETACH DELETE, does not quarantine the graph" {

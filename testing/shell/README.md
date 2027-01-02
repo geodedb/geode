@@ -31,7 +31,7 @@ A comprehensive GQL test file with 33 sections covering:
 21. **MERGE Operations** - ON CREATE, ON MATCH
 22. **DELETE Operations** - DELETE, DETACH DELETE
 23. **WITH Clause** - Chaining, filtering aggregations
-24. **UNWIND** - List expansion
+24. **FOR** - List expansion
 25. **Subqueries** - EXISTS, COUNT
 26. **Vector Operations** - vectorf32, distances, similarity
 27. **Path Functions** - length, nodes, relationships

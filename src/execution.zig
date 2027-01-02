@@ -29,6 +29,8 @@ const Attr = logging.Attr;
 // CANARY: REQ=REQ-FLE-CATALOG-001; FEATURE="FieldLevelEncryption"; ASPECT=CATALOG; STATUS=TESTED; TEST=geodetestlab/specs/fle_comprehensive_security.yml; OWNER=security; UPDATED=2025-10-15
 const ast = @import("gql/ast.zig");
 const diagnostics = @import("diagnostics.zig");
+const read_budget = @import("read_budget.zig");
+const write_budget = @import("write_budget.zig");
 
 // CANARY: REQ=REQ-M5.2-EXECUTION-REFACTOR-001; FEATURE="Circular Dependency Resolution"; ASPECT=ValueTypesImport; STATUS=EXEMPT; OWNER=execution; UPDATED=2025-11-13
 // Phase 5 M5.2: Import shared value types from value_types.zig module
@@ -59,7 +61,7 @@ const crud_operations = @import("execution/crud_operations.zig");
 const recursion_handler = @import("execution/recursion_handler.zig");
 const call_operations = @import("execution/call_operations.zig");
 const execution_helpers = @import("execution/execution_helpers.zig");
-const match_operations = @import("execution/match_operations.zig");
+pub const match_operations = @import("execution/match_operations.zig");
 const statement_handlers = @import("execution/statement_handlers.zig");
 // SONNY-2775: the one gate for a change of a session's graph.
 pub const session_graph = @import("execution/session_graph.zig");
@@ -127,10 +129,7 @@ pub const findShortestPath = graph_algorithms.findShortestPath;
 pub const executePatternComprehension = graph_algorithms.executePatternComprehension;
 
 // Re-export set operation functions for backward compatibility (M1 Phase 2 extraction)
-pub const rowsEqual = set_operations.rowsEqual;
 pub const executeUnion = set_operations.executeUnion;
-pub const executeIntersect = set_operations.executeIntersect;
-pub const executeExcept = set_operations.executeExcept;
 pub const executeUnionWithContext = set_operations.executeUnionWithContext;
 
 // Re-export centrality algorithm helper functions (exposed for unit testing)
@@ -346,6 +345,8 @@ pub const executeLegacyQueryWithResolvedParams = query_execution.executeLegacyQu
 // Re-export value utilities for backward compatibility (M1 Phase 12 extraction)
 pub const duplicateResult = value_utilities.duplicateResult;
 pub const ownGraphEntities = value_utilities.ownGraphEntities;
+pub const destroyOwnedNode = value_utilities.destroyOwnedNode;
+pub const destroyOwnedEdge = value_utilities.destroyOwnedEdge;
 pub const duplicateValue = value_utilities.duplicateValue;
 pub const freeValue = value_utilities.freeValue;
 pub const writeValue = value_utilities.writeValue;
@@ -605,6 +606,7 @@ pub fn initEvaluator() void {
         .executeQueryWithContextFn = query_execution.executeQueryWithContext,
         .findShortestPathFn = graph_algorithms.findShortestPath,
         .countPatternMatchesFn = graph_algorithms.countPatternMatches,
+        .patternExistsFn = graph_algorithms.patternExists,
         .executePatternComprehensionFn = graph_algorithms.executePatternComprehension,
     };
 
@@ -898,6 +900,7 @@ pub const ExecutionError = error{
     NoActiveTransaction,
     TransactionAlreadyActive,
     UnionColumnCountMismatch,
+    UnionColumnNameMismatch,
     InvalidKeyProvider,
     InvalidGuardrailConfiguration,
     InvalidHopBounds,
@@ -1061,12 +1064,38 @@ pub const OwnedGraphEntities = struct {
         }
     }
 
+    /// `node` is released as `destroy_node` says: one that is freed in full
+    /// must own all it holds.
     pub fn trackNode(self: *OwnedGraphEntities, node: *graph_store.Node) !void {
         try self.nodes.append(self.allocator, node);
     }
 
+    /// As `trackNode`; a copy that shares its label and properties with
+    /// another relationship is `boxEdge`'s to make.
     pub fn trackEdge(self: *OwnedGraphEntities, edge: *graph_store.Edge) !void {
         try self.edges.append(self.allocator, edge);
+    }
+
+    // CANARY: REQ=REQ-AUDIT-SHALLOW-EDGE-BOX; FEATURE="ExecutionResultOwnership"; ASPECT=ShallowCopyNotFreedInFull; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=execution; UPDATED=2026-12-23
+    /// A copy of `edge` that lives as long as this tracker. Its label and
+    /// properties stay `edge`'s, so the copy is never in a tracker that frees
+    /// relationships in full (it freed them twice): beside such a one it is in
+    /// a linked tracker that frees the struct only.
+    pub fn boxEdge(self: *OwnedGraphEntities, edge: *const graph_store.Edge) !*graph_store.Edge {
+        const shallow = found: {
+            var cur: ?*OwnedGraphEntities = self;
+            while (cur) |t| : (cur = t.next) {
+                if (t.destroy_edge == null and t.allocator.ptr == self.allocator.ptr and t.allocator.vtable == self.allocator.vtable) break :found t;
+            }
+            const made = try init(self.allocator);
+            self.link(made);
+            break :found made;
+        };
+        const box = try shallow.allocator.create(graph_store.Edge);
+        errdefer shallow.allocator.destroy(box);
+        box.* = edge.*;
+        try shallow.trackEdge(box);
+        return box;
     }
 
     /// SONNY-6498: track `node`, made for this tracker, destroying it when
@@ -1354,8 +1383,8 @@ pub const QueryWindow = struct { start: usize, limit: ?usize };
 /// returned the procedure's rows as they came. Each yielded column is named
 /// by its YIELD alias; the RETURN (or, with none, the aliased columns) is
 /// projected by the shared projection, which evaluates each item, aggregates
-/// and fails on an item that fails, then DISTINCT. ORDER BY and the window
-/// follow (the caller). SONNY-6383 item 7: the projection keeps the
+/// and fails on an item that fails, then DISTINCT and ORDER BY. The window
+/// follows (the caller). SONNY-6383 item 7: the projection keeps the
 /// procedure result's flags (each copied: the projection owns its memory);
 /// they were freed with the procedure's rows.
 pub fn projectCallReturn(allocator: std.mem.Allocator, result: *ExecutionResult, proc: ast.CallProcedure, context: ExecutionContext) !void {
@@ -1363,14 +1392,19 @@ pub fn projectCallReturn(allocator: std.mem.Allocator, result: *ExecutionResult,
     const aliased = for (yield_items) |item| {
         if (item.alias != null) break true;
     } else false;
-    if (proc.return_clause == null and !aliased) return;
+    if (proc.return_clause == null and !aliased) {
+        if (proc.order_by) |order| try sortRows(allocator, result, order);
+        return;
+    }
     const names = try callYieldNames(allocator, result.*, proc);
     defer allocator.free(names);
     var view = result.*;
     view.columns = names;
     var identity: ?[]ast.ReturnItem = null;
     defer if (identity) |items| allocator.free(items);
-    const items: []ast.ReturnItem = if (proc.return_clause) |rc| rc.items else blk: {
+    var star_names = std.heap.ArenaAllocator.init(allocator);
+    defer star_names.deinit();
+    var items: []ast.ReturnItem = if (proc.return_clause) |rc| try query_execution.spelledOutStar(star_names.allocator(), rc.items, names) else blk: {
         const own = try allocator.alloc(ast.ReturnItem, names.len);
         for (names, own) |name, *item| item.* = .{ .expr = .{ .Ident = .{ .orig = name, .cnf = name } }, .alias = null };
         identity = own;
@@ -1378,14 +1412,23 @@ pub fn projectCallReturn(allocator: std.mem.Allocator, result: *ExecutionResult,
     };
     // SONNY-6596: the RETURN's GROUP BY and HAVING (14.11).
     const having: ?ast.Expr = if (proc.having) |h| h.* else null;
+    const distinct = if (proc.return_clause) |rc| rc.distinct else false;
+    var order = proc.order_by;
+    var extended = if (order == null or distinct) null else try order_key_columns.extend(allocator, names, items, proc.group_by, having, order.?);
+    defer if (extended) |*e| e.deinit();
+    if (extended) |e| {
+        items = e.items;
+        order = e.order;
+    }
     var projected = try executeWithClauseWithGroupByAndParams(allocator, view, .{ .items = items }, proc.group_by, having, context.query_param_names, context.query_param_values);
     errdefer projected.deinit(allocator);
+    try result_utils.nameReturnColumns(allocator, &projected, items);
     try value_utilities.adoptProjectionRowValues(allocator, &projected, items);
     projected.owned_graph_entities = result.owned_graph_entities;
     result.owned_graph_entities = null;
-    if (proc.return_clause) |rc| {
-        if (rc.distinct) try result_utils.applyDistinct(allocator, &projected);
-    }
+    if (distinct) try result_utils.applyDistinct(allocator, &projected);
+    if (order) |keys| try return_and_sorting.sortRowsEx(allocator, &projected, keys, items);
+    if (extended) |e| try order_key_columns.drop(allocator, &projected, e.count);
     for (result.flags.items) |flag| try appendFlagIfMissing(allocator, &projected, flag);
     result.deinit(allocator);
     result.* = projected;
@@ -1482,7 +1525,6 @@ fn callWindow(proc: ast.CallProcedure, context: ExecutionContext) !QueryWindow {
 fn finishCallProcedure(allocator: std.mem.Allocator, result: *ExecutionResult, proc: ast.CallProcedure, window: QueryWindow, context: ExecutionContext) !void {
     try applyCallFilter(allocator, result, proc, context);
     try projectCallReturn(allocator, result, proc, context);
-    if (proc.order_by) |order| try sortRows(allocator, result, order);
     try applyQueryWindow(allocator, result, window);
 }
 
@@ -1532,9 +1574,18 @@ fn checkWindowValues(q: *const ast.Query, context: ExecutionContext) !void {
         if (p.for_statement) |f| {
             _ = try windowParam(f.limit_param, context);
             _ = try windowParam(f.offset_param, context);
+            try checkForPages(f.steps, context);
+            for (f.nested) |loop| try checkForPages(loop.steps, context);
             if (f.body) |body| try checkWindowValues(body, context);
         }
     }
+}
+
+fn checkForPages(steps: []const ast.ForStep, context: ExecutionContext) !void {
+    for (steps) |step| if (step == .page) {
+        _ = try windowParam(step.page.limit_param, context);
+        _ = try windowParam(step.page.offset_param, context);
+    };
 }
 
 fn windowValue(v: Value) !usize {
@@ -1809,6 +1860,8 @@ pub fn detachFromStatementScratch(allocator: std.mem.Allocator, scratch: *const 
 }
 
 pub fn executeProgramWithContext(allocator: std.mem.Allocator, program: *const ast.Program, context: ExecutionContext) !ExecutionResult {
+    read_budget.beginStatementWalks();
+    defer read_budget.endStatementWalks();
     try @import("execution/tenancy.zig").refuseDroppingTenant(context.tenant_id); // SONNY-6607 (4)
     var scratch: query_arena.StatementScratch = .{};
     scratch.open(allocator);
@@ -2133,6 +2186,8 @@ fn executeStatement(allocator: std.mem.Allocator, stmt: ast.Statement) !Executio
 // statements (subqueries) open their own inner scope that cannot clear the
 // enclosing statement's flag.
 pub fn executeStatementWithContext(allocator: std.mem.Allocator, stmt: ast.Statement, context: ExecutionContext) !ExecutionResult {
+    read_budget.beginStatementWalks();
+    defer read_budget.endStatementWalks();
     try @import("execution/tenancy.zig").refuseDroppingTenant(context.tenant_id); // SONNY-6607 (4)
     // SONNY-6449: see `detachFromStatementScratch`.
     var scratch: query_arena.StatementScratch = .{};
@@ -2380,8 +2435,6 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
         .Merge => "MERGE",
         .Call => "CALL",
         .Union => "UNION",
-        .Intersect => "INTERSECT",
-        .Except => "EXCEPT",
         // @tagName is bounded: one of the fixed, finite Statement tag
         // names, so attribute cardinality stays low.
         else => @tagName(stmt),
@@ -2419,53 +2472,7 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
     try write_shape.validateStatementIn(stmt, .{ .in_transaction = context.transaction_state == .Active });
     switch (stmt) {
         .Query => |stmt_q| {
-            // Validate: OFFSET requires ORDER BY (US001) - only if strict validation enabled
-            if (context.strict_offset_validation and stmt_q.offset != null and stmt_q.order_by == null) {
-                return ExecutionError.UnorderedPagination;
-            }
-
-            // Check if query has SKIP or LIMIT
-            try validateHopBounds(stmt_q.match);
-            // CANARY: REQ=REQ-SONNY-3248-LET-SCOPE; FEATURE="ParameterBinding"; ASPECT=LetOnce; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist_r4b.zig; OWNER=engine; UPDATED=2026-09-29
-            // SONNY-3248 (round 4b-1b review I-E, m-b, m-e): the statement's
-            // LETs are bound among its parameters once, here, and every
-            // executor reads them there: a LET that names a request
-            // parameter shadows it everywhere (the WHERE read the request's
-            // value, the window the LET's, and the persisted and transport
-            // executors' own windows the request's again), and a WITH's SKIP
-            // or LIMIT on a LET reads (and checks) the LET's value on every
-            // path.
-            var q = stmt_q;
-            var ctx = context;
-            var let_names: std.ArrayList([]const u8) = .empty;
-            defer let_names.deinit(allocator);
-            var let_values: std.ArrayList(Value) = .empty;
-            defer let_values.deinit(allocator);
-            if (q.let_bindings.len != 0) {
-                try let_names.appendSlice(allocator, context.query_param_names);
-                try let_values.appendSlice(allocator, context.query_param_values);
-                try query_execution.bindLetParams(allocator, q.let_bindings, @constCast(&context), &let_names, &let_values);
-                ctx.query_param_names = let_names.items;
-                ctx.query_param_values = let_values.items;
-                q.let_bindings = &.{};
-                try checkWindowValues(&q, ctx);
-            }
-            // SONNY-3248: the window is resolved (and a bad value refused)
-            // before the statement runs, so a refused one writes nothing.
-            const window = try queryWindow(q, ctx);
-            // SONNY-2811: an ORDER BY key reading a variable the RETURN does
-            // not project is computed by a hidden RETURN item, dropped after
-            // the sort and the window (`order_key_columns`).
-            var hidden = try order_key_columns.hide(allocator, q);
-            defer if (hidden) |*h| h.deinit();
-            if (hidden) |h| q = h.query;
-            var result = try executeQueryWithContext(allocator, q, ctx);
-            errdefer result.deinit(allocator);
-
-            try applyMatchGuard(allocator, &result, context, q.match.chains.len > 0);
-            try applyQueryWindow(allocator, &result, window);
-            if (hidden) |h| try order_key_columns.drop(allocator, &result, h.count);
-
+            const result = try executeStatementQuery(allocator, stmt_q, context);
             rows_returned = @intCast(result.rows.len);
             return result;
         },
@@ -4034,6 +4041,57 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
 
 // CANARY: REQ=REQ-GQL-080; FEATURE="VariableLengthPaths"; ASPECT=PathExpansion; STATUS=TESTED; OWNER=engine; UPDATED=2025-10-09
 // Structure to represent a path through the graph for variable-length pattern matching
+// CANARY: REQ=REQ-AUDIT-QUERY-ENGINE; FEATURE="PathModes"; ASPECT=WholePath; STATUS=TESTED; TEST=tests/test_audit_query_engine.zig; OWNER=execution; UPDATED=2026-12-22
+/// The nodes and relationships of the path a matcher has walked so far, under
+/// its path mode (ISO/IEC 39075:2024 4.11.7, 22.2): TRAIL repeats no
+/// relationship, ACYCLIC no node, SIMPLE no node except that the last may be
+/// the first.
+pub const PathElements = struct {
+    nodes: std.ArrayList(u64) = .empty,
+    edges: std.ArrayList(u64) = .empty,
+
+    pub const Mark = struct { nodes: usize, edges: usize };
+
+    pub fn deinit(self: *PathElements, allocator: std.mem.Allocator) void {
+        self.nodes.deinit(allocator);
+        self.edges.deinit(allocator);
+    }
+
+    /// Start a path at `node_id`, after what is held.
+    pub fn start(self: *PathElements, allocator: std.mem.Allocator, node_id: u64) !Mark {
+        const before = self.mark();
+        try self.nodes.append(allocator, node_id);
+        return before;
+    }
+
+    pub fn mark(self: *const PathElements) Mark {
+        return .{ .nodes = self.nodes.items.len, .edges = self.edges.items.len };
+    }
+
+    pub fn reset(self: *PathElements, to: Mark) void {
+        self.nodes.items.len = to.nodes;
+        self.edges.items.len = to.edges;
+    }
+
+    /// Take `edge_id` to `node_id` when `mode` lets the path that began at
+    /// `from` do so.
+    pub fn extend(self: *PathElements, allocator: std.mem.Allocator, from: Mark, mode: ast.PathMode, edge_id: u64, node_id: u64) !bool {
+        const nodes = self.nodes.items[from.nodes..];
+        const admitted = switch (mode) {
+            .walk => true,
+            .trail => std.mem.indexOfScalar(u64, self.edges.items[from.edges..], edge_id) == null,
+            .acyclic => std.mem.indexOfScalar(u64, nodes, node_id) == null,
+            // A path back at its start ends there.
+            .simple => !(nodes.len > 1 and nodes[nodes.len - 1] == nodes[0]) and
+                std.mem.indexOfScalar(u64, nodes[1..], node_id) == null,
+        };
+        if (!admitted) return false;
+        try self.edges.append(allocator, edge_id);
+        try self.nodes.append(allocator, node_id);
+        return true;
+    }
+};
+
 pub const VariableLengthPath = struct {
     nodes: std.ArrayList(u64),
     edges: std.ArrayList(u64),
@@ -4118,7 +4176,9 @@ pub const PathIterator = struct {
     allocator: std.mem.Allocator,
     store: *graph_store.GraphStore,
     queue: std.ArrayList(QueueItem),
-    iteration_count: u64,
+    walk: read_budget.Walk = .{},
+    /// Whether the caller may keep something for each path it is handed.
+    charges_kept: bool = true,
     min_len: u32,
     max_len: ?u32,
     rel_type: ?[]const u8,
@@ -4146,11 +4206,26 @@ pub const PathIterator = struct {
     // passes `PathStepFilter.unrestricted` explicitly.
     scope: PathStepFilter,
 
-    const max_iterations: u64 = 10_000;
-    const max_queue_size: usize = 5000;
+    /// About what a queued or pending path of `edges` edges holds (two arrays
+    /// and two sets).
+    fn pathBytes(edges: usize) u64 {
+        return @sizeOf(QueueItem) + 64 * (@as(u64, edges) + 1);
+    }
+
+    /// Whether the walk can take a step from `node_id`: a node it cannot
+    /// leave is not queued.
+    fn expandable(self: *const PathIterator, node_id: u64) !bool {
+        if (self.rel_direction != 'l') {
+            if (try self.store.getOutgoingEdgeIdsOrError(node_id)) |ids| if (ids.len > 0) return true;
+        }
+        if (self.rel_direction != 'r') {
+            if (try self.store.getIncomingEdgeIdsOrError(node_id)) |ids| if (ids.len > 0) return true;
+        }
+        return false;
+    }
 
     pub fn init(
-        allocator: std.mem.Allocator,
+        caller_allocator: std.mem.Allocator,
         store: *graph_store.GraphStore,
         start_node_id: u64,
         min_len: u32,
@@ -4160,6 +4235,10 @@ pub const PathIterator = struct {
         path_mode: ast.PathMode,
         scope: PathStepFilter,
     ) !PathIterator {
+        _ = caller_allocator;
+        // Paths are freed as the walk goes: on a heap that returns them.
+        // The caller frees a yielded path with `iter.allocator`.
+        const allocator = read_budget.walk_heap;
         var queue = try std.ArrayList(QueueItem).initCapacity(allocator, 16);
         errdefer {
             for (queue.items) |*item| item.path.deinit(allocator);
@@ -4178,7 +4257,6 @@ pub const PathIterator = struct {
             .allocator = allocator,
             .store = store,
             .queue = queue,
-            .iteration_count = 0,
             .min_len = min_len,
             .max_len = max_len,
             .rel_type = rel_type,
@@ -4207,6 +4285,7 @@ pub const PathIterator = struct {
             item.path.deinit(self.allocator);
         }
         self.queue.deinit(self.allocator);
+        self.walk.deinit();
     }
 
     // CANARY: REQ=PERF-P1-001; FEATURE="BFSDequeue"; ASPECT=O1QueueDequeue; STATUS=TESTED; TEST=tests/test_path_iterator_bfs_dequeue.zig; OWNER=engine; UPDATED=2026-04-11
@@ -4281,7 +4360,10 @@ pub const PathIterator = struct {
                 return current_path.node_set.contains(next_node_id);
             },
             .simple => {
-                // SIMPLE: Cannot revisit nodes except start can equal end
+                // SIMPLE: Cannot revisit nodes except start can equal end,
+                // where the path then ends.
+                const nodes = current_path.nodes.items;
+                if (nodes.len > 1 and nodes[nodes.len - 1] == self.start_node_id) return true;
                 if (next_node_id == self.start_node_id) return false;
                 return current_path.node_set.contains(next_node_id);
             },
@@ -4311,6 +4393,7 @@ pub const PathIterator = struct {
         const reached_max = self.max_len != null and new_depth >= self.max_len.?;
 
         if (meets_min) {
+            try self.walk.hold(pathBytes(new_path.edges.items.len));
             // Path qualifies - add a clone to pending results
             var result_path = try new_path.clone(self.allocator);
             self.pending_results.append(self.allocator, result_path) catch |err| {
@@ -4320,13 +4403,25 @@ pub const PathIterator = struct {
         }
 
         // Continue expanding if we haven't reached max length
-        if (!reached_max) {
+        if (!reached_max and try self.expandable(next_node_id)) {
+            try self.walk.hold(pathBytes(new_path.edges.items.len));
             try self.queue.append(self.allocator, .{ .path = new_path, .depth = new_depth });
             new_path_live = false;
         } else {
             new_path_live = false;
             new_path.deinit(self.allocator);
         }
+    }
+
+    fn takePending(self: *PathIterator) !VariableLengthPath {
+        var path = self.pendingDequeue();
+        errdefer path.deinit(self.allocator);
+        self.walk.release(pathBytes(path.edges.items.len));
+        // What a caller does with a path stays in its statement's arena
+        // whether it keeps the row or not, so it is never credited.
+        if (self.charges_kept) read_budget.charge(read_budget.keptPerPath(path.edges.items.len));
+        try read_budget.check();
+        return path;
     }
 
     /// Advance BFS until a qualifying path is found, return it.
@@ -4350,22 +4445,14 @@ pub const PathIterator = struct {
         // Drain any buffered results from a previous expansion step (O(1) dequeue)
         // CANARY: REQ=PERF-P1-001; FEATURE="BFSDequeue"; ASPECT=O1PendingDrain; STATUS=TESTED; TEST=tests/test_path_iterator_bfs_dequeue.zig; OWNER=engine; UPDATED=2026-04-11
         if (self.pendingLen() > 0) {
-            return self.pendingDequeue();
+            return try self.takePending();
         }
 
         while (self.queueLen() > 0) {
-            // CANARY: REQ=REQ-GQL-080; FEATURE="VariableLengthPaths"; ASPECT=SafetyGuard; STATUS=TESTED; TEST=tests/test_path_iterator_bfs_dequeue.zig; OWNER=engine; UPDATED=2026-04-11
-            self.iteration_count += 1;
-            if (self.iteration_count > max_iterations or self.queueLen() > max_queue_size) {
-                // Clean up remaining paths in queue when hitting limits
-                for (self.queue.items[self.queue_front..]) |*item| {
-                    item.path.deinit(self.allocator);
-                }
-                self.queue.items.len = 0;
-                self.queue_front = 0;
-                self.done = true;
-                return null;
-            }
+            // CANARY: REQ=REQ-GQL-080; FEATURE="VariableLengthPaths"; ASPECT=SafetyGuard; STATUS=TESTED; TEST=tests/test_audit_query_review.zig; OWNER=engine; UPDATED=2026-12-22
+            // A traversal past its limits fails: the paths found so far are
+            // not the answer. `deinit` frees the queue.
+            try self.walk.expand();
 
             // Dequeue first item (BFS order) - O(1) via front-index
             const current = self.queueDequeue();
@@ -4374,6 +4461,7 @@ pub const PathIterator = struct {
             var current_live = true;
             errdefer if (current_live) current_path.deinit(self.allocator);
             const depth = current.depth;
+            self.walk.release(pathBytes(current_path.edges.items.len));
 
             // If we've reached max_len, don't expand further
             if (self.max_len) |max| {
@@ -4424,6 +4512,10 @@ pub const PathIterator = struct {
                         if (!std.mem.eql(u8, edge_ptr.label, rt)) continue;
                     }
                     const next_node_id = edge_ptr.from_id;
+                    // An undirected self-loop was taken from the outgoing
+                    // edges: it is one path binding, as in a plain hop
+                    // (SONNY-6483, ISO/IEC 39075:2024 22.3).
+                    if (self.rel_direction == 'u' and next_node_id == edge_ptr.to_id) continue;
                     if (self.shouldSkipByPathMode(&current_path, edge_ptr.id, next_node_id)) continue;
                     if (!self.stepVisible(edge_ptr, next_node_id)) continue;
                     try self.expandEdge(&current_path, edge_ptr.id, next_node_id, depth);
@@ -4436,7 +4528,7 @@ pub const PathIterator = struct {
 
             // If we found qualifying paths this expansion, yield the first one (O(1) dequeue)
             if (self.pendingLen() > 0) {
-                return self.pendingDequeue();
+                return try self.takePending();
             }
         }
 
@@ -4474,7 +4566,7 @@ pub fn validateGroupBy(ret: ast.ReturnClause, group_by: ?ast.GroupBy) !void {
 /// GAP-0914: a GROUP BY key that resolves to nothing used to silently
 /// evaluate to NULL for every row, collapsing the result into a single null
 /// group — a silent wrong result. Validate that each identifier-shaped key
-/// resolves to a RETURN alias, a pattern/path variable, a WITH/LET/UNWIND
+/// resolves to a RETURN alias, a pattern/path variable, a WITH/LET
 /// binding, or a parameter; reject unresolvable keys with
 /// error.UnknownGroupKey (SQLSTATE 42002).
 pub fn validateGroupByResolvable(q: ast.Query) !void {
@@ -4537,9 +4629,6 @@ fn groupKeyNameResolves(q: ast.Query, name: []const u8) bool {
                 if (std.ascii.eqlIgnoreCase(n2, name)) return true;
             }
         }
-    }
-    if (q.unwind_clause) |uc| {
-        if (std.ascii.eqlIgnoreCase(uc.variable, name)) return true;
     }
     for (q.let_bindings) |lb| {
         if (std.ascii.eqlIgnoreCase(lb.variable, name)) return true;
@@ -4636,6 +4725,9 @@ pub fn isQueryLevelEvalError(err: anyerror) bool {
         // not installed; no row may be answered without it.
         error.EvaluatorNotInitialized,
         error.OutOfMemory,
+        // A read or write the engine failed is no row's value.
+        error.StorageReadFailed,
+        error.StorageWriteFailed,
         // SONNY-3251 (round 15, F6): the expression nested past the thread's
         // stack (54001). A grouped HAVING that met it dropped its group, a
         // key or cell became NULL, an aggregate skipped the row.
@@ -4712,7 +4804,17 @@ pub const ExactIntSum = struct {
 /// the other rows, or NULL; the same expression outside an aggregate fails
 /// the query, and now does inside one.
 fn evalAggregateArgument(allocator: std.mem.Allocator, arg: ast.Expr, env: Env) !Value {
+    try checkBudgets();
     return eval.evalExpr(allocator, arg, env);
+}
+
+// CANARY: REQ=REQ-AUDIT-PROJECTION-CANCEL; FEATURE="WithClause"; ASPECT=BudgetAndCancelPerRow; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-23
+/// The statement's budget and cancel, polled for each row a stage reads: a
+/// projection, a grouping or an aggregate over many rows ran to its end.
+pub fn checkBudgets() !void {
+    // First: a statement that writes says so (`WriteQueryCancelled`).
+    try write_budget.check();
+    try read_budget.check();
 }
 
 // CANARY: REQ=REQ-GQL-WITH-GROUPBY-002; FEATURE="WithGroupByAggregation"; ASPECT=AggregationComputation; STATUS=TESTED; TEST=geodetestlab/specs/gql_query_comprehensive.yml; OWNER=execution; UPDATED=2025-12-22
@@ -4749,13 +4851,14 @@ pub fn computeGroupAggregation(allocator: std.mem.Allocator, expr: ast.Expr, gro
         // count(expr) - count non-null values
         var count: i64 = 0;
         for (group_rows) |row| {
-            const val = try evalAggregateArgument(allocator, arg_ptr.?.*, rowEnv(allocator, columns, row, param_names, param_values));
+            const env = rowEnv(allocator, columns, row, param_names, param_values);
             if (distinct) |*d| {
-                if (!try d.add(val)) continue;
+                if (!try d.add(try evalAggregateArgument(allocator, arg_ptr.?.*, env))) continue;
                 count += 1;
                 continue;
             }
-            if (val != .Null) count += 1;
+            try checkBudgets();
+            if (try eval.isNotNull(arg_ptr.?.*, env)) count += 1;
         }
         return Value{ .Int = count };
     }
@@ -5163,7 +5266,7 @@ const GroupedItems = struct {
 
     /// The output row of a group. `group_rows` is empty only for the single
     /// group of an ungrouped aggregate over no rows: an item without an
-    /// aggregate is then NULL.
+    /// aggregate is then NULL, unless it is a constant.
     ///
     /// An aggregate's value (a collect() list, a lifted item's hidden
     /// aggregates and what the item computes from them) is the query's
@@ -5191,7 +5294,7 @@ const GroupedItems = struct {
             if (plan != null) continue;
             cell.* = if (return_and_sorting.isAggregateCall(item.expr))
                 try computeGroupAggregation(scratch, item.expr, group_rows, self.input_columns, self.param_names, self.param_values)
-            else if (group_rows.len == 0)
+            else if (group_rows.len == 0 and return_and_sorting.isNonConstantExpr(item.expr))
                 Value{ .Null = {} }
             else
                 try evalGroupedExpr(scratch, item.expr, first_env);
@@ -5289,6 +5392,7 @@ fn sortWithStageRows(
     const ka = key_arena.allocator();
     var computed: usize = 0;
     for (rows) |row| {
+        try checkBudgets();
         const env = Env{ .names = columns, .values = row, .param_names = param_names, .param_values = param_values, .allocator = ka };
         for (keys) |key| {
             key_values[computed] = try eval.evalExpr(ka, key.expr, env);
@@ -5301,60 +5405,13 @@ fn sortWithStageRows(
         values: []const Value,
         width: usize,
 
+        // CANARY: REQ=REQ-AUDIT-SORT-TOTAL-ORDER; FEATURE="WithOrderBy"; ASPECT=MixedTypes; STATUS=TESTED; TEST=tests/test_audit_sort_total_order.zig; OWNER=engine; UPDATED=2026-12-23
+        // The order RETURN's ORDER BY uses. Values of two types were ranked
+        // equal here, which is no consistent order, and the sort aborted the
+        // server.
         fn lessThan(context: @This(), a_index: usize, b_index: usize) bool {
-            for (context.keys, 0..) |key, k| {
-                const val_a = context.values[a_index * context.width + k];
-                const val_b = context.values[b_index * context.width + k];
-
-                // Compare values: returns -1 if a < b, 0 if a == b, 1 if a > b
-                const cmp: i8 = blk: {
-                    // Handle NULL comparisons based on NULLS policy
-                    const a_is_null = val_a == .Null;
-                    const b_is_null = val_b == .Null;
-                    if (a_is_null and b_is_null) break :blk 0;
-                    if (a_is_null) {
-                        // NULL handling: by default NULLs sort last
-                        break :blk if (key.nulls == .first) -1 else 1;
-                    }
-                    if (b_is_null) {
-                        break :blk if (key.nulls == .first) 1 else -1;
-                    }
-
-                    // Compare non-null values
-                    if (val_a == .Int and val_b == .Int) {
-                        if (val_a.Int < val_b.Int) break :blk -1;
-                        if (val_a.Int > val_b.Int) break :blk 1;
-                        break :blk 0;
-                    }
-                    if (val_a == .Str and val_b == .Str) {
-                        const ord = std.mem.order(u8, val_a.Str, val_b.Str);
-                        break :blk switch (ord) {
-                            .lt => -1,
-                            .eq => 0,
-                            .gt => 1,
-                        };
-                    }
-                    if (val_a == .Bool and val_b == .Bool) {
-                        if (val_a.Bool == val_b.Bool) break :blk 0;
-                        break :blk if (val_a.Bool) 1 else -1;
-                    }
-                    // SONNY-2769 (round 5): numbers by exact value, as
-                    // RETURN ... ORDER BY orders them. The decimal arm
-                    // cross-multiplied by 10^scale in i128, which
-                    // overflowed and aborted the server; doubles and mixed
-                    // numbers compared as equal.
-                    if (value_order.numberOf(val_a)) |na| {
-                        if (value_order.numberOf(val_b)) |nb| break :blk value_order.compareNumbers(na, nb);
-                    }
-                    // For other types, treat as equal
-                    break :blk 0;
-                };
-
-                if (cmp != 0) {
-                    return if (key.desc) cmp > 0 else cmp < 0;
-                }
-            }
-            return false; // Equal on all keys
+            const w = context.width;
+            return return_and_sorting.rowPrecedes(context.keys, context.values[a_index * w ..][0..w], context.values[b_index * w ..][0..w]);
         }
     };
     const order = try allocator.alloc(usize, rows.len);
@@ -5378,6 +5435,23 @@ pub fn executeWithClauseWithGroupByAndParams(allocator: std.mem.Allocator, input
         return error.CorruptedExecutionResult;
     }
 
+    // CANARY: REQ=REQ-AUDIT-LET-ORDER-KEYS; FEATURE="OrderBy"; ASPECT=WithStage; STATUS=TESTED; TEST=tests/test_audit_let_scope.zig; OWNER=engine; UPDATED=2026-12-24
+    // A sort key that reads a variable the items do not pass on (`WITH n.k AS
+    // k ORDER BY n.x`) was NULL for every row.
+    if (with_clause.order_by) |order| if (!with_clause.distinct) {
+        if (try order_key_columns.extend(allocator, input_result.columns, with_clause.items, group_by, having, order.*)) |found| {
+            var extended = found;
+            defer extended.deinit();
+            var stage = with_clause;
+            stage.items = extended.items;
+            stage.order_by = &extended.order;
+            var rows = try executeWithClauseWithGroupByAndParams(allocator, input_result, stage, group_by, having, param_names, param_values);
+            errdefer rows.deinit(allocator);
+            try order_key_columns.drop(allocator, &rows, extended.count);
+            return rows;
+        }
+    };
+
     // Transform the input result according to WITH clause items
     const with_items = with_clause.items;
 
@@ -5389,14 +5463,11 @@ pub fn executeWithClauseWithGroupByAndParams(allocator: std.mem.Allocator, input
     // that fails), nothing owns the column names yet.
     errdefer for (new_columns.items) |column| allocator.free(column);
 
-    for (with_items) |item| {
-        const alias = item.alias orelse getExpressionNameFromAst(item.expr);
-        // Duplicate the column name to avoid double-free
-        const owned_alias = try allocator.dupe(u8, alias);
-        new_columns.append(allocator, owned_alias) catch |err| {
-            allocator.free(owned_alias);
-            return err;
-        };
+    {
+        // A WITH's names, which later clauses write; a caller projecting a
+        // RETURN names its columns after (`result_utils.nameReturnColumns`).
+        try new_columns.ensureTotalCapacity(allocator, with_items.len);
+        for (with_items) |item| new_columns.appendAssumeCapacity(try allocator.dupe(u8, item.boundName()));
     }
 
     // The GROUP BY keys, each resolved through a projection alias (none for
@@ -5468,6 +5539,7 @@ pub fn executeWithClauseWithGroupByAndParams(allocator: std.mem.Allocator, input
         var key_arena = std.heap.ArenaAllocator.init(allocator);
         defer key_arena.deinit();
         for (input_result.rows) |input_row| {
+            try checkBudgets();
             _ = key_arena.reset(.retain_capacity);
             // Create environment for evaluating GROUP BY key
             const env = Env{
@@ -5525,7 +5597,7 @@ pub fn executeWithClauseWithGroupByAndParams(allocator: std.mem.Allocator, input
                 }
             }
 
-            if (has_non_aggregation and input_result.rows.len > 0) {
+            if (has_non_aggregation) {
                 // CANARY: REQ=REQ-GQL-IMPLICIT-GROUPBY-002; FEATURE="ImplicitGroupBy"; ASPECT=GroupingLogic; STATUS=TESTED; TEST=geodetestlab/specs/gql_query_comprehensive.yml; OWNER=execution; UPDATED=2025-12-26
                 // Implicit GROUP BY: group rows by non-aggregated expressions
                 var groups = std.StringHashMap(std.ArrayList([]const Value)).init(allocator);
@@ -5548,6 +5620,7 @@ pub fn executeWithClauseWithGroupByAndParams(allocator: std.mem.Allocator, input
                 var key_arena = std.heap.ArenaAllocator.init(allocator);
                 defer key_arena.deinit();
                 for (input_result.rows) |input_row| {
+                    try checkBudgets();
                     _ = key_arena.reset(.retain_capacity);
                     const env = Env{
                         .names = input_result.columns,
@@ -5582,17 +5655,17 @@ pub fn executeWithClauseWithGroupByAndParams(allocator: std.mem.Allocator, input
                     try appendGroupRow(allocator, &new_rows, &grouped_items.?, if (having_filter) |*f| f else null, group_rows, input_result.columns);
                 }
             } else {
-                // No non-aggregated expressions or no input rows - treat all as single group
-                // This handles cases like: OPTIONAL MATCH (n)-[r]->() WITH count(r) AS cnt
-                // CANARY: REQ=REQ-GQL-EMPTY-MATCH-WITH-001; FEATURE="EmptyMatchWithClause"; ASPECT=NullOnNoRows; STATUS=TESTED; TEST=geodetestlab/specs/gql_query_comprehensive.yml; OWNER=execution; UPDATED=2025-12-27
-                // When there are no input rows, non-aggregation expressions cannot be evaluated
-                // (e.g., MATCH (n:NonExistent) WITH n.category AS cat, count(*) AS cnt)
-                // and are NULL (`GroupedItems.project`).
+                // No non-aggregated expression: one group, of no rows too:
+                // OPTIONAL MATCH (n)-[r]->() WITH count(r) AS cnt
+                // CANARY: REQ=REQ-GQL-EMPTY-MATCH-WITH-001; FEATURE="EmptyMatchWithClause"; ASPECT=NoGroupOnNoRows; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=execution; UPDATED=2026-12-23
+                // A grouping over no rows has no group, so no row (ISO/IEC
+                // 39075:2024 14.11); it answered one row of NULL keys.
                 try appendGroupRow(allocator, &new_rows, &grouped_items.?, if (having_filter) |*f| f else null, input_result.rows, input_result.columns);
             }
         } else {
             // No aggregations - transform each row individually
             for (input_result.rows) |input_row| {
+                try checkBudgets();
                 var new_row = try allocator.alloc(Value, with_items.len);
                 // SONNY-2696: an item that fails frees the row.
                 errdefer allocator.free(new_row);
@@ -5744,10 +5817,66 @@ pub const valuesEqual = value_equality.valuesEqual;
 
 // CANARY: REQ=REQ-MULTI-GRAPH-UNION-001; FEATURE="MultiGraphIsolation"; ASPECT=UnionQueryContext; STATUS=TESTED; TEST=geodetestlab/specs/multi_graph.yml; OWNER=engine; UPDATED=2025-12-23
 // Execute query without limit but with context (for UNION parts that need graph isolation)
-pub fn executeQueryNoLimitWithContext(allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext) !ExecutionResult {
-    // Execute full query with context (including session state with current graph)
-    // This is used for UNION parts where we need graph isolation
+pub fn executeSetOperand(allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext) !ExecutionResult {
+    // Only a parenthesised operand has a sort or a page of its own.
+    if (q.order_by != null or q.limit != null or q.offset != null or
+        q.limit_param != null or q.offset_param != null)
+    {
+        return executeStatementQuery(allocator, q, context);
+    }
     return executeQueryWithContext(allocator, q, context);
+}
+
+/// A query with its own ORDER BY, SKIP and LIMIT: a statement, or a
+/// parenthesised operand of a set operation.
+fn executeStatementQuery(allocator: std.mem.Allocator, stmt_q: ast.Query, context: ExecutionContext) !ExecutionResult {
+    // Validate: OFFSET requires ORDER BY (US001) - only if strict validation enabled
+    if (context.strict_offset_validation and stmt_q.offset != null and stmt_q.order_by == null) {
+        return ExecutionError.UnorderedPagination;
+    }
+
+    // Check if query has SKIP or LIMIT
+    try validateHopBounds(stmt_q.match);
+    // CANARY: REQ=REQ-SONNY-3248-LET-SCOPE; FEATURE="ParameterBinding"; ASPECT=LetOnce; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist_r4b.zig; OWNER=engine; UPDATED=2026-09-29
+    // SONNY-3248 (round 4b-1b review I-E, m-b, m-e): the statement's
+    // LETs are bound among its parameters once, here, and every
+    // executor reads them there: a LET that names a request
+    // parameter shadows it everywhere (the WHERE read the request's
+    // value, the window the LET's, and the persisted and transport
+    // executors' own windows the request's again), and a WITH's SKIP
+    // or LIMIT on a LET reads (and checks) the LET's value on every
+    // path.
+    var q = stmt_q;
+    var ctx = context;
+    var let_names: std.ArrayList([]const u8) = .empty;
+    defer let_names.deinit(allocator);
+    var let_values: std.ArrayList(Value) = .empty;
+    defer let_values.deinit(allocator);
+    if (q.let_bindings.len != 0) {
+        try let_names.appendSlice(allocator, context.query_param_names);
+        try let_values.appendSlice(allocator, context.query_param_values);
+        try query_execution.bindLetParams(allocator, q.let_bindings, @constCast(&context), &let_names, &let_values);
+        ctx.query_param_names = let_names.items;
+        ctx.query_param_values = let_values.items;
+        q.let_bindings = &.{};
+        try checkWindowValues(&q, ctx);
+    }
+    // SONNY-3248: the window is resolved (and a bad value refused)
+    // before the statement runs, so a refused one writes nothing.
+    const window = try queryWindow(q, ctx);
+    // SONNY-2811: an ORDER BY key reading a variable the RETURN does
+    // not project is computed by a hidden RETURN item, dropped after
+    // the sort and the window (`order_key_columns`).
+    var hidden = try order_key_columns.hide(allocator, q);
+    defer if (hidden) |*h| h.deinit();
+    if (hidden) |h| q = h.query;
+    var result = try executeQueryWithContext(allocator, q, ctx);
+    errdefer result.deinit(allocator);
+
+    try applyMatchGuard(allocator, &result, context, q.match.chains.len > 0);
+    try applyQueryWindow(allocator, &result, window);
+    if (hidden) |h| try order_key_columns.drop(allocator, &result, h.count);
+    return result;
 }
 
 pub fn executeQueryWithBindings(allocator: std.mem.Allocator, q: ast.Query, bindings: *std.StringHashMap(u64)) !ExecutionResult {
@@ -5801,7 +5930,7 @@ test "GAP-0525: PathIterator streaming with early termination" {
     while (collected < 2) {
         if (try iter.next()) |path| {
             var p = path;
-            defer p.deinit(allocator);
+            defer p.deinit(iter.allocator);
             // Every returned path should start at node A
             try std.testing.expect(p.nodes.items[0] == a);
             // Path must have at least 1 edge (min_len=1)
@@ -5815,7 +5944,7 @@ test "GAP-0525: PathIterator streaming with early termination" {
     // Verify there are still paths remaining by fetching one more.
     if (try iter.next()) |path| {
         var p = path;
-        p.deinit(allocator);
+        p.deinit(iter.allocator);
         // Successfully got another path: iterator was not drained
     }
     // (If it returns null that is also acceptable — the test already

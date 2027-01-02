@@ -93,6 +93,9 @@ pub const EvalError = error{
     InvalidPowerArgument,
     // GAP-0926: an out-of-range positional parameter ($2 with one param).
     MissingParameter,
+    // A pattern inside an expression names a variable that is no element of
+    // its kind.
+    VariableKindConflict,
     IdnaError,
     InvalidIpAddress,
     InvalidSubnet,
@@ -190,6 +193,24 @@ pub fn storageReadFailed(err: anyerror) EvalError {
 pub fn storageWriteFailed(err: anyerror) EvalError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     return error.StorageWriteFailed;
+}
+
+/// About what a list element holds: itself and what it owns.
+pub fn heldBytes(value: Value) u64 {
+    var held: u64 = @sizeOf(Value);
+    switch (value) {
+        .Str, .Text, .Bytea, .Json => |bytes| held += bytes.len,
+        .List => |items| for (items) |item| {
+            held += heldBytes(item);
+        },
+        .Map => |map| {
+            var it = map.iterator();
+            while (it.next()) |entry| held += entry.key_ptr.len + heldBytes(entry.value_ptr.*);
+        },
+        .Path => |path| held += (path.nodes.len + path.edges.len) * @sizeOf(*const anyopaque),
+        else => {},
+    }
+    return held;
 }
 
 // CANARY: REQ=REQ-M5.2-VALUE-TYPES-003; FEATURE="Value Type"; ASPECT=CoreType; STATUS=TESTED; TEST=geodetestlab/specs/gql_type_system_comprehensive.yml; OWNER=value_types; UPDATED=2025-11-13
@@ -335,7 +356,8 @@ pub const Env = struct {
     ///
     /// This creates an immutable extension of the environment, preserving the original
     /// bindings and adding a new name/value pair. Used for nested scopes in list
-    /// comprehensions and pattern comprehensions.
+    /// comprehensions and pattern comprehensions. It hides an outer variable
+    /// of the same name: `get` takes the first, so it comes first.
     pub fn withBinding(self: Env, allocator: std.mem.Allocator, name: []const u8, value: Value) !Env {
         var new_names = try allocator.alloc([]const u8, self.names.len + 1);
         errdefer allocator.free(new_names);
@@ -343,11 +365,10 @@ pub const Env = struct {
         var new_values = try allocator.alloc(Value, self.values.len + 1);
         errdefer allocator.free(new_values);
 
-        @memcpy(new_names[0..self.names.len], self.names);
-        @memcpy(new_values[0..self.values.len], self.values);
-
-        new_names[self.names.len] = name;
-        new_values[self.values.len] = value;
+        new_names[0] = name;
+        new_values[0] = value;
+        @memcpy(new_names[1..], self.names);
+        @memcpy(new_values[1..], self.values);
 
         // OWNERSHIP (REQ-EVAL-ENV-OWNERSHIP-004): `withBinding` NEVER frees
         // `self.names`/`self.values`. `self` is a BY-VALUE `Env`, so the old

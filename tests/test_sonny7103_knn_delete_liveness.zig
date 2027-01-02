@@ -38,7 +38,7 @@ const default_graph = graph_store.DEFAULT_GRAPH_NAME;
 
 const runs = t7.runs;
 
-const knn_all = "UNWIND knn('emb7103', vectorf32([0.0, 0.0, 0.0]), 50, 'l2') AS id RETURN id";
+const knn_all = "FOR id IN knn('emb7103', vectorf32([0.0, 0.0, 0.0]), 50, 'l2') RETURN id";
 
 /// The node of (:KV7103 {k: k}), or of any label once it lost KV7103.
 fn idOf(k: i64) !u64 {
@@ -151,7 +151,7 @@ test "SONNY-7103: knn() on the HNSW path never answers a deleted, unlabelled or 
 
     // k = 1 for the nearest: never a removed row, whatever the index ranks.
     eval.resetKnnScanInvocations();
-    const nearest = try t7.ints(ga, s, "UNWIND knn('emb7103', vectorf32([2.0, 0.0, 0.0]), 1, 'l2') AS id RETURN id");
+    const nearest = try t7.ints(ga, s, "FOR id IN knn('emb7103', vectorf32([2.0, 0.0, 0.0]), 1, 'l2') RETURN id");
     try testing.expectEqual(@as(usize, 1), nearest.len);
     try testing.expectEqual(@as(?i64, @intCast(try idOf(10))), nearest[0]);
 }

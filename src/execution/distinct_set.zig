@@ -102,15 +102,16 @@ pub fn writeGroupKeyPart(w: *std.Io.Writer, scratch: std.mem.Allocator, value: V
     if (!try writeKey(w, scratch, value)) try w.writeByte(tag_null);
 }
 
-pub const WriteKeyError = std.Io.Writer.Error || error{OutOfMemory};
+pub const WriteKeyError = std.Io.Writer.Error || error{ OutOfMemory, UnencodableValue };
 
 // CANARY: REQ=REQ-SONNY-6613-GROUP-KEY-OOM; FEATURE="Grouping"; ASPECT=KeyAllocationFailureIsOutOfMemory; STATUS=TESTED; TEST=tests/test_sonny6613_group_key_oom.zig; OWNER=engine; UPDATED=2026-11-15
 /// SONNY-6613: `writeGroupKeyPart` into an allocating writer. Its writer
 /// fails only when its allocator does, and says so as `error.WriteFailed`:
 /// that is an allocation failure, OutOfMemory (53200), not a failed write.
-pub fn appendGroupKeyPart(aw: *std.Io.Writer.Allocating, scratch: std.mem.Allocator, value: Value) error{OutOfMemory}!void {
+pub fn appendGroupKeyPart(aw: *std.Io.Writer.Allocating, scratch: std.mem.Allocator, value: Value) error{ OutOfMemory, UnencodableValue }!void {
     writeGroupKeyPart(&aw.writer, scratch, value) catch |err| switch (err) {
         error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+        error.UnencodableValue => return error.UnencodableValue,
     };
 }
 
@@ -224,14 +225,15 @@ pub fn writeKey(w: *std.Io.Writer, scratch: std.mem.Allocator, value: Value) Wri
             }
         },
         .ExtValue => |ext| {
-            // An extended value by its binary encoding; one that cannot be
-            // encoded keys by its type alone.
+            // An extended value by its binary encoding. One that cannot be
+            // encoded has no identity: a key by its type alone would make
+            // every such value the same one.
             if (property_codec.encodeExtValueBinary(scratch, ext)) |bytes| {
                 defer scratch.free(bytes);
                 try writeBytes(w, 'e', bytes);
             } else |err| {
                 if (@as(anyerror, err) == error.OutOfMemory) return error.OutOfMemory;
-                try writeBytes(w, '?', @tagName(ext));
+                return error.UnencodableValue;
             }
         },
     }

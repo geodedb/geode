@@ -142,7 +142,7 @@ test "GAP-0203 Fix #2: Normal queries skip graph detection" {
         "MATCH (a)-[r:KNOWS]->(b) RETURN a, b",
         "OPTIONAL MATCH (n) RETURN n",
         "WITH 1 AS x RETURN x",
-        "UNWIND [1,2,3] AS x RETURN x",
+        "FOR x IN [1,2,3] RETURN x",
     };
 
     for (normal_queries) |query| {

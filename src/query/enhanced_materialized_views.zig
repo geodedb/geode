@@ -1379,11 +1379,10 @@ fn queriesStructurallyEqual(a: *const ast.Query, b: *const ast.Query) bool {
 
 /// Whitelist: only plain MATCH/WHERE/RETURN/ORDER BY/LIMIT/OFFSET queries
 /// participate in exact-match rewrite. Everything else (WITH, CTEs,
-/// UNWIND, CALL, chaining, grouping, parameters, ...) is out of scope.
+/// CALL, chaining, grouping, parameters, ...) is out of scope.
 fn queryIsSimpleShape(q: *const ast.Query) bool {
     return q.let_bindings.len == 0 and
         q.inline_let_bindings.len == 0 and
-        q.unwind_clause == null and
         q.create_pattern == null and
         q.filter_clause == null and
         q.with_clause == null and

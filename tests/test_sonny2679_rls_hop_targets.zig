@@ -481,7 +481,13 @@ const cases = [_]Case{
     .{ .q = "RETURN shortestPath((a:G {s: 'g1'})-[*]-(b {s: 'far'})) AS p", .secure = &.{"null"}, .open = &.{"p(g1>leak>far)"} },
     // shortestPath with endpoints bound by the MATCH, and assigned to a path.
     .{ .q = "MATCH (a:G {s: 'g1'}), (b {s: 'far'}) RETURN shortestPath((a)-[*]-(b)) AS p", .secure = &.{"null"}, .open = &.{"p(g1>leak>far)"} },
-    .{ .q = "MATCH p = shortestPath((a:G {s: 'g1'})-[*]-(b {s: 'far'})) RETURN p", .secure = &.{"null"}, .open = &.{"p(g1>leak>far)"} },
+    // A MATCH without a path has no row (ISO/IEC 39075:2024 14.4): a path the
+    // session may not see answers as a path that does not exist, in a MATCH
+    // (no row) and in an OPTIONAL MATCH (one row with null).
+    .{ .q = "MATCH p = shortestPath((a:G {s: 'g1'})-[*]-(b {s: 'far'})) RETURN p", .secure = &.{}, .open = &.{"p(g1>leak>far)"} },
+    .{ .q = "MATCH p = shortestPath((a:G {s: 'g1'})-[*]-(b {s: 'nosuch'})) RETURN p", .secure = &.{}, .open = &.{} },
+    .{ .q = "OPTIONAL MATCH p = shortestPath((a:G {s: 'g1'})-[*]-(b {s: 'far'})) RETURN p", .secure = &.{"null"}, .open = &.{"p(g1>leak>far)"} },
+    .{ .q = "OPTIONAL MATCH p = shortestPath((a:G {s: 'g1'})-[*]-(b {s: 'nosuch'})) RETURN p", .secure = &.{"null"}, .open = &.{"null"} },
 
     // An edge the session may not walk (the SECRET edge): denied by an
     // edge-type policy (label and expression sessions) or foreign-tagged

@@ -11,8 +11,8 @@
 //!   merged on null. Every parameter a statement names, anywhere (an
 //!   expression, a property map, a SET value, a MERGE key, a subquery, a CTE
 //!   body, a LIMIT or SKIP, a FOR's list), must be one the request supplies
-//!   or one the statement defines itself (`LET $x = ...`). A variable a WITH,
-//!   UNWIND or FOR binds is a variable, not a parameter: `WITH 5 AS k ... $k`
+//!   or one the statement defines itself (`LET $x = ...`). A variable a WITH
+//!   or FOR binds is a variable, not a parameter: `WITH 5 AS k ... $k`
 //!   is refused too.
 //! - SONNY-3248, window values (22G03, `InvalidWindowParameter`): a SKIP or
 //!   LIMIT parameter the request supplies is a non-negative integer.
@@ -47,7 +47,7 @@ const scope_check = @import("scope_check.zig");
 /// (42P02), `VariableKindConflict` (42000), `RepeatedSetTarget` (22G0M),
 /// `InvalidWindowParameter` (22G03), `OptionalPathVariable` (0A000) and
 /// `VariableNotInScope` (42000).
-pub const Error = error{ MissingParameter, OutOfMemory, VariableKindConflict, RepeatedSetTarget, InvalidWindowParameter, OptionalPathVariable, InvalidInsertPattern, VariableNotInScope, WrongArgumentCount };
+pub const Error = error{ MissingParameter, OutOfMemory, VariableKindConflict, RepeatedSetTarget, InvalidWindowParameter, OptionalPathVariable, InvalidInsertPattern, VariableNotInScope, VariableAlreadyBound, AggregateInRowFilter, WrongArgumentCount };
 
 /// Every statement of `program` names only parameters in `supplied` (or ones
 /// it defines with LET). `values`: the supplied parameters' values (empty:
@@ -78,6 +78,9 @@ pub fn checkStatement(stmt: *const ast.Statement, supplied: []const []const u8, 
                 // scope.
                 if (!c.out_of_scope) c.vars.checkStatement(s) catch |err| switch (err) {
                     error.VariableNotInScope => c.out_of_scope = true,
+                    error.VariableAlreadyBound => c.already_bound = true,
+                    error.AggregateInRowFilter => c.aggregate_in_let = true,
+                    error.VariableKindConflict => c.kind_conflict = true,
                     error.OutOfMemory => c.failed = true,
                 };
                 switch (s.*) {
@@ -90,6 +93,9 @@ pub fn checkStatement(stmt: *const ast.Statement, supplied: []const []const u8, 
                 // the scope each starts with (once per query).
                 if (!c.out_of_scope) c.vars.checkQuery(q) catch |err| switch (err) {
                     error.VariableNotInScope => c.out_of_scope = true,
+                    error.VariableAlreadyBound => c.already_bound = true,
+                    error.AggregateInRowFilter => c.aggregate_in_let = true,
+                    error.VariableKindConflict => c.kind_conflict = true,
                     error.OutOfMemory => c.failed = true,
                 };
                 c.visitFields(ast.Query, q);
@@ -117,6 +123,8 @@ pub fn checkStatement(stmt: *const ast.Statement, supplied: []const []const u8, 
         return error.MissingParameter;
     }
     if (c.out_of_scope) return error.VariableNotInScope;
+    if (c.already_bound) return error.VariableAlreadyBound;
+    if (c.aggregate_in_let) return error.AggregateInRowFilter;
     // CANARY: REQ=REQ-SONNY-3248-LIMIT-PARAM; FEATURE="Pagination"; ASPECT=InvalidWindowValue; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist_r4b.zig; OWNER=engine; UPDATED=2026-09-28
     // SONNY-3248 (round 4b-1 review m-2): a SKIP or LIMIT parameter the
     // request supplies is a non-negative integer. Any other value (-1, 2.0,
@@ -244,6 +252,8 @@ const Collector = struct {
     failed: bool = false,
     /// SONNY-3367: a pattern names one variable as two kinds of element.
     kind_conflict: bool = false,
+    /// The later parts of the chains checked for that.
+    kinds_checked: std.AutoHashMapUnmanaged(*const ast.Query, void) = .empty,
     /// SONNY-3248: a SET clause assigns one property of a variable twice.
     repeated_set_target: bool = false,
     /// SONNY-3318: an OPTIONAL MATCH after the first pattern names a path.
@@ -253,12 +263,15 @@ const Collector = struct {
     /// SONNY-6496: the projection-scope check, and whether it refused.
     vars: scope_check.Checker,
     out_of_scope: bool = false,
+    already_bound: bool = false,
+    aggregate_in_let: bool = false,
     /// SONNY-6637: a function call with an operand count the arity table
     /// refuses; and the procedures CALL names, which are no function calls.
     wrong_arity: bool = false,
     procedures: std.ArrayList(*const ast.Expr) = .empty,
 
     fn deinit(c: *Collector) void {
+        c.kinds_checked.deinit(c.alloc);
         c.procedures.deinit(c.alloc);
         c.vars.deinit();
         c.stack.deinit(c.alloc);
@@ -290,6 +303,15 @@ const Collector = struct {
         return false;
     }
 
+    /// Checks the variable kinds of `q` and the parts after it, once: each part
+    /// is visited on its own too, and a chain of n parts took n cubed steps.
+    fn checkKinds(c: *Collector, q: *const ast.Query) !void {
+        if (c.kinds_checked.contains(q)) return;
+        var part = q.next_query;
+        while (part) |p| : (part = p.next_query) try c.kinds_checked.put(c.alloc, p, {});
+        if (try queryKindsConflict(c.alloc, q)) c.kind_conflict = true;
+    }
+
     fn isProcedure(c: *const Collector, e: *const ast.Expr) bool {
         for (c.procedures.items) |p| {
             if (p == e) return true;
@@ -306,7 +328,9 @@ const Collector = struct {
         if (T == ast.GraphPattern) {
             // A CREATE, INSERT or MERGE statement's own pattern (a query's
             // patterns are checked together in `visitFields`).
-            if (patternKindsConflict(c.alloc, &.{v.*}, null, &.{})) |conflict| {
+            var seen: Kinds = .empty;
+            defer seen.deinit(c.alloc);
+            if (collectKinds(c.alloc, &seen, &.{v.*}, null)) |conflict| {
                 if (conflict) c.kind_conflict = true;
             } else |_| c.failed = true;
         }
@@ -317,7 +341,7 @@ const Collector = struct {
             // SONNY-3367 (round 4b-1b review I-A): a FOR's variables are
             // values, not elements, in the query it runs.
             if (v.body) |body| {
-                if (forKindsConflict(c.alloc, v, body, &.{})) |conflict| {
+                if (forKindsConflict(c.alloc, v, body, &.empty)) |conflict| {
                     if (conflict) c.kind_conflict = true;
                 } else |_| c.failed = true;
             }
@@ -366,9 +390,9 @@ const Collector = struct {
                 c.scope = @intCast(c.lets.items.len - 1);
             }
             c.query_scope = c.scope;
-            if (queryKindsConflict(c.alloc, v)) |conflict| {
-                if (conflict) c.kind_conflict = true;
-            } else |_| c.failed = true;
+            c.checkKinds(v) catch {
+                c.failed = true;
+            };
             if (setListRepeatsTarget(v.set_clauses, v.set_clause_ends)) c.repeated_set_target = true;
             if (v.create_pattern) |cp| {
                 if (insertPatternInvalid(cp, v.match)) c.invalid_insert = true;
@@ -439,15 +463,13 @@ fn holds(comptime T: type) bool {
 /// `WITH collect(g) AS l`, a FOR's variable), which no pattern may name.
 pub const VarKind = enum { node, relationship, relationship_list, path, value };
 
-const Named = struct { name: []const u8, kind: VarKind };
+/// The variables seen, and what each is.
+const Kinds = std.StringHashMapUnmanaged(VarKind);
 
-fn addNamed(alloc: std.mem.Allocator, seen: *std.ArrayList(Named), name: ?[]const u8, kind: VarKind) !bool {
-    const n = name orelse return false;
-    for (seen.items) |s| {
-        if (!std.mem.eql(u8, s.name, n)) continue;
-        return s.kind != kind;
-    }
-    try seen.append(alloc, .{ .name = n, .kind = kind });
+fn addNamed(alloc: std.mem.Allocator, seen: *Kinds, name: ?[]const u8, kind: VarKind) !bool {
+    const entry = try seen.getOrPut(alloc, name orelse return false);
+    if (entry.found_existing) return entry.value_ptr.* != kind;
+    entry.value_ptr.* = kind;
     return false;
 }
 
@@ -460,14 +482,7 @@ fn addNamed(alloc: std.mem.Allocator, seen: *std.ArrayList(Named), name: ?[]cons
 /// relationship (`(a)-[a]->(b)`) was joined the same way. Geode refuses a
 /// variable declared as two kinds of element as a syntax error (42000),
 /// before anything runs.
-fn patternKindsConflict(alloc: std.mem.Allocator, patterns: []const ast.GraphPattern, path_var: ?[]const u8, carried: []const Named) !bool {
-    var seen: std.ArrayList(Named) = .empty;
-    defer seen.deinit(alloc);
-    try seen.appendSlice(alloc, carried);
-    return collectKinds(alloc, &seen, patterns, path_var);
-}
-
-fn collectKinds(alloc: std.mem.Allocator, seen: *std.ArrayList(Named), patterns: []const ast.GraphPattern, path_var: ?[]const u8) !bool {
+fn collectKinds(alloc: std.mem.Allocator, seen: *Kinds, patterns: []const ast.GraphPattern, path_var: ?[]const u8) !bool {
     if (try addNamed(alloc, seen, path_var, .path)) return true;
     for (patterns) |pattern| for (pattern.chains) |chain| {
         if (try addNamed(alloc, seen, chain.name, .path)) return true;
@@ -488,33 +503,18 @@ fn collectKinds(alloc: std.mem.Allocator, seen: *std.ArrayList(Named), patterns:
 /// (r)` bound `(r)` to every node, as `WITH r` did before round 4b-1b.
 /// `WITH <expression> AS v` binds a value, which no later pattern may name
 /// (`WITH r.w AS r MATCH (r)` bound every node). A name the part did not
-/// bind (a procedure's YIELD, an UNWIND) is not known here, and not carried.
-fn carryThrough(alloc: std.mem.Allocator, items: []const ast.ReturnItem, seen: []const Named, carried: *std.ArrayList(Named)) !void {
+/// bind (a procedure's YIELD) is not known here, and not carried.
+fn carryThrough(alloc: std.mem.Allocator, items: []const ast.ReturnItem, seen: *const Kinds, carried: *Kinds) !void {
     carried.clearRetainingCapacity();
     for (items) |item| {
         switch (item.expr) {
             .Ident => |id| if (std.mem.eql(u8, id.orig, "*")) {
-                for (seen) |s| try putCarried(alloc, carried, s);
-            } else for (seen) |s| {
-                if (!std.mem.eql(u8, s.name, id.orig)) continue;
-                try putCarried(alloc, carried, .{ .name = item.alias orelse id.orig, .kind = s.kind });
-                break;
-            },
-            else => if (item.alias) |alias| try putCarried(alloc, carried, .{ .name = alias, .kind = .value }),
+                var it = seen.iterator();
+                while (it.next()) |s| try carried.put(alloc, s.key_ptr.*, s.value_ptr.*);
+            } else if (seen.get(id.orig)) |kind| try carried.put(alloc, item.alias orelse id.orig, kind),
+            else => if (item.alias) |alias| try carried.put(alloc, alias, .value),
         }
     }
-}
-
-/// `n` in `carried`, replacing a name carried already (`WITH *, x AS r`: the
-/// alias wins).
-fn putCarried(alloc: std.mem.Allocator, carried: *std.ArrayList(Named), n: Named) !void {
-    for (carried.items) |*c| {
-        if (std.mem.eql(u8, c.name, n.name)) {
-            c.* = n;
-            return;
-        }
-    }
-    try carried.append(alloc, n);
 }
 
 /// A query part's patterns (its MATCH, its CREATE, its MERGE), and each part
@@ -522,27 +522,33 @@ fn putCarried(alloc: std.mem.Allocator, carried: *std.ArrayList(Named), n: Named
 /// the next part (`carryThrough`); a FOR after a WITH runs its body with the
 /// WITH's variables and its own (`forKindsConflict`).
 fn queryKindsConflict(alloc: std.mem.Allocator, head: *const ast.Query) !bool {
-    return partsKindsConflict(alloc, head, &.{});
+    return partsKindsConflict(alloc, head, &.empty);
 }
 
-fn partsKindsConflict(alloc: std.mem.Allocator, head: *const ast.Query, initial: []const Named) std.mem.Allocator.Error!bool {
-    var carried: std.ArrayList(Named) = .empty;
+fn partsKindsConflict(alloc: std.mem.Allocator, head: *const ast.Query, initial: *const Kinds) std.mem.Allocator.Error!bool {
+    // Without a pattern after the names, nothing can conflict.
+    var any = false;
+    var at: ?*const ast.Query = head;
+    while (at) |q| : (at = q.next_query) {
+        if (q.match.chains.len != 0 or q.create_pattern != null or q.merge_statement != null or q.path_variable != null or q.for_statement != null) any = true;
+    }
+    if (!any) return false;
+    var carried = try initial.clone(alloc);
     defer carried.deinit(alloc);
-    try carried.appendSlice(alloc, initial);
-    var seen: std.ArrayList(Named) = .empty;
+    var seen: Kinds = .empty;
     defer seen.deinit(alloc);
     var part: ?*const ast.Query = head;
     while (part) |q| : (part = q.next_query) {
-        seen.clearRetainingCapacity();
-        try seen.appendSlice(alloc, carried.items);
         // A WITH before the part's MATCH binds its values for it
         // (`WITH 1 AS r MATCH (r)`).
-        if (q.initial_with) |iw| {
-            var initial_values: std.ArrayList(Named) = .empty;
-            defer initial_values.deinit(alloc);
-            try carryThrough(alloc, iw.items, seen.items, &initial_values);
-            for (initial_values.items) |n| try putCarried(alloc, &seen, n);
-        }
+        if (q.initial_with orelse if (q.is_initial_with) q.with_clause else null) |iw| {
+            try carryThrough(alloc, iw.items, &carried, &seen);
+        } else std.mem.swap(Kinds, &seen, &carried);
+        // A CTE's name holds a list in every part of its query.
+        if (head.cte_list) |list| for (list.ctes) |cte| {
+            const entry = try seen.getOrPut(alloc, cte.name);
+            if (!entry.found_existing) entry.value_ptr.* = .value;
+        };
         var patterns: [3]ast.GraphPattern = undefined;
         var n: usize = 0;
         patterns[n] = q.match;
@@ -556,11 +562,18 @@ fn partsKindsConflict(alloc: std.mem.Allocator, head: *const ast.Query, initial:
             n += 1;
         }
         if (try collectKinds(alloc, &seen, patterns[0..n], q.path_variable)) return true;
-        const wc = q.with_clause orelse break;
-        if (q.is_initial_with) break;
-        try carryThrough(alloc, wc.items, seen.items, &carried);
+        // CANARY: REQ=REQ-AUDIT-LET-SCOPE; FEATURE="PatternVariables"; ASPECT=LetValueIsNoElement; STATUS=TESTED; TEST=tests/test_audit_let_scope.zig; OWNER=engine; UPDATED=2026-12-24
+        // A LET's variable is a value, or what the variable it names is.
+        for (q.inline_let_bindings) |b| {
+            const kind: VarKind = if (b.value == .Ident) seen.get(b.value.Ident.orig) orelse continue else .value;
+            try seen.put(alloc, b.variable, kind);
+        }
+        // What the next part reads: the WITH's names, or the items of a part
+        // that is a projection only (one definition of a LET).
+        const items = if (q.with_clause != null and !q.is_initial_with) q.with_clause.?.items else if (q.next_query != null) q.ret.items else break;
+        try carryThrough(alloc, items, &seen, &carried);
         if (q.for_statement) |f| if (f.body) |body| {
-            if (try forKindsConflict(alloc, f, body, carried.items)) return true;
+            if (try forKindsConflict(alloc, f, body, &carried)) return true;
         };
     }
     return false;
@@ -568,14 +581,18 @@ fn partsKindsConflict(alloc: std.mem.Allocator, head: *const ast.Query, initial:
 
 /// A FOR's body, with the variables `carried` into it and the FOR's own,
 /// which are values.
-fn forKindsConflict(alloc: std.mem.Allocator, f: *const ast.ForStatement, body: *const ast.Query, carried: []const Named) std.mem.Allocator.Error!bool {
-    var initial: std.ArrayList(Named) = .empty;
+fn forKindsConflict(alloc: std.mem.Allocator, f: *const ast.ForStatement, body: *const ast.Query, carried: *const Kinds) std.mem.Allocator.Error!bool {
+    var initial = try carried.clone(alloc);
     defer initial.deinit(alloc);
-    try initial.appendSlice(alloc, carried);
-    for ([_]?[]const u8{ f.variable, f.ordinality_var, f.offset_var }) |maybe| {
-        if (maybe) |name| try putCarried(alloc, &initial, .{ .name = name, .kind = .value });
+    const first = ast.ForLoop{ .variable = f.variable, .collection = f.collection, .ordinality_var = f.ordinality_var, .offset_var = f.offset_var, .steps = f.steps };
+    for (0..1 + f.nested.len) |i| {
+        const loop = if (i == 0) first else f.nested[i - 1];
+        for ([_]?[]const u8{ loop.variable, loop.ordinality_var, loop.offset_var }) |maybe| {
+            if (maybe) |name| try initial.put(alloc, name, .value);
+        }
+        for (loop.steps) |s| if (s == .let) try initial.put(alloc, s.let.variable, .value);
     }
-    return partsKindsConflict(alloc, body, initial.items);
+    return partsKindsConflict(alloc, body, &initial);
 }
 
 // CANARY: REQ=REQ-SONNY-3248-REPEATED-SET-TARGET; FEATURE="SetClauseSemantics"; ASPECT=StaticRefusal; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist_r4b.zig; OWNER=engine; UPDATED=2026-09-28

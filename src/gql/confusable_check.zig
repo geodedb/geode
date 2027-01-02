@@ -60,14 +60,6 @@ fn checkStatement(allocator: std.mem.Allocator, stmt: *const ast.Statement) Erro
             try checkQuery(allocator, &u.first);
             for (u.tails) |tail| try checkQuery(allocator, &tail.query);
         },
-        .Intersect => |bs| {
-            try checkQuery(allocator, &bs.left);
-            try checkQuery(allocator, &bs.right);
-        },
-        .Except => |bs| {
-            try checkQuery(allocator, &bs.left);
-            try checkQuery(allocator, &bs.right);
-        },
         .Create => |c| try checkStandalonePattern(allocator, &c.pattern),
         .Insert => |i| try checkStandalonePattern(allocator, &i.pattern),
         .Merge => |m| try checkStandalonePattern(allocator, &m.pattern),
@@ -102,9 +94,6 @@ fn collectQuery(allocator: std.mem.Allocator, q: *const ast.Query, set: *NameSet
 
     // CREATE pattern (rare in Query, but supported)
     if (q.create_pattern) |cp| try collectPattern(&cp, set);
-
-    // UNWIND binding
-    if (q.unwind_clause) |uc| try set.add(uc.variable);
 
     // Path variable assignment (MATCH p = pattern)
     if (q.path_variable) |pv| try set.add(pv);

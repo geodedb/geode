@@ -16,8 +16,8 @@
 //!
 //! What is in scope after a projection: its item names (an alias, or the
 //! variable an item passes on; `*` passes every variable on); then what each
-//! later clause binds: a MATCH, CREATE or MERGE pattern's variables, an
-//! UNWIND's, a FOR's, a CALL ... YIELD's, an inline LET's, the columns a
+//! later clause binds: a MATCH, CREATE or MERGE pattern's variables, a
+//! FOR's, a CALL ... YIELD's, an inline LET's, the columns a
 //! CALL { } returns; within an expression, a list comprehension's or
 //! quantifier's variable and a pattern comprehension's, EXISTS's or COUNT's
 //! pattern variables. ORDER BY after a RETURN reads the RETURN's names and
@@ -34,11 +34,14 @@
 //! CANARY: REQ=REQ-SONNY-6496-WITH-SCOPE; FEATURE="LinearComposition"; ASPECT=ProjectionScope; STATUS=TESTED; TEST=tests/test_sonny6496_with_scope.zig; OWNER=engine; UPDATED=2026-11-13
 
 const std = @import("std");
+const result_utils = @import("result_utils.zig");
 const ast = @import("../gql/ast.zig");
+const execution_helpers = @import("execution_helpers.zig");
+const procedure_registry = @import("procedure_registry.zig");
 const grouped_having = @import("grouped_having.zig");
 const function_arity = @import("../eval/function_arity.zig");
 
-pub const Error = error{ VariableNotInScope, OutOfMemory };
+pub const Error = error{ VariableNotInScope, VariableAlreadyBound, AggregateInRowFilter, VariableKindConflict, OutOfMemory };
 
 // CANARY: REQ=REQ-SONNY-6637-ARITY-TABLE; FEATURE="BuiltinFunctions"; ASPECT=BindTimeArity; STATUS=TESTED; TEST=tests/test_sonny6637_function_arity.zig; OWNER=engine; UPDATED=2026-11-15
 /// SONNY-6637 item 3: a call of a function in the shared arity table
@@ -69,12 +72,47 @@ const Scope = struct {
 
     fn has(s: Scope, name: []const u8) bool {
         if (s.open) return true;
+        // Variable names are case sensitive (docs/GQL_COMPLIANCE.md), here as
+        // where they are read: a name compared without case passed, and read
+        // as NULL.
         for (s.names) |n| {
-            if (std.ascii.eqlIgnoreCase(n, name)) return true;
+            if (std.mem.eql(u8, n, name)) return true;
         }
         return false;
     }
+
+    fn otherCase(s: Scope, name: []const u8) ?[]const u8 {
+        for (s.names) |n| if (std.ascii.eqlIgnoreCase(n, name)) return n;
+        return null;
+    }
 };
+
+threadlocal var message_buf: [768]u8 = undefined;
+threadlocal var message_len: usize = 0;
+
+const rule = "; bind or project it, or write a parameter as $name (ISO/IEC 39075 20.12 SR 8)";
+
+/// What the last `VariableNotInScope` on this thread was about.
+pub fn notInScopeMessage() []const u8 {
+    if (message_len == 0) return "Variable not in scope: a reference names a variable nothing before it binds (a MATCH, FOR, CALL ... YIELD or LET of the statement), or one a WITH (or NEXT) does not project" ++ rule;
+    return message_buf[0..message_len];
+}
+
+/// Sets the message of the `VariableNotInScope` about to be raised: `other` is
+/// a name in scope that differs from `name` only in case.
+pub fn describe(name: []const u8, other: ?[]const u8) void {
+    // Longer names are left out rather than cut inside a character.
+    const fits = name.len <= 128 and std.unicode.utf8ValidateSlice(name);
+    message_len = 0;
+    if (!fits) return;
+    var w = std.Io.Writer.fixed(&message_buf);
+    const written = if (other) |o|
+        w.print("Variable not in scope: '{s}' is not bound here, but '{s}' is; variable names are case sensitive", .{ name, o })
+    else
+        w.print("Variable not in scope: nothing before this reference binds '{s}' (a MATCH, FOR, CALL ... YIELD or LET of the statement), or a WITH (or NEXT) does not project it" ++ rule, .{name});
+    written catch return;
+    message_len = w.end;
+}
 
 /// An expression-local variable (a comprehension's, a pattern's inside an
 /// expression), linked to the ones around it.
@@ -92,6 +130,10 @@ pub const Checker = struct {
     /// aggregate function's arguments read (the incoming record, 14.10 SR 4
     /// c) i) 2) A) IV)).
     agg_scope: ?Scope = null,
+    /// There too: the grouping keys, each readable as a whole.
+    group_keys: []const ast.Expr = &.{},
+    /// The statement's CTEs: readable in every part, past any projection.
+    ctes: []const []const u8 = &.{},
 
     pub fn init(backing: std.mem.Allocator) Checker {
         return .{ .arena = std.heap.ArenaAllocator.init(backing) };
@@ -125,17 +167,23 @@ pub const Checker = struct {
     pub fn checkStatement(c: *Checker, s: *const ast.Statement) Error!void {
         if (c.open_statements.contains(s)) return;
         switch (s.*) {
-            // The statement after VALUES reads its columns, which are not
-            // variables this check knows.
-            .Values => |*v| if (v.next_statement) |next| try c.open_statements.put(c.alloc(), next, {}),
+            // CANARY: REQ=REQ-AUDIT-LET-SCOPE; FEATURE="ValuesStatement"; ASPECT=ColumnsInScope; STATUS=TESTED; TEST=tests/test_audit_let_scope.zig; OWNER=engine; UPDATED=2026-12-24
+            // The statement after VALUES reads its columns, and nothing else.
+            .Values => |*v| {
+                for (v.rows) |row| for (row) |*e| try c.expr(e, empty);
+                const next = v.next_statement orelse return;
+                try c.open_statements.put(c.alloc(), next, {});
+                if (next.* == .Query) _ = try c.chain(&next.Query, .{ .open = false, .names = v.column_names });
+            },
             .Query => |*q| _ = try c.chain(q, empty),
             .Union => |*u| {
                 _ = try c.chain(&u.first, empty);
                 for (u.tails) |*t| _ = try c.chain(&t.query, empty);
-            },
-            .Intersect, .Except => |*b| {
-                _ = try c.chain(&b.left, empty);
-                _ = try c.chain(&b.right, empty);
+                // A parenthesised group's sort keys read the columns it makes.
+                for (u.inner_windows) |window| if (window.order_by) |ob| {
+                    const columns = try c.project(u.first.ret.items, empty);
+                    for (ob.keys) |*k| try c.expr(&k.expr, columns);
+                };
             },
             .For => |*f| try c.forStatement(f, empty),
             .Create => |*cs| try c.patternStatement(cs.pattern, cs.return_clause),
@@ -155,6 +203,19 @@ pub const Checker = struct {
                 };
                 if (d.return_clause) |rc| try c.returnItems(rc, sc);
             },
+            // A statement-level CALL: its RETURN and FILTER read what the
+            // CALL adds, and nothing else.
+            .Call => |*call| switch (call.*) {
+                .Procedure => |*p| {
+                    try c.callArgs(&p.procedure, empty);
+                    try c.afterCall(p, try c.yielded(&p.procedure, p.yield_items, empty));
+                },
+                .Subquery => |*sub| if (sub.statement.* == .Query) {
+                    const body = &sub.statement.Query;
+                    _ = try c.chain(body, empty);
+                    if (sub.return_clause) |rc| try c.returnItems(rc, try c.returned(body, empty));
+                },
+            },
             else => {},
         }
     }
@@ -169,6 +230,19 @@ pub const Checker = struct {
         if (ret) |rc| try c.returnItems(rc, sc);
     }
 
+    /// The clauses of a statement-level CALL that read its columns, `post`.
+    fn afterCall(c: *Checker, p: *const ast.CallProcedure, post: Scope) Error!void {
+        if (p.filter) |f| try c.expr(f, post);
+        var out = post;
+        if (p.return_clause) |rc| {
+            try c.returnItems(rc, post);
+            out = try c.merged(post, try c.names(rc.items, post));
+        }
+        if (p.group_by) |g| for (g.keys) |*k| try c.expr(k, out);
+        if (p.having) |h| try c.expr(h, out);
+        if (p.order_by) |ob| for (ob.keys) |*k| try c.expr(&k.expr, out);
+    }
+
     fn returnItems(c: *Checker, rc: ast.ReturnClause, s: Scope) Error!void {
         // SONNY-6645: an item reads the incoming record, not a sibling
         // item's alias (as a WITH's, `projection`).
@@ -178,48 +252,65 @@ pub const Checker = struct {
     /// `q` and the parts chained after it, `in` in scope before `q`.
     /// Returns the scope after the last part.
     fn chain(c: *Checker, head: *const ast.Query, in: Scope) Error!Scope {
+        // Its CTEs are its own: a later branch of a UNION read them as NULL.
+        const ctes = c.ctes;
+        defer c.ctes = ctes;
         var scope = in;
         var part: ?*const ast.Query = head;
         while (part) |q| {
             try c.covered.put(c.alloc(), q, {});
-            scope = try c.checkPart(q, scope);
+            scope = try c.checkPart(q, scope, q == head);
             part = q.next_query;
         }
         return scope;
     }
 
+    fn addCte(c: *Checker, name: []const u8) Error!void {
+        c.ctes = (try c.with(.{ .open = false, .names = c.ctes }, name)).names;
+    }
+
     /// One query part with `in` in scope; returns the scope its next part
     /// starts with.
-    fn checkPart(c: *Checker, q: *const ast.Query, in: Scope) Error!Scope {
-        // A CTE list or a SELECT projection: their names are resolved by
-        // rules of their own; the part's references are not checked.
-        if (q.cte_list != null or q.select_projection) {
-            if (q.cte_list) |list| for (list.ctes) |cte| switch (cte.body) {
-                .simple => |body| _ = try c.chain(body, Scope.any),
-                .recursive => |r| {
-                    _ = try c.chain(r.anchor, Scope.any);
-                    _ = try c.chain(r.recursive_term, Scope.any);
-                },
-            };
-            return Scope.any;
-        }
+    fn checkPart(c: *Checker, q: *const ast.Query, in: Scope, at_head: bool) Error!Scope {
+        // CANARY: REQ=REQ-AUDIT-LET-SCOPE; FEATURE="CommonTableExpression"; ASPECT=NamesInScope; STATUS=TESTED; TEST=tests/test_audit_let_scope.zig; OWNER=engine; UPDATED=2026-12-24
+        // A CTE reads the ones before it, and itself when it is recursive.
+        if (q.cte_list) |list| for (list.ctes) |cte| switch (cte.body) {
+            .simple => |body| {
+                _ = try c.chain(body, in);
+                try c.addCte(cte.name);
+            },
+            .recursive => |r| {
+                try c.addCte(cte.name);
+                _ = try c.chain(r.anchor, in);
+                _ = try c.chain(r.recursive_term, in);
+            },
+        };
         var s = in;
-        for (q.let_bindings) |b| try c.expr(&b.value, s);
+        for (q.let_bindings) |*b| {
+            try c.expr(&b.value, s);
+            if (grouped_having.containsAggregate(b.value)) return error.AggregateInRowFilter;
+        }
         // A WITH before the part's MATCH projects first.
         const initial: ?ast.WithClause = q.initial_with orelse if (q.is_initial_with) q.with_clause else null;
         if (initial) |iw| {
             try c.projection(iw, s, null);
+            const incoming = s;
             s = try c.project(iw.items, s);
+            // A SELECT's items stand here and its other clauses in the
+            // part's; they read what came in and what it projects.
+            if (q.select_projection) {
+                const both = try c.merged(incoming, s);
+                if (q.group_by) |g| for (g.keys) |*k| try c.expr(k, both);
+                if (q.having) |*h| try c.expr(h, both);
+                if (q.order_by) |ob| try c.orderKeys(ob, iw.items, q.ret.distinct, q.group_by, both);
+            }
             if (q.initial_where) |*w| try c.expr(w, s);
-        }
-        if (q.unwind_clause) |*u| {
-            try c.expr(&u.list_expr, s);
-            s = try c.with(s, u.variable);
         }
         if (q.initial_call_subquery) |sub| {
             // An inline CALL { } sees the incoming variables, and adds the
             // columns it returns.
             _ = try c.chain(sub, s);
+            try c.newForReturned(sub, s);
             s = try c.returned(sub, s);
         }
         // The pattern variables of the part's MATCH, CREATE and MERGE.
@@ -230,8 +321,13 @@ pub const Checker = struct {
         try c.patternExprs(q.match, s);
         if (q.create_pattern) |cp| try c.patternExprs(cp, s);
         if (q.merge_statement) |m| try c.patternExprs(m.pattern, s);
+        // The WHERE and the FILTER of the pattern come before the LET.
+        const matched = s;
         for (q.inline_let_bindings) |*b| {
             try c.expr(&b.value, s);
+            // It is evaluated for one row, where an aggregate is NULL.
+            if (grouped_having.containsAggregate(b.value)) return error.AggregateInRowFilter;
+            if (c.bound(b.variable, s)) return c.alreadyBound();
             s = try c.with(s, b.variable);
         }
 
@@ -242,11 +338,15 @@ pub const Checker = struct {
         const ret_projects = post_with == null and q.next_query != null and q.ret.items.len > 0 and !sameItems(q.ret.items, initial);
         var post = s;
         if (post_with) |wc| {
-            if (q.pre_with_where) |*w| try c.expr(w, s);
-            if (q.filter_clause) |*f| try c.expr(f, s);
+            if (q.pre_with_where) |*w| try c.expr(w, matched);
+            if (q.filter_clause) |*f| try c.expr(f, matched);
             try c.projection(wc, s, q.withStageGroupBy());
             post = try c.project(wc.items, s);
             if (q.with_where) |*w| try c.expr(w, post);
+            // The WHERE after `CALL { } WITH ..` filters what the WITH makes.
+            if (q.initial_call_subquery != null and q.match.chains.len == 0) {
+                if (q.where_clause) |*w| try c.expr(w, post);
+            }
             if (q.withStageGroupBy()) |g| for (g.keys) |*k| try c.expr(k, try c.merged(s, try c.names(wc.items, post)));
             if (q.withStageHaving()) |*h| try c.expr(h, try c.merged(s, try c.names(wc.items, post)));
             // The CREATE before the WITH (`CREATE ... WITH ... MATCH`)
@@ -257,17 +357,26 @@ pub const Checker = struct {
             // projection-only part's, which reads what it projects (below);
             // `WITH x.g AS g, count(*) AS c WHERE c > 1 WITH ...` was
             // refused (VariableNotInScope).
-            if (!ret_projects) if (q.where_clause) |*w| try c.expr(w, s);
-            if (q.filter_clause) |*f| try c.expr(f, s);
+            if (!ret_projects) if (q.where_clause) |*w| try c.expr(w, matched);
+            if (q.filter_clause) |*f| try c.expr(f, matched);
         }
         if (ret_projects) {
             for (q.ret.items) |*item| try c.expr(&item.expr, post);
             const out = try c.project(q.ret.items, post);
-            if (q.where_clause) |*w| try c.expr(w, try c.merged(post, out));
+            const both = try c.merged(post, out);
+            if (q.where_clause) |*w| try c.expr(w, both);
+            if (q.returnStageGroupBy()) |g| for (g.keys) |*k| try c.expr(k, both);
+            if (q.returnStageHaving()) |*h| try c.expr(h, both);
+            if (q.order_by) |ob| try c.orderKeys(ob, q.ret.items, q.ret.distinct, q.returnStageGroupBy(), both);
             return out;
         }
 
         if (q.for_statement) |f| {
+            // The WHERE of the WITH before it.
+            if (q.initial_where) |*w| try c.expr(w, post);
+            // A subquery's FOR (`WITH * FOR ..`, no projection of its own)
+            // may name a variable of the row around it.
+            if (!at_head or q.cte_list != null or projectsNames(post_with) or projectsNames(initial)) try c.newForNames(f, post);
             try c.forStatement(f, post);
             return Scope.any;
         }
@@ -285,7 +394,8 @@ pub const Checker = struct {
         };
         if (q.call_clause) |*cc| {
             try c.callArgs(&cc.procedure, post);
-            post = try c.yielded(cc.yield_items, post);
+            if (cc.yield_items) |items| try c.newForItems(items, post);
+            post = try c.yielded(&cc.procedure, cc.yield_items, post);
             if (cc.filter) |f| try c.expr(f, post);
         }
         if (q.next_query != null) return post;
@@ -303,6 +413,12 @@ pub const Checker = struct {
             if (q.order_by) |ob| try c.orderKeys(ob, q.ret.items, q.ret.distinct, q.returnStageGroupBy(), with_ret);
         }
         return post;
+    }
+
+    fn projectsNames(wc: ?ast.WithClause) bool {
+        const w = wc orelse return false;
+        for (w.items) |item| if (item.expr != .Ident or !std.mem.eql(u8, item.expr.Ident.orig, "*")) return true;
+        return false;
     }
 
     /// A WITH's items, ORDER BY: against `s` and the names it projects (an
@@ -334,22 +450,36 @@ pub const Checker = struct {
         const aggregates = for (items) |item| {
             if (grouped_having.containsAggregate(item.expr)) break true;
         } else false;
+        // A sort key may read a column of its own projection by the name the
+        // result gives it (`count(*)`, `n.k` beside `m.k`).
+        const columns = try result_utils.generateUniqueColumnNames(c.alloc(), items);
         if (!distinct and group_by == null and !aggregates) {
-            for (ob.keys) |*k| try c.expr(&k.expr, full);
+            var with_columns = full;
+            for (columns) |column| with_columns = try c.with(with_columns, column);
+            for (ob.keys) |*k| try c.expr(&k.expr, with_columns);
             return;
         }
         var allowed: std.ArrayList([]const u8) = .empty;
+        try allowed.appendSlice(c.alloc(), columns);
         for (items) |item| {
             if (item.alias) |a| {
                 try allowed.append(c.alloc(), a);
                 continue;
             }
             switch (item.expr) {
-                .Ident => |id| try allowed.append(c.alloc(), id.orig),
+                .Ident => |id| if (std.mem.eql(u8, id.orig, "*")) {
+                    // `RETURN DISTINCT * ORDER BY x`: every variable.
+                    try allowed.appendSlice(c.alloc(), full.names);
+                } else try allowed.append(c.alloc(), id.orig),
                 else => {},
             }
         }
-        if (group_by) |g| for (g.keys) |*k| try c.collectRefs(k, &allowed);
+        // A key that is an expression may be read as a whole, not its
+        // variables: they differ within a group.
+        if (group_by) |g| for (g.keys) |k| if (k == .Ident) try allowed.append(c.alloc(), k.Ident.orig);
+        const keys_before = c.group_keys;
+        c.group_keys = if (group_by) |g| g.keys else &.{};
+        defer c.group_keys = keys_before;
         const restricted: Scope = .{ .open = false, .names = allowed.items };
         const prev = c.agg_scope;
         c.agg_scope = full;
@@ -360,23 +490,6 @@ pub const Checker = struct {
             }
             try c.expr(&k.expr, restricted);
         }
-    }
-
-    /// The variables `root` references (a grouping key's), into `out`.
-    fn collectRefs(c: *Checker, root: *const ast.Expr, out: *std.ArrayList([]const u8)) Error!void {
-        const Item = struct { e: *const ast.Expr, locals: ?*const Local };
-        var stack: std.ArrayList(Item) = .empty;
-        defer stack.deinit(c.alloc());
-        try stack.append(c.alloc(), .{ .e = root, .locals = null });
-        while (stack.pop()) |item| switch (item.e.*) {
-            .Ident => |id| try out.append(c.alloc(), id.orig),
-            .PropertyAccess => |p| try out.append(c.alloc(), p.object),
-            .HasLabel => |h| try out.append(c.alloc(), h.node),
-            // A subquery or pattern below a grouping key: its own names are
-            // not the key's.
-            .InSubquery, .NotInSubquery, .PatternComp, .Exists, .PatternCount, .ShortestPath => {},
-            inline else => |payload| try c.pushChildren(@TypeOf(payload), payload, null, &stack),
-        };
     }
 
     /// The scope a projection of `items` from `s` leaves.
@@ -392,9 +505,12 @@ pub const Checker = struct {
                     if (s.open) return Scope.any;
                     try out.appendSlice(c.alloc(), s.names);
                 } else try out.append(c.alloc(), id.orig),
-                // An item with no name: the column it makes is not one
-                // this check knows a name for.
-                else => return Scope.any,
+                // The part after reads a property or a call by its property
+                // or function name, and any other item as `column`.
+                else => {
+                    const name = item.boundName();
+                    try out.append(c.alloc(), if (std.mem.eql(u8, name, "expr")) "column" else name);
+                },
             }
         }
         return .{ .open = false, .names = try out.toOwnedSlice(c.alloc()) };
@@ -467,9 +583,36 @@ pub const Checker = struct {
         return c.merged(s, try c.project(last.ret.items, Scope.any));
     }
 
-    fn yielded(c: *Checker, items: ?[]ast.ReturnItem, s: Scope) Error!Scope {
-        // No YIELD: the procedure's columns, which are not known here.
-        const list = items orelse return Scope.any;
+    // CANARY: REQ=REQ-AUDIT-CALL-REBINDS; FEATURE="CallSubquery"; ASPECT=NewColumnsOnly; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-23
+    /// What a CALL returns or yields extends the incoming record (ISO/IEC
+    /// 39075:2024 15.1): a name that record holds already would hide one of
+    /// the two values.
+    fn newForReturned(c: *Checker, sub: *const ast.Query, in: Scope) Error!void {
+        var last = sub;
+        while (last.next_query) |n| last = n;
+        return c.newForItems(last.ret.items, in);
+    }
+
+    fn newForItems(c: *Checker, items: []const ast.ReturnItem, in: Scope) Error!void {
+        if (in.open) return;
+        for (items) |item| {
+            const name = item.alias orelse if (item.expr == .Ident) item.expr.Ident.orig else continue;
+            if (in.has(name)) return c.alreadyBound();
+        }
+    }
+
+    fn yielded(c: *Checker, procedure: *const ast.Expr, items: ?[]ast.ReturnItem, s: Scope) Error!Scope {
+        // Null: no such procedure, which is refused when it is called.
+        const columns = procedure_registry.declaredColumns(c.alloc(), procedure) catch return error.OutOfMemory;
+        const list = items orelse {
+            const known = columns orelse return Scope.any;
+            if (!s.open) for (known) |name| if (s.has(name)) return c.alreadyBound();
+            return c.merged(s, .{ .open = false, .names = known });
+        };
+        if (columns) |known| execution_helpers.requireYieldedColumns(known, list) catch |err| {
+            c.failed = true;
+            return err;
+        };
         var out = s;
         for (list) |item| {
             if (item.alias) |a| {
@@ -509,12 +652,38 @@ pub const Checker = struct {
         }
     }
 
+    // CANARY: REQ=REQ-AUDIT-FOR-REBINDING; FEATURE="ForStatement"; ASPECT=NewVariables; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-22
+    /// A FOR, and a LET after one, define new variables (14.7, 14.8): not one
+    /// the statement binds before it. The parser refuses a name bound twice
+    /// among the FORs themselves.
+    fn newForNames(c: *Checker, f: *const ast.ForStatement, in: Scope) Error!void {
+        const first = ast.ForLoop{ .variable = f.variable, .collection = f.collection, .ordinality_var = f.ordinality_var, .offset_var = f.offset_var, .steps = f.steps };
+        for (0..1 + f.nested.len) |i| {
+            const loop = if (i == 0) first else f.nested[i - 1];
+            for ([_]?[]const u8{ loop.variable, loop.ordinality_var, loop.offset_var }) |maybe| {
+                if (maybe) |name| if (c.bound(name, in)) return c.alreadyBound();
+            }
+            for (loop.steps) |step| if (step == .let and c.bound(step.let.variable, in)) return c.alreadyBound();
+        }
+    }
+
+    /// Whether something before it binds `name`: a variable of the row, or a
+    /// CTE.
+    fn bound(c: *const Checker, name: []const u8, in: Scope) bool {
+        return (!in.open and in.has(name)) or (Scope{ .open = false, .names = c.ctes }).has(name);
+    }
+
+    fn alreadyBound(c: *Checker) Error {
+        c.failed = true;
+        return error.VariableAlreadyBound;
+    }
+
     fn forStatement(c: *Checker, f: *const ast.ForStatement, in: Scope) Error!void {
         try c.expr(&f.collection, in);
-        var s = try c.forVars(in, f.variable, f.ordinality_var, f.offset_var);
+        var s = try c.forSteps(f.steps, try c.forVars(in, f.variable, f.ordinality_var, f.offset_var));
         for (f.nested) |*loop| {
             try c.expr(&loop.collection, s);
-            s = try c.forVars(s, loop.variable, loop.ordinality_var, loop.offset_var);
+            s = try c.forSteps(loop.steps, try c.forVars(s, loop.variable, loop.ordinality_var, loop.offset_var));
         }
         if (f.body) |body| {
             _ = try c.chain(body, s);
@@ -529,6 +698,19 @@ pub const Checker = struct {
         }
     }
 
+    fn forSteps(c: *Checker, steps: []const ast.ForStep, in: Scope) Error!Scope {
+        var s = in;
+        for (steps) |*step| switch (step.*) {
+            .filter => |*e| try c.expr(e, s),
+            .let => |*b| {
+                try c.expr(&b.value, s);
+                s = try c.with(s, b.variable);
+            },
+            .page => for (step.keys()) |*k| try c.expr(&k.expr, s),
+        };
+        return s;
+    }
+
     fn forVars(c: *Checker, s: Scope, v: []const u8, ord: ?[]const u8, off: ?[]const u8) Error!Scope {
         var out = try c.with(s, v);
         if (ord) |o| out = try c.with(out, o);
@@ -538,13 +720,19 @@ pub const Checker = struct {
 
     fn ref(c: *Checker, name: []const u8, s: Scope, locals: ?*const Local) Error!void {
         if (s.open) return;
-        // `*` (count(*), RETURN *) and the parser's synthetic names.
-        if (std.mem.eql(u8, name, "*") or std.mem.startsWith(u8, name, "__")) return;
+        // `*` (count(*), RETURN *) and the parser's own name, known by its
+        // address: a user may write the same text.
+        if (std.mem.eql(u8, name, "*") or name.ptr == ast.pattern_target_name.ptr) return;
         var at = locals;
         while (at) |l| : (at = l.parent) {
-            if (std.ascii.eqlIgnoreCase(l.name, name)) return;
+            if (std.mem.eql(u8, l.name, name)) return;
         }
-        if (s.has(name)) return;
+        if (s.has(name) or (Scope{ .open = false, .names = c.ctes }).has(name)) return;
+        at = locals;
+        const other = while (at) |l| : (at = l.parent) {
+            if (std.ascii.eqlIgnoreCase(l.name, name)) break l.name;
+        } else s.otherCase(name) orelse (Scope{ .open = false, .names = c.ctes }).otherCase(name);
+        describe(name, other);
         c.failed = true;
         return error.VariableNotInScope;
     }
@@ -565,6 +753,9 @@ pub const Checker = struct {
         try stack.append(c.alloc(), .{ .e = root, .locals = root_locals });
         while (stack.pop()) |item| {
             const locals = item.locals;
+            if (for (c.group_keys) |k| {
+                if (grouped_having.exprEql(k, item.e.*)) break true;
+            } else false) continue;
             switch (item.e.*) {
                 .Ident => |id| try c.ref(id.orig, s, locals),
                 .PropertyAccess => |p| try c.ref(p.object, s, locals),
@@ -583,23 +774,23 @@ pub const Checker = struct {
                     if (lc.map) |m| try stack.append(c.alloc(), .{ .e = m, .locals = inner });
                 },
                 .PatternComp => |pc| {
-                    const inner = try c.patternLocals(pc.pattern.*, locals);
+                    const inner = try c.patternLocals(pc.pattern.*, s, locals);
                     try c.patternExprsIn(pc.pattern.*, s, inner);
                     if (pc.where) |w| try stack.append(c.alloc(), .{ .e = w, .locals = inner });
                     try stack.append(c.alloc(), .{ .e = pc.map, .locals = inner });
                 },
                 .Exists => |ex| {
-                    const inner = try c.patternLocals(ex.pattern.*, locals);
+                    const inner = try c.patternLocals(ex.pattern.*, s, locals);
                     try c.patternExprsIn(ex.pattern.*, s, inner);
                     if (ex.where) |w| try stack.append(c.alloc(), .{ .e = w, .locals = inner });
                 },
                 .PatternCount => |pc| {
-                    const inner = try c.patternLocals(pc.pattern.*, locals);
+                    const inner = try c.patternLocals(pc.pattern.*, s, locals);
                     try c.patternExprsIn(pc.pattern.*, s, inner);
                     if (pc.where) |w| try stack.append(c.alloc(), .{ .e = w, .locals = inner });
                 },
                 .ShortestPath => |sp| {
-                    const inner = try c.patternLocals(sp.pattern.*, locals);
+                    const inner = try c.patternLocals(sp.pattern.*, s, locals);
                     try c.patternExprsIn(sp.pattern.*, s, inner);
                 },
                 .InSubquery => |sq| {
@@ -650,17 +841,33 @@ pub const Checker = struct {
         return l;
     }
 
-    fn patternLocals(c: *Checker, p: ast.GraphPattern, parent: ?*const Local) Error!?*const Local {
+    fn patternLocal(c: *Checker, name: []const u8, s: Scope, around: ?*const Local, parent: ?*const Local) Error!*const Local {
+        const shadowed = s.has(name) or blk: {
+            var at = around;
+            while (at) |l| : (at = l.parent) if (std.mem.eql(u8, l.name, name)) break :blk true;
+            break :blk false;
+        };
+        if (!shadowed and (Scope{ .open = false, .names = c.ctes }).has(name)) {
+            c.failed = true;
+            return error.VariableKindConflict;
+        }
+        return c.local(name, parent);
+    }
+
+    /// The names a subquery's pattern binds, the innermost first. One it does
+    /// not bind is read from around it, so a CTE's name there is that CTE, a
+    /// value, and no element.
+    fn patternLocals(c: *Checker, p: ast.GraphPattern, s: Scope, parent: ?*const Local) Error!?*const Local {
         var out = parent;
         for (p.chains) |ch| {
-            if (ch.name) |n| out = try c.local(n, out);
+            if (ch.name) |n| out = try c.patternLocal(n, s, parent, out);
             if (ch.head) |h| if (h.name) |n| {
-                out = try c.local(n, out);
+                out = try c.patternLocal(n, s, parent, out);
             };
             for (ch.hops) |hop| {
-                if (hop.left.name) |n| out = try c.local(n, out);
-                if (hop.rel.name) |n| out = try c.local(n, out);
-                if (hop.right.name) |n| out = try c.local(n, out);
+                if (hop.left.name) |n| out = try c.patternLocal(n, s, parent, out);
+                if (hop.rel.name) |n| out = try c.patternLocal(n, s, parent, out);
+                if (hop.right.name) |n| out = try c.patternLocal(n, s, parent, out);
             }
         }
         return out;

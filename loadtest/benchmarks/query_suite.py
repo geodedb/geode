@@ -256,7 +256,7 @@ WRITE_QUERIES = [
     QueryBenchmark(
         name="batch_create",
         category="write",
-        query="UNWIND $nodes AS node CREATE (n:BatchNode {id: node.id, value: node.value})",
+        query="FOR node IN $nodes CREATE (n:BatchNode {id: node.id, value: node.value})",
         params={"nodes": [{"id": i, "value": f"val_{i}"} for i in range(100)]},
         description="Batch create 100 nodes",
         expected_complexity="O(batch_size)",

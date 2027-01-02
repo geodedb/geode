@@ -6,6 +6,7 @@
 /// Extracted from procedure_registry.zig as part of the procedure dispatch refactoring.
 const std = @import("std");
 const ast = @import("../gql/ast.zig");
+const procedure_columns = @import("procedure_columns.zig");
 const graph_store = @import("../graph_store.zig");
 const value_types = @import("../value_types.zig");
 
@@ -37,6 +38,7 @@ const Value = value_types.Value;
 // directly — one module, one name, for both the scope decision and the
 // per-row/edge predicates the handlers thread it into.
 const tenant_visibility = @import("tenant_visibility.zig");
+const procedure_access = @import("procedure_access.zig");
 
 // CANARY: REQ=REQ-SONNY-2685-ALGO-ROW-VISIBILITY; FEATURE="GraphProcedureRowVisibility"; ASPECT=DispatchScope; STATUS=TESTED; TEST=tests/test_sonny2685_algo_rls.zig; OWNER=security; UPDATED=2026-09-26
 // SONNY-2685: the procedures applied the tenant scope but not the session's
@@ -152,6 +154,22 @@ const dispatch_table = std.StaticStringMap(AlgoHandler).initComptime(.{
     .{ "algo.shortestpath.dijkstra", handleDijkstra },
     .{ "dijkstra", handleDijkstra },
 });
+
+/// The algo.* procedures that write. A procedure is listed here or in
+/// `procedure_access.read_only_procedure_names`: the classification decides
+/// who may call it and whether it runs under a read scope.
+const writing_procedures = [_][]const u8{};
+
+comptime {
+    @setEvalBranchQuota(400_000);
+    for (dispatch_table.keys()) |key| {
+        const listed_as_writing = for (writing_procedures) |name| {
+            if (std.ascii.eqlIgnoreCase(name, key)) break true;
+        } else false;
+        const read_only = procedure_access.classifyProcedureName(key) == .read_only;
+        if (read_only == listed_as_writing) @compileError("algo procedure not classified: " ++ key);
+    }
+}
 
 /// Execute an algo.* procedure. Returns null if the procedure name is not recognized
 /// by this dispatcher (caller should fall through to other dispatchers).
@@ -395,4 +413,8 @@ fn allocTwoColumns(allocator: std.mem.Allocator, col0: []const u8, col1: []const
     columns[0] = try allocator.dupe(u8, col0);
     columns[1] = try allocator.dupe(u8, col1);
     return columns;
+}
+
+comptime {
+    procedure_columns.requireDeclared(dispatch_table.keys());
 }

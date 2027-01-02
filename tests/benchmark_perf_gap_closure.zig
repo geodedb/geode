@@ -156,7 +156,7 @@ test "GAP-0520 bench: PathIterator streaming with LIMIT" {
         var path_count: usize = 0;
         while (try iter.next()) |raw_path| {
             var path = raw_path;
-            defer path.deinit(allocator);
+            defer path.deinit(iter.allocator);
             path_count += 1;
             if (path_count >= 5) break; // LIMIT 5 early termination
         }

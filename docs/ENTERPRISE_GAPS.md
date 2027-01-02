@@ -301,7 +301,7 @@ counts. The non-aggregated `RETURN p` form respects the filter correctly.
 **Severity:** Critical · **Status:** FIXED (2026-07-10) · **Area:** Query / aggregation · **Found:** 2026-07-10
 **Fix:** `validateGroupByResolvable` (execution.zig, called next to
 `validateGroupBy`) rejects identifier-shaped GROUP BY keys that resolve to no
-RETURN alias, pattern/path variable, or WITH/LET/UNWIND binding with
+RETURN alias, pattern/path variable, or WITH/LET/FOR binding with
 `error.UnknownGroupKey` (SQLSTATE 42002 since SONNY-6543; 42703 before). Regression:
 `zig build test-gap0914` (`tests/test_gap0914_0916_aggregation_semantics.zig`).
 **Symptom:** `RETURN n.cat AS s, count(*) AS c GROUP BY nosuch` (unresolvable

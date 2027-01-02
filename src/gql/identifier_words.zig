@@ -14,7 +14,7 @@
 //! A non-reserved word (TYPE, PROPERTY, NODE, EDGE, ...) is a keyword only
 //! where the grammar names it and a valid identifier everywhere else.
 //!
-//! Geode-only keywords (MERGE, UNWIND, SHOW, EXPLAIN, ...) are in neither
+//! Geode-only keywords (MERGE, SHOW, EXPLAIN, ...) are in neither
 //! list, so 21.3 does not reserve them: they are valid identifiers too.
 const std = @import("std");
 const unicode = @import("../unicode/unicode_tables.zig");

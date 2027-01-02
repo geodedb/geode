@@ -510,9 +510,7 @@ test "T20: FOR over a parameter-bound list iterates every element" {
     // collection env (statement_handlers.zig:832-836) drops request params.
     const allocator = testing.allocator;
 
-    // Build the $nums list param inline (util.makeIntListParam has a pre-existing
-    // Zig 0.16 `append` signature bug and is not touched here). Ownership of the
-    // param contents transfers to the wire path (executeAndCollect frees them),
+    // Build the $nums list param inline. Ownership of the param contents transfers to the wire path (executeAndCollect frees them),
     // mirroring tests/e2e_protocol_groupby_hashagg.zig — so no manual deinit here.
     var list_values = std.ArrayList(schema.Value).empty;
     for ([_]i64{ 10, 20, 30 }) |v| {

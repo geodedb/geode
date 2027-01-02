@@ -1,4 +1,5 @@
 const std = @import("std");
+const read_budget = @import("../read_budget.zig");
 const value_utilities = @import("value_utilities.zig");
 const ast = @import("../gql/ast.zig");
 const eval = @import("../eval.zig");
@@ -7,9 +8,7 @@ const graph_store = @import("../graph_store.zig");
 const property_codec = @import("../property_value_codec.zig");
 const value_types = @import("../value_types.zig");
 
-// Import valuesEqual from parent execution module
 const execution = @import("../execution.zig");
-const valuesEqual = execution.valuesEqual;
 
 // SONNY-1326 (GEO-UP-005): the ONE shared tenant-visibility predicate module.
 // SONNY-1318 moved the hierarchy-aware predicates out of `match_operations.zig`
@@ -238,17 +237,32 @@ const ScanSource = struct {
     }
 
     fn next(self: *ScanSource) !?*graph_store.Node {
-        if (self.graph_iter) |*it| return it.next();
+        if (self.graph_iter) |*it| {
+            const found = (try it.next()) orelse return null;
+            chargeCopy(self.store, found);
+            return found;
+        }
         const ids = self.ids orelse return null;
         while (self.pos < ids.items.len) {
             const id = ids.items[self.pos];
             self.pos += 1;
             // A stale index entry (deleted node) reads as absent.
-            if ((try self.store.getNodePtrForScan(id))) |node| return node;
+            if ((try self.store.getNodePtrForScan(id))) |node| {
+                chargeCopy(self.store, node);
+                return node;
+            }
         }
         return null;
     }
 };
+
+/// Charge the read budget for `node` when it is a copy the store made for
+/// this scan: the store keeps it until the graph's next checkpoint. The
+/// addition is for what the estimate leaves out (the store's box sets and
+/// each allocation's own bytes).
+fn chargeCopy(store: *graph_store.GraphStore, node: *const graph_store.Node) void {
+    if (store.isScanBox(node)) read_budget.charge(graph_store.GraphStore.approxDetachedNodeBytes(node) + 192);
+}
 
 /// Check if a node has all the required labels
 pub fn nodeHasAllLabels(node_labels: []const []const u8, required_labels: []const []const u8) bool {
@@ -286,7 +300,7 @@ fn nodeMatchesProperties(
         const expected = try eval.evalExpr(value_utilities.lentAllocator(allocator), prop.value.*, env);
         if (node_properties.get(prop.key)) |node_prop_val| {
             const node_val = try pattern_helpers.storedValueForMatch(allocator, owner, prop.key, node_prop_val);
-            if (!valuesEqual(node_val, expected)) return false;
+            if (!pattern_helpers.mapValueMatches(node_val, expected)) return false;
         } else {
             return false;
         }
@@ -316,26 +330,19 @@ pub fn findEdgeBetween(
 ) !?*const graph_store.Edge {
     var scope = try ExprScope.init(allocator);
     defer scope.deinit();
-    return findScopedEdgeBetween(store, from_id, to_id, &scope);
+    return findScopedEdgeOfType(store, from_id, to_id, &.{}, .any, allocator, &scope);
 }
 
-/// SONNY-2687: `findEdgeBetween` under the whole expression scope (graph,
-/// tenant and RLS), for path materialization.
-fn findScopedEdgeBetween(
-    store: *graph_store.GraphStore,
-    from_id: u64,
-    to_id: u64,
-    scope: *ExprScope,
-) !?*const graph_store.Edge {
-    return findScopedEdgeOfType(store, from_id, to_id, &.{}, scope);
-}
-
-/// `findScopedEdgeBetween`, of one of `types` (`[:A|B]`; empty: any type).
+/// SONNY-2687: the edge between two nodes under the whole expression scope
+/// (graph, tenant and RLS), of one of `types` (`[:A|B]`; empty: any type),
+/// that `rel_map` admits.
 fn findScopedEdgeOfType(
     store: *graph_store.GraphStore,
     from_id: u64,
     to_id: u64,
     types: []const []const u8,
+    rel_map: RelMap,
+    allocator: std.mem.Allocator,
     scope: *ExprScope,
 ) !?*const graph_store.Edge {
     if ((try store.getOutgoingEdgeIdsOrError(from_id))) |out_edge_ids| {
@@ -344,6 +351,7 @@ fn findScopedEdgeOfType(
             if (edge.to_id != to_id) continue;
             if (!typeAllowed(types, edge.label)) continue;
             if (!scope.edgeWalkable(store, edge)) continue;
+            if (!try rel_map.admits(allocator, store, edge_id)) continue;
             if ((try store.getEdgePtrHydratedChecked(edge_id))) |edge_ptr| return edge_ptr;
         }
     }
@@ -353,6 +361,7 @@ fn findScopedEdgeOfType(
             if (edge.to_id != from_id) continue;
             if (!typeAllowed(types, edge.label)) continue;
             if (!scope.edgeWalkable(store, edge)) continue;
+            if (!try rel_map.admits(allocator, store, edge_id)) continue;
             if ((try store.getEdgePtrHydratedChecked(edge_id))) |edge_ptr| return edge_ptr;
         }
     }
@@ -440,6 +449,24 @@ fn typeAllowed(types: []const []const u8, label: []const u8) bool {
     return false;
 }
 
+// CANARY: REQ=REQ-AUDIT-LET-SCOPE; FEATURE="PatternSubquery"; ASPECT=ValueIsNoElement; STATUS=TESTED; TEST=tests/test_audit_let_scope.zig; OWNER=execution; UPDATED=2026-12-24
+/// A variable of `chain` bound outside it is an element of the kind its place
+/// has, or null, which matches nothing. Any other value matched nothing too:
+/// `LET m = n.k ... EXISTS { (n)-[]->(m) }` was false.
+fn requireElements(chain: ast.Chain, env: Env) !void {
+    if (chain.head) |head| try requireKind(env, head.name, .Node);
+    for (chain.hops) |hop| {
+        try requireKind(env, hop.left.name, .Node);
+        try requireKind(env, hop.rel.name, if (hop.rel.min_len != null or hop.rel.max_len != null) .List else .Edge);
+        try requireKind(env, hop.right.name, .Node);
+    }
+}
+
+fn requireKind(env: Env, name: ?[]const u8, kind: std.meta.Tag(Value)) !void {
+    const value = PatternWalk.bound(env, name) orelse return;
+    if (value != .Null and std.meta.activeTag(value) != kind) return error.VariableKindConflict;
+}
+
 // CANARY: REQ=REQ-SONNY-2707-COUNT-DIRECTION; FEATURE="PatternSubquery"; ASPECT=PatternWalk; STATUS=TESTED; TEST=tests/test_sonny2707_count_direction.zig; OWNER=execution; UPDATED=2026-11-11
 /// SONNY-2707 parts (2) and (3): every match of the pattern of a `COUNT { }`,
 /// an `EXISTS { }` or a pattern comprehension, each handed to a sink as the
@@ -465,15 +492,18 @@ fn typeAllowed(types: []const []const u8, label: []const u8) bool {
 /// - a variable-length hop walks `execution.PathIterator`, the MATCH
 ///   executors' own BFS (direction, the chain's path mode, `*0..`, an open
 ///   upper bound), one match per path, with every edge of the path checked for
-///   the pattern's types and property map (`expandVarLengthHop`);
+///   the pattern's types and property map (`VarLenCursor`);
 /// - a variable bound outside the subquery, or earlier in the pattern,
 ///   constrains the element it names (a correlated subquery) instead of being
-///   bound again; one bound to a value of another kind (or to null) matches
-///   nothing;
+///   bound again; one bound to null matches nothing, and one bound to a value
+///   of another kind is refused (`requireElements`);
 /// - every node the walk starts from, steps onto or binds, and every edge it
 ///   takes, passes the session's scope (`ExprScope`: graph, tenant and RLS),
 ///   as before; a variable-length step through `ExprScope.pathStepFilter`.
 const PatternWalk = struct {
+    const Trail = struct { nodes: usize = 0, edges: usize = 0 };
+    const heap = read_budget.walk_heap;
+
     allocator: std.mem.Allocator,
     store: *graph_store.GraphStore,
     scope: *ExprScope,
@@ -487,22 +517,101 @@ const PatternWalk = struct {
     /// pointer bound earlier in the pattern stays valid; see
     /// `match_operations.NodeCache`).
     nodes: std.AutoHashMapUnmanaged(u64, *graph_store.Node) = .empty,
+    /// What looking at one candidate or match builds, reset after each: the
+    /// statement's arena keeps what is freed into it, so a walk that rejects
+    /// millions of matches held something for every one. What a match needs
+    /// while it is walked is on `read_budget.walk_heap`, which frees.
+    scratch: std.heap.ArenaAllocator,
+    /// The candidates of each later chain's unbound start, by chain: that
+    /// scan runs once per match of the chains before it, and reads each node
+    /// once.
+    starts: std.AutoHashMapUnmanaged(usize, []const *graph_store.Node) = .empty,
+    /// Whether a sink keeps values of a match (a comprehension), so that a
+    /// path it names must outlive the walk.
+    keeps_values: bool = false,
+    /// The nodes and relationships of the path of the chain being walked,
+    /// when the pattern names it, and where that chain's begin.
+    trail_nodes: std.ArrayList(*const graph_store.Node) = .empty,
+    trail_edges: std.ArrayList(*const graph_store.Edge) = .empty,
+    trail_from: Trail = .{},
+
+    /// The path of the chain being walked, when its mode restricts it.
+    path: execution.PathElements = .{},
+    path_from: execution.PathElements.Mark = .{ .nodes = 0, .edges = 0 },
 
     const pattern_target_name = "__pattern_target__";
 
+    /// `env` with `name` bound, its arrays freed by `release`.
+    fn extend(env: Env, name: []const u8, value: Value) !Env {
+        var extended = try env.withBinding(heap, name, value);
+        extended.allocator = env.allocator;
+        return extended;
+    }
+
+    fn release(extended: Env, base: Env) void {
+        freeExtendedEnv(heap, extended, base);
+    }
+
+    fn trailMark(self: *const PatternWalk) Trail {
+        return .{ .nodes = self.trail_nodes.items.len, .edges = self.trail_edges.items.len };
+    }
+
+    fn trailReset(self: *PatternWalk, mark: Trail) void {
+        self.trail_nodes.shrinkRetainingCapacity(mark.nodes);
+        self.trail_edges.shrinkRetainingCapacity(mark.edges);
+    }
+
+    fn matches(self: *PatternWalk, owner: pattern_helpers.FleOwner, properties: anytype, props: []const ast.Property, env: Env) !bool {
+        defer _ = self.scratch.reset(.retain_capacity);
+        return nodeMatchesProperties(owner, properties, props, env, self.scratch.allocator());
+    }
+
+    fn nodeMatches(self: *PatternWalk, n: graph_store.Node, pattern: ast.NodePattern, env: Env) !bool {
+        defer _ = self.scratch.reset(.retain_capacity);
+        return nodeMatchesPattern(n, pattern, env, self.scratch.allocator());
+    }
+
+    /// Walk `chain`'s hops from `start`, a path of its own.
+    fn walkFrom(self: *PatternWalk, ci: usize, start: *const graph_store.Node, env: Env, sink: anytype) anyerror!bool {
+        const outer_trail = self.trail_from;
+        self.trail_from = self.trailMark();
+        defer {
+            self.trailReset(self.trail_from);
+            self.trail_from = outer_trail;
+        }
+        if (self.chains[ci].name != null) try self.trail_nodes.append(heap, start);
+        if (!self.chains[ci].restrictsPaths()) return self.walkHop(ci, 0, start, env, sink);
+        const outer = self.path_from;
+        self.path_from = try self.path.start(self.allocator, start.id);
+        defer {
+            self.path.reset(self.path_from);
+            self.path_from = outer;
+        }
+        return self.walkHop(ci, 0, start, env, sink);
+    }
+
     fn deinit(self: *PatternWalk) void {
         self.nodes.deinit(self.allocator);
+        var starts = self.starts.valueIterator();
+        while (starts.next()) |kept| heap.free(kept.*);
+        self.starts.deinit(heap);
+        self.path.deinit(self.allocator);
+        self.scratch.deinit();
+        self.trail_nodes.deinit(heap);
+        self.trail_edges.deinit(heap);
     }
 
     /// Hand every match to `sink.accept(env)`, which returns false to stop.
     fn run(self: *PatternWalk, env: Env, sink: anytype) !void {
         if (self.chains.len == 0) return;
+        for (self.chains) |chain| try requireElements(chain, env);
         _ = try self.walkChain(0, env, sink);
     }
 
     fn node(self: *PatternWalk, id: u64) !?*graph_store.Node {
         if (self.nodes.get(id)) |n| return n;
         const n = (try self.store.getNodePtrForScan(id)) orelse return null;
+        chargeCopy(self.store, n);
         try self.nodes.put(self.allocator, id, n);
         return n;
     }
@@ -519,7 +628,8 @@ const PatternWalk = struct {
 
     fn bindIfNamed(self: *PatternWalk, env: Env, name: ?[]const u8, value: Value) !Env {
         const n = name orelse return env;
-        return env.withBinding(self.allocator, n, value);
+        _ = self;
+        return extend(env, n, value);
     }
 
     fn startOf(chain: ast.Chain) ?ast.NodePattern {
@@ -538,29 +648,72 @@ const PatternWalk = struct {
             if (value != .Node) return true;
             const n = value.Node;
             if (!self.scope.nodeVisible(n)) return true;
-            if (!try nodeMatchesPattern(n.*, start, env, self.allocator)) return true;
-            return self.walkHop(ci, 0, n, env, sink);
+            if (!try self.nodeMatches(n.*, start, env)) return true;
+            return self.walkFrom(ci, n, env, sink);
+        }
+        // The first chain is scanned once, and stops with the walk.
+        if (ci != 0) {
+            for (try self.candidates(ci, start.labels)) |n| {
+                try read_budget.check();
+                if (!try self.walkStart(ci, start, n, env, sink)) return false;
+            }
+            return true;
         }
         // SONNY-1562: every node of the graph, not just the resident ones.
-        var source = try ScanSource.init(self.allocator, self.store, self.scope, start.labels);
+        var source = try ScanSource.init(heap, self.store, self.scope, start.labels);
         defer source.deinit();
         while (try source.next()) |n| {
-            // SONNY-1326 / SONNY-2679 / SONNY-2687: only rows the session
-            // scope admits (graph, tenant and RLS).
-            if (!self.scope.nodeVisible(n)) continue;
-            if (!try nodeMatchesPattern(n.*, start, env, self.allocator)) continue;
-            const next_env = try self.bindIfNamed(env, start.name, .{ .Node = n });
-            defer freeExtendedEnv(self.allocator, next_env, env);
-            if (!try self.walkHop(ci, 0, n, next_env, sink)) return false;
+            try read_budget.check();
+            if (!try self.walkStart(ci, start, n, env, sink)) return false;
         }
         return true;
     }
 
+    fn candidates(self: *PatternWalk, ci: usize, labels: []const []const u8) ![]const *graph_store.Node {
+        if (self.starts.get(ci)) |found| return found;
+        var list: std.ArrayList(*graph_store.Node) = .empty;
+        defer list.deinit(heap);
+        var source = try ScanSource.init(heap, self.store, self.scope, labels);
+        defer source.deinit();
+        while (try source.next()) |n| {
+            try read_budget.check();
+            if (self.scope.nodeVisible(n)) try list.append(heap, n);
+        }
+        try self.starts.ensureUnusedCapacity(heap, 1);
+        const found = try list.toOwnedSlice(heap);
+        self.starts.putAssumeCapacity(ci, found);
+        return found;
+    }
+
+    fn walkStart(self: *PatternWalk, ci: usize, start: ast.NodePattern, n: *graph_store.Node, env: Env, sink: anytype) anyerror!bool {
+        // SONNY-1326 / SONNY-2679 / SONNY-2687: only rows the session
+        // scope admits (graph, tenant and RLS).
+        if (!self.scope.nodeVisible(n)) return true;
+        if (!try self.nodeMatches(n.*, start, env)) return true;
+        const next_env = try self.bindIfNamed(env, start.name, .{ .Node = n });
+        defer release(next_env, env);
+        return self.walkFrom(ci, n, next_env, sink);
+    }
+
+    /// The chain is matched: bind the path it names and walk the next.
+    fn endChain(self: *PatternWalk, ci: usize, env: Env, sink: anytype) anyerror!bool {
+        const name = self.chains[ci].name orelse return self.walkChain(ci + 1, env, sink);
+        const kept = if (self.keeps_values) self.allocator else heap;
+        const nodes = try kept.dupe(*const graph_store.Node, self.trail_nodes.items[self.trail_from.nodes..]);
+        defer if (!self.keeps_values) heap.free(nodes);
+        const edges = try kept.dupe(*const graph_store.Edge, self.trail_edges.items[self.trail_from.edges..]);
+        defer if (!self.keeps_values) heap.free(edges);
+        if (self.keeps_values) read_budget.charge((nodes.len + edges.len) * @sizeOf(*const anyopaque));
+        const next_env = try extend(env, name, .{ .Path = .{ .nodes = nodes, .edges = edges } });
+        defer release(next_env, env);
+        return self.walkChain(ci + 1, next_env, sink);
+    }
+
     fn walkHop(self: *PatternWalk, ci: usize, hi: usize, current: *const graph_store.Node, env: Env, sink: anytype) anyerror!bool {
         const chain = self.chains[ci];
-        if (hi == chain.hops.len) return self.walkChain(ci + 1, env, sink);
+        if (hi == chain.hops.len) return self.endChain(ci, env, sink);
         const hop = chain.hops[hi];
-        if (hi > 0 and !try nodeMatchesPattern(current.*, hop.left, env, self.allocator)) return true;
+        if (hi > 0 and !try self.nodeMatches(current.*, hop.left, env)) return true;
         const last = ci + 1 == self.chains.len and hi + 1 == chain.hops.len;
         const target_name: ?[]const u8 = if (hop.right.name) |n| n else if (last and self.bind_pattern_target) pattern_target_name else null;
         if (hop.rel.min_len != null or hop.rel.max_len != null) {
@@ -582,6 +735,7 @@ const PatternWalk = struct {
         const incoming: []const u64 = if (hop.rel.dir != .right) ((try self.store.getIncomingEdgeIdsOrError(current.id)) orelse &empty) else &empty;
         for ([_][]const u64{ outgoing, incoming }, 0..) |edge_ids, side| {
             for (edge_ids) |edge_id| {
+                try read_budget.check();
                 // SONNY-1326: read the edge BY VALUE for every decision; the
                 // raw `*Edge` is taken only for the binding below.
                 const edge = (try self.store.getEdgeHydratedChecked(edge_id)) orelse continue;
@@ -594,7 +748,7 @@ const PatternWalk = struct {
                 // visible, and its type's RLS policies allow it (SONNY-2679).
                 if (!self.scope.edgeWalkable(self.store, edge)) continue;
                 if (hop.rel.props) |props| {
-                    if (!try nodeMatchesProperties(pattern_helpers.edgeOwner(edge), edge.properties, props, env, self.allocator)) continue;
+                    if (!try self.matches(pattern_helpers.edgeOwner(edge), edge.properties, props, env)) continue;
                 }
                 if (bound_rel) |v| if (v.Edge.id != edge.id) continue;
                 const far_id = if (side == 0) edge.to_id else edge.from_id;
@@ -603,18 +757,47 @@ const PatternWalk = struct {
                 // SONNY-1326 / SONNY-2679 / SONNY-2687: only a node the scope
                 // may see.
                 if (!self.scope.nodeVisible(far)) continue;
-                if (!try nodeMatchesPattern(far.*, hop.right, env, self.allocator)) continue;
+                if (!try self.nodeMatches(far.*, hop.right, env)) continue;
+                const chain = self.chains[ci];
+                const mark = self.path.mark();
+                defer self.path.reset(mark);
+                if (chain.restrictsPaths() and !try self.path.extend(self.allocator, self.path_from, chain.path_mode, edge.id, far_id)) continue;
 
                 const right_env = if (bound_right == null) try self.bindIfNamed(env, target_name, .{ .Node = far }) else env;
-                defer freeExtendedEnv(self.allocator, right_env, env);
+                defer release(right_env, env);
                 var next_env = right_env;
                 if (bound_rel == null) if (hop.rel.name) |rn| {
                     const edge_ptr = (try self.store.getEdgePtrHydratedChecked(edge_id)) orelse continue;
-                    next_env = try right_env.withBinding(self.allocator, rn, .{ .Edge = edge_ptr });
+                    next_env = try extend(right_env, rn, .{ .Edge = edge_ptr });
                 };
-                defer freeExtendedEnv(self.allocator, next_env, right_env);
+                defer release(next_env, right_env);
+                const trail = self.trailMark();
+                defer self.trailReset(trail);
+                if (chain.name != null) {
+                    try self.trail_edges.append(heap, (try self.store.getEdgePtrHydratedChecked(edge_id)) orelse continue);
+                    try self.trail_nodes.append(heap, far);
+                }
                 if (!try self.walkHop(ci, hi + 1, far, next_env, sink)) return false;
             }
+        }
+        return true;
+    }
+
+    /// A quantified hop's steps onto the chain's path, or false when its
+    /// mode refuses one.
+    fn extendPath(self: *PatternWalk, mode: ast.PathMode, edge_ids: []const u64, node_ids: []const u64) !bool {
+        for (edge_ids, node_ids) |edge_id, node_id| {
+            if (!try self.path.extend(self.allocator, self.path_from, mode, edge_id, node_id)) return false;
+        }
+        return true;
+    }
+
+    /// A quantified hop's steps onto the named path, or false when one of
+    /// them is gone.
+    fn extendTrail(self: *PatternWalk, edge_ids: []const u64, node_ids: []const u64) !bool {
+        for (edge_ids, node_ids) |edge_id, node_id| {
+            try self.trail_edges.append(heap, (try self.store.getEdgePtrHydratedChecked(edge_id)) orelse return false);
+            try self.trail_nodes.append(heap, try self.node(node_id) orelse return false);
         }
         return true;
     }
@@ -642,10 +825,12 @@ const PatternWalk = struct {
         const path_mode: ast.PathMode = if (chain.path_mode_explicit) chain.path_mode else .acyclic;
         var path_iter = try execution.PathIterator.init(self.allocator, self.store, current.id, hop.rel.min_len orelse 0, hop.rel.max_len, rel_type, rel_direction, path_mode, self.scope.pathStepFilter());
         defer path_iter.deinit();
+        // Nothing here keeps a path the walk hands out.
+        path_iter.charges_kept = false;
 
         while (try path_iter.next()) |raw_path| {
             var path = raw_path;
-            defer path.deinit(self.allocator);
+            defer path.deinit(path_iter.allocator);
             if (path.nodes.items.len == 0) continue;
             const end_id = path.nodes.items[path.nodes.items.len - 1];
             // GAP-0912: a variable bound at both ends constrains start == end.
@@ -653,7 +838,7 @@ const PatternWalk = struct {
             const end = try self.node(end_id) orelse continue;
             // Every earlier step passed the scope in the PathIterator.
             if (!self.scope.nodeVisible(end)) continue;
-            if (!try nodeMatchesPattern(end.*, hop.right, env, self.allocator)) continue;
+            if (!try self.nodeMatches(end.*, hop.right, env)) continue;
 
             var edges_ok = true;
             for (path.edges.items) |eid| {
@@ -663,21 +848,28 @@ const PatternWalk = struct {
                 };
                 if (!typeAllowed(hop.rel.types, e.label)) edges_ok = false;
                 if (edges_ok) if (hop.rel.props) |props| {
-                    if (!try nodeMatchesProperties(pattern_helpers.edgeOwner(e), e.properties, props, env, self.allocator)) edges_ok = false;
+                    if (!try self.matches(pattern_helpers.edgeOwner(e), e.properties, props, env)) edges_ok = false;
                 };
                 if (!edges_ok) break;
             }
             if (!edges_ok) continue;
+            const mark = self.path.mark();
+            defer self.path.reset(mark);
+            if (chain.restrictsPaths() and !try self.extendPath(chain.path_mode, path.edges.items, path.nodes.items[1..])) continue;
 
             const right_env = if (bound_right == null) try self.bindIfNamed(env, target_name, .{ .Node = end }) else env;
-            defer freeExtendedEnv(self.allocator, right_env, env);
+            defer release(right_env, env);
             var next_env = right_env;
+            // A comprehension's values hold this list, so it is then the
+            // statement's scratch, never freed here.
+            const list_allocator = if (self.keeps_values) value_utilities.lentAllocator(self.allocator) else heap;
             var edge_values: []Value = &.{};
-            defer if (edge_values.len > 0) self.allocator.free(edge_values);
+            defer if (!self.keeps_values and edge_values.len > 0) heap.free(edge_values);
             if (hop.rel.name) |rn| {
                 // The ISO GQL binding of a quantified relationship variable:
                 // the list of its edges.
-                edge_values = try self.allocator.alloc(Value, path.edges.items.len);
+                edge_values = try list_allocator.alloc(Value, path.edges.items.len);
+                if (self.keeps_values) read_budget.charge(edge_values.len * @sizeOf(Value));
                 var resolved: usize = 0;
                 for (path.edges.items, edge_values) |eid, *slot| {
                     const ep = (try self.store.getEdgePtrHydratedChecked(eid)) orelse break;
@@ -685,9 +877,12 @@ const PatternWalk = struct {
                     resolved += 1;
                 }
                 if (resolved != edge_values.len) continue;
-                next_env = try right_env.withBinding(self.allocator, rn, .{ .List = edge_values });
+                next_env = try extend(right_env, rn, .{ .List = edge_values });
             }
-            defer freeExtendedEnv(self.allocator, next_env, right_env);
+            defer release(next_env, right_env);
+            const trail = self.trailMark();
+            defer self.trailReset(trail);
+            if (chain.name != null and !try self.extendTrail(path.edges.items, path.nodes.items[1..])) continue;
             if (!try self.walkHop(ci, hi + 1, end, next_env, sink)) return false;
         }
         return true;
@@ -698,8 +893,11 @@ const PatternWalk = struct {
 /// admits.
 const CountSink = struct {
     allocator: std.mem.Allocator,
-    where_filter: ?*ast.Expr,
+    where_filter: ?*const ast.Expr,
+    scratch: std.heap.ArenaAllocator,
     count: i64 = 0,
+    /// EXISTS: one match answers it.
+    first_only: bool = false,
 
     fn accept(self: *CountSink, env: Env) !bool {
         // CANARY: REQ=REQ-SONNY-3248-EXISTS-WHERE; FEATURE="ExistsSubquery"; ASPECT=WhereEnvLifetime; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist_r4_transport.zig; OWNER=execution; UPDATED=2026-09-29
@@ -710,13 +908,34 @@ const CountSink = struct {
         if (self.where_filter) |wf| {
             // SONNY-6498: a WHERE that fails fails the statement (it read
             // as false).
-            const result = try eval.evalExpr(value_utilities.lentAllocator(self.allocator), wf.*, env);
+            defer _ = self.scratch.reset(.retain_capacity);
+            const result = try eval.evalExpr(self.scratch.allocator(), wf.*, env);
             if (result != .Bool or !result.Bool) return true;
         }
         self.count += 1;
-        return true;
+        return !self.first_only;
     }
 };
+
+/// The pattern and WHERE of a subquery with each property that reads a
+/// variable of the pattern, not bound outside it, as a condition of the WHERE
+/// (`pattern_helpers.referencesInWhere`): `EXISTS { (z {k: m.k})<-[r]-(m) }`
+/// read `m.k` before the walk bound m.
+fn lateReferencesInWhere(arena: std.mem.Allocator, pattern: ast.GraphPattern, where_filter: ?*ast.Expr, env: Env, bind_target: bool) !pattern_helpers.PatternAndWhere {
+    const where: ?ast.Expr = if (where_filter) |w| w.* else null;
+    if (!pattern_helpers.propertiesReadPattern(pattern)) return .{ .pattern = pattern, .where = where };
+    var named = pattern;
+    const chains = try arena.dupe(ast.Chain, pattern.chains);
+    // The walk binds an unnamed last node under this name for the map.
+    if (bind_target and chains[chains.len - 1].hops.len > 0) {
+        const hops = try arena.dupe(ast.Hop, chains[chains.len - 1].hops);
+        const last = &hops[hops.len - 1].right;
+        if (last.name == null) last.name = PatternWalk.pattern_target_name;
+        chains[chains.len - 1].hops = hops;
+    }
+    named.chains = chains;
+    return pattern_helpers.referencesInWhere(arena, named, where, env.names);
+}
 
 /// Count the number of matches for a given graph pattern
 /// CANARY: REQ=REQ-GQL-PATTERN-COUNT; FEATURE="PatternMatching"; ASPECT=COUNT; STATUS=TESTED; TEST=geodetestlab/specs/gql_pattern_matching_comprehensive.yml; OWNER=execution; UPDATED=2025-12-27
@@ -727,15 +946,29 @@ const CountSink = struct {
 /// SONNY-2707: every match `PatternWalk` finds (a variable the outer query
 /// binds constrains it: a correlated subquery), that the WHERE admits.
 pub fn countPatternMatches(allocator: std.mem.Allocator, pattern: ast.GraphPattern, where_filter: ?*ast.Expr, env: Env) !i64 {
+    return walkMatches(allocator, pattern, where_filter, env, false);
+}
+
+/// Whether `pattern` has a match the WHERE admits: the walk stops at the
+/// first one.
+pub fn patternExists(allocator: std.mem.Allocator, pattern: ast.GraphPattern, where_filter: ?*ast.Expr, env: Env) !bool {
+    return try walkMatches(allocator, pattern, where_filter, env, true) != 0;
+}
+
+fn walkMatches(allocator: std.mem.Allocator, pattern: ast.GraphPattern, where_filter: ?*ast.Expr, env: Env, first_only: bool) !i64 {
     // SONNY-1326: resolve the session scope ONCE, BEFORE any graph read. Under
     // strict tenancy an unscoped session is refused here (42501) rather than
     // silently widened to every tenant.
     // SONNY-2679 / SONNY-2687: with the session's graph and RLS policies.
     var scope = try ExprScope.init(allocator);
     defer scope.deinit();
-    var walk: PatternWalk = .{ .allocator = allocator, .store = graph_store.getGlobalStore(allocator), .scope = &scope, .chains = pattern.chains };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const moved = try lateReferencesInWhere(arena.allocator(), pattern, where_filter, env, false);
+    var walk: PatternWalk = .{ .allocator = allocator, .store = graph_store.getGlobalStore(allocator), .scope = &scope, .chains = moved.pattern.chains, .scratch = .init(allocator) };
     defer walk.deinit();
-    var sink: CountSink = .{ .allocator = allocator, .where_filter = where_filter };
+    var sink: CountSink = .{ .allocator = allocator, .scratch = .init(allocator), .where_filter = if (moved.where) |*w| w else null, .first_only = first_only };
+    defer sink.scratch.deinit();
     try walk.run(env, &sink);
     return sink.count;
 }
@@ -747,6 +980,21 @@ fn shouldQueue(visited: *const std.AutoHashMap(u64, u32), id: u64, depth: u32, a
     const first = visited.get(id) orelse return true;
     return all and first == depth;
 }
+
+/// The property map of a shortest path's relationship pattern.
+const RelMap = struct {
+    props: ?[]const ast.Property,
+    env: Env,
+
+    /// No map: `env` is not read.
+    const any: RelMap = .{ .props = null, .env = undefined };
+
+    fn admits(self: RelMap, allocator: std.mem.Allocator, store: *graph_store.GraphStore, edge_id: u64) !bool {
+        if (self.props == null) return true;
+        const edge = (try store.getEdgePtrHydratedChecked(edge_id)) orelse return false;
+        return pattern_helpers.matchesEdgeProperties(allocator, edge.*, self.props, self.env);
+    }
+};
 
 /// Find shortest path between nodes using BFS
 /// CANARY: REQ=REQ-GQL-SHORTESTPATH; FEATURE="ShortestPath"; ASPECT=BFS; STATUS=IMPL; TEST=geodetestlab/specs/geode_graph_algorithms.yml; OWNER=engine; UPDATED=2025-10-12
@@ -766,6 +1014,8 @@ pub fn findShortestPath(allocator: std.mem.Allocator, pattern: ast.GraphPattern,
 
     const chain = pattern.chains[0];
     const hop = chain.hops[0];
+
+    try requireElements(chain, env);
 
     // Find start and end node IDs based on pattern
     var start_id: ?u64 = null;
@@ -811,6 +1061,34 @@ pub fn findShortestPath(allocator: std.mem.Allocator, pattern: ast.GraphPattern,
     if (start_id == null) {
         return Value{ .Null = {} };
     }
+    // CANARY: REQ=REQ-SONNY-3318-SHORTEST-PATH; FEATURE="ShortestPath"; ASPECT=RelationshipMap; STATUS=TESTED; TEST=tests/test_audit_query_review.zig; OWNER=engine; UPDATED=2026-12-24
+    // The hop's property map holds on every relationship of the path; it was
+    // ignored. Its values may read the ends the walk knows before it starts.
+    var map_names: std.ArrayList([]const u8) = .empty;
+    defer map_names.deinit(allocator);
+    var map_values: std.ArrayList(Value) = .empty;
+    defer map_values.deinit(allocator);
+    var map_env = env;
+    if (hop.rel.props) |props| {
+        try map_names.appendSlice(allocator, env.names);
+        try map_values.appendSlice(allocator, env.values);
+        const ends = [_]struct { name: ?[]const u8, id: ?u64 }{ .{ .name = hop.left.name, .id = start_id }, .{ .name = hop.right.name, .id = end_id } };
+        for (ends) |end| {
+            const name = end.name orelse continue;
+            const id = end.id orelse continue;
+            if (env.get(name) != null) continue;
+            const node = (try store.nodes.getOrHydratePtr(id)) orelse continue;
+            try map_names.append(allocator, name);
+            try map_values.append(allocator, .{ .Node = node });
+        }
+        map_env.names = map_names.items;
+        map_env.values = map_values.items;
+        map_env.owned = false;
+        for (props) |prop| {
+            if (pattern_helpers.readsPattern(pattern, prop.value.*, map_names.items)) return error.UnsupportedShortestPathMap;
+        }
+    }
+    const rel_map: RelMap = .{ .props = hop.rel.props, .env = map_env };
     const end_pattern: ?ast.NodePattern = if (end_id == null) hop.right else null;
     const min_depth: u32 = hop.rel.min_len orelse 1;
     const max_depth: ?u32 = hop.rel.max_len;
@@ -868,6 +1146,7 @@ pub fn findShortestPath(allocator: std.mem.Allocator, pattern: ast.GraphPattern,
 
     var bfs_front: usize = 0;
     while (bfs_front < queue.items.len) {
+        try read_budget.check();
         const current = queue.items[bfs_front];
         bfs_front += 1;
 
@@ -890,8 +1169,10 @@ pub fn findShortestPath(allocator: std.mem.Allocator, pattern: ast.GraphPattern,
         // Explore neighbors using adjacency indexes (O(degree) instead of O(E))
         if (hop.rel.dir != .left) if ((try store.getOutgoingEdgeIdsOrError(current.node_id))) |out_edge_ids| {
             for (out_edge_ids) |edge_id| {
+                try read_budget.check();
                 const edge = (try store.getEdgeHydratedChecked(edge_id)) orelse continue;
                 if (!typeAllowed(hop.rel.types, edge.label)) continue;
+                if (!try rel_map.admits(allocator, store, edge_id)) continue;
                 const neighbor_id = edge.to_id;
                 // SONNY-1326 / SONNY-2679 / SONNY-2687: the frontier gate — the
                 // edge (in the session's graph) AND both endpoints must be
@@ -912,8 +1193,10 @@ pub fn findShortestPath(allocator: std.mem.Allocator, pattern: ast.GraphPattern,
         if (hop.rel.dir != .right) {
             if ((try store.getIncomingEdgeIdsOrError(current.node_id))) |in_edge_ids| {
                 for (in_edge_ids) |edge_id| {
+                    try read_budget.check();
                     const edge = (try store.getEdgeHydratedChecked(edge_id)) orelse continue;
                     if (!typeAllowed(hop.rel.types, edge.label)) continue;
+                    if (!try rel_map.admits(allocator, store, edge_id)) continue;
                     const neighbor_id = edge.from_id;
                     if (!scope.stepVisible(store, edge, neighbor_id)) continue;
                     if (shouldQueue(&visited, neighbor_id, current.depth + 1, all) and (try queued_from_current.fetchPut(neighbor_id, {})) == null) {
@@ -963,7 +1246,7 @@ pub fn findShortestPath(allocator: std.mem.Allocator, pattern: ast.GraphPattern,
         std.mem.reverse(u64, node_ids.items);
 
         try reconstructed.ensureUnusedCapacity(allocator, 1);
-        if (try materializePath(allocator, store, node_ids.items, hop.rel.types, &scope)) |path_value| {
+        if (try materializePath(allocator, store, node_ids.items, hop.rel.types, rel_map, &scope)) |path_value| {
             reconstructed.appendAssumeCapacity(path_value);
         }
     }
@@ -992,6 +1275,7 @@ fn materializePath(
     store: *graph_store.GraphStore,
     node_ids: []const u64,
     types: []const []const u8,
+    rel_map: RelMap,
     scope: *ExprScope,
 ) !?Value {
     var path_nodes = std.ArrayList(*const graph_store.Node).empty;
@@ -1018,7 +1302,7 @@ fn materializePath(
         // a parallel edge the session may not traverse is never attached.
         if (idx > 0) {
             const prev_id = node_ids[idx - 1];
-            if (try findScopedEdgeOfType(store, prev_id, node_id, types, scope)) |edge_ptr| {
+            if (try findScopedEdgeOfType(store, prev_id, node_id, types, rel_map, allocator, scope)) |edge_ptr| {
                 try path_edges.append(allocator, edge_ptr);
             }
         }
@@ -1053,16 +1337,26 @@ fn freeExtendedEnv(allocator: std.mem.Allocator, extended: Env, base: Env) void 
 /// each one its WHERE admits.
 const ComprehensionSink = struct {
     allocator: std.mem.Allocator,
-    where_filter: ?*ast.Expr,
+    where_filter: ?*const ast.Expr,
     map_expr: ast.Expr,
     results: std.ArrayList(Value) = .empty,
+    /// What the WHERE builds, reset after each match.
+    scratch: std.heap.ArenaAllocator,
 
     fn accept(self: *ComprehensionSink, env: Env) !bool {
         if (self.where_filter) |filter| {
-            const filter_result = try eval.evalExpr(self.allocator, filter.*, env);
+            defer _ = self.scratch.reset(.retain_capacity);
+            const filter_result = try eval.evalExpr(self.scratch.allocator(), filter.*, env);
             if (filter_result != .Bool or !filter_result.Bool) return true;
         }
-        try self.results.append(self.allocator, try eval.evalExpr(self.allocator, self.map_expr, env));
+        const value = try eval.evalExpr(self.allocator, self.map_expr, env);
+        // The statement's arena keeps every buffer the list outgrows, so
+        // each new one is charged whole.
+        const capacity = self.results.capacity;
+        try self.results.append(self.allocator, value);
+        const grown: u64 = if (self.results.capacity != capacity) self.results.capacity else 0;
+        read_budget.charge(grown * @sizeOf(Value) + value_types.heldBytes(value) - @sizeOf(Value));
+        try read_budget.check();
         return true;
     }
 };
@@ -1080,9 +1374,13 @@ pub fn executePatternComprehension(allocator: std.mem.Allocator, pattern: ast.Gr
     // comprehension starts from or yields.
     var scope = try ExprScope.init(allocator);
     defer scope.deinit();
-    var walk: PatternWalk = .{ .allocator = allocator, .store = graph_store.getGlobalStore(allocator), .scope = &scope, .chains = pattern.chains, .bind_pattern_target = true };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const moved = try lateReferencesInWhere(arena.allocator(), pattern, where_filter, env, true);
+    var walk: PatternWalk = .{ .allocator = allocator, .store = graph_store.getGlobalStore(allocator), .scope = &scope, .chains = moved.pattern.chains, .bind_pattern_target = true, .keeps_values = true, .scratch = .init(allocator) };
     defer walk.deinit();
-    var sink: ComprehensionSink = .{ .allocator = allocator, .where_filter = where_filter, .map_expr = map_expr };
+    var sink: ComprehensionSink = .{ .allocator = allocator, .where_filter = if (moved.where) |*w| w else null, .map_expr = map_expr, .scratch = .init(allocator) };
+    defer sink.scratch.deinit();
     errdefer sink.results.deinit(allocator);
     try walk.run(env, &sink);
     return Value{ .List = try sink.results.toOwnedSlice(allocator) };

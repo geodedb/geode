@@ -98,7 +98,7 @@ LIMIT 5;
 WITH Vector([0.16, 0.46, 0.68, 0.24, 0.86, 0.35, 0.55, 0.76]) AS query_vector
 MATCH (d:Document)
 WITH vector_knn('embedding', query_vector, 3, 'cosine') AS neighbors
-UNWIND neighbors AS neighbor
+FOR neighbor IN neighbors
 MATCH (doc:Document {id: neighbor.id})
 RETURN doc.title, doc.category, neighbor.score
 ORDER BY neighbor.score DESC;
@@ -147,7 +147,7 @@ WITH docs,
      [i IN range(0, 7) |
       reduce(sum = 0.0, emb IN embeddings | sum + vector_element(emb, i)) / size(embeddings)
      ] AS centroid
-UNWIND docs AS doc
+FOR doc IN docs
 RETURN doc.title,
        vector_cosine(doc.embedding, Vector(centroid)) AS distance_to_centroid
 ORDER BY distance_to_centroid DESC;
@@ -155,7 +155,7 @@ ORDER BY distance_to_centroid DESC;
 // Query 8: Anomaly detection using vector distances
 MATCH (d:Document)
 WITH collect(d) AS all_docs
-UNWIND all_docs AS doc
+FOR doc IN all_docs
 WITH doc, all_docs,
      [other IN all_docs WHERE other <> doc | vector_euclidean(doc.embedding, other.embedding)] AS distances
 WITH doc,

@@ -184,7 +184,7 @@ const write_paths = [_]Path{
     .{ .name = "executor MERGE", .write = "MERGE (n:{L} {key: '{w}'}) ON CREATE SET n.{p} = $q RETURN n.key AS k" },
     .{ .name = "/*+BATCH*/ bulk MERGE", .write = "/*+BATCH*/ MERGE (n:{L} {key: '{w}'}) ON CREATE SET n.{p} = $q; MERGE (m:{L} {key: '{w}x'}) ON CREATE SET m.{p} = $b", .second = true },
     .{ .name = "MATCH ... SET", .setup = "CREATE (:{L} {key: '{w}'})", .write = "MATCH (n:{L}) WHERE n.key = '{w}' SET n.{p} = $q" },
-    .{ .name = "UNWIND ... CREATE", .write = "UNWIND [1] AS i CREATE (:{L} {key: '{w}', {p}: $q})" },
+    .{ .name = "FOR ... CREATE", .write = "FOR i IN [1] CREATE (:{L} {key: '{w}', {p}: $q})" },
 };
 
 /// One indexed property and its pin.
@@ -278,7 +278,7 @@ const Run = struct {
     /// knn() over `sp.prop`.
     fn knnOn(self: *Run, client: *Client, sp: Space, vec: []const u8) !util.ExecResult {
         var qb: [160]u8 = undefined;
-        const q = try std.fmt.bufPrint(&qb, "UNWIND knn('{s}', $q, 3, 'l2') AS id RETURN id", .{sp.prop});
+        const q = try std.fmt.bufPrint(&qb, "FOR id IN knn('{s}', $q, 3, 'l2') RETURN id", .{sp.prop});
         return client.exec(self.allocator, q, &.{.{ .name = "q", .text = vec }});
     }
 };

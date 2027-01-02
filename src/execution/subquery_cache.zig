@@ -21,6 +21,7 @@ const std = @import("std");
 const ast = @import("../gql/ast.zig");
 const value_types = @import("../value_types.zig");
 const execution = @import("../execution.zig");
+const graph_store = @import("../graph_store.zig");
 
 const Value = value_types.Value;
 
@@ -33,6 +34,8 @@ pub const Cache = struct {
     request_param_names: []const []const u8,
     request_param_values: []const Value,
     entries: std.AutoHashMapUnmanaged(*const ast.Query, Entry) = .empty,
+    /// The nodes its COUNT { } and EXISTS predicates read.
+    copies: graph_store.ScanCopies = .{},
 
     const Entry = struct {
         names: Names,
@@ -44,6 +47,7 @@ pub const Cache = struct {
     }
 
     pub fn deinit(c: *Cache) void {
+        c.copies.deinit();
         var it = c.entries.valueIterator();
         while (it.next()) |e| {
             e.names.deinit(c.allocator);
@@ -112,9 +116,11 @@ pub fn sameValue(a: Value, b: Value) bool {
 /// The texts a query holds.
 pub const Names = struct {
     set: std.StringHashMapUnmanaged(void) = .empty,
-    /// The names its own parts bind (pattern elements, UNWIND, FOR, LET,
+    /// The names its own parts bind (pattern elements, FOR, LET,
     /// a path variable), outside its expressions.
     bound: std.StringHashMapUnmanaged(void) = .empty,
+    /// A pattern names no label for a node, or no type for a relationship.
+    any_element: bool = false,
 
     pub fn deinit(n: *Names, allocator: std.mem.Allocator) void {
         n.set.deinit(allocator);
@@ -188,16 +194,17 @@ const Collector = struct {
             if (q.create_pattern) |p| try c.bindPattern(p);
             if (q.merge_statement) |m| try c.bindPattern(m.pattern);
             if (q.path_variable) |p| try c.bind(p);
-            if (q.unwind_clause) |u| try c.bind(u.variable);
             for (q.inline_let_bindings) |b| try c.bind(b.variable);
             if (q.for_statement) |f| {
                 try c.bind(f.variable);
                 if (f.ordinality_var) |v| try c.bind(v);
                 if (f.offset_var) |v| try c.bind(v);
+                for (f.steps) |s| if (s == .let) try c.bind(s.let.variable);
                 for (f.nested) |loop| {
                     try c.bind(loop.variable);
                     if (loop.ordinality_var) |v| try c.bind(v);
                     if (loop.offset_var) |v| try c.bind(v);
+                    for (loop.steps) |s| if (s == .let) try c.bind(s.let.variable);
                 }
                 if (f.body) |b| try todo.append(c.alloc, b);
             }
@@ -211,6 +218,8 @@ const Collector = struct {
         if (T == ast.Expr) return c.stack.append(c.alloc, .{ .expr = v });
         if (T == ast.Statement) return c.stack.append(c.alloc, .{ .stmt = v });
         if (T == []const u8 or T == []u8) return c.add(v.*);
+        if (T == ast.NodePattern and v.labels.len == 0) c.names.any_element = true;
+        if (T == ast.RelPattern and v.types.len == 0) c.names.any_element = true;
         switch (@typeInfo(T)) {
             .@"struct" => |s| inline for (s.fields) |field| try c.visit(field.type, &@field(v.*, field.name)),
             .@"union" => |u| {

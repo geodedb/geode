@@ -749,6 +749,7 @@ const not_in_aggregate_steps = [_]NotInAggregate{
     .{ .name = "test-parallel-index-rebuild-tsan", .reason = "TSan companion (LLVM backend, -fsanitize-thread, slow); fails on the data races ThreadSanitizer reports in the thread_pool dependency's work-stealing queues (SONNY-6328, KNOWN_TEST_ISSUES); the file runs uninstrumented in the aggregate" },
     // Filtered subsets of a file whose full set runs in the aggregate.
     .{ .name = "test-sonny6718-cluster-wire", .reason = "the SONNY-6718 subset (filter) of tests/test_cluster_replicable_mutations.zig, whose full set (these tests included) runs in the aggregate through test-cluster-replicable-mutations" },
+    .{ .name = "test-audit-for-cluster-writes", .reason = "the FOR subset (filter) of tests/test_cluster_replicable_mutations.zig, whose full set (this test included) runs in the aggregate through test-cluster-replicable-mutations" },
     // Members of the end-to-end lane (test-e2e).
     .{ .name = "test-gap0203", .reason = "e2e lane (test-e2e): QUIC pipeline suite with a 5 s read deadline, flaky under load (KNOWN_TEST_ISSUES)" },
     .{ .name = "test-gql-conformance", .reason = "e2e lane (test-e2e): spawns QUIC servers per case" },
@@ -2769,6 +2770,20 @@ pub fn build(b: *std.Build) void {
     spawnsBuiltGeode(sonny6718_wire_tests);
     const sonny6718_wire_step = b.step("test-sonny6718-cluster-wire", "Run the SONNY-6718 3-process cluster tests (DECIMAL values replicate to followers with their scale; a MERGE that matches and SETs keeps the leader alive; INSERT, multi-chain CREATE and list properties replicate)");
     sonny6718_wire_step.dependOn(&run_sonny6718_wire_tests.step);
+
+    // Only the FOR test of that file.
+    const audit_for_cluster_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/test_cluster_replicable_mutations.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .filters = &.{"audit cluster"},
+    });
+    audit_for_cluster_tests.root_module.link_libc = true;
+    const run_audit_for_cluster_tests = b.addRunArtifact(audit_for_cluster_tests);
+    spawnsBuiltGeode(audit_for_cluster_tests);
+    b.step("test-audit-for-cluster-writes", "Run the 3-process cluster test of FOR before a write (nested FOR ... CREATE and FOR ... MATCH ... SET replicate; one whose write could change its own MATCH, and FOR ... MATCH ... DELETE, are refused and write nothing)").dependOn(&run_audit_for_cluster_tests.step);
 
     // SONNY-6636 (c): server-side Raft snapshots in a cluster of three
     // `geode serve` processes (127.0.0.51-53, GEODE_RAFT_SNAPSHOT_ENTRIES
@@ -6177,6 +6192,21 @@ pub fn build(b: *std.Build) void {
         const run_tests = b.addRunArtifact(tests);
         shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
         b.step("test-sonny6466-abandoned-read-cancel", "Run SONNY-6466 regression (a real geode serve, a comma join that runs for minutes: a client that vanishes without CONNECTION_CLOSE has its read cancelled at GEODE_QUIC_STALL_CANCEL_MS (10 s here; idle within 30 s) although another connection from its address stays open and keeps answering; a client that closes while its read runs on a sibling stream, after the first stream ended, leaves the server idle within 20 s)").dependOn(&run_tests.step);
+    }
+
+    // SI-1: a QUIC CANCEL reaches only its own connection and statement.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_si1_cancel_scope.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-si1-cancel-scope", "Run the SI-1 regression (a real geode serve over QUIC: a CANCEL from a connection that never logged in leaves another connection's stream working; a connection cancels its own running statement from a second stream (57014) and that stream runs the next one; a CANCEL to an idle stream fails nothing)").dependOn(&run_tests.step);
     }
 
     // SONNY-6466 item 2: a FOR statement with a write body is atomic.
@@ -14156,7 +14186,7 @@ pub fn build(b: *std.Build) void {
     const sonny7103_embedding_space_pinning_tests = b.addTest(.{ .root_module = sonny7103_embedding_space_pinning_test_mod });
     const run_sonny7103_embedding_space_pinning_tests = b.addRunArtifact(sonny7103_embedding_space_pinning_tests);
     shardDep(test_step, &run_sonny7103_embedding_space_pinning_tests.step, 1, test_shard_loads, test_shard_index);
-    const sonny7103_embedding_space_pinning_step = b.step("test-sonny7103-embedding-space-pinning", "Run SONNY-7103 embedding_space_pinning regression (a vector index's dimension is declared or pinned at CREATE INDEX or by its first vector and recorded in the catalog; it survives a restart with every vector deleted; CREATE, MERGE, SET, SET =, SET +=, UNWIND and list-literal writes refuse another dimension; a pre-upgrade catalog row is pinned from its vectors on first use, and one whose vectors disagree refuses writes and knn(); gRPC in process)");
+    const sonny7103_embedding_space_pinning_step = b.step("test-sonny7103-embedding-space-pinning", "Run SONNY-7103 embedding_space_pinning regression (a vector index's dimension is declared or pinned at CREATE INDEX or by its first vector and recorded in the catalog; it survives a restart with every vector deleted; CREATE, MERGE, SET, SET =, SET +=, FOR and list-literal writes refuse another dimension; a pre-upgrade catalog row is pinned from its vectors on first use, and one whose vectors disagree refuses writes and knn(); gRPC in process)");
     sonny7103_embedding_space_pinning_step.dependOn(&run_sonny7103_embedding_space_pinning_tests.step);
     // SONNY-7103: the embedding_space_pinning wire matrix (a real server,
     // QUIC and gRPC, the fast paths and /*+BATCH*/ bulk MERGE, a SIGKILL and
@@ -14171,7 +14201,7 @@ pub fn build(b: *std.Build) void {
     const run_sonny7103_embedding_pin_wire_tests = b.addRunArtifact(sonny7103_embedding_pin_wire_tests);
     spawnsBuiltGeode(sonny7103_embedding_pin_wire_tests);
     shardDep(test_step, &run_sonny7103_embedding_pin_wire_tests.step, 1, test_shard_loads, test_shard_index);
-    const sonny7103_embedding_pin_wire_step = b.step("test-sonny7103-embedding-pin-wire", "Run SONNY-7103 embedding_space_pinning wire matrix against a real server with QUIC and plaintext gRPC listeners: an index pinned by its first vector (since deleted) and one declared WITH (dimension = N) that never held a vector refuse a wrong-dimension vector (22000, nothing stored) and accept the pinned one on every write path (executor and fast-path CREATE, fast-path MERGE ON CREATE SET and SET, executor MERGE, /*+BATCH*/ bulk MERGE, MATCH ... SET, UNWIND ... CREATE), and knn() refuses a wrong-dimension query vector, before a restart, after a SIGKILL and after a checkpointed restart");
+    const sonny7103_embedding_pin_wire_step = b.step("test-sonny7103-embedding-pin-wire", "Run SONNY-7103 embedding_space_pinning wire matrix against a real server with QUIC and plaintext gRPC listeners: an index pinned by its first vector (since deleted) and one declared WITH (dimension = N) that never held a vector refuse a wrong-dimension vector (22000, nothing stored) and accept the pinned one on every write path (executor and fast-path CREATE, fast-path MERGE ON CREATE SET and SET, executor MERGE, /*+BATCH*/ bulk MERGE, MATCH ... SET, FOR ... CREATE), and knn() refuses a wrong-dimension query vector, before a restart, after a SIGKILL and after a checkpointed restart");
     sonny7103_embedding_pin_wire_step.dependOn(&run_sonny7103_embedding_pin_wire_tests.step);
 
     // SONNY-7109: a SIGKILL right after DETACH DELETE of every node of a
@@ -14217,7 +14247,7 @@ pub fn build(b: *std.Build) void {
     const sonny3245_tests = b.addTest(.{ .root_module = sonny3245_test_mod });
     const run_sonny3245_tests = b.addRunArtifact(sonny3245_tests);
     shardDep(test_step, &run_sonny3245_tests.step, 1, test_shard_loads, test_shard_index);
-    const sonny3245_step = b.step("test-sonny3245-create-merge-forms", "Run SONNY-3245 regression (invalid CREATE forms refused per ISO/IEC 39075 16.5; null and list property semantics for CREATE, SET and MERGE; RETURN after UNWIND CREATE and chained MERGE; gRPC in process)");
+    const sonny3245_step = b.step("test-sonny3245-create-merge-forms", "Run SONNY-3245 regression (invalid CREATE forms refused per ISO/IEC 39075 16.5; null and list property semantics for CREATE, SET and MERGE; RETURN after FOR CREATE and chained MERGE; gRPC in process)");
     sonny3245_step.dependOn(&run_sonny3245_tests.step);
 
     const sonny6433_undirected_mod = b.createModule(.{
@@ -15182,7 +15212,7 @@ pub fn build(b: *std.Build) void {
     const sonny6295_tests = b.addTest(.{ .root_module = sonny6295_test_mod });
     const run_sonny6295_tests = b.addRunArtifact(sonny6295_tests);
     shardDep(test_step, &run_sonny6295_tests.step, 1, test_shard_loads, test_shard_index);
-    const sonny6295_step = b.step("test-sonny6295-create-path-middle-node", "Run SONNY-6295 regression (each node of a multi-hop CREATE, INSERT, MATCH ... CREATE, MERGE, UNWIND ... CREATE and PROFILE CREATE path is created once and every hop joins it, with its direction; the fast paths decline the shape and the cluster leader's spec has one node between two hops: in-memory, persisted (warm and reloaded), tenant-scoped and RLS-policy sessions, leak-checked)");
+    const sonny6295_step = b.step("test-sonny6295-create-path-middle-node", "Run SONNY-6295 regression (each node of a multi-hop CREATE, INSERT, MATCH ... CREATE, MERGE, FOR ... CREATE and PROFILE CREATE path is created once and every hop joins it, with its direction; the fast paths decline the shape and the cluster leader's spec has one node between two hops: in-memory, persisted (warm and reloaded), tenant-scoped and RLS-policy sessions, leak-checked)");
     sonny6295_step.dependOn(&run_sonny6295_tests.step);
 
     const sonny3046_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny3046_with_bound_variable_join.zig"), .target = target, .optimize = optimize });
@@ -15229,6 +15259,136 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_sonny6264_tests.step, 1, test_shard_loads, test_shard_index);
     const sonny6264_step = b.step("test-sonny6264-varlen-path-count", "Run SONNY-6264 regression (a variable-length MATCH, COUNT {} and a pattern comprehension return one row per path through parallel edges and a diamond: in-memory, persisted, tenant-scoped and RLS-policy sessions, leak-checked)");
     sonny6264_step.dependOn(&run_sonny6264_tests.step);
+
+    // Audit round 1 query-engine defects. See tests/test_audit_query_engine.zig.
+    const audit_query_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_query_engine.zig"), .target = target, .optimize = optimize });
+    audit_query_test_mod.addImport("geode", root_mod);
+    audit_query_test_mod.addImport("logging", logging_mod);
+    audit_query_test_mod.addImport("rls_types", rls_types_mod);
+    const audit_query_tests = b.addTest(.{ .root_module = audit_query_test_mod });
+    const run_audit_query_tests = b.addRunArtifact(audit_query_tests);
+    shardDep(test_step, &run_audit_query_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-query-engine", "Run the audit round 1 query-engine regressions (set operations, variable-length limits, DELETE targets, CALL cancel scope)").dependOn(&run_audit_query_tests.step);
+
+    // Audit round 1 review follow-ups, in process and through a spawned server.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_query_review.zig"), .target = target, .optimize = optimize });
+        mod.addImport("geode", root_mod);
+        mod.addImport("logging", logging_mod);
+        mod.addImport("rls_types", rls_types_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-query-review", "Run the audit round 1 review regressions (parenthesised operands, streamed paths, walk limits, path modes, CALL budget)").dependOn(&run_tests.step);
+    }
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_query_review_server.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-query-review-server", "Run the audit round 1 review regressions through a spawned server (parenthesised operands, streamed paths, path modes, CANCEL of a parallel UNION)").dependOn(&run_tests.step);
+    }
+
+    // The definitions of a LET, and names nothing binds.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_let_scope.zig"), .target = target, .optimize = optimize });
+        mod.addImport("geode", root_mod);
+        mod.addImport("logging", logging_mod);
+        mod.addImport("rls_types", rls_types_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-let-scope", "Run the LET definition and variable name regressions (earlier definitions, letter case, unknown names, FILTER and RETURN * after a LET)").dependOn(&run_tests.step);
+    }
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_let_scope_server.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-let-scope-server", "Run the messages a client gets for a name nothing binds, through a spawned server").dependOn(&run_tests.step);
+    }
+
+    // Random queries against an evaluator of their own.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_random_queries.zig"), .target = target, .optimize = optimize });
+        mod.addImport("logging", logging_mod);
+        mod.addImport("geode", root_mod);
+        mod.addImport("rls_types", rls_types_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-random-queries", "Run random queries (NULLs, hops, NEXT, LET, WITH) against the answers of a reference evaluator").dependOn(&run_tests.step);
+    }
+
+    // A key from a row or an earlier MATCH in a pattern with a hop.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_for_hop_keys.zig"), .target = target, .optimize = optimize });
+        mod.addImport("geode", root_mod);
+        mod.addImport("logging", logging_mod);
+        mod.addImport("rls_types", rls_types_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-for-hop-keys", "A property read from a row or an earlier MATCH filters a pattern with a hop, in reads and writes").dependOn(&run_tests.step);
+    }
+
+    // The order of values is total, and every sort of rows uses it (a real
+    // server over QUIC). See tests/test_audit_sort_total_order.zig.
+    const audit_sort_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_sort_total_order.zig"), .target = target, .optimize = optimize });
+    audit_sort_test_mod.link_libc = true;
+    audit_sort_test_mod.addImport("geode", root_mod);
+    audit_sort_test_mod.addImport("logging", logging_mod);
+    audit_sort_test_mod.addImport("protobuf", protobuf_mod);
+    audit_sort_test_mod.addImport("schema", schema_mod);
+    audit_sort_test_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_sort_tests = b.addTest(.{ .root_module = audit_sort_test_mod });
+    const run_audit_sort_tests = b.addRunArtifact(audit_sort_tests);
+    spawnsBuiltGeode(audit_sort_tests);
+    shardDep(test_step, &run_audit_sort_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-sort-total-order", "Run the total order of values regressions (every triple of every type; WITH .. ORDER BY over mixed types; knn() with NaN distances; over QUIC)").dependOn(&run_audit_sort_tests.step);
+
+    // UNWIND is not GQL: refused in every position, and FOR does what it did
+    // (a real server over QUIC and gRPC). See tests/test_audit_unwind_removed.zig.
+    const audit_unwind_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_unwind_removed.zig"), .target = target, .optimize = optimize });
+    audit_unwind_test_mod.link_libc = true;
+    audit_unwind_test_mod.addImport("geode", root_mod);
+    audit_unwind_test_mod.addImport("logging", logging_mod);
+    audit_unwind_test_mod.addImport("rls_types", rls_types_mod);
+    audit_unwind_test_mod.addImport("protobuf", protobuf_mod);
+    audit_unwind_test_mod.addImport("schema", schema_mod);
+    audit_unwind_test_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_unwind_tests = b.addTest(.{ .root_module = audit_unwind_test_mod });
+    const run_audit_unwind_tests = b.addRunArtifact(audit_unwind_tests);
+    spawnsBuiltGeode(audit_unwind_tests);
+    shardDep(test_step, &run_audit_unwind_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-unwind-removed", "Run the UNWIND removal regressions (UNWIND is a 42000 syntax error naming FOR in every position; FOR filters, reads every list source, writes, aggregates, and runs in set operations, subqueries and recursive CTEs; over QUIC and gRPC and in process)").dependOn(&run_audit_unwind_tests.step);
+
+    // Property maps that read variables, over random patterns with a fixed
+    // seed. See tests/test_audit_pattern_map_corpus.zig.
+    const audit_map_corpus_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_pattern_map_corpus.zig"), .target = target, .optimize = optimize });
+    audit_map_corpus_test_mod.link_libc = true;
+    audit_map_corpus_test_mod.addImport("geode", root_mod);
+    audit_map_corpus_test_mod.addImport("logging", logging_mod);
+    audit_map_corpus_test_mod.addImport("protobuf", protobuf_mod);
+    audit_map_corpus_test_mod.addImport("schema", schema_mod);
+    audit_map_corpus_test_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_map_corpus_tests = b.addTest(.{ .root_module = audit_map_corpus_test_mod });
+    const run_audit_map_corpus_tests = b.addRunArtifact(audit_map_corpus_tests);
+    spawnsBuiltGeode(audit_map_corpus_tests);
+    shardDep(test_step, &run_audit_map_corpus_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-pattern-map-corpus", "Run random MATCH patterns whose property maps read variables against the answers of a reference matcher (fixed seed; nodes, relationships, quantified hops, shortestPath, subqueries, OPTIONAL MATCH and writes with DELETE; over QUIC and gRPC)").dependOn(&run_audit_map_corpus_tests.step);
 
     // SONNY-6467 item 5: the decimal-overflow grouping tests, compiled by no
     // step before, and a named step for the GAP-0531 meta procedures (in the
@@ -15693,10 +15853,10 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test-sonny3043-mixed-write-clauses", .path = "tests/test_sonny3043_mixed_write_clauses.zig", .desc = "Run SONNY-3043 regression (MATCH ... CREATE applies its SET, REMOVE and DELETE, a relationship included, and refuses a non-DETACH DELETE of a node with an edge; MERGE with CREATE or DELETE is refused before anything is written)" },
         .{ .name = "test-sonny3045-audit-text-escaping", .path = "tests/test_sonny3045_audit_text_escaping.zig", .desc = "Run SONNY-3045 regression (joinAuditText encodes a comma and a backslash; the Windows Event Log, syslog and JSON audit exporters escape every string)" },
         // SONNY-738 Task W fix round 2: the pre-dispatch write-shape validator.
-        .{ .name = "test-sonny3139-write-shapes", .path = "tests/test_sonny3139_write_shapes.zig", .desc = "Run SONNY-3139..3146 regression (an initial WITH, a WHERE before a WITH, WITH DISTINCT, a WITH's GROUP BY and HAVING, UNWIND and a DELETE of a path or variable-length relationship write the rows they name; a WITH after MATCH ... CREATE, a write an executor does not apply, an unbound target and a split CREATE are refused with 0A000 before any part of the statement writes)" },
+        .{ .name = "test-sonny3139-write-shapes", .path = "tests/test_sonny3139_write_shapes.zig", .desc = "Run SONNY-3139..3146 regression (an initial WITH, a WHERE before a WITH, WITH DISTINCT, a WITH's GROUP BY and HAVING, FOR and a DELETE of a path or variable-length relationship write the rows they name; a WITH after MATCH ... CREATE, a write an executor does not apply, an unbound target and a split CREATE are refused with 0A000 before any part of the statement writes)" },
         // SONNY-738 Task W fix round 3: the write-shape ALLOWLIST.
-        // SONNY-6613 task 1: a statement-leading UNWIND that writes is its FOR.
-        .{ .name = "test-sonny6613-leading-unwind-write", .path = "tests/test_sonny6613_leading_unwind_write.zig", .desc = "Run SONNY-6613 task 1 regression (a statement-leading UNWIND is parsed as the ISO/IEC 39075 14.8 FOR it stands for and writes what that FOR writes: one CREATE, MERGE or MATCH ... SET per element, no rows without a RETURN, nothing for an empty list, nothing when an element fails or the write budget trips (53200), a write the FOR body does not apply refused; in-memory, plain persisted, tenant-scoped and RLS-policy sessions)" },
+        // SONNY-6613 task 1: a statement-leading FOR that writes.
+        .{ .name = "test-sonny6613-leading-for-write", .path = "tests/test_sonny6613_leading_for_write.zig", .desc = "Run SONNY-6613 task 1 regression (a statement-leading ISO/IEC 39075 14.8 FOR writes one CREATE, MERGE or MATCH ... SET per element, no rows without a RETURN, nothing for an empty list, nothing when an element fails or the write budget trips (53200), a write the FOR body does not apply refused, and each as an UNWIND a syntax error that writes nothing; in-memory, plain persisted, tenant-scoped and RLS-policy sessions)" },
         // SONNY-6613 item 3b: MATCH ... WITH ... FOR x IN <list> <write>.
         .{ .name = "test-sonny6613-match-with-for-write", .path = "tests/test_sonny6613_match_with_for_write.zig", .desc = "Run SONNY-6613 item 3b regression (ISO/IEC 39075 14.8: MATCH ... WITH ... FOR x IN <list> followed by CREATE or MATCH ... SET runs the body for every row of the WITH - its WHERE, DISTINCT, grouping, ORDER BY and LIMIT applied - and every element; a WITH node as a pattern endpoint, a dropped variable or a first part that writes is refused before anything is written; in-memory, plain persisted, tenant-scoped and RLS-policy sessions)" },
         .{ .name = "test-sonny6717-for-write-return-stages", .path = "tests/test_sonny6717_for_write_return_stages.zig", .desc = "Run SONNY-6717 regression (a writing FOR after MATCH ... WITH or a WITH of values refuses a body RETURN with ORDER BY, DISTINCT, LIMIT or an aggregate instead of applying it per element; a plain RETURN still returns a row per element)" },
@@ -15819,7 +15979,7 @@ pub fn build(b: *std.Build) void {
     sonny2977_step.dependOn(&run_sonny2977_tests.step);
 
     // SONNY-3148: a write statement frees what it allocated on the caller's
-    // allocator: an initial WITH's values, an UNWIND's list, a WITH stage's
+    // allocator: an initial WITH's values, a FOR's list, a WITH stage's
     // computed items, a single-hop path's arrays and a variable-length
     // relationship's edge list. In-memory, tenant-scoped and RLS-policy
     // sessions (tests/sonny738_write_harness.zig).
@@ -15830,7 +15990,7 @@ pub fn build(b: *std.Build) void {
     const sonny3148_tests = b.addTest(.{ .root_module = sonny3148_test_mod });
     const run_sonny3148_tests = b.addRunArtifact(sonny3148_tests);
     shardDep(test_step, &run_sonny3148_tests.step, 1, test_shard_loads, test_shard_index);
-    const sonny3148_step = b.step("test-sonny3148-write-leaks", "Run SONNY-3148 regression (an initial WITH, an UNWIND before a write, a WITH stage's computed items, a single-hop path variable and a variable-length relationship variable free what they allocated on the statement's allocator, and a RETURN of any of them returns a live copy: in-memory, tenant-scoped and RLS-policy sessions)");
+    const sonny3148_step = b.step("test-sonny3148-write-leaks", "Run SONNY-3148 regression (an initial WITH, a FOR before a write, a WITH stage's computed items, a single-hop path variable and a variable-length relationship variable free what they allocated on the statement's allocator, and a RETURN of any of them returns a live copy: in-memory, tenant-scoped and RLS-policy sessions)");
     sonny3148_step.dependOn(&run_sonny3148_tests.step);
 
     // SONNY-2746: a failing-allocator sweep over every allocation of
@@ -18192,6 +18352,7 @@ pub fn build(b: *std.Build) void {
             "GAP-0895",
             "GAP-ENT-0045",
             "SONNY-6466",
+            "SI-1 ",
         },
     });
     const run_sonny_quic_stream_tests = b.addRunArtifact(sonny_quic_stream_tests);
@@ -21111,7 +21272,7 @@ pub fn build(b: *std.Build) void {
         .{ .file = "tests/test_sonny6548_wire_result_metadata.zig", .step = "test-sonny6548-wire-result-metadata", .desc = "Run SONNY-6548 regression (RETURN 1.25 and a UNION mixing it with an integer are declared exact numeric; FOR ... ORDER BY reports ordered:true with its key; PROFILE reports no spill_reason without a spill; fixed by SONNY-6562)", .weight = 1 },
         .{ .file = "tests/test_sonny6562_wire_metadata.zig", .step = "test-sonny6562-wire-metadata", .desc = "Run SONNY-6562 regression (over QUIC and gRPC against a real geode serve: every declared column type is the ISO/IEC 39075 22.18/22.19 combination of the column's values - an exact numeric DECIMAL, not FLOAT; a UNION, ORDER BY, CASE, collect() or OPTIONAL MATCH column from all its rows; ANY across base types; a streamed node scan never declares a type its later rows contradict; ordered/order_keys exactly when the result's statement ends in an ORDER BY, FOR, chains, UNION and CALL included; PROFILE reports no spill under GEODE_SPILL_THRESHOLD_BYTES)", .weight = 2 },
         .{ .file = "tests/test_sonny6548_gql_identifier_words.zig", .step = "test-sonny6548-gql-identifier-words", .desc = "Run SONNY-6548 regression (SET and REMOVE take a variable named with an ISO/IEC 39075 non-reserved word such as type or property; a reserved word such as MATCH is refused as a variable; fixed by SONNY-6564)", .weight = 1 },
-        .{ .file = "tests/test_sonny6564_identifier_words.zig", .step = "test-sonny6564-identifier-words", .desc = "Run SONNY-6564 regression (ISO/IEC 39075 21.3: every non-reserved word names a variable in every binding position - SET, REMOVE, DELETE, FOR, UNWIND, aliases, parameters included; every reserved and pre-reserved word is refused there with a 42000 naming the delimited form, which works; labels, types and property names take any word; 16.11 quantifiers {m,n} {n} {m,} {,n} + * read into the *m..n bounds; over QUIC and gRPC against a real geode serve)", .weight = 1 },
+        .{ .file = "tests/test_sonny6564_identifier_words.zig", .step = "test-sonny6564-identifier-words", .desc = "Run SONNY-6564 regression (ISO/IEC 39075 21.3: every non-reserved word names a variable in every binding position - SET, REMOVE, DELETE, FOR, aliases, parameters included; every reserved and pre-reserved word is refused there with a 42000 naming the delimited form, which works; labels, types and property names take any word; 16.11 quantifiers {m,n} {n} {m,} {,n} + * read into the *m..n bounds; over QUIC and gRPC against a real geode serve)", .weight = 1 },
         .{ .file = "tests/test_sonny6561_cdc_transport_parity.zig", .step = "test-sonny6561-cdc-transport-parity", .desc = "Run SONNY-6561 regression (CDC_DIAGNOSTICS, CDC_CONTROL and CALL cdc.* answer the same over QUIC and gRPC for the admin, readwrite, readonly and unauthenticated callers, with CDC off, on and disabled again)", .weight = 2 },
         .{ .file = "tests/canary_cdc_lifecycle.zig", .step = "test-canary-cdc-lifecycle", .desc = "Run the CDC engine lifecycle canary (REQ-GQL-042; SONNY-6647 made it a step: start, a second start AlreadyRunning, stop, an idempotent stop, and the start/stop lifecycle events)", .weight = 1 },
         .{ .file = "tests/test_sonny6593_cdc_start_lifecycle.zig", .step = "test-sonny6593-cdc-start-lifecycle", .desc = "Run SONNY-6593 item 3 regression (a CDCEngine.start() that fails at any allocation leaves the engine stopped with no start lifecycle event; the start that succeeds records exactly one)", .weight = 1 },
@@ -21126,7 +21287,7 @@ pub fn build(b: *std.Build) void {
         .{ .file = "tests/test_sonny6587_canary_markers.zig", .step = "test-sonny6587-canary-markers", .desc = "Run SONNY-6587 item 6 regression (and SONNY-6613 item 7: every TESTED CANARY marker in src/canary.zig names a test some source under src/ or tests/ defines)", .weight = 1 },
         .{ .file = "tests/test_sonny6587_profile_point_write_seek.zig", .step = "test-sonny6587-profile-point-write-seek", .desc = "Run SONNY-6587 item 2 regression (over QUIC and gRPC against a real geode serve: a PROFILE of a point write served by the exact-index seek names the catalog index covering the label and key, with the nodes the seek returned; with no catalog index it claims none)", .weight = 1 },
         .{ .file = "tests/test_sonny6613_quoted_alias.zig", .step = "test-sonny6613-quoted-alias", .desc = "Run SONNY-6613 item 4 regression (ISO/IEC 39075 14.11 / 21.3: an alias is an identifier, so a single-quoted alias is a syntax error in RETURN, WITH and YIELD; a double-quoted or backquoted alias names the column)", .weight = 1 },
-        .{ .file = "tests/test_sonny6613_leading_let_unwind.zig", .step = "test-sonny6613-leading-let-unwind", .desc = "Run SONNY-6613 item 2 regression (ISO/IEC 39075 14.4 / 14.7: a statement may begin with LET, read over the unit table as a projection, and with Geode's UNWIND; the LET $p parameter form keeps working)", .weight = 1 },
+        .{ .file = "tests/test_sonny6613_leading_let.zig", .step = "test-sonny6613-leading-let", .desc = "Run SONNY-6613 item 2 regression (ISO/IEC 39075 14.4 / 14.7: a statement may begin with LET, read over the unit table as a projection; the LET $p parameter form keeps working)", .weight = 1 },
         .{ .file = "tests/test_sonny6613_function_catalogue.zig", .step = "test-sonny6613-function-catalogue", .desc = "Run SONNY-6613 item 5 catalogue regression (st_point, ipaddr, url_host and nullif - evaluated by the built-ins and the extension registry - are in src/gql/language_metadata.zig with as many parameters as they take; each evaluates, its example too, and one argument too many is 42000)", .weight = 1 },
         .{ .file = "tests/test_sonny6613_entity_adopt.zig", .step = "test-sonny6613-entity-adopt", .desc = "Run SONNY-6613 item 5e regression (a part's entity tracker adopted into a result's that frees its nodes differently is linked, not dropped: no tracker or node leaks; one that frees them the same way is absorbed; adopting one already held changes nothing)", .weight = 1 },
         .{ .file = "tests/test_sonny6613_profile_cpu_time.zig", .step = "test-sonny6613-profile-cpu-time", .desc = "Run SONNY-6613 item 6 regression (against a real geode serve: a version-2 PROFILE reports cpu_time_ns 0, not measured, rather than a copy of each operator's wall time)", .weight = 1 },

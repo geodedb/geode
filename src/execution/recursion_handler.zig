@@ -6,6 +6,7 @@
 ///
 /// Extracted as part of Phase 2, M2.1 of the modularization effort.
 const std = @import("std");
+const read_budget = @import("../read_budget.zig");
 const ast = @import("../gql/ast.zig");
 const eval = @import("../eval.zig");
 const graph_store = @import("../graph_store.zig");
@@ -97,6 +98,7 @@ pub fn executeBFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, 
     try queue.append(allocator, .{ .node_id = start_node_id, .path = initial_path, .depth = 0 });
 
     while (queue.items.len > 0) {
+        try read_budget.check();
         const item = queue.orderedRemove(0);
         const current_id = item.node_id;
         const current_path = item.path;
@@ -201,6 +203,7 @@ pub fn executeDFS(allocator: std.mem.Allocator, store: *graph_store.GraphStore, 
     try stack.append(allocator, .{ .node_id = start_node_id, .path = initial_path, .depth = 0 });
 
     while (stack.items.len > 0) {
+        try read_budget.check();
         const current = stack.pop() orelse unreachable;
         const current_id = current.node_id;
         const current_path = current.path;
@@ -350,6 +353,7 @@ pub fn executeDijkstra(allocator: std.mem.Allocator, store: *graph_store.GraphSt
     var result_distance: f64 = 0.0;
 
     while (!pq.isEmpty()) {
+        try read_budget.check();
         const entry = pq.pop() orelse break;
         const current_id = entry.node_id;
         const current_distance = entry.distance;

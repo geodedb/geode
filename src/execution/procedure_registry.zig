@@ -8,7 +8,11 @@
 ///
 /// Originally a 5,300+ line monolith; refactored into domain modules for maintainability.
 const std = @import("std");
+const builtin = @import("builtin");
+const query_execution = @import("query_execution.zig");
+const read_budget = @import("../read_budget.zig");
 const ast = @import("../gql/ast.zig");
+const procedure_columns = @import("procedure_columns.zig");
 const graph_store = @import("../graph_store.zig");
 const value_types = @import("../value_types.zig");
 
@@ -99,17 +103,62 @@ pub fn extractNormalizedProcName(
     return try std.ascii.allocLowerString(allocator, orig);
 }
 
+// CANARY: REQ=REQ-AUDIT-YIELD-UNKNOWN; FEATURE="ProcedureYield"; ASPECT=UnknownColumn; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-23
+/// Runs a procedure. A YIELD of a column it does not return is refused before
+/// it runs (42000; ISO/IEC 39075:2024 16.14): it was NULL in every row, and a
+/// procedure that changes something had done so by then.
 pub fn executeCallProcedure(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: ExecutionContext) !ExecutionResult {
-    // SONNY-2755: a YIELD that names a column twice is refused before the
-    // procedure runs (the YIELD filter would free that column twice, and a
-    // procedure that changes something must not run for a failing statement).
-    if (call_stmt.yield_items) |items| try execution_helpers.requireDistinctYieldNames(items);
+    const columns = try declaredColumns(allocator, &call_stmt.procedure);
+    if (call_stmt.yield_items) |items| {
+        // SONNY-2755: a YIELD that names a column twice is refused before the
+        // procedure runs (the YIELD filter would free that column twice, and a
+        // procedure that changes something must not run for a failing statement).
+        try execution_helpers.requireDistinctYieldNames(items);
+        if (columns) |known| try execution_helpers.requireYieldedColumns(known, items);
+    }
+    var result = try dispatchCallProcedure(allocator, call_stmt, context);
+    if (builtin.is_test and call_stmt.yield_items == null) {
+        errdefer result.deinit(allocator);
+        try requireAsDeclared(columns orelse &.{}, result.columns);
+    }
+    return result;
+}
 
+/// The columns the procedure of this CALL returns, or null when there is no
+/// such procedure (or it is always refused).
+pub fn declaredColumns(allocator: std.mem.Allocator, procedure: *const ast.Expr) !?[]const []const u8 {
+    if (procedure.* != .Call) return null;
+    const name = try extractNormalizedProcName(allocator, .{ .procedure = procedure.* });
+    defer allocator.free(name);
+    return procedure_columns.of(name, procedure.Call.args);
+}
+
+/// Test builds only: the declaration is what the procedure returns.
+fn requireAsDeclared(known: []const []const u8, returned: []const []const u8) error{ProcedureColumnsDiffer}!void {
+    const same = known.len == returned.len and for (known, returned) |a, b| {
+        if (!std.mem.eql(u8, a, b)) break false;
+    } else true;
+    if (same) return;
+    std.debug.print("procedure_columns.zig declares {f}, the procedure returned {f}\n", .{ std.json.fmt(known, .{}), std.json.fmt(returned, .{}) });
+    return error.ProcedureColumnsDiffer;
+}
+
+fn dispatchCallProcedure(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: ExecutionContext) !ExecutionResult {
     // Get the procedure name from the Call expression, normalized to ASCII
     // lowercase for case-insensitive dispatch per ISO/IEC 39075:2024 RQ-0022.
     // CANARY: REQ=REQ-GQL-CASE-INSENSITIVE-002; FEATURE="CaseInsensitiveProcedures"; ASPECT=Dispatch; STATUS=TESTED; TEST=src/execution/procedure_registry.zig; OWNER=execution; UPDATED=2026-04-10
     const proc_name = try extractNormalizedProcName(allocator, call_stmt);
     defer allocator.free(proc_name);
+
+    // CANARY: REQ=REQ-AUDIT-QUERY-ENGINE; FEATURE="ProcedureCall"; ASPECT=ReadCancelScope; STATUS=TESTED; TEST=tests/test_audit_query_engine.zig; OWNER=execution; UPDATED=2026-12-22
+    // A read-only procedure runs under the read budget and cancel scope, as a
+    // read query does: the algo, db, dbms and fts procedures allocate on the
+    // metered allocator, and their loops poll `read_budget.check()`.
+    var scope = read_budget.Scope.init();
+    const scoped = procedure_access.classifyProcedureName(proc_name) == .read_only and
+        read_budget.beginStatementScope(&scope);
+    defer if (scoped) read_budget.endScope(&scope);
+    try read_budget.check();
 
     // CANARY: REQ=REQ-GPS-PROC-001; FEATURE="GPS Procedure Enforcement"; ASPECT=DispatchGate; STATUS=TESTED; TEST=tests/test_gps_procedure_enforcement.zig; OWNER=security; UPDATED=2026-05-20
     // CANARY: REQ=REQ-GPS-INVARIANT-001; FEATURE="GPS Fail-Open Catalog"; ASPECT=ClassifierUnused; STATUS=COMPLETE; OWNER=security; UPDATED=2026-05-20
@@ -148,18 +197,21 @@ pub fn executeCallProcedure(allocator: std.mem.Allocator, call_stmt: ast.CallPro
     // Get the graph store
     const store = graph_store.getGlobalStore(allocator);
 
+    var metered = read_budget.MeteredAllocator{ .inner = allocator };
+    const read_allocator = if (scoped) metered.allocator() else allocator;
+
     // ---- db.* and dbms.* introspection procedures (GAP-0531) ----
     // db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(),
     // db.constraints(), dbms.procedures(), dbms.functions()
     if (std.mem.startsWith(u8, proc_name, "db.") or std.mem.startsWith(u8, proc_name, "dbms.")) {
-        if (try meta_dispatch.execute(allocator, proc_name, store, call_stmt, context)) |result| {
-            return result;
-        }
+        const result = meta_dispatch.execute(read_allocator, proc_name, store, call_stmt, context);
+        if (try charged(allocator, if (scoped) &scope else null, result)) |found| return found;
     }
 
     // ---- algo.* procedures (centrality, community, traversals, graph stats) ----
-    if (try algo_dispatch.execute(allocator, proc_name, store, call_stmt, context)) |result| {
-        return result;
+    {
+        const result = algo_dispatch.execute(read_allocator, proc_name, store, call_stmt, context);
+        if (try charged(allocator, if (scoped) &scope else null, result)) |found| return found;
     }
 
     // ---- audit.* procedures (logging, integrity, SIEM, compliance) ----
@@ -254,7 +306,8 @@ pub fn executeCallProcedure(allocator: std.mem.Allocator, call_stmt: ast.CallPro
     // ---- geode.fts.* procedures (full-text search) ----
     // CANARY: REQ=REQ-GQL-FTS-PROC-001; FEATURE="CALL geode.fts.search YIELD node,score"; ASPECT=Dispatch; STATUS=TESTED; TEST=tests/test_fts_e2e.zig; OWNER=index; UPDATED=2026-05-31
     if (std.mem.startsWith(u8, proc_name, "geode.fts.")) {
-        if (try fts_dispatch.execute(allocator, proc_name, call_stmt, context)) |result| {
+        const fts_result = fts_dispatch.execute(read_allocator, proc_name, call_stmt, context);
+        if (try charged(allocator, if (scoped) &scope else null, fts_result)) |result| {
             return result;
         }
     }
@@ -282,4 +335,21 @@ pub fn executeCallProcedure(allocator: std.mem.Allocator, call_stmt: ast.CallPro
         Attr.string("procedure", proc_name),
     });
     return ExecutionError.UnknownProcedure;
+}
+
+/// A read procedure's result: a tripped budget fails it, and what it holds is
+/// handed to the statement's allocator (the metered one ends with the call).
+fn charged(allocator: std.mem.Allocator, scope: ?*const read_budget.Scope, outcome: anyerror!?ExecutionResult) !?ExecutionResult {
+    const tripped = if (scope) |s| s else null;
+    var result = outcome catch |err| {
+        if (tripped) |s| if (s.exceeded) return error.ReadQueryBudgetExceeded;
+        return err;
+    } orelse return null;
+    const s = tripped orelse return result;
+    query_execution.repointResultAllocators(&result, allocator);
+    if (s.exceeded) {
+        result.deinit(allocator);
+        return error.ReadQueryBudgetExceeded;
+    }
+    return result;
 }

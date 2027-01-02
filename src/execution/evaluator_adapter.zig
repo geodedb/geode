@@ -14,7 +14,9 @@
 const std = @import("std");
 const ast = @import("../gql/ast.zig");
 const value_types = @import("../value_types.zig");
+const query_arena = @import("../server/query_arena.zig");
 const subquery_cache = @import("subquery_cache.zig");
+const row_region = @import("row_region.zig");
 
 /// Re-export common types for convenience
 pub const Value = value_types.Value;
@@ -48,6 +50,9 @@ pub const ExecutionCallbacks = struct {
     /// Count matches for a graph pattern (with optional environment for correlated subqueries and WHERE filter)
     countPatternMatchesFn: *const fn (allocator: std.mem.Allocator, pattern: ast.GraphPattern, where_filter: ?*ast.Expr, env: Env) anyerror!i64,
 
+    /// Whether a graph pattern has a match (EXISTS)
+    patternExistsFn: *const fn (allocator: std.mem.Allocator, pattern: ast.GraphPattern, where_filter: ?*ast.Expr, env: Env) anyerror!bool,
+
     /// Execute a pattern comprehension
     executePatternComprehensionFn: *const fn (allocator: std.mem.Allocator, pattern: ast.GraphPattern, where_filter: ?*ast.Expr, map_expr: ast.Expr, env: Env) anyerror!Value,
 
@@ -76,7 +81,7 @@ pub const ExecutionCallbacks = struct {
     /// 8: the name is the incoming record's field). Each variable of the row
     /// it mentions is bound for it as an identifier the executors resolve
     /// (`Env.get` reads a subquery's own bindings first, so they are seen
-    /// first). An outer variable its own MATCH (or UNWIND, FOR, LET) binds
+    /// first). An outer variable its own MATCH (or FOR, LET) binds
     /// again would have to join with the row (14.4 SR 5 c), GR 1), which no
     /// executor does: refused with 0A000 rather than matched afresh. So is a
     /// variable whose name a parameter of another value has. A subquery
@@ -161,6 +166,11 @@ pub const ExecutionCallbacks = struct {
         sub_ctx.query_param_values = param_values.items;
         subquery_cache.noteRun();
         if (!correlated) if (cache_entry) |e| {
+            // The result outlives the list element that asked for it first.
+            const entered = query_arena.enterStatement();
+            defer query_arena.leave(entered);
+            const outside = row_region.Outside.open();
+            defer outside.close();
             e.result = try self.executeQueryWithContext(cache.?.allocator, q.*, sub_ctx);
             return .{ .result = e.result.?, .cached = true };
         };
@@ -339,6 +349,14 @@ test "ExecutionCallbacks structure" {
             return 0;
         }
 
+        fn mockPatternExists(allocator: std.mem.Allocator, pattern: ast.GraphPattern, where_filter: ?*ast.Expr, env: Env) !bool {
+            _ = allocator;
+            _ = pattern;
+            _ = where_filter;
+            _ = env;
+            return false;
+        }
+
         fn mockExecutePatternComp(allocator: std.mem.Allocator, pattern: ast.GraphPattern, where_filter: ?*ast.Expr, map_expr: ast.Expr, env: Env) !Value {
             _ = allocator;
             _ = pattern;
@@ -353,6 +371,7 @@ test "ExecutionCallbacks structure" {
         .executeQueryWithContextFn = TestContext.mockExecuteQuery,
         .findShortestPathFn = TestContext.mockFindShortestPath,
         .countPatternMatchesFn = TestContext.mockCountPatterns,
+        .patternExistsFn = TestContext.mockPatternExists,
         .executePatternComprehensionFn = TestContext.mockExecutePatternComp,
     };
 
@@ -395,6 +414,14 @@ test "EvaluatorInterface structure" {
             return 0;
         }
 
+        fn mockPatternExists(allocator: std.mem.Allocator, pattern: ast.GraphPattern, where_filter: ?*ast.Expr, env: Env) !bool {
+            _ = allocator;
+            _ = pattern;
+            _ = where_filter;
+            _ = env;
+            return false;
+        }
+
         fn mockExecutePatternComp(allocator: std.mem.Allocator, pattern: ast.GraphPattern, where_filter: ?*ast.Expr, map_expr: ast.Expr, env: Env) !Value {
             _ = allocator;
             _ = pattern;
@@ -409,6 +436,7 @@ test "EvaluatorInterface structure" {
         .executeQueryWithContextFn = TestContext.mockExecuteQuery,
         .findShortestPathFn = TestContext.mockFindShortestPath,
         .countPatternMatchesFn = TestContext.mockCountPatterns,
+        .patternExistsFn = TestContext.mockPatternExists,
         .executePatternComprehensionFn = TestContext.mockExecutePatternComp,
     };
 

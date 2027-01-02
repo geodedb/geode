@@ -234,7 +234,6 @@ pub const keywords = [_]KeywordInfo{
     // U
     .{ .name = "UNION", .category = .set_operation, .compliance = .iso_gql, .doc = "Set union operation" },
     .{ .name = "UNKNOWN", .category = .literal, .compliance = .iso_gql, .doc = "Unknown truth value" },
-    .{ .name = "UNWIND", .category = .clause, .compliance = .iso_gql, .doc = "Unwind a list into rows" },
     .{ .name = "USE", .category = .session, .compliance = .iso_gql, .doc = "Use graph/catalog" },
     .{ .name = "USING", .category = .modifier, .compliance = .iso_gql, .doc = "Index hint" },
     // V

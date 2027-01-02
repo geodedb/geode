@@ -865,7 +865,7 @@ pub const NodeScanStream = struct {
         const eval_allocator = predicateAllocator(scratch);
         const env = self.makeEnv(eval_allocator, node);
         const where_result = eval.evalExpr(eval_allocator, where_expr, env) catch |err| {
-            if (eval.isResourceLimitError(err)) return err;
+            if (execution.isQueryLevelEvalError(err) or eval.isResourceLimitError(err)) return err;
             return false;
         };
         return predicateHolds(where_result);
@@ -1303,11 +1303,16 @@ pub fn prepare(
         }
     };
 
+    const column_name = if (eligibility.mode == .count)
+        (try result_utils.generateUniqueColumnNames(aa, q.ret.items))[0]
+    else
+        eligibility.column_name;
+
     return NodeScanStream{
         .allocator = allocator,
         .arena = arena,
         .graph_name = graph_name,
-        .column_name = eligibility.column_name,
+        .column_name = column_name,
         .var_name = var_name,
         .slot_ids = slot_ids,
         .next_index = start_index,
@@ -1460,7 +1465,7 @@ fn eligibleQuery(q: *const ast.Query) ?Eligibility {
     if (q.with_clause != null or q.group_by != null or q.having != null) return null;
     if (q.order_by != null or q.ret.distinct) return null;
     if (q.inline_let_bindings.len != 0) return null;
-    if (q.unwind_clause != null or q.create_pattern != null) return null;
+    if (q.create_pattern != null) return null;
     if (q.call_clause != null or q.initial_call_subquery != null) return null;
     if (q.merge_statement != null or q.next_query != null or q.for_statement != null) return null;
     if (q.path_variable != null or q.has_recursive_cte or q.cte_list != null) return null;
@@ -1483,7 +1488,7 @@ fn eligibleQuery(q: *const ast.Query) ?Eligibility {
     // streamable literals/params (no variable references / subqueries).
     if (head.props) |props| {
         for (props) |prop| {
-            if (!isStreamablePredicateExpr(prop.value.*)) return null;
+            if (!isStreamablePredicateExpr(prop.value.*) or pattern_helpers.containsVariableReference(prop.value.*)) return null;
         }
     }
 
@@ -1500,8 +1505,9 @@ fn eligibleQuery(q: *const ast.Query) ?Eligibility {
 
     // Single `count(n)` / `count(*)` aggregate.
     if (q.ret.items.len == 1) {
-        if (countColumn(q.ret.items[0], variable_name)) |col| {
-            return .{ .pattern = head, .column_name = col, .mode = .count };
+        if (isCountOfScan(q.ret.items[0], variable_name)) {
+            // Named from the item when the stream is built.
+            return .{ .pattern = head, .column_name = variable_name, .mode = .count };
         }
     }
 
@@ -1533,16 +1539,15 @@ fn eligibleQuery(q: *const ast.Query) ?Eligibility {
     return .{ .pattern = head, .column_name = variable_name, .mode = .projection };
 }
 
-/// `count(n)` or `count(*)` (case-insensitive), no other args — returns the
-/// output column name (alias orelse "count").
-fn countColumn(item: ast.ReturnItem, variable_name: []const u8) ?[]const u8 {
+/// Whether `item` is `count(n)` or `count(*)` over the scanned variable.
+fn isCountOfScan(item: ast.ReturnItem, variable_name: []const u8) bool {
     const call = switch (item.expr) {
         .Call => |c| c,
-        else => return null,
+        else => return false,
     };
-    if (call.callee.* != .Ident) return null;
-    if (!std.ascii.eqlIgnoreCase(call.callee.Ident.orig, "count")) return null;
-    if (call.args.len != 1) return null;
+    if (call.callee.* != .Ident) return false;
+    if (!std.ascii.eqlIgnoreCase(call.callee.Ident.orig, "count")) return false;
+    if (call.args.len != 1) return false;
     const arg = call.args[0].*;
     const ok = switch (arg) {
         .Ident => |id| std.mem.eql(u8, id.orig, "*") or
@@ -1550,8 +1555,7 @@ fn countColumn(item: ast.ReturnItem, variable_name: []const u8) ?[]const u8 {
             std.ascii.eqlIgnoreCase(id.cnf, variable_name),
         else => false,
     };
-    if (!ok) return null;
-    return item.alias orelse "count";
+    return ok;
 }
 
 fn isAggregateCall(expr: ast.Expr) bool {
@@ -2272,7 +2276,7 @@ fn slotMatchesPredicate(
     // SONNY-3251 (round 15, F6): a limit fails the read; any other error is
     // a miss.
     const where_result = eval.evalExpr(eval_allocator, where_expr, env) catch |err| {
-        if (eval.isResourceLimitError(err)) return err;
+        if (execution.isQueryLevelEvalError(err) or eval.isResourceLimitError(err)) return err;
         return false;
     };
     return predicateHolds(where_result);

@@ -246,12 +246,11 @@ test "GAP-0535 review: EXCEPT ALL occurrence re-scan must not read freed dropped
     // the `count_in_result` re-scan on iterations 1-2 counted THREE "A"
     // occurrences instead of two and the combiner kept [A, A] — wrong.
     //
-    // The multi-row right arm needs UNWIND, whose evaluated list intermediate
-    // is a documented GAP-0535 residual leak (non-whitelisted allocating
-    // expression; absorbed by the per-request arena, GAP-0755, in
-    // production). Parent on an arena — exactly the production posture — so
-    // this test asserts VALUE CORRECTNESS (the UAF symptom) without
-    // re-asserting the leak-freedom that residual already excludes. The
+    // The multi-row right arm needs a FOR, whose evaluated list is the
+    // statement scratch arena's in production (GAP-0755) and has no owner
+    // here. Parent on an arena — exactly the production posture — so
+    // this test asserts VALUE CORRECTNESS (the UAF symptom) only
+    // (tests/test_audit_unwind_removed.zig checks that a FOR leaks nothing). The
     // poison wrapper still rewrites freed bytes, so the UAF stays observable.
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -261,7 +260,7 @@ test "GAP-0535 review: EXCEPT ALL occurrence re-scan must not read freed dropped
 
     var result = try runQuery(
         alloc,
-        "(RETURN UPPER('b') AS x UNION ALL RETURN UPPER('a') AS x UNION ALL RETURN UPPER('a') AS x) EXCEPT ALL UNWIND ['A', 'B'] AS v RETURN v AS x",
+        "(RETURN UPPER('b') AS x UNION ALL RETURN UPPER('a') AS x UNION ALL RETURN UPPER('a') AS x) EXCEPT ALL FOR v IN ['A', 'B'] RETURN v AS x",
     );
     defer result.deinit(alloc);
 

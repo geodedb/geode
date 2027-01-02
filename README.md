@@ -143,6 +143,7 @@ WHERE action.timestamp > now() - duration('PT1H')
 RETURN user.id,
        count(action) AS recent_actions,
        collect(action.type) AS action_types
+GROUP BY user.id
 ORDER BY recent_actions DESC
 ```
 

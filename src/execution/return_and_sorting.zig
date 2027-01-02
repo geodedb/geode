@@ -197,7 +197,9 @@ pub fn sortRowsEx(allocator: std.mem.Allocator, result: *ExecutionResult, order:
         try result.flags.append(allocator, flag);
     }
 
-    if (result.rows.len <= 1) return;
+    // One row needs no sorting, but its keys are still evaluated: a key that
+    // fails, fails the statement.
+    if (result.rows.len == 0) return;
 
     // Use efficient O(n log n) heap sort with comparison context
     const SortContext = struct {
@@ -211,30 +213,7 @@ pub fn sortRowsEx(allocator: std.mem.Allocator, result: *ExecutionResult, order:
 
         /// `keys_a` and `keys_b`: two rows' values of the ORDER BY keys.
         fn compare(ctx: @This(), keys_a: []const Value, keys_b: []const Value) bool {
-            for (ctx.order.keys, keys_a, keys_b) |key, val1, val2| {
-                const v1_is_null = val1 == .Null;
-                const v2_is_null = val2 == .Null;
-
-                if (v1_is_null and v2_is_null) {
-                    continue; // Both null, check next key
-                } else if (v1_is_null or v2_is_null) {
-                    const nulls_first = (key.nulls == .first or key.nulls == .default);
-                    if (v1_is_null) {
-                        return nulls_first;
-                    } else {
-                        return !nulls_first;
-                    }
-                } else {
-                    const cmp = compareValuesWithNullsPolicy(val1, val2, key.nulls);
-                    if (cmp == 0) continue;
-                    if (key.desc) {
-                        return cmp > 0;
-                    } else {
-                        return cmp < 0;
-                    }
-                }
-            }
-            return false; // Equal by all keys
+            return rowPrecedes(ctx.order.keys, keys_a, keys_b);
         }
 
         /// SONNY-2811: a key that fails to evaluate (a 22003 overflow, a
@@ -338,6 +317,7 @@ pub fn sortRowsEx(allocator: std.mem.Allocator, result: *ExecutionResult, order:
     const key_values = try allocator.alloc(Value, result.rows.len * width);
     defer allocator.free(key_values);
     for (result.rows, 0..) |row, r| {
+        try execution.checkBudgets();
         for (order.keys, key_values[r * width ..][0..width]) |key, *value| value.* = ctx.getValueForKey(key, row);
     }
     if (key_error) |err| return err;
@@ -372,6 +352,22 @@ fn compareValues(a: Value, b: Value) i8 {
 }
 
 // CANARY: REQ=REQ-SONNY-2675-TYPED-ORDERING; FEATURE="ValueOrdering"; ASPECT=NumericTextTemporal; STATUS=TESTED; TEST=tests/test_sonny2675_aggregate_semantics.zig; OWNER=execution; UPDATED=2026-09-25
+// CANARY: REQ=REQ-AUDIT-NULL-ORDERING; FEATURE="OrderBy"; ASPECT=OneDefaultForWithAndReturn; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-24
+/// Whether the row with the ORDER BY key values `a` comes before the one with
+/// `b`, for every sort. A null goes where NULLS FIRST or NULLS LAST puts it,
+/// with ASC and DESC alike; without either it goes first (ISO/IEC 39075:2024
+/// 16.17 GR 1, SR 6: one implementation-defined default, whatever the context).
+pub fn rowPrecedes(keys: []const ast.OrderBy.OrderKey, a: []const Value, b: []const Value) bool {
+    for (keys, a, b) |key, val_a, val_b| {
+        const a_is_null = val_a == .Null;
+        if (a_is_null and val_b == .Null) continue;
+        if (a_is_null or val_b == .Null) return a_is_null == (key.nulls != .last);
+        const cmp = compareValuesWithNullsPolicy(val_a, val_b, key.nulls);
+        if (cmp != 0) return if (key.desc) cmp > 0 else cmp < 0;
+    }
+    return false;
+}
+
 /// The order of two values: ORDER BY's, min's and max's. Returns -1, 0 or 1.
 ///
 /// NULL sorts per `nulls`. Numbers compare by their exact value across their
@@ -487,7 +483,18 @@ fn getTypeOrder(v: Value) u8 {
         .Timestamp => 15,
         .TimestampTZ => 16,
         .Interval => 17,
-        else => 11,
+        .UUID => 11,
+        .Bytea => 18,
+        // One rank each: types that share one must compare with each other.
+        .Json => 19,
+        .Jsonb => 20,
+        .Xml => 21,
+        .Url => 22,
+        .Domain => 23,
+        .Enum => 24,
+        .BitString => 25,
+        .VarBit => 26,
+        .IntRange => 27,
     };
 }
 

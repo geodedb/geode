@@ -293,6 +293,7 @@ test "allowlist: CREATE, INSERT, MERGE and MATCH ... DELETE statements write wha
 
 const match_cases = [_]Case{
     // MATCH ... SET / REMOVE: go/oidc's W9..W14.
+    .{ .shape = .match_set, .write = "MATCH (n:G) WHERE n.i >= 7 FILTER n.i < 9 SET n.x = 1", .checks = &gx(&.{ "7|1", "8|1" }) },
     .{ .shape = .match_set, .write = "MATCH (n:G {i: 5}) SET n.x = 1, n.y = 'a'", .checks = &.{
         .{ .query = "MATCH (n:G) WHERE n.x IS NOT NULL RETURN n.i, n.x, n.y", .want = &.{"5|1|a"} },
         g_unwritten_but(9),
@@ -352,8 +353,8 @@ const match_cases = [_]Case{
     .{ .shape = .match_set, .write = "WITH 1 AS k WHERE k > 5 MATCH (n:G) SET n.x = 1", .checks = &.{g_unwritten} },
     .{ .shape = .match_set, .write = "WITH 5 AS k LIMIT 0 MATCH (n:G) WHERE n.i = k SET n.x = 1", .checks = &.{g_unwritten} },
     .{ .shape = .match_set, .write = "WITH 1 AS k WHERE k MATCH (n:G) SET n.x = 1", .checks = &.{g_unwritten} },
-    .{ .shape = .match_set, .write = "WITH [5, 6, 5] AS l UNWIND l AS u MATCH (n:G) WHERE n.i = u SET n.x = coalesce(n.x, 0) + 1", .checks = &gx(&.{ "5|2", "6|1" }) },
-    .{ .shape = .match_set, .write = "WITH $rows AS rows UNWIND rows AS r MATCH (n:G) WHERE n.i = r.id SET n.x = r.v RETURN n.i AS i", .params = &.{.{ .name = "rows", .expr = "[{id: 5, v: 'a'}, {id: 6, v: 'b'}]" }}, .want = &.{ "5", "6" }, .checks = &gx(&.{ "5|a", "6|b" }) },
+    .{ .shape = .match_set, .write = "WITH [5, 6, 5] AS l FOR u IN l MATCH (n:G) WHERE n.i = u SET n.x = coalesce(n.x, 0) + 1", .checks = &gx(&.{ "5|2", "6|1" }) },
+    .{ .shape = .match_set, .write = "WITH $rows AS rows FOR r IN rows MATCH (n:G) WHERE n.i = r.id SET n.x = r.v RETURN n.i AS i", .params = &.{.{ .name = "rows", .expr = "[{id: 5, v: 'a'}, {id: 6, v: 'b'}]" }}, .want = &.{ "5", "6" }, .checks = &gx(&.{ "5|a", "6|b" }) },
     // MATCH ... [SET] DELETE (the query form).
     .{ .shape = .match_delete, .write = "MATCH (q:Q) WHERE q.i = 0 SET q.x = 1 DELETE q", .checks = &.{
         .{ .query = "MATCH (q:Q) RETURN q.i", .want = &.{ "1", "2", "3" } },
@@ -398,14 +399,14 @@ const match_cases = [_]Case{
     .{ .shape = .match_delete, .write = "WITH 0 AS k MATCH (q:Q) WHERE q.i = k DELETE q", .checks = &.{
         .{ .query = "MATCH (q:Q) RETURN q.i", .want = &.{ "1", "2", "3" } },
     } },
-    .{ .shape = .match_delete, .write = "WITH [0, 1] AS l UNWIND l AS u MATCH (q:Q) WHERE q.i = u DELETE q", .checks = &.{
+    .{ .shape = .match_delete, .write = "WITH [0, 1] AS l FOR u IN l MATCH (q:Q) WHERE q.i = u DELETE q", .checks = &.{
         .{ .query = "MATCH (q:Q) RETURN q.i", .want = &.{ "2", "3" } },
     } },
     .{ .shape = .match_delete, .write = "MATCH (n:G) WHERE n.i = 5 OPTIONAL MATCH (n)-[r:NOPE]->() DELETE r", .checks = &.{
         .{ .query = "MATCH ()-[r]->() RETURN count(*) AS c", .want = &.{"10"} },
     } },
     // MATCH ... CREATE: go/oidc's W3, a relationship between matched nodes,
-    // one per row, with a SET, a DELETE, an initial WITH, an UNWIND.
+    // one per row, with a SET, a DELETE, an initial WITH, a FOR.
     .{ .shape = .match_create, .write = "MATCH (n:G {i: 5}) WHERE CASE WHEN n.c IS NULL THEN 0 ELSE n.c END = 0 CREATE (z:Z {k: n.i}) RETURN z.k AS k", .want = &.{"5"}, .checks = &.{
         .{ .query = "MATCH (z:Z) RETURN z.k", .want = &.{"5"} },
     } },
@@ -428,7 +429,7 @@ const match_cases = [_]Case{
     .{ .shape = .match_create, .write = "WITH 5 AS k MATCH (n:G) WHERE n.i = k CREATE (n)-[:T]->(:Z {k: k})", .checks = &.{
         .{ .query = "MATCH (n:G)-[:T]->(z:Z) RETURN n.i, z.k", .want = &.{"5|5"} },
     } },
-    .{ .shape = .match_create, .write = "WITH [5, 6] AS l UNWIND l AS u MATCH (n:G) WHERE n.i = u CREATE (n)-[:T]->(:Z {u: u})", .checks = &.{
+    .{ .shape = .match_create, .write = "WITH [5, 6] AS l FOR u IN l MATCH (n:G) WHERE n.i = u CREATE (n)-[:T]->(:Z {u: u})", .checks = &.{
         .{ .query = "MATCH (n:G)-[:T]->(z:Z) RETURN n.i, z.u", .want = &.{ "5|5", "6|6" } },
     } },
     .{ .shape = .match_create, .write = "MATCH (n:G) WHERE n.i >= 8 OPTIONAL MATCH (n)-[:NOPE]->(y) CREATE (n)-[:T]->(:Z {k: n.i}) RETURN count(*) AS c", .want = &.{"2"}, .checks = &.{
@@ -477,7 +478,7 @@ const match_cases = [_]Case{
     .{ .shape = .match_with_merge, .write = "MATCH (n:G) WITH n WHERE n.i >= 7 MERGE (m:M {g: n.g}) RETURN count(*) AS c", .want = &.{"3"}, .checks = &.{
         .{ .query = "MATCH (m:M) RETURN m.g", .want = &.{"b"} },
     } },
-    // CREATE ... [WITH] SET (the query form), an initial WITH, an UNWIND.
+    // CREATE ... [WITH] SET (the query form), an initial WITH, a FOR.
     .{ .shape = .create_then_set, .write = "CREATE (z:Z {k: 1}) WITH z SET z.k = 2", .checks = &.{
         .{ .query = "MATCH (z:Z) RETURN z.k", .want = &.{"2"} },
     } },
@@ -487,7 +488,7 @@ const match_cases = [_]Case{
     .{ .shape = .create_then_set, .write = "WITH {k: 3} AS props CREATE (z:Z) SET z = props", .checks = &.{
         .{ .query = "MATCH (z:Z) RETURN z.k", .want = &.{"3"} },
     } },
-    .{ .shape = .create_then_set, .write = "WITH $rows AS rows UNWIND rows AS r CREATE (:U {id: r.id, name: r.name})", .params = &.{.{ .name = "rows", .expr = "[{id: 1, name: 'a'}, {id: 2, name: 'b'}]" }}, .checks = &.{
+    .{ .shape = .create_then_set, .write = "WITH $rows AS rows FOR r IN rows CREATE (:U {id: r.id, name: r.name})", .params = &.{.{ .name = "rows", .expr = "[{id: 1, name: 'a'}, {id: 2, name: 'b'}]" }}, .checks = &.{
         .{ .query = "MATCH (u:U) RETURN u.id, u.name", .want = &.{ "1|a", "2|b" } },
     } },
     // WITH ... MERGE.
@@ -518,10 +519,20 @@ const composed_cases = [_]Case{
     } },
     .{ .write = "WITH [5, 6] AS l FOR v IN l MATCH (n:G) WHERE n.i = v SET n.x = 1", .checks = &gx(&.{ "5|1", "6|1" }) },
     .{ .write = "WITH 5 AS k FOR v IN [1] MATCH (n:G) WHERE n.i = k SET n.x = v", .checks = &gx(&.{"5|1"}) },
+    // The WITH's WHERE and page decide whether the FOR has a row to extend.
+    .{ .write = "WITH 5 AS k WHERE k > 1 FOR v IN [1] MATCH (n:G) WHERE n.i = k SET n.x = v", .checks = &gx(&.{"5|1"}) },
+    .{ .write = "WITH 5 AS k WHERE k > 9 FOR v IN [1] MATCH (n:G) WHERE n.i = k SET n.x = v", .checks = &.{g_unwritten} },
+    .{ .write = "WITH 5 AS k LIMIT 0 FOR v IN [1] MATCH (n:G) WHERE n.i = k SET n.x = v", .checks = &.{g_unwritten} },
+    // SONNY-6717: the body's RETURN stages run over every element's rows.
+    .{ .write = "WITH [5, 6, 7] AS l FOR u IN l MATCH (n:G) WHERE n.i = u WITH n WHERE n.i > 5 SET n.x = 1", .checks = &gx(&.{ "6|1", "7|1" }) },
+    .{ .write = "WITH [5, 6, 7] AS l FOR u IN l MATCH (n:G) WHERE n.i = u SET n.x = 1 RETURN n.i AS i SKIP 0", .want = &.{ "5", "6", "7" }, .checks = &gx(&.{ "5|1", "6|1", "7|1" }) },
+    .{ .write = "WITH 1 AS one FOR u IN [1, 2] CREATE (:U {u: u}) RETURN count(*) AS c", .want = &.{"2"}, .checks = &.{
+        .{ .query = "MATCH (u:U) RETURN u.u", .want = &.{ "1", "2" } },
+    } },
     // PROFILE of an allowlisted shape.
     .{ .write = "PROFILE MATCH (n:G) WHERE n.i = 5 SET n.x = 1", .checks = &gx(&.{"5|1"}) },
     .{ .write = "PROFILE WITH 5 AS k MATCH (n:G) WHERE n.i = k SET n.x = 1", .checks = &gx(&.{"5|1"}) },
-    .{ .write = "PROFILE WITH [5, 6] AS l UNWIND l AS u MATCH (n:G) WHERE n.i = u SET n.x = 1", .checks = &gx(&.{ "5|1", "6|1" }) },
+    .{ .write = "PROFILE WITH [5, 6] AS l FOR u IN l MATCH (n:G) WHERE n.i = u SET n.x = 1", .checks = &gx(&.{ "5|1", "6|1" }) },
     .{ .write = "PROFILE MERGE (m:M {g: 'z'}) ON CREATE SET m.k = 1", .checks = &.{
         .{ .query = "MATCH (m:M) RETURN m.g, m.k", .want = &.{"z|1"} },
     } },
@@ -626,12 +637,13 @@ const refused_cases = [_]Case{
     .{ .write = "RETURN 1 IN (MATCH (q:Q) SET q.x = 1 RETURN q.i) AS b", .refused = refused },
     // UNION, INTERSECT and EXCEPT (review b: UNI2..UNI9; SONNY-3183 I1).
     .{ .write = "WITH 1 AS w FOR v IN [1] CREATE (:Z {k: v}) RETURN v AS i UNION ALL MATCH (q:Q) WHERE q.i = 0 SET q.x = 1 RETURN q.i AS i", .refused = refused },
-    .{ .write = "WITH 1 AS one UNWIND [1, 2] AS u CREATE (:Z {k: u}) RETURN u AS i UNION ALL MATCH (q:Q) WHERE q.i = 0 SET q.x = 1 RETURN q.i AS i", .refused = refused },
+    .{ .write = "WITH 1 AS one FOR u IN [1, 2] CREATE (:Z {k: u}) RETURN u AS i UNION ALL MATCH (q:Q) WHERE q.i = 0 SET q.x = 1 RETURN q.i AS i", .refused = refused },
     .{ .write = "MATCH (q:Q) WHERE q.i = 0 SET q.x = 1 RETURN q.i AS i UNION ALL CALL { MATCH (n:G) WHERE n.i = 5 SET n.x = 1, zz.y = 1 RETURN n } RETURN n.i AS i", .refused = out_of_scope },
     .{ .write = "MATCH (q:Q) WHERE q.i = 0 SET q.x = 1 RETURN q.i AS i UNION ALL WITH 1 AS w FOR v IN [1] CREATE (z:Z {k: v}) DELETE z RETURN v AS i", .refused = refused },
     .{ .write = "MATCH (n:G) WHERE n.i = 1 SET n.x = 1 RETURN n.i AS i INTERSECT MATCH (q:Q) WHERE q.i = 1 SET q.x = 1 RETURN q.i AS i", .refused = refused },
     .{ .write = "MATCH (n:G) SET n.x = 1 RETURN 2 AS i EXCEPT MATCH (q:Q) WITH q MATCH (q) DELETE q RETURN 1 AS i", .refused = refused },
-    .{ .write = "CREATE (z:Z {k: 7}) RETURN z.k AS k UNION SELECT z.k AS k", .refused = refused },
+    .{ .write = "CREATE (z:Z {k: 7}) RETURN z.k AS k UNION SELECT 7 AS k", .refused = refused },
+    .{ .write = "CREATE (z:Z {k: 7}) RETURN z.k AS k UNION SELECT z.k AS k", .refused = out_of_scope },
     .{ .write = "MATCH (n:G) WHERE n.i = 1 SET n.x = 1 RETURN n.i AS i UNION MATCH (n:G) WHERE n.i = 2 CREATE (n)-[:T]->(:Z) RETURN n.i AS i", .refused = refused },
     // CALL { }, VALUES and nesting (review b: NEST1, VAL1..VAL4; h: CS1..CS4).
     .{ .write = "CALL { CALL { MATCH (n:G) WHERE n.i = 5 SET n.x = 1 RETURN n } RETURN n } RETURN count(*) AS c", .refused = refused },
@@ -652,7 +664,7 @@ const refused_cases = [_]Case{
     .{ .write = "MATCH (n:G) WHERE n.i = 5 OPTIONAL MATCH (n)-[:R]->(x:X) OPTIONAL MATCH (x)<-[:R]-(m:G) WITH m SET m.y = 1", .refused = refused },
     .{ .write = "MATCH (n:G) OPTIONAL MATCH (n)-[:R]->(x:X) WHERE x.j > 100 SET n.x = 1", .refused = refused },
     .{ .write = "MATCH (q:Q) OPTIONAL MATCH (n:G) WHERE n.i = q.i SET n.x = 1", .refused = refused },
-    .{ .write = "WITH 1 AS one UNWIND [5, 99] AS u OPTIONAL MATCH (n:G) WHERE n.i = u SET n.x = 1", .refused = refused },
+    .{ .write = "WITH 1 AS one FOR u IN [5, 99] OPTIONAL MATCH (n:G) WHERE n.i = u SET n.x = 1", .refused = refused },
     // SONNY-6337 / SONNY-3184: an OPTIONAL MATCH's own WHERE after a MATCH's
     // WHERE parses now (each clause keeps its WHERE; it was a syntax error),
     // so the write gate refuses it, as it does the shape without the first
@@ -677,7 +689,7 @@ const refused_cases = [_]Case{
     // dispatcher binds shadowing a pattern variable or a client parameter
     // (review c: IW12, IW13, UW9; d: WS4; j: UB1..UB3).
     .{ .write = "WITH nosuch AS k MATCH (n:G) WHERE n.i = k SET n.x = 1", .refused = out_of_scope },
-    .{ .write = "WITH nosuch AS l UNWIND l AS u CREATE (:U {u: u})", .refused = out_of_scope },
+    .{ .write = "WITH nosuch AS l FOR u IN l CREATE (:U {u: u})", .refused = out_of_scope },
     .{ .write = "MATCH (n:G) WHERE n.i = 5 SET n.y = nosuch", .refused = out_of_scope },
     // SONNY-6496: n is not in scope after `WITH n AS m` (ISO/IEC 39075
     // 20.12 SR 8): refused with 42000 before the write shape is checked.
@@ -687,22 +699,18 @@ const refused_cases = [_]Case{
     // conflict (42000), before the write shape is checked.
     .{ .write = "WITH 5 AS n MATCH (n:G) WHERE n.i = 5 SET n.x = 1", .refused = error.VariableKindConflict },
     .{ .write = "WITH 5 AS k MATCH (n:G) WHERE n.i = $k SET n.x = 1", .params = &.{.{ .name = "k", .expr = "7" }}, .refused = refused },
-    .{ .write = "WITH [5] AS l UNWIND l AS n MATCH (n:G) SET n.x = 1", .refused = refused },
+    .{ .write = "WITH [5] AS l FOR n IN l MATCH (n:G) SET n.x = 1", .refused = error.VariableKindConflict },
     .{ .write = "FOR n IN [5] MATCH (n:G) SET n.x = 1", .refused = error.VariableKindConflict },
     .{ .write = "MATCH (n:G) WHERE nosuch.i = 5 SET n.x = 1", .refused = out_of_scope },
     .{ .write = "MATCH (n:G) WHERE n.i = 5 CREATE (z:Z {k: nosuch.k})", .refused = out_of_scope },
     .{ .write = "MERGE (m:M {g: 'z'}) ON CREATE SET m.k = nosuch", .refused = out_of_scope },
     .{ .write = "MATCH (q:Q) WHERE nosuch = 1 DELETE q", .refused = out_of_scope },
-    .{ .write = "WITH 5 AS k WHERE k > 1 FOR v IN [1] MATCH (n:G) WHERE n.i = k SET n.x = v", .refused = refused },
     // The shapes the allowlist leaves out (SONNY-3111).
     .{ .write = "MATCH (q:Q) WITH q MATCH (q) DELETE q", .refused = refused },
     .{ .write = "MATCH (n:G) WITH n MATCH (n)-[:R]->(x:X) SET x.x = 1", .refused = refused },
     .{ .write = "MATCH (n:G) WITH n WITH n SET n.x = 1", .refused = refused },
     .{ .write = "MATCH (n:G) WITH * WHERE n.i >= 8 SET n.x = 1", .refused = refused },
     .{ .write = "MATCH (n:G) WITH n.g AS g, collect(n) AS ns GROUP BY g HAVING size(ns) > 3 CREATE (:Z {g: g})", .refused = refused },
-    .{ .write = "WITH [5, 6, 7] AS l UNWIND l AS u MATCH (n:G) WHERE n.i = u WITH n WHERE n.i > 5 SET n.x = 1", .refused = refused },
-    .{ .write = "WITH [5, 6, 7] AS l UNWIND l AS u MATCH (n:G) WHERE n.i = u SET n.x = 1 RETURN n.i AS i SKIP 0", .refused = refused },
-    .{ .write = "WITH 1 AS one UNWIND [1, 2] AS u CREATE (:U {u: u}) RETURN count(*) AS c", .refused = refused },
     .{ .write = "WITH count(*) AS c MATCH (n:G) SET n.x = c", .refused = refused },
     .{ .write = "WITH 1 AS x WHERE x > 5 MATCH (n:G) SET n.x = 1 RETURN count(*) AS c", .refused = refused },
     .{ .write = "CREATE (z:Z {k: 1}) DELETE z", .refused = refused },
@@ -721,7 +729,6 @@ const refused_cases = [_]Case{
     .{ .write = "MATCH (n:G)-[r*1..1]->(x:X) WHERE n.i = 5 SET r.k = 1", .refused = error.VariableLengthPathWrite },
     .{ .write = "LET $k = 5 MATCH (n:G) WHERE n.i = $k SET n.x = 1", .refused = refused },
     .{ .write = "PROFILE LET $k = 5 MATCH (n:G) WHERE n.i = $k SET n.x = 1", .refused = refused },
-    .{ .write = "MATCH (n:G) WHERE n.i = 5 FILTER n.t = 1 SET n.x = 1", .refused = refused },
     .{ .write = "MATCH (n:G) WHERE n.i = 5 LET k = n.i SET n.x = k", .refused = refused },
     .{ .write = "MATCH TRAIL (n:G)-[:R]->(x:X) WHERE n.i = 5 SET x.x = 1", .refused = refused },
     .{ .write = "MATCH (n:G) SET n.x = 1 RETURN *", .refused = refused },

@@ -52,7 +52,6 @@ including all keywords, functions, types, and procedures.
 | `SHOW` | Show metadata | Yes |
 | `SKIP` | Skip N results | Yes |
 | `THEN` | THEN branch in CASE | Yes |
-| `UNWIND` | Unwind a list into rows | Yes |
 | `VALUE` | Value specification | Yes |
 | `VALUES` | Multiple values | Yes |
 | `WHEN` | WHEN branch in CASE | Yes |

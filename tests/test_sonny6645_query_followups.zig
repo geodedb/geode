@@ -35,7 +35,7 @@ const cases = [_]Case{
     .{ .q = "WITH 1 AS a WITH a AS b MATCH (n:Ch6645 {k: 1}) RETURN n.k AS k, b", .want = &.{"1, 1"} },
     .{ .q = "WITH 1 AS a WITH a + 1 AS b MATCH (n:Ch6645 {k: b}) RETURN n.k AS k", .want = &.{"2"} },
     .{ .q = "WITH 1 AS a WITH a, 2 AS b MATCH (n:Ch6645) WHERE n.k >= a RETURN count(n) AS c", .want = &.{"2"} },
-    .{ .q = "UNWIND [1, 2] AS a WITH a MATCH (n:Ch6645) WHERE n.k = a RETURN a, n.k AS k", .want = &.{ "1, 1", "2, 2" } },
+    .{ .q = "FOR a IN [1, 2] WITH a MATCH (n:Ch6645) WHERE n.k = a RETURN a, n.k AS k", .want = &.{ "1, 1", "2, 2" } },
 
     // Item 2: a list is no path.
     .{ .q = "MATCH (a:Sp6645 {k: 1}), (b:Sp6645 {k: 2}) RETURN shortest_path([a, b]) AS p", .err = error.TypeMismatch },

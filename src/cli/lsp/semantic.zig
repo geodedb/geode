@@ -366,16 +366,6 @@ pub const SemanticAnalyzer = struct {
                     try self.analyzeQuery(tail.query);
                 }
             },
-            .Intersect => |i| {
-                try self.analyzeQuery(i.left);
-                self.scope.clear();
-                try self.analyzeQuery(i.right);
-            },
-            .Except => |e| {
-                try self.analyzeQuery(e.left);
-                self.scope.clear();
-                try self.analyzeQuery(e.right);
-            },
             .Create => |c| try self.analyzeCreate(c),
             .Insert => |i| try self.analyzeInsert(i),
             .Merge => |m| try self.analyzeMerge(m),
@@ -387,11 +377,13 @@ pub const SemanticAnalyzer = struct {
                 try self.scope.define(f.variable, .variable);
                 if (f.ordinality_var) |ov| try self.scope.define(ov, .variable);
                 if (f.offset_var) |ov| try self.scope.define(ov, .variable);
+                try self.analyzeForSteps(f.steps);
                 for (f.nested) |loop| {
                     try self.analyzeExpr(loop.collection);
                     try self.scope.define(loop.variable, .variable);
                     if (loop.ordinality_var) |ov| try self.scope.define(ov, .variable);
                     if (loop.offset_var) |ov| try self.scope.define(ov, .variable);
+                    try self.analyzeForSteps(loop.steps);
                 }
                 if (f.return_clause) |rc| {
                     for (rc.items) |item| {
@@ -813,6 +805,17 @@ pub const SemanticAnalyzer = struct {
                 }
             }
         }
+    }
+
+    fn analyzeForSteps(self: *SemanticAnalyzer, steps: []const ast.ForStep) !void {
+        for (steps) |*step| switch (step.*) {
+            .filter => |e| try self.analyzeExpr(e),
+            .let => |b| {
+                try self.analyzeExpr(b.value);
+                try self.scope.define(b.variable, .variable);
+            },
+            .page => for (step.keys()) |k| try self.analyzeExpr(k.expr),
+        };
     }
 
     fn analyzeExpr(self: *SemanticAnalyzer, expr: ast.Expr) !void {

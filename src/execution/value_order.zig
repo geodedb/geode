@@ -72,7 +72,8 @@ fn cmp(comptime T: type, a: T, b: T) i8 {
     return 0;
 }
 
-fn compareFloats(a: f64, b: f64) i8 {
+/// NaN after every number, and equal to itself.
+pub fn compareFloats(a: f64, b: f64) i8 {
     const a_nan = std.math.isNan(a);
     const b_nan = std.math.isNan(b);
     if (a_nan or b_nan) return if (a_nan and b_nan) 0 else if (a_nan) 1 else -1;

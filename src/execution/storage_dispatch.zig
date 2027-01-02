@@ -3,6 +3,7 @@
 /// Handles routing for `tde.*`, `cdc.*`, `geode.fle.*`, `geode.storage.*`, and `geode.backup.*` procedures.
 /// Extracted from procedure_registry.zig as part of the procedure dispatch refactoring.
 const std = @import("std");
+const read_budget = @import("../read_budget.zig");
 
 // Zig 0.16 compat: std.time.milliTimestamp/timestamp/microTimestamp removed.
 fn compat_milliTimestamp() i64 {
@@ -39,6 +40,7 @@ fn compat_microTimestamp() i64 {
     return @as(i64, ts.sec) * 1_000_000 + @divTrunc(@as(i64, ts.nsec), 1_000);
 }
 const ast = @import("../gql/ast.zig");
+const procedure_columns = @import("procedure_columns.zig");
 const graph_store = @import("../graph_store.zig");
 const value_types = @import("../value_types.zig");
 
@@ -1224,6 +1226,7 @@ fn handleCdcGetEvents(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure
         allocator.free(rows);
     }
     for (events, 0..) |e, i| {
+        try read_budget.check();
         const row = try allocator.alloc(Value, names.len);
         errdefer allocator.free(row);
         var strs: [4][]const u8 = undefined;
@@ -2065,4 +2068,11 @@ fn handleGeodeStorageIntegrity(allocator: std.mem.Allocator, call_stmt: ast.Call
     const rows = try allocator.alloc([]Value, 1);
     rows[0] = row;
     return .{ .columns = columns, .rows = rows, .flags = std.ArrayList([]const u8).empty };
+}
+
+comptime {
+    procedure_columns.requireDeclared(tde_table.keys());
+    procedure_columns.requireDeclared(cdc_table.keys());
+    procedure_columns.requireDeclared(fle_table.keys());
+    procedure_columns.requireDeclared(storage_table.keys());
 }

@@ -90,7 +90,7 @@ GQL_KEYWORDS = (
     "DELETE",
     "MERGE",
     "WITH",
-    "UNWIND",
+    "FOR",
     "CALL",
     "INSERT",
     "SHOW",

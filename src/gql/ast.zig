@@ -7,8 +7,6 @@ pub const Program = struct { statements: []Statement };
 pub const Statement = union(enum) {
     Query: Query,
     Union: UnionQuery,
-    Intersect: BinarySet,
-    Except: BinarySet,
     SessionSet: SessionSetStatement,
     SessionReset: SessionResetStatement,
     SessionClose,
@@ -68,19 +66,11 @@ pub const Statement = union(enum) {
     Values: ValuesStatement,
 };
 
-/// UNWIND clause: transforms a list into multiple rows
-/// UNWIND list_expr AS variable
-pub const UnwindClause = struct {
-    list_expr: Expr,
-    variable: []const u8,
-};
-
 pub const Query = struct {
     let_bindings: []LetBinding = &.{}, // LET $var = expr bindings (before MATCH)
     inline_let_bindings: []LetBinding = &.{}, // LET var = expr bindings (after MATCH)
     optional_match: bool,
     match: GraphPattern,
-    unwind_clause: ?UnwindClause = null, // UNWIND list AS var
     create_pattern: ?GraphPattern = null, // Support CREATE in queries
     where_clause: ?Expr,
     filter_clause: ?Expr = null, // FILTER clause (ISO/IEC 39075:2024)
@@ -135,7 +125,7 @@ pub const Query = struct {
     // (execution/write_shape.zig). `with_clause` and `where_clause` keep their
     // meaning for every other reader; these say what they were built from.
     //
-    // The WITH that starts the statement, before its MATCH, UNWIND, CREATE or
+    // The WITH that starts the statement, before its MATCH, CREATE or
     // MERGE. `with_clause` holds it only when no WITH follows the MATCH (and
     // not at all before a MERGE), so it was lost.
     initial_with: ?WithClause = null,
@@ -254,6 +244,25 @@ pub const UnionQuery = struct {
     offset: ?u64 = null,
     limit_param: ?[]const u8 = null,
     offset_param: ?[]const u8 = null,
+    /// ORDER BY and page clauses of parenthesised operand groups, innermost
+    /// first.
+    inner_windows: []const SetWindow = &.{},
+};
+
+/// ORDER BY and page clauses that apply to the rows of `first` and the first
+/// `after_tails` tails, before the next tail is combined.
+pub const SetWindow = struct {
+    after_tails: usize = 0,
+    order_by: ?*OrderBy = null,
+    limit: ?u64 = null,
+    offset: ?u64 = null,
+    limit_param: ?[]const u8 = null,
+    offset_param: ?[]const u8 = null,
+
+    pub fn isEmpty(self: SetWindow) bool {
+        return self.order_by == null and self.limit == null and self.offset == null and
+            self.limit_param == null and self.offset_param == null;
+    }
 };
 
 pub const SetOperation = enum {
@@ -261,8 +270,6 @@ pub const SetOperation = enum {
     intersect,
     except,
 };
-
-pub const BinarySet = struct { left: Query, right: Query, all: bool = false, distinct: bool = false };
 
 pub const Property = struct { key: []const u8, value: *Expr };
 
@@ -327,11 +334,37 @@ pub const Chain = struct {
     // pattern keeps the engine's historical ACYCLIC default (ISO GQL's WALK
     // default cannot terminate on cyclic graphs with unbounded quantifiers).
     path_mode_explicit: bool = false,
+
+    /// TRAIL, SIMPLE or ACYCLIC was written: the whole path is filtered.
+    pub fn restrictsPaths(self: Chain) bool {
+        return self.path_mode_explicit and self.path_mode != .walk and self.hops.len > 0;
+    }
 };
 
 pub const GraphPattern = struct { chains: []Chain };
 
-pub const ReturnItem = struct { expr: Expr, alias: ?[]const u8 };
+pub const ReturnItem = struct {
+    expr: Expr,
+    alias: ?[]const u8,
+
+    /// The name a WITH item binds for what follows: its alias, else the
+    /// variable, the property, or the function it calls, so that a later
+    /// clause can write it. A RETURN names its result columns otherwise
+    /// (`result_utils.generateUniqueColumnNames`).
+    pub fn boundName(item: ReturnItem) []const u8 {
+        return item.alias orelse exprName(item.expr);
+    }
+
+    pub fn exprName(expr: Expr) []const u8 {
+        return switch (expr) {
+            .Ident => |ident| ident.orig,
+            .PropertyAccess => |prop| prop.property,
+            .Member => |mem| mem.field,
+            .Call => |call| if (call.callee.* == .Ident) call.callee.Ident.orig else "expr",
+            else => "expr",
+        };
+    }
+};
 
 pub const ReturnClause = struct { items: []ReturnItem, distinct: bool };
 
@@ -646,9 +679,11 @@ pub const SessionParameterName = struct {
 
 /// SONNY-6727: the callee name the parser gives CURRENT_GRAPH and
 /// CURRENT_PROPERTY_GRAPH when they are value expressions; the evaluator
-/// answers it with the session's graph name. The `__` prefix keeps it out of
-/// the variable scope check and out of the user-callable function namespace.
+/// answers it with the session's graph name. The `__` prefix keeps it out of the user-callable function namespace.
 pub const session_graph_value_fn = "__current_graph";
+/// What a pattern comprehension without `|` returns. The parser's own uses
+/// are this very slice.
+pub const pattern_target_name: []const u8 = "__pattern_target__";
 
 pub const SessionResetStatement = struct {
     arguments: ?SessionResetArguments = null,
@@ -1000,11 +1035,12 @@ pub const ForStatement = struct {
     collection: Expr, // The collection to iterate over
     ordinality_var: ?[]const u8 = null, // WITH ORDINALITY variable name (1-based)
     offset_var: ?[]const u8 = null, // WITH OFFSET variable name (0-based)
+    steps: []const ForStep = &.{}, // The FILTER and LET statements right after the header
     return_clause: ?ReturnClause = null, // RETURN clause for each iteration (null when `body` is set)
     body: ?*Query = null, // Composed continuation executed once per element
     // FOR headers that follow this one before the RETURN
     // (`FOR x IN a FOR y IN x RETURN ...`): each extends every row of the
-    // one before it. Only with `return_clause`.
+    // one before it.
     nested: []const ForLoop = &.{},
     // GROUP BY of the RETURN. The RETURN aggregates over every row of the
     // loops (ISO/IEC 39075 FOR extends the working table; RETURN projects it).
@@ -1023,6 +1059,42 @@ pub const ForLoop = struct {
     collection: Expr,
     ordinality_var: ?[]const u8 = null,
     offset_var: ?[]const u8 = null,
+    steps: []const ForStep = &.{},
+};
+
+/// A FILTER (ISO/IEC 39075:2024 14.6), one LET definition (14.7) or an ORDER BY
+/// and page statement (14.9) after a FOR header, over the rows the header made,
+/// in the order written.
+pub const ForStep = union(enum) {
+    filter: Expr,
+    let: LetBinding,
+    page: ForPage,
+
+    /// Its expression; a page has keys instead.
+    pub fn condition(self: *const ForStep) ?*const Expr {
+        return switch (self.*) {
+            .filter => |*e| e,
+            .let => |*b| &b.value,
+            .page => null,
+        };
+    }
+
+    pub fn keys(self: *const ForStep) []const OrderBy.OrderKey {
+        return switch (self.*) {
+            .page => |*p| if (p.order_by) |ob| ob.keys else &.{},
+            else => &.{},
+        };
+    }
+};
+
+/// `ORDER BY <keys> [OFFSET n] [LIMIT n]`, or a page alone, over every row
+/// the FORs before it made.
+pub const ForPage = struct {
+    order_by: ?OrderBy = null,
+    limit: ?usize = null,
+    offset: ?usize = null,
+    limit_param: ?[]const u8 = null,
+    offset_param: ?[]const u8 = null,
 };
 
 pub const ValuesStatement = struct {

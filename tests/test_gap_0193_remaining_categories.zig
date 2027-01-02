@@ -134,7 +134,7 @@ test "GAP-0193: CodeQuality - Test coverage" {
 // CANARY: REQ=REQ-CODEQUALITY-006; FEATURE="CodeQuality"; ASPECT=PerformanceBaselines; STATUS=IMPL; OWNER=engine; UPDATED=2026-11-14
 test "GAP-0193: CodeQuality - Performance baselines" {
     // Performance-critical code has benchmarks
-    var result = try geode.parse(testing.allocator, "UNWIND range(1, 100) AS n RETURN n", .{});
+    var result = try geode.parse(testing.allocator, "FOR n IN range(1, 100) RETURN n", .{});
     defer result.deinit();
     try testing.expect(result.program.statements.len > 0);
 }
@@ -222,7 +222,7 @@ test "GAP-0193: CDCEngine - Transaction attribution" {
 // CANARY: REQ=REQ-STREAMING-001; FEATURE="StreamingDataGenerator"; ASPECT=DataGeneration; STATUS=IMPL; OWNER=streaming; UPDATED=2026-11-14
 test "GAP-0193: StreamingDataGenerator - Data generation" {
     // Streaming data generation
-    var result = try geode.parse(testing.allocator, "UNWIND range(1, 10) AS n RETURN n", .{});
+    var result = try geode.parse(testing.allocator, "FOR n IN range(1, 10) RETURN n", .{});
     defer result.deinit();
     try testing.expect(result.program.statements.len > 0);
 }
@@ -238,7 +238,7 @@ test "GAP-0193: StreamingDataGenerator - Rate control" {
 // CANARY: REQ=REQ-STREAMING-003; FEATURE="StreamingDataGenerator"; ASPECT=BatchGeneration; STATUS=IMPL; OWNER=streaming; UPDATED=2026-11-14
 test "GAP-0193: StreamingDataGenerator - Batch generation" {
     // Batch data generation
-    var result = try geode.parse(testing.allocator, "UNWIND [1, 2, 3, 4, 5] AS n RETURN n", .{});
+    var result = try geode.parse(testing.allocator, "FOR n IN [1, 2, 3, 4, 5] RETURN n", .{});
     defer result.deinit();
     try testing.expect(result.program.statements.len > 0);
 }

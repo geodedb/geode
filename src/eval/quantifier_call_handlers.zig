@@ -25,6 +25,8 @@ pub const Env = value_types.Env;
 // Recursive evaluation lives in eval.zig
 const eval = @import("../eval.zig");
 const evalExpr = eval.evalExpr;
+const call_handlers = @import("call_handlers.zig");
+const read_budget = @import("../read_budget.zig");
 
 // CANARY: REQ=REQ-FN-DISPATCH-PARITY; FEATURE="ListComprehension"; ASPECT=NoneAndSingleQuantifiers; STATUS=TESTED; TEST=tests/test_fn_dispatch_parity.zig; OWNER=eval; UPDATED=2026-08-25
 /// The four advertised list quantifiers. `none` and `single` are advertised by
@@ -71,6 +73,21 @@ pub fn evalQuantifierFunction(
     args: []*ast.Expr,
     env: Env,
 ) EvalError!?Value {
+    if (Quantifier.fromName(function_name) == null) return null;
+    // A quantifier answers a Boolean: its list is not kept.
+    var consumed: eval.Consumed = .{};
+    _ = allocator;
+    const temporary = consumed.begin();
+    defer consumed.end();
+    return evalQuantifier(temporary, function_name, args, env);
+}
+
+fn evalQuantifier(
+    allocator: std.mem.Allocator,
+    function_name: []const u8,
+    args: []*ast.Expr,
+    env: Env,
+) EvalError!?Value {
     const quantifier = Quantifier.fromName(function_name) orelse return null;
 
     if (args.len != 1) return @as(?Value, .{ .Null = {} });
@@ -78,13 +95,9 @@ pub fn evalQuantifierFunction(
 
     if (arg == .ListComprehension) {
         const comp = arg.ListComprehension;
-        const source_val = try evalExpr(allocator, comp.source.*, env);
-
-        const list = switch (source_val) {
-            .List => |l| l,
-            // Empty or non-list: nothing matched.
-            else => return @as(?Value, .{ .Bool = quantifier.vacuous() }),
-        };
+        // Empty or non-list: nothing matched.
+        const elements = (try call_handlers.elementsOf(allocator, comp.source.*, env)) orelse
+            return @as(?Value, .{ .Bool = quantifier.vacuous() });
 
         // `x IN list` with no WHERE keeps its pre-existing answer: there is no
         // predicate to satisfy, so nothing matched.
@@ -95,24 +108,19 @@ pub fn evalQuantifierFunction(
         // possible second one — so the loop counts matches for every
         // quantifier and the early exits are per-quantifier.
         var matches: usize = 0;
-        for (list) |item| {
+        // What the predicate builds, reset after each element.
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        for (0..elements.len()) |i| {
+            try read_budget.check();
+            const item = elements.at(i);
             // Create new environment with variable binding
-            const new_env = try env.withBinding(allocator, comp.variable, item);
-            // OWNERSHIP (REQ-EVAL-ENV-OWNERSHIP-004): free the per-iteration
-            // binding arrays `withBinding` allocates. `defer` fires on every
-            // exit path, including the early `return`s below for the various
-            // quantifiers.
-            defer {
-                allocator.free(new_env.names);
-                allocator.free(new_env.values);
-            }
+            // Its arrays are the scratch's: freed one by one, a statement's
+            // arena kept some of each (REQ-EVAL-ENV-OWNERSHIP-004).
+            var new_env = try env.withBinding(scratch.allocator(), comp.variable, item);
+            new_env.allocator = env.allocator;
 
-            const filter_result = try evalExpr(allocator, filter.*, new_env);
-            const item_matches = switch (filter_result) {
-                .Bool => |b| b,
-                .Null => false,
-                else => false,
-            };
+            const item_matches = try eval.filterHolds(&scratch, filter.*, new_env);
             if (!item_matches) {
                 // `all` fails on the first element that does not match.
                 if (quantifier == .all) return @as(?Value, .{ .Bool = false });
@@ -150,6 +158,7 @@ pub fn evalQuantifierFunction(
 
     var truthy: usize = 0;
     for (list) |item| {
+        try read_budget.check();
         const is_truthy = switch (item) {
             .Bool => |b| b,
             .Null => false,

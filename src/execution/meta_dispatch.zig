@@ -19,8 +19,10 @@
 // CANARY: REQ=GAP-0531; FEATURE="DB/DBMS Introspection Procedures"; ASPECT=Dispatch; STATUS=TESTED; TEST=tests/test_meta_procedures.zig; OWNER=execution; UPDATED=2026-04-10
 
 const std = @import("std");
+const read_budget = @import("../read_budget.zig");
 const result_utils = @import("result_utils.zig");
 const ast = @import("../gql/ast.zig");
+const procedure_columns = @import("procedure_columns.zig");
 const graph_store = @import("../graph_store.zig");
 const value_types = @import("../value_types.zig");
 const language_metadata = @import("../gql/language_metadata.zig");
@@ -181,6 +183,7 @@ fn executeDbLabels(allocator: std.mem.Allocator, store: *graph_store.GraphStore,
     var sorted = try std.ArrayList([]const u8).initCapacity(allocator, labels.len);
     defer sorted.deinit(allocator);
     for (labels) |lbl| {
+        try read_budget.check();
         if (policies) |*p| if (p.entries(lbl).denied) continue;
         try sorted.append(allocator, lbl);
     }
@@ -239,6 +242,7 @@ fn executeDbRelationshipTypes(allocator: std.mem.Allocator, store: *graph_store.
         const edge_ids = try store.allEdgeIds(allocator);
         defer allocator.free(edge_ids);
         for (edge_ids) |edge_id| {
+            try read_budget.check();
             // SONNY-6567 (2): an edge that cannot be read fails the listing
             // (it was skipped, as if absent).
             const edge = (try store.getEdgePtrHydratedChecked(edge_id)) orelse continue;
@@ -246,6 +250,7 @@ fn executeDbRelationshipTypes(allocator: std.mem.Allocator, store: *graph_store.
             if (!tenant_visibility.passesTenantFilterSlice(edge.tenant_id, filter_tenant)) continue;
             if (!try edgeVisible(store, p, edge)) continue;
             for (types, reached) |t, *r| {
+                try read_budget.check();
                 if (std.mem.eql(u8, t, edge.label)) r.* = true;
             }
         }
@@ -255,6 +260,7 @@ fn executeDbRelationshipTypes(allocator: std.mem.Allocator, store: *graph_store.
     var sorted = try std.ArrayList([]const u8).initCapacity(allocator, types.len);
     defer sorted.deinit(allocator);
     for (types, reached) |t, r| {
+        try read_budget.check();
         if (policies) |*p| if (p.entries(t).denied) continue;
         if (!r) continue;
         try sorted.append(allocator, t);
@@ -266,6 +272,7 @@ fn executeDbRelationshipTypes(allocator: std.mem.Allocator, store: *graph_store.
 
     const rows = try allocator.alloc([]Value, sorted.items.len);
     for (sorted.items, 0..) |ty, i| {
+        try read_budget.check();
         const row = try allocator.alloc(Value, 1);
         row[0] = .{ .Str = try allocator.dupe(u8, ty) };
         rows[i] = row;
@@ -331,6 +338,7 @@ fn executeDbPropertyKeys(allocator: std.mem.Allocator, store: *graph_store.Graph
         const node_ids = try store.getAllNodesForTenant(allocator, null);
         defer allocator.free(node_ids);
         for (node_ids) |node_id| {
+            try read_budget.check();
             const node = (try store.getNodePtrHydratedChecked(node_id)) orelse continue;
             if (!inGraph(node.graph_name, g)) continue;
             if (!tenant_visibility.passesTenantFilterSlice(node.tenant_id, filter_tenant)) continue;
@@ -359,6 +367,7 @@ fn executeDbPropertyKeys(allocator: std.mem.Allocator, store: *graph_store.Graph
 
     // 2. For each label, collect the property keys indexed under that label+tenant.
     for (labels) |label| {
+        try read_budget.check();
         if (denies) break;
         const keys = try tenant_visibility.listPropertiesForLabelVisibleInGraph(allocator, store, graph.?, filter_tenant, label);
         defer {
@@ -384,6 +393,7 @@ fn executeDbPropertyKeys(allocator: std.mem.Allocator, store: *graph_store.Graph
     const edge_ids_for_keys = try store.allEdgeIds(allocator);
     defer allocator.free(edge_ids_for_keys);
     for (edge_ids_for_keys) |__eid| {
+        try read_budget.check();
         const edge = (try store.getEdgePtrHydratedChecked(__eid)) orelse continue;
         if (!inGraph(edge.graph_name, graph orelse break)) continue;
         // Honour tenant filter; null means admin sees everything. SONNY-6344:
@@ -414,6 +424,7 @@ fn executeDbPropertyKeys(allocator: std.mem.Allocator, store: *graph_store.Graph
     // owns_value_memory = true path frees the row strings correctly.
     const rows = try allocator.alloc([]Value, ordered.items.len);
     for (ordered.items, 0..) |key, i| {
+        try read_budget.check();
         const row = try allocator.alloc(Value, 1);
         row[0] = .{ .Str = try allocator.dupe(u8, key) };
         rows[i] = row;
@@ -721,4 +732,8 @@ fn buildFunctionSignature(allocator: std.mem.Allocator, f: language_metadata.Fun
     try buf.appendSlice(allocator, ") :: ");
     try buf.appendSlice(allocator, f.return_type);
     return buf.toOwnedSlice(allocator);
+}
+
+comptime {
+    procedure_columns.requireDeclared(dispatch_table.keys());
 }

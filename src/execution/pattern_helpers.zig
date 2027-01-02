@@ -9,6 +9,7 @@ const graph_store = @import("../graph_store.zig");
 const property_codec = @import("../property_value_codec.zig");
 const value_types = @import("../value_types.zig");
 const distinct_set = @import("distinct_set.zig");
+const grouped_having = @import("grouped_having.zig");
 const value_utilities = @import("value_utilities.zig");
 const fle_integration = @import("../fle_integration.zig");
 const valuesEqual = execution.valuesEqual;
@@ -149,6 +150,16 @@ pub fn dispatchToMultiChainHandler(q: ast.Query, all_simple_nodes: bool) Dispatc
         return .multi_node_match;
     }
 
+    // A path mode restricts the whole path; the multi-chain executor applies
+    // it to every binding, fixed, variable-length or mixed.
+    for (q.match.chains) |chain| {
+        if (chain.is_optional or chain.is_shortest) break;
+    } else {
+        for (q.match.chains) |chain| {
+            if (chain.restrictsPaths()) return .multi_chain_relationship_match;
+        }
+    }
+
     // Handle single chain with multiple hops (e.g., (a)-[:E]->(b)-[:E]->(c)-[:E]->(a))
     // Route through multi-chain handler which now supports multi-hop chains.
     // SONNY-2679: executeMatchQueryImpl relies on this: after
@@ -182,6 +193,13 @@ pub fn dispatchToMultiChainHandler(q: ast.Query, all_simple_nodes: bool) Dispatc
             const in_filter = if (q.filter_clause) |f| whereExprReferencesVar(f, pn) else false;
             if (in_where or in_filter) return .multi_chain_relationship_match;
         };
+    }
+
+    // The one-pattern traversals read a property map with no variable of the
+    // pattern bound.
+    if (q.match.chains.len == 1) {
+        const chain = q.match.chains[0];
+        if (!chain.is_optional and !chain.is_shortest and propertiesReadPattern(q.match)) return .multi_chain_relationship_match;
     }
 
     // CANARY: REQ=REQ-GQL-MULTI-CHAIN-REL-002; FEATURE="MultiChainRelationshipMatch"; ASPECT=Dispatch; STATUS=TESTED; TEST=geodetestlab/specs/gql_pattern_matching_comprehensive.yml; OWNER=engine; UPDATED=2025-12-23
@@ -237,56 +255,14 @@ pub fn dispatchToMultiChainHandler(q: ast.Query, all_simple_nodes: bool) Dispatc
 /// Check if an expression contains a variable reference (e.g., Member like d.name)
 /// This is used to detect property patterns like {department: d.name} that can't be
 /// evaluated until we have the environment from previous chains.
+///
+/// Every kind of expression has its arm, so a new one does not compile until
+/// it has one too: `else => false` took `n.k IS NULL`, `n.k IN [1]`, `n:L` and
+/// `[n.k][0]` for constants, which read null and wrote to the wrong nodes.
+/// A pattern or a subquery may read any variable. A list comprehension that
+/// reads its own variable counts as reading one, too.
 pub fn containsVariableReference(root: ast.Expr) bool {
-    // SONNY-3189: binary and unary chains with a loop, not one recursion per
-    // operator: `MATCH (n {v: 0 + 0 + ...})` is as deep as it is long.
-    var at: *const ast.Expr = &root;
-    while (true) switch (at.*) {
-        .Binary => |bin| {
-            if (containsVariableReference(bin.right.*)) return true;
-            at = bin.left;
-        },
-        .Unary => |un| at = un.expr,
-        else => break,
-    };
-    const expr = at.*;
-    return switch (expr) {
-        .Member => true, // e.g., d.name - target.field
-        .PropertyAccess => true, // e.g., n.name - object.property
-        .Ident => true, // Bare variable reference
-        .Param => false, // $param - resolved from param_values, not from environment
-        .Binary => |bin| containsVariableReference(bin.left.*) or containsVariableReference(bin.right.*),
-        .Unary => |un| containsVariableReference(un.expr.*),
-        .Call => |call| blk: {
-            for (call.args) |arg| {
-                if (containsVariableReference(arg.*)) break :blk true;
-            }
-            break :blk false;
-        },
-        .Case => |case| blk: {
-            if (case.operand) |op| {
-                if (containsVariableReference(op.*)) break :blk true;
-            }
-            for (case.whens) |wc| {
-                if (containsVariableReference(wc.when.*)) break :blk true;
-                if (containsVariableReference(wc.then_expr.*)) break :blk true;
-            }
-            if (case.else_expr) |ec| {
-                if (containsVariableReference(ec.*)) break :blk true;
-            }
-            break :blk false;
-        },
-        .List => |list| blk: {
-            for (list) |item| {
-                if (containsVariableReference(item.*)) break :blk true;
-            }
-            break :blk false;
-        },
-        // Literals - no variable references
-        .Int, .Decimal, .String, .Bool, .Null, .Map => false,
-        // Other cases that might have nested expressions
-        else => false,
-    };
+    return grouped_having.mentionsAnyName(root, null);
 }
 
 // Helper function to check if a node matches required labels
@@ -371,33 +347,48 @@ pub fn propsNameEncryptedField(props: ?[]ast.Property) bool {
     return false;
 }
 
+// CANARY: REQ=REQ-AUDIT-NULL-PROPERTY-MATCH; FEATURE="PatternMatching"; ASPECT=NullInPropertyMap; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-24
+/// Whether a stored property fits the value a pattern's property map gives:
+/// `n.k = value` is True (ISO/IEC 39075:2024 16.3 SR 21 makes `{k: v}` that
+/// condition). A null on either side makes it Unknown (19.3), so it matches
+/// nothing; `valuesEqual`, which groups and deduplicates, finds two nulls
+/// equal, and `{k: x}` with a null x wrote to the nodes that store a null.
+pub fn mapValueMatches(stored: Value, expected: Value) bool {
+    return stored != .Null and expected != .Null and valuesEqual(stored, expected);
+}
+
 /// Check if an edge's properties match the required property constraints from a RelPattern.
 /// Returns true if all required properties exist and match, or if no properties are required.
 // CANARY: REQ=REQ-SONNY-6296-REL-MAP-PARAMS; FEATURE="PatternMatching"; ASPECT=RelationshipMapParameters; STATUS=TESTED; TEST=tests/test_sonny6296_legacy_read_gaps.zig; OWNER=execution; UPDATED=2026-11-13
 /// SONNY-6296 (2): the map's values are evaluated with the statement's query
-/// parameters (the active context's), so `-[:R {w: $p}]->` matches; they were
-/// evaluated with none, so a parameter never matched. SONNY-6483 (4): a value
+/// parameters, so `-[:R {w: $p}]->` matches; they were evaluated with none, so
+/// a parameter never matched. SONNY-6483 (4): a value
 /// that cannot be evaluated fails the statement (ISO/IEC 39075 19.1 GR 1), as
 /// on a node (`nodeMatchesProps`); it matched nothing. What it computes is
 /// lent from the statement's scratch arena.
-pub fn matchesEdgeProperties(allocator: std.mem.Allocator, edge: graph_store.Edge, required_props: ?[]const ast.Property) !bool {
+///
+/// `env` binds what the pattern may read before it is matched: the
+/// parameters, and the row a FOR, WITH or NEXT hands on (`{w: x.w}`).
+pub fn matchesEdgeProperties(allocator: std.mem.Allocator, edge: graph_store.Edge, required_props: ?[]const ast.Property, env: Env) !bool {
     const props = required_props orelse return true;
-    const ctx = execution.getActiveContext();
-    const empty_env = Env{
-        .names = &.{},
-        .values = &.{},
-        .allocator = allocator,
-        .param_names = if (ctx) |c| c.query_param_names else &.{},
-        .param_values = if (ctx) |c| c.query_param_values else &.{},
-    };
     for (props) |prop| {
-        if (edge.properties.get(prop.key)) |edge_prop_val| {
-            const edge_val = try storedValueForMatch(allocator, edgeOwner(&edge), prop.key, edge_prop_val);
-            const expected_val = try eval.evalExpr(value_utilities.lentAllocator(allocator), prop.value.*, empty_env);
-            if (!valuesEqual(edge_val, expected_val)) return false;
-        } else {
-            return false;
-        }
+        const edge_prop_val = edge.properties.get(prop.key) orelse return false;
+        const edge_val = try storedValueForMatch(allocator, edgeOwner(&edge), prop.key, edge_prop_val);
+        const expected_val = try eval.evalExpr(value_utilities.lentAllocator(allocator), prop.value.*, env);
+        if (!mapValueMatches(edge_val, expected_val)) return false;
+    }
+    return true;
+}
+
+// CANARY: REQ=REQ-AUDIT-QUANTIFIED-HOP-MAP; FEATURE="VariableLengthPaths"; ASPECT=RelationshipMap; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-24
+/// Whether every relationship of a quantified hop's path has the hop's
+/// property map: `-[:R*1..2 {w: 2}]->`. The single-hop-pattern executors read
+/// the map nowhere, so a SET or a DELETE took every node in reach.
+pub fn pathMatchesEdgeProperties(allocator: std.mem.Allocator, store: *graph_store.GraphStore, edge_ids: []const u64, props: ?[]const ast.Property, env: Env) !bool {
+    if (props == null) return true;
+    for (edge_ids) |id| {
+        const edge = (try store.getEdgePtrHydratedChecked(id)) orelse return false;
+        if (!try matchesEdgeProperties(allocator, edge.*, props, env)) return false;
     }
     return true;
 }
@@ -418,62 +409,130 @@ pub fn getWithExpressionName(allocator: std.mem.Allocator, expr: ast.Expr) []con
     };
 }
 
+/// Whether a property map of `pattern` reads a variable of `pattern` itself:
+/// `(n)-[r]->(m {k: n.k})`. Its value is known only once that is bound.
+pub fn propertiesReadPattern(pattern: ast.GraphPattern) bool {
+    for (pattern.chains) |chain| {
+        if (chain.head) |head| if (mapReadsPattern(pattern, head.props)) return true;
+        for (chain.hops) |hop| for ([_]?[]ast.Property{ hop.left.props, hop.rel.props, hop.right.props }) |props| {
+            if (mapReadsPattern(pattern, props)) return true;
+        };
+    }
+    return false;
+}
+
+fn mapReadsPattern(pattern: ast.GraphPattern, props: ?[]ast.Property) bool {
+    for (props orelse return false) |prop| if (readsPattern(pattern, prop.value.*, &.{})) return true;
+    return false;
+}
+
+/// Whether `value` reads a variable `pattern` binds, other than `known`.
+pub fn readsPattern(pattern: ast.GraphPattern, value: ast.Expr, known: []const []const u8) bool {
+    for (pattern.chains) |chain| {
+        if (chain.head) |head| if (readsUnknown(value, head.name, known)) return true;
+        for (chain.hops) |hop| for ([_]?[]const u8{ hop.left.name, hop.rel.name, hop.right.name }) |name| {
+            if (readsUnknown(value, name, known)) return true;
+        };
+    }
+    return false;
+}
+
+fn readsUnknown(value: ast.Expr, name: ?[]const u8, known: []const []const u8) bool {
+    const n = name orelse return false;
+    for (known) |k| if (std.mem.eql(u8, k, n)) return false;
+    return whereExprReferencesVar(value, n);
+}
+
+// CANARY: REQ=REQ-AUDIT-JOIN-PROPERTY-REFERENCES; FEATURE="PatternMatching"; ASPECT=InlinePropertyReadsVariable; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-24
+pub const PatternAndWhere = struct { pattern: ast.GraphPattern, where: ?ast.Expr };
+
+/// `pattern` with each property whose value reads one of its variables
+/// (`(n)-[r]->(o {k: n.k})`) moved to `where`: a walk matches an element
+/// before every variable is bound, and such a value was then skipped or read
+/// as null. A property that reads only `known` variables, or the row the
+/// pattern is joined to, stays in its map, where it narrows the walk from the
+/// start. On a quantified hop the condition is on each relationship of the
+/// list the hop binds. What it allocates is `arena`'s.
+pub fn referencesInWhere(arena: std.mem.Allocator, pattern: ast.GraphPattern, where: ?ast.Expr, known: []const []const u8) !PatternAndWhere {
+    var mover: PropertyMover = .{ .arena = arena, .pattern = pattern, .where = where, .known = known };
+    const chains = try arena.dupe(ast.Chain, pattern.chains);
+    for (chains) |*chain| {
+        if (chain.head) |*head| if (chain.hops.len == 0) try mover.move(&head.name, &head.props, false);
+        const hops = try arena.dupe(ast.Hop, chain.hops);
+        for (hops, 0..) |*hop, k| {
+            if (k == 0) try mover.move(&hop.left.name, &hop.left.props, false) else hop.left = hops[k - 1].right;
+            try mover.move(&hop.rel.name, &hop.rel.props, hop.rel.min_len != null or hop.rel.max_len != null);
+            try mover.move(&hop.right.name, &hop.right.props, false);
+        }
+        chain.hops = hops;
+    }
+    return .{ .pattern = .{ .chains = chains }, .where = mover.where };
+}
+
+const PropertyMover = struct {
+    arena: std.mem.Allocator,
+    pattern: ast.GraphPattern,
+    where: ?ast.Expr,
+    known: []const []const u8,
+    named: usize = 0,
+
+    /// An element gets a name no query can write when a condition needs one.
+    fn move(self: *PropertyMover, name: *?[]const u8, props: *?[]ast.Property, quantified: bool) !void {
+        const all = props.* orelse return;
+        var kept: std.ArrayList(ast.Property) = .empty;
+        for (all) |prop| {
+            if (!readsPattern(self.pattern, prop.value.*, self.known)) {
+                try kept.append(self.arena, prop);
+                continue;
+            }
+            if (name.* == null) {
+                name.* = try std.fmt.allocPrint(self.arena, "\x00prop:{d}", .{self.named});
+                self.named += 1;
+            }
+            try self.require(if (quantified) try self.eachHas(name.*.?, prop) else try self.equals(name.*.?, prop));
+        }
+        props.* = kept.items;
+    }
+
+    fn node(self: *PropertyMover, e: ast.Expr) !*ast.Expr {
+        const p = try self.arena.create(ast.Expr);
+        p.* = e;
+        return p;
+    }
+
+    fn ident(self: *PropertyMover, name: []const u8) !*ast.Expr {
+        return self.node(.{ .Ident = .{ .orig = name, .cnf = name } });
+    }
+
+    /// `name.key = value`
+    fn equals(self: *PropertyMover, name: []const u8, prop: ast.Property) !ast.Expr {
+        const stored = try self.node(.{ .Member = .{ .target = try self.ident(name), .field = prop.key } });
+        return .{ .Binary = .{ .op = .Eq, .left = stored, .right = prop.value } };
+    }
+
+    /// `size([s IN name WHERE s.key = value]) = size(name)`
+    fn eachHas(self: *PropertyMover, name: []const u8, prop: ast.Property) !ast.Expr {
+        const step = "\x00prop:step";
+        const fitting = try self.node(.{ .ListComprehension = .{ .variable = step, .source = try self.ident(name), .filter = try self.node(try self.equals(step, prop)) } });
+        return .{ .Binary = .{ .op = .Eq, .left = try self.sizeOf(fitting), .right = try self.sizeOf(try self.ident(name)) } };
+    }
+
+    fn sizeOf(self: *PropertyMover, list: *ast.Expr) !*ast.Expr {
+        const args = try self.arena.alloc(*ast.Expr, 1);
+        args[0] = list;
+        return self.node(.{ .Call = .{ .callee = try self.ident("size"), .args = args } });
+    }
+
+    fn require(self: *PropertyMover, condition: ast.Expr) !void {
+        self.where = if (self.where) |before|
+            .{ .Binary = .{ .op = .And, .left = try self.node(before), .right = try self.node(condition) } }
+        else
+            condition;
+    }
+};
+
 // E30/E31 Fix: Helper to check if an expression references a specific variable
 // CANARY: REQ=REQ-GQL-OPTIONAL-WHERE-VAR-001; FEATURE="OptionalMatchWhereVar"; ASPECT=VarReference; STATUS=TESTED; TEST=geodetestlab/specs/gql_pattern_matching_comprehensive.yml; OWNER=execution; UPDATED=2025-12-26
 pub fn whereExprReferencesVar(root: ast.Expr, var_name: []const u8) bool {
-    // SONNY-3189: binary, unary and member chains with a loop, not one
-    // recursion per link.
-    var at: *const ast.Expr = &root;
-    while (true) switch (at.*) {
-        .Binary => |binary| {
-            if (whereExprReferencesVar(binary.right.*, var_name)) return true;
-            at = binary.left;
-        },
-        .Unary => |unary| at = unary.expr,
-        .Member => |member| {
-            if (member.target.* == .Ident) break;
-            at = member.target;
-        },
-        else => break,
-    };
-    const expr = at.*;
-    return switch (expr) {
-        .Ident => |ident| std.mem.eql(u8, ident.orig, var_name),
-        .Member => |member| {
-            if (member.target.* == .Ident) {
-                return std.mem.eql(u8, member.target.Ident.orig, var_name);
-            }
-            return whereExprReferencesVar(member.target.*, var_name);
-        },
-        .PropertyAccess => |prop| std.mem.eql(u8, prop.object, var_name),
-        .Binary => |binary| whereExprReferencesVar(binary.left.*, var_name) or whereExprReferencesVar(binary.right.*, var_name),
-        .Unary => |unary| whereExprReferencesVar(unary.expr.*, var_name),
-        .IsNull => |is_null| whereExprReferencesVar(is_null.target.*, var_name),
-        .Call => |call| blk: {
-            for (call.args) |arg| {
-                if (whereExprReferencesVar(arg.*, var_name)) break :blk true;
-            }
-            break :blk false;
-        },
-        .Case => |case| blk: {
-            if (case.operand) |op| {
-                if (whereExprReferencesVar(op.*, var_name)) break :blk true;
-            }
-            for (case.whens) |wc| {
-                if (whereExprReferencesVar(wc.when.*, var_name)) break :blk true;
-                if (whereExprReferencesVar(wc.then_expr.*, var_name)) break :blk true;
-            }
-            if (case.else_expr) |ec| {
-                if (whereExprReferencesVar(ec.*, var_name)) break :blk true;
-            }
-            break :blk false;
-        },
-        .List => |list| blk: {
-            for (list) |item| {
-                if (whereExprReferencesVar(item.*, var_name)) break :blk true;
-            }
-            break :blk false;
-        },
-        else => false,
-    };
+    return grouped_having.mentionsAnyName(root, &.{var_name});
 }

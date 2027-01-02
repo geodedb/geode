@@ -1,4 +1,5 @@
 const std = @import("std");
+const set_operations = @import("set_operations.zig");
 const ast = @import("../gql/ast.zig");
 const eval = @import("../eval.zig");
 const graph_store = @import("../graph_store.zig");
@@ -10,6 +11,10 @@ const write_budget = @import("../write_budget.zig");
 // GAP-ENT-0044/0045 (T5): read-executor working-set budget + cancel-on-
 // disconnect (env GEODE_READ_EXECUTOR_BUDGET_MB).
 const read_budget = @import("../read_budget.zig");
+const read_shape = @import("read_shape.zig");
+const order_key_columns = @import("order_key_columns.zig");
+const row_region = @import("row_region.zig");
+const RowRegion = row_region.RowRegion;
 
 const logging = @import("logging");
 const qe_log = logging.scoped("execution");
@@ -51,8 +56,6 @@ const query_traits = @import("../query/query_traits.zig");
 // SONNY-3139: the executor each part goes to, which the write-shape validator
 // checked before the statement ran.
 const write_shape = @import("write_shape.zig");
-// SONNY-3144: an UNWIND before a write runs its part once per element, as a
-// FOR body does.
 const statement_handlers = @import("statement_handlers.zig");
 const result_utils = @import("result_utils.zig");
 const generateUniqueColumnNames = match_operations.generateUniqueColumnNames;
@@ -117,10 +120,26 @@ fn refuseChainedWrites(q: ast.Query) error{WriteClauseNotApplied}!void {
 /// SONNY-6555 item 7: a FOR whose body reads runs that body over the FOR's
 /// whole table (`runReadForBody`); the chain ran the FOR part per row of
 /// `prev`, binding nothing (one empty row per row of `prev`).
-fn forAfterPart(allocator: std.mem.Allocator, next: ast.Query, prev: ExecutionResult, context: ExecutionContext) !?ExecutionResult {
+///
+/// The part's own WITH and its WHERE (`FOR x IN .. WITH x WHERE x > 1 FOR y
+/// IN ..`) run over `prev` first (`forPartInput`): they were ignored.
+/// `prev` is consumed when a result is returned, and stays the caller's on an
+/// error or a null.
+fn forAfterPart(allocator: std.mem.Allocator, next: ast.Query, prev: *ExecutionResult, context: ExecutionContext) anyerror!?ExecutionResult {
     const fr = next.for_statement orelse return null;
     if (next.next_query != null) return null;
-    if (fr.body) |body| if (query_traits.isQueryMutating(body)) return null;
+    // The write allowlist refuses it before anything runs.
+    if (fr.body) |body| if (query_traits.isQueryMutating(body)) return error.WriteClauseNotApplied;
+    if (try forPartInput(allocator, next, prev, context)) |input| {
+        var staged = input;
+        errdefer staged.deinit(allocator);
+        var alone = next;
+        alone.with_clause = null;
+        alone.initial_where = null;
+        const result = try forAfterPart(allocator, alone, &staged, context);
+        prev.deinit(allocator);
+        return result;
+    }
     var result = if (fr.body) |body|
         try runReadForBody(allocator, fr.*, body, prev.columns, prev.rows, context)
     else
@@ -130,14 +149,425 @@ fn forAfterPart(allocator: std.mem.Allocator, next: ast.Query, prev: ExecutionRe
     // them). Its columns and row slices are freed. SONNY-6498: `prev` stays
     // the caller's until here (its entities were dropped when the result
     // tracked some of its own).
-    var spent = prev;
-    adoptEntities(&result.owned_graph_entities, spent.owned_graph_entities) catch |err| {
+    adoptEntities(&result.owned_graph_entities, prev.owned_graph_entities) catch |err| {
         result.deinit(allocator);
         return err;
     };
-    spent.owned_graph_entities = null;
-    releasePart(allocator, &spent);
+    prev.owned_graph_entities = null;
+    releasePart(allocator, prev);
     return result;
+}
+
+// CANARY: REQ=REQ-AUDIT-FOR-AFTER-WITH; FEATURE="ForStatement"; ASPECT=WithBeforeFor; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-22
+/// The rows a FOR part's WITH and the WHERE after it make of `prev`, as any
+/// part's initial WITH (`initialStageThenPart`). Null when it changes nothing.
+fn forPartInput(allocator: std.mem.Allocator, part: ast.Query, prev: *ExecutionResult, context: ExecutionContext) anyerror!?ExecutionResult {
+    const wc = part.with_clause orelse return null;
+    const star_alone = wc.items.len == 1 and isStarItem(wc.items[0]) and !wc.distinct and wc.order_by == null and
+        wc.limit == null and wc.offset == null and wc.limit_param == null and wc.offset_param == null;
+    if (star_alone and part.initial_where == null) return null;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    try value_utilities.ownResultValues(allocator, prev);
+    var stage_q = part;
+    stage_q.where_clause = part.initial_where;
+    stage_q.pre_with_where = null;
+    stage_q.with_where = null;
+    stage_q = try expandWithStar(arena.allocator(), stage_q, prev.columns);
+    var staged = try match_operations.applyWithStage(allocator, stage_q, stage_q.with_clause.?, prev, context.query_param_names, context.query_param_values);
+    errdefer staged.deinit(allocator);
+    try value_utilities.lendResultValues(allocator, &staged);
+    return staged;
+}
+
+/// The first part after `head` that reads the whole table reaching it: a last
+/// FOR or what `readsWholeTable` names.
+fn laterTablePart(head: *ast.Query) ?*ast.Query {
+    var part = head.next_query;
+    while (part) |p| : (part = p.next_query) {
+        if (readsWholeTable(p)) return p;
+        if (p.next_query == null and p.for_statement != null) return p;
+    }
+    return null;
+}
+
+// CANARY: REQ=REQ-AUDIT-CHAIN-WHOLE-TABLE; FEATURE="LinearComposition"; ASPECT=EveryClauseApplied; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-22
+/// Whether a part runs over the whole table before it (`partOverTable`): one
+/// with a clause that the run per incoming row does not apply (`read_shape`),
+/// or `RETURN *`.
+fn readsWholeTable(q: *const ast.Query) bool {
+    // A last FOR is `forAfterPart`'s.
+    if (q.for_statement != null) return q.next_query != null;
+    if (write_shape.partWrites(q.*)) return false;
+    if (!read_shape.covers(.per_row, q.*)) return true;
+    // A sort key may read a variable of the rows that the RETURN drops.
+    if (q.next_query == null and !isChainingReturn(q) and order_key_columns.mayReadUnprojected(q) and read_shape.covers(.table, q.*)) return true;
+    if (!isChainingReturn(q)) for (q.ret.items) |item| if (isStarItem(item)) return true;
+    return false;
+}
+
+fn isChainingReturn(q: *const ast.Query) bool {
+    const wc = q.with_clause orelse return false;
+    return q.ret.items.ptr == wc.items.ptr and q.ret.items.len == wc.items.len;
+}
+
+/// `part_in` over every row of `table_in` (consumed), then the rest of the
+/// chain. Its clauses run in the order written, each over all the rows: the
+/// WITH that starts it, a CALL { }, the pattern (read for each row,
+/// `match_operations.readPatternRows`) with its WHERE, FILTER, LET and WITH,
+/// the CALL of a procedure, the RETURN.
+fn partOverTable(allocator: std.mem.Allocator, table_in: ExecutionResult, part_in: ast.Query, context_in: ExecutionContext) anyerror!ExecutionResult {
+    var table = table_in;
+    errdefer table.deinit(allocator);
+    if (!read_shape.covers(.table, part_in)) return error.UnsupportedQueryShape;
+    try match_operations.refuseUnappliedWrites(part_in, .{});
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var part = part_in;
+    part.next_query = null;
+
+    var context = context_in;
+    if (part.let_bindings.len != 0 or part.cte_list != null) {
+        var names: std.ArrayList([]const u8) = .empty;
+        var values: std.ArrayList(Value) = .empty;
+        try names.appendSlice(aa, context.query_param_names);
+        try values.appendSlice(aa, context.query_param_values);
+        try bindLetParams(aa, part.let_bindings, &context, &names, &values);
+        if (part.cte_list) |list| for (list.ctes) |cte| {
+            const bound = try executeCTE(allocator, cte, context, names.items, values.items);
+            try names.append(aa, cte.name);
+            try values.append(aa, bound);
+        };
+        context.query_param_names = names.items;
+        context.query_param_values = values.items;
+    }
+
+    if (part.initial_with orelse if (part.is_initial_with) part.with_clause else null) |initial| {
+        var stage_q = part;
+        stage_q.with_clause = initial;
+        if (!part.is_initial_with) {
+            stage_q.group_by = null;
+            stage_q.having = null;
+        }
+        stage_q.where_clause = part.initial_where;
+        // The WHEREs before and after the part's second WITH.
+        stage_q.pre_with_where = null;
+        stage_q.with_where = null;
+        stage_q.initial_with = null;
+        try stageOverTable(allocator, aa, &table, stage_q, context);
+        if (part.is_initial_with) part.with_clause = null;
+    }
+    part.is_initial_with = false;
+    part.initial_with = null;
+    part.initial_where = null;
+
+    if (part.initial_call_subquery) |sub| {
+        const input = table;
+        table = no_table;
+        table = try callOverTable(allocator, input, sub.*, context);
+        part.initial_call_subquery = null;
+    }
+
+    const call_clause = part.call_clause;
+    part.call_clause = null;
+    if (part.match.chains.len != 0) {
+        part = try expandWithStar(aa, part, table.columns);
+        const graph = if (context.session_state) |session| session.graph else null;
+        if (table.rows.len == 0) {
+            // Nothing to extend: the names alone.
+            const names = try partVariables(aa, part, table.columns);
+            const columns = try dupeColumns(allocator, names);
+            table.deinit(allocator);
+            table = .{ .columns = columns, .rows = &.{}, .flags = .empty };
+        } else {
+            match_operations.offerOuterRows(.{ .columns = table.columns, .rows = table.rows, .detach = false });
+            defer _ = match_operations.takeOuterRows();
+            var read = try match_operations.readPatternRows(allocator, part, context.query_param_names, context.query_param_values, part.inline_let_bindings, graph);
+            allocator.free(read.items);
+            errdefer read.rows.deinit(allocator);
+            try adoptEntities(&read.rows.owned_graph_entities, table.owned_graph_entities);
+            table.owned_graph_entities = null;
+            releasePart(allocator, &table);
+            table = read.rows;
+            read.rows = no_table;
+        }
+    } else {
+        const split = part.pre_with_where != null or part.with_where != null;
+        const before = if (part.with_clause == null) part.where_clause else if (split) part.pre_with_where else null;
+        for ([_]?ast.Expr{ before, part.filter_clause }) |maybe| {
+            if (maybe) |condition| try keepRows(allocator, &table, condition, context);
+        }
+        if (part.inline_let_bindings.len != 0) try extendWithLets(allocator, &table, part.inline_let_bindings, context);
+        if (part.with_clause != null) try stageOverTable(allocator, aa, &table, part, context);
+    }
+
+    if (call_clause) |cc| {
+        var called = try match_operations.callProcedureOverRows(allocator, cc, &table, context);
+        defer called.deinit(allocator);
+        // The rows outlive the procedure's results.
+        try value_utilities.ownResultValues(allocator, &called.rows);
+        try value_utilities.lendResultValues(allocator, &called.rows);
+        table.deinit(allocator);
+        table = called.rows;
+        called.rows = no_table;
+    }
+
+    if (part_in.next_query) |next| {
+        try value_utilities.lendResultValues(allocator, &table);
+        const input = table;
+        table = no_table;
+        return continueChain(allocator, input, next, context);
+    }
+    if (isChainingReturn(&part_in)) {
+        // A SELECT: its items are the WITH's.
+        if (part.ret.distinct) try result_utils.applyDistinct(allocator, &table);
+        if (part.order_by) |order| try sortRows(allocator, &table, order);
+        try execution.applyQueryWindow(allocator, &table, try execution.queryWindow(part, context));
+        return table;
+    }
+    part.ret.items = try spelledOutStar(aa, part.ret.items, table.columns);
+    // The WITH is applied: only the RETURN's own grouping is left.
+    try validateGroupBy(part.ret, part_in.returnStageGroupBy());
+    // `withStageGroupBy` reads whether the part has a WITH.
+    part.with_clause = part_in.with_clause;
+    var projected = try match_operations.projectReturnOverRows(allocator, part, &table, context.query_param_names, context.query_param_values);
+    errdefer projected.deinit(allocator);
+    try execution.applyQueryWindow(allocator, &projected, try execution.queryWindow(part, context));
+    table.deinit(allocator);
+    table = no_table;
+    return projected;
+}
+
+const no_table: ExecutionResult = .{ .columns = &.{}, .rows = &.{}, .flags = .empty };
+
+/// `stage_q`'s WITH and the WHERE after it over all of `table`.
+fn stageOverTable(allocator: std.mem.Allocator, arena: std.mem.Allocator, table: *ExecutionResult, stage_q_in: ast.Query, context: ExecutionContext) !void {
+    var stage_q = stage_q_in;
+    // `*` is the table's columns: the pattern's are among them.
+    stage_q.match = .{ .chains = &.{} };
+    stage_q.path_variable = null;
+    stage_q.inline_let_bindings = &.{};
+    stage_q = try expandWithStar(arena, stage_q, table.columns);
+    try value_utilities.ownResultValues(allocator, table);
+    const staged = try match_operations.applyWithStage(allocator, stage_q, stage_q.with_clause.?, table, context.query_param_names, context.query_param_values);
+    table.deinit(allocator);
+    table.* = staged;
+    try value_utilities.lendResultValues(allocator, table);
+}
+
+/// The part that starts a query, over the unit table (one row, no columns:
+/// ISO/IEC 39075:2024 14.1), for one that the dispatcher's executor does not
+/// cover (`read_shape.dispatcherCovers`). Its LET parameters and CTEs are
+/// among `names` and `values`.
+fn headOverTable(allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext, names: []const []const u8, values: []const Value) anyerror!ExecutionResult {
+    var part = q;
+    part.let_bindings = &.{};
+    part.cte_list = null;
+    part.has_recursive_cte = false;
+    // The statement's window is applied by who runs the query.
+    part.limit = null;
+    part.offset = null;
+    part.limit_param = null;
+    part.offset_param = null;
+    var resolved = context;
+    resolved.query_param_names = names;
+    resolved.query_param_values = values;
+    const rows = try allocator.alloc([]Value, 1);
+    rows[0] = &.{};
+    return partOverTable(allocator, .{ .columns = &.{}, .rows = rows, .flags = .empty }, part, resolved);
+}
+
+/// The variables in scope after `part`'s MATCH (or its WITH's names).
+fn partVariables(arena: std.mem.Allocator, part: ast.Query, incoming: []const []const u8) ![]const []const u8 {
+    if (part.with_clause != null) return partOutputNames(arena, part, incoming);
+    var names: std.ArrayList([]const u8) = .empty;
+    try appendPatternNames(arena, &names, part);
+    for (part.inline_let_bindings) |b| try appendNameOnce(arena, &names, b.variable);
+    for (incoming) |n| try appendNameOnce(arena, &names, n);
+    return names.items;
+}
+
+/// A RETURN's items with `*` as every column. The executors' own columns start
+/// with a NUL byte, which no name in a query holds.
+pub fn spelledOutStar(arena: std.mem.Allocator, items: []ast.ReturnItem, columns: []const []const u8) ![]ast.ReturnItem {
+    for (items) |item| {
+        if (isStarItem(item)) break;
+    } else return items;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (columns) |c| if (!std.mem.startsWith(u8, c, "\x00")) try appendNameOnce(arena, &names, c);
+    const out = try arena.alloc(ast.ReturnItem, names.items.len);
+    for (names.items, out) |n, *item| item.* = .{ .expr = .{ .Ident = .{ .orig = n, .cnf = n } }, .alias = null };
+    return out;
+}
+
+fn rowEnv(allocator: std.mem.Allocator, table: *const ExecutionResult, row: []const Value, context: *const ExecutionContext) Env {
+    return .{
+        .names = table.columns,
+        .values = row,
+        .param_names = context.query_param_names,
+        .param_values = context.query_param_values,
+        .allocator = allocator,
+        .exec_context = @constCast(context),
+    };
+}
+
+fn extendWithLets(allocator: std.mem.Allocator, table: *ExecutionResult, lets: []const ast.LetBinding, context: ExecutionContext) !void {
+    for (lets) |b| {
+        const columns = try allocator.alloc([]const u8, table.columns.len + 1);
+        errdefer allocator.free(columns);
+        const rows = try allocator.alloc([]Value, table.rows.len);
+        errdefer allocator.free(rows);
+        var filled: usize = 0;
+        errdefer for (rows[0..filled]) |row| allocator.free(row);
+        for (table.rows, rows) |row, *out| {
+            const value = try eval.evalExpr(value_utilities.lentAllocator(allocator), b.value, rowEnv(allocator, table, row, &context));
+            out.* = try allocator.alloc(Value, columns.len);
+            @memcpy(out.*[0..row.len], row);
+            out.*[row.len] = value;
+            filled += 1;
+        }
+        columns[table.columns.len] = try allocator.dupe(u8, b.variable);
+        @memcpy(columns[0..table.columns.len], table.columns);
+        for (table.rows) |row| allocator.free(row);
+        allocator.free(table.rows);
+        allocator.free(table.columns);
+        table.columns = columns;
+        table.rows = rows;
+    }
+}
+
+fn keepRows(allocator: std.mem.Allocator, table: *ExecutionResult, condition: ast.Expr, context: ExecutionContext) !void {
+    const keep = try allocator.alloc(bool, table.rows.len);
+    defer allocator.free(keep);
+    var kept: usize = 0;
+    for (table.rows, keep) |row, *k| {
+        k.* = try row_region.holds(allocator, condition, rowEnv(allocator, table, row, &context));
+        if (k.*) kept += 1;
+    }
+    const rows = try allocator.alloc([]Value, kept);
+    var at: usize = 0;
+    for (table.rows, keep) |row, k| {
+        if (k) {
+            rows[at] = row;
+            at += 1;
+        } else allocator.free(row);
+    }
+    allocator.free(table.rows);
+    table.rows = rows;
+}
+
+// CANARY: REQ=REQ-AUDIT-FOR-CALL-SUBQUERY; FEATURE="CallSubquery"; ASPECT=PerIncomingRow; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-22
+/// `table_in` (consumed) extended by a CALL { }: its query runs for each row,
+/// with the row's columns as its parameters, and each row it returns extends
+/// that row.
+fn callOverTable(allocator: std.mem.Allocator, table_in: ExecutionResult, sub: ast.Query, context: ExecutionContext) anyerror!ExecutionResult {
+    var table = table_in;
+    defer releasePart(allocator, &table);
+    const names = try std.mem.concat(allocator, []const u8, &.{ table.columns, context.query_param_names });
+    defer allocator.free(names);
+    const values = try allocator.alloc(Value, names.len);
+    defer allocator.free(values);
+    @memcpy(values[table.columns.len..], context.query_param_values);
+    var sub_context = context;
+    sub_context.query_param_names = names;
+    sub_context.query_param_values = values;
+
+    var out: ChainRows = .{ .allocator = allocator };
+    defer out.deinit();
+    var region = RowRegion.init(allocator);
+    defer region.deinit();
+    const reads = !query_traits.isQueryMutating(&sub);
+    for (table.rows) |row| {
+        @memcpy(values[0..row.len], row);
+        const window = try execution.queryWindow(sub, sub_context);
+        if (reads) region.enter();
+        errdefer region.abandon();
+        var result = try executeQueryWithContext(allocator, sub, sub_context);
+        defer releasePart(allocator, &result);
+        try execution.applyQueryWindow(allocator, &result, window);
+        if (reads) try region.leave(&result);
+        if (result.owns_value_memory) try value_utilities.lendResultValues(allocator, &result);
+        if (out.columns == null) out.columns = try joinedColumns(allocator, table.columns, result.columns);
+        try adoptEntities(&out.entities, result.owned_graph_entities);
+        result.owned_graph_entities = null;
+        for (result.rows) |sub_row| {
+            const joined = try allocator.alloc(Value, row.len + sub_row.len);
+            errdefer allocator.free(joined);
+            @memcpy(joined[0..row.len], row);
+            @memcpy(joined[row.len..], sub_row);
+            try out.rows.append(allocator, joined);
+        }
+    }
+    if (out.columns == null) {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var last = &sub;
+        while (last.next_query) |next| last = next;
+        out.columns = try joinedColumns(allocator, table.columns, try partOutputNames(arena.allocator(), last.*, &.{}));
+    }
+    try adoptEntities(&out.entities, table.owned_graph_entities);
+    table.owned_graph_entities = null;
+    return out.finish();
+}
+
+fn joinedColumns(allocator: std.mem.Allocator, a: []const []const u8, b: []const []const u8) ![][]const u8 {
+    const both = try std.mem.concat(allocator, []const u8, &.{ a, b });
+    defer allocator.free(both);
+    return dupeColumns(allocator, both);
+}
+
+/// A chain whose `table_part` comes after other parts: those run over every row
+/// of `current_result_in` (consumed) as a chain of their own that returns the
+/// names it passes on, and the rest over that whole table (ISO/IEC 39075:2024
+/// 14.3, 14.8). A FOR ran once per row of the first part, so its RETURN's
+/// aggregates, DISTINCT, ORDER BY and page each read one row's elements.
+fn chainThenTablePart(allocator: std.mem.Allocator, current_result_in: ExecutionResult, next_query_ptr: *ast.Query, table_part: *ast.Query, context: ExecutionContext) anyerror!ExecutionResult {
+    var current_result = current_result_in;
+    var current_live = true;
+    errdefer if (current_live) current_result.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var head: ?*ast.Query = null;
+    var prev_copy: ?*ast.Query = null;
+    var names: []const []const u8 = current_result.columns;
+    var src: *ast.Query = next_query_ptr;
+    while (src != table_part) : (src = src.next_query.?) {
+        const copy = try aa.create(ast.Query);
+        copy.* = src.*;
+        if (prev_copy) |pc| pc.next_query = copy else head = copy;
+        prev_copy = copy;
+        names = try partOutputNames(aa, src.*, names);
+    }
+    const items = try aa.alloc(ast.ReturnItem, @max(names.len, 1));
+    items[0] = .{ .expr = .{ .Int = 1 }, .alias = "\x00row" };
+    for (names, items[0..names.len]) |n, *item| {
+        // `names` may be the first part's columns, freed before these are read.
+        const own = try aa.dupe(u8, n);
+        item.* = .{ .expr = .{ .Ident = .{ .orig = own, .cnf = own } }, .alias = null };
+    }
+    const pass_on = try aa.create(ast.Query);
+    pass_on.* = .{
+        .optional_match = false,
+        .match = .{ .chains = &.{} },
+        .where_clause = null,
+        .with_clause = null,
+        .ret = .{ .items = items, .distinct = false },
+        .order_by = null,
+        .limit = null,
+        .offset = null,
+    };
+    prev_copy.?.next_query = pass_on;
+
+    current_live = false;
+    var table = try continueChain(allocator, current_result, head.?, context);
+    value_utilities.lendResultValues(allocator, &table) catch |err| {
+        table.deinit(allocator);
+        return err;
+    };
+    return continueChain(allocator, table, table_part, context);
 }
 
 // CANARY: REQ=REQ-SONNY-6613-MATCH-WITH-FOR-WRITE; FEATURE="ForStatement"; ASPECT=WriteBodyAfterMatchWith; STATUS=TESTED; TEST=tests/test_sonny6613_match_with_for_write.zig; OWNER=engine; UPDATED=2026-11-15
@@ -176,7 +606,7 @@ fn executeMatchWithFor(allocator: std.mem.Allocator, q: ast.Query, fr: ast.ForSt
 /// runs any part: a WITH that aggregates, is DISTINCT or windowed reads
 /// every row (`chainStageRows`), a last RETURN aggregates over all of them
 /// (`chainFinalAggregate`), its DISTINCT, ORDER BY and window apply to all.
-/// The body ran once per element (`executeForBody`), each of those over one
+/// The body ran once per element (`executeForWithBindings`), each of those over one
 /// element's rows, and after a WITH it read only the WITH's first row.
 /// The statement's context is the active one while it runs, as
 /// `executeQueryWithContext` makes it: the per-row parts read the session's
@@ -187,6 +617,14 @@ pub fn runReadForBody(allocator: std.mem.Allocator, for_stmt: ast.ForStatement, 
     defer execution.popActiveContext(prev_ctx);
     const table = try statement_handlers.forTableResult(allocator, for_stmt, in_columns, in_rows, context);
     return continueChain(allocator, table, body, context);
+}
+
+/// `query`, with the rest of its chain, over the rows of `table` (consumed).
+pub fn runOverTable(allocator: std.mem.Allocator, table: ExecutionResult, query: *ast.Query, context: ExecutionContext) anyerror!ExecutionResult {
+    const prev_ctx = execution.pushActiveContext(&context);
+    defer execution.popActiveContext(prev_ctx);
+    if (query.for_statement == null and !write_shape.partWrites(query.*)) return partOverTable(allocator, table, query.*, context);
+    return continueChain(allocator, table, query, context);
 }
 
 /// SONNY-3046: move the graph entities `src` tracks into `dst`, which then
@@ -306,6 +744,95 @@ fn isStarItem(item: ast.ReturnItem) bool {
     return item.expr == .Ident and std.mem.eql(u8, item.expr.Ident.orig, "*");
 }
 
+/// The names `outer` reads `body`'s `columns` by.
+fn namesBoundBy(arena: std.mem.Allocator, body: *const ast.Query, outer: ast.Query, columns: [][]const u8) ![][]const u8 {
+    // A `*` there shows the columns under their own names. Past a WITH the
+    // RETURN's `*` shows the WITH's names instead.
+    const projection = if (outer.with_clause) |wc| wc.items else outer.ret.items;
+    for (projection) |item| if (isStarItem(item)) return columns;
+    var last = body;
+    while (last.next_query) |next| last = next;
+    if (last.ret.items.len != columns.len) return columns;
+    const names = try arena.dupe([]const u8, columns);
+    for (last.ret.items, names) |item, *name| {
+        const bound = item.boundName();
+        if (item.alias == null and !std.mem.eql(u8, bound, "expr") and !isStarItem(item)) name.* = bound;
+    }
+    return names;
+}
+
+/// `RETURN *` after a MATCH or a LET: the variables they (or the WITH) name. The
+/// executors read `*` as a variable, and answered one NULL column.
+fn expandReturnStar(arena: std.mem.Allocator, q: ast.Query) !ast.Query {
+    if (q.next_query != null) return expandChainReturnStar(arena, q);
+    if (q.for_statement != null or q.call_clause != null or q.initial_call_subquery != null) return q;
+    if (q.match.chains.len == 0 and q.let_bindings.len == 0 and q.with_clause == null) return q;
+    if (!hasStar(q.ret.items)) return q;
+    const names = try namesAtReturn(arena, q, &.{});
+    if (names.len == 0) return q;
+    var spelled = q;
+    spelled.ret.items = try spelledOutStar(arena, q.ret.items, names);
+    return spelled;
+}
+
+/// The variables the RETURN of `part` reads, `incoming` being those of the
+/// rows it runs over: its last WITH's names, or those that came in (or that
+/// the WITH before its pattern names) and those its LETs and its pattern bind.
+pub fn namesAtReturn(arena: std.mem.Allocator, part: ast.Query, incoming: []const []const u8) ![]const []const u8 {
+    if (part.with_clause != null and !part.is_initial_with) return partOutputNames(arena, part, incoming);
+    var names: std.ArrayList([]const u8) = .empty;
+    try names.appendSlice(arena, try namesBeforePattern(arena, part, incoming));
+    for (part.let_bindings) |binding| try appendNameOnce(arena, &names, binding.variable);
+    try appendPatternNames(arena, &names, part);
+    for (part.inline_let_bindings) |binding| try appendNameOnce(arena, &names, binding.variable);
+    return names.items;
+}
+
+/// The names of the WITH that starts `part`, or `incoming`.
+fn namesBeforePattern(arena: std.mem.Allocator, part: ast.Query, incoming: []const []const u8) error{OutOfMemory}![]const []const u8 {
+    const initial = part.initial_with orelse (if (part.is_initial_with) part.with_clause else null) orelse return incoming;
+    var alone = part;
+    alone.with_clause = initial;
+    alone.is_initial_with = false;
+    alone.initial_with = null;
+    alone.match = .{ .chains = &.{} };
+    alone.path_variable = null;
+    alone.inline_let_bindings = &.{};
+    return partOutputNames(arena, alone, incoming);
+}
+
+fn hasStar(items: []const ast.ReturnItem) bool {
+    for (items) |item| if (isStarItem(item)) return true;
+    return false;
+}
+
+/// `RETURN *` of a chain's last part: what the parts before it pass on, and
+/// what it binds itself. A chain with a FOR or a CALL is left as it is.
+fn expandChainReturnStar(arena: std.mem.Allocator, q: ast.Query) !ast.Query {
+    var incoming: []const []const u8 = &.{};
+    var last = &q;
+    while (true) {
+        if (last.for_statement != null or last.call_clause != null or last.initial_call_subquery != null) return q;
+        const next = last.next_query orelse break;
+        incoming = try partOutputNames(arena, last.*, incoming);
+        last = next;
+    }
+    if (!hasStar(last.ret.items)) return q;
+    const names = try namesAtReturn(arena, last.*, incoming);
+    if (names.len == 0) return q;
+    // The parts are the statement's: the path to the last one is copied.
+    var spelled = q;
+    var copy = &spelled;
+    while (copy.next_query) |next| {
+        const part = try arena.create(ast.Query);
+        part.* = next.*;
+        copy.next_query = part;
+        copy = part;
+    }
+    copy.ret.items = try spelledOutStar(arena, copy.ret.items, names);
+    return spelled;
+}
+
 // CANARY: REQ=REQ-SONNY-3046-WITH-BOUND-JOIN; FEATURE="ChainedMatchJoin"; ASPECT=WithStar; STATUS=TESTED; TEST=tests/test_sonny3046_with_bound_variable_join.zig; OWNER=engine; UPDATED=2026-11-11
 /// SONNY-3388: `q` with a `WITH *` spelled out: every variable the part can
 /// see (`carried`, the row it reads from, and its pattern's), each under its
@@ -321,8 +848,14 @@ fn expandWithStar(arena: std.mem.Allocator, q: ast.Query, carried: []const []con
     } else false;
     if (!has_star) return q;
     var names: std.ArrayList([]const u8) = .empty;
-    for (carried) |n| try appendNameOnce(arena, &names, n);
-    try appendPatternNames(arena, &names, q);
+    if (q.is_initial_with) {
+        // The pattern and the LET come after it.
+        for (carried) |n| try appendNameOnce(arena, &names, n);
+    } else {
+        for (try namesBeforePattern(arena, q, carried)) |n| try appendNameOnce(arena, &names, n);
+        try appendPatternNames(arena, &names, q);
+        for (q.inline_let_bindings) |binding| try appendNameOnce(arena, &names, binding.variable);
+    }
     var items: std.ArrayList(ast.ReturnItem) = .empty;
     for (names.items) |n| {
         // An item of the WITH under the same name replaces it.
@@ -333,24 +866,28 @@ fn expandWithStar(arena: std.mem.Allocator, q: ast.Query, carried: []const []con
     }
     for (wc.items) |item| if (!isStarItem(item)) try items.append(arena, item);
     var expanded = q;
-    expanded.with_clause = .{ .items = items.items, .distinct = wc.distinct };
+    var spelled_out = wc;
+    spelled_out.items = items.items;
+    expanded.with_clause = spelled_out;
     // The chain's parts keep a copy of the WITH's items as their RETURN.
     if (q.ret.items.ptr == wc.items.ptr) expanded.ret = .{ .items = items.items, .distinct = q.ret.distinct };
     return expanded;
 }
 
 /// The names `part` passes on to the part after it: its WITH's (or, for
-/// NEXT, its RETURN's) items, a `*` standing for `incoming` and the
-/// pattern's variables.
-fn partOutputNames(arena: std.mem.Allocator, part: ast.Query, incoming: []const []const u8) ![]const []const u8 {
+/// NEXT, its RETURN's) items, a `*` standing for `incoming` (or the names of
+/// the WITH that starts the part), the pattern's variables and the LET's.
+fn partOutputNames(arena: std.mem.Allocator, part: ast.Query, incoming: []const []const u8) error{OutOfMemory}![]const []const u8 {
     const items = if (part.with_clause) |wc| wc.items else part.ret.items;
     var names: std.ArrayList([]const u8) = .empty;
     for (items) |item| {
         if (isStarItem(item)) {
-            for (incoming) |n| try appendNameOnce(arena, &names, n);
+            const before = if (part.is_initial_with) incoming else try namesBeforePattern(arena, part, incoming);
+            for (before) |n| try appendNameOnce(arena, &names, n);
             try appendPatternNames(arena, &names, part);
+            if (!part.is_initial_with) for (part.inline_let_bindings) |binding| try appendNameOnce(arena, &names, binding.variable);
         } else {
-            try appendNameOnce(arena, &names, item.alias orelse execution.getExpressionNameFromAst(item.expr));
+            try appendNameOnce(arena, &names, item.boundName());
         }
     }
     return names.items;
@@ -370,8 +907,10 @@ fn collectChainRows(allocator: std.mem.Allocator, current_result: *ExecutionResu
         rows.deinit(allocator);
         if (entities) |e| e.deinit();
     }
+    var region = RowRegion.init(allocator);
+    defer region.deinit();
     for (current_result.rows) |row| {
-        var next = try executeQueryChainWithBindings(allocator, head.*, context, current_result.columns, row);
+        var next = try runForRow(allocator, &region, head.*, context, current_result.columns, row);
         defer next.deinit(allocator);
         if (!next.owns_value_memory) owns = false;
         try rows.ensureUnusedCapacity(allocator, next.rows.len);
@@ -457,7 +996,7 @@ fn chainFinalAggregate(allocator: std.mem.Allocator, current_result_in: Executio
     }
     const items = try aa.alloc(ast.ReturnItem, @max(names.items.len, 1));
     if (names.items.len == 0) {
-        items[0] = .{ .expr = .{ .Int = 1 }, .alias = "__row" };
+        items[0] = .{ .expr = .{ .Int = 1 }, .alias = "\x00row" };
     } else {
         for (names.items, items) |n, *item| item.* = .{ .expr = .{ .Ident = .{ .orig = n, .cnf = n } }, .alias = null };
     }
@@ -488,7 +1027,7 @@ fn stageOf(q: *const ast.Query) ?ast.WithClause {
     if (q.with_clause) |wc| return wc;
     const projection_only = q.next_query != null and q.ret.items.len > 0 and
         q.match.chains.len == 0 and q.filter_clause == null and q.group_by == null and q.having == null and
-        q.unwind_clause == null and q.call_clause == null and q.for_statement == null;
+        q.call_clause == null and q.for_statement == null;
     if (!projection_only) return null;
     return .{
         .items = q.ret.items,
@@ -502,13 +1041,13 @@ fn stageOf(q: *const ast.Query) ?ast.WithClause {
 }
 
 /// SONNY-6540 item 5: whether `q`'s projection (`stageOf`) needs every row
-/// reaching the part at once: an aggregate, a GROUP BY, DISTINCT, or a SKIP /
-/// LIMIT. Run per row of the part before it, each of those was computed over
+/// reaching the part at once: an aggregate, a GROUP BY, DISTINCT, an ORDER BY,
+/// or a SKIP / LIMIT. Run per row of the part before it, each of those was computed over
 /// that row's rows alone.
 fn isStagePart(q: *const ast.Query) bool {
     const stage = stageOf(q) orelse return false;
     for (stage.items) |item| if (return_and_sorting.isAggregationExpr(item.expr)) return true;
-    return stage.distinct or stage.limit != null or stage.offset != null or stage.limit_param != null or stage.offset_param != null or
+    return stage.distinct or stage.order_by != null or stage.limit != null or stage.offset != null or stage.limit_param != null or stage.offset_param != null or
         q.withStageGroupBy() != null;
 }
 
@@ -564,7 +1103,7 @@ fn chainStageRows(allocator: std.mem.Allocator, current_result_in: ExecutionResu
     try appendPatternNames(aa, &names, last.*);
     const items = try aa.alloc(ast.ReturnItem, @max(names.items.len, 1));
     if (names.items.len == 0) {
-        items[0] = .{ .expr = .{ .Int = 1 }, .alias = "__row" };
+        items[0] = .{ .expr = .{ .Int = 1 }, .alias = "\x00row" };
     } else {
         for (names.items, items) |n, *item| item.* = .{ .expr = .{ .Ident = .{ .orig = n, .cnf = n } }, .alias = null };
     }
@@ -618,8 +1157,10 @@ fn initialStageThenPart(allocator: std.mem.Allocator, current_result_in: Executi
         prev_copy.?.next_query = null;
         var collected: ChainRows = .{ .allocator = allocator };
         defer collected.deinit();
+        var region = RowRegion.init(allocator);
+        defer region.deinit();
         for (current_result.rows) |row| {
-            try collected.take(try executeQueryChainWithBindings(allocator, head.?.*, context, current_result.columns, row));
+            try collected.take(try runForRow(allocator, &region, head.?.*, context, current_result.columns, row));
         }
         try adoptEntities(&collected.entities, current_result.owned_graph_entities);
         current_result.owned_graph_entities = null;
@@ -640,7 +1181,7 @@ fn initialStageThenPart(allocator: std.mem.Allocator, current_result_in: Executi
     errdefer staged.deinit(allocator);
 
     // The part without its WITH, per row of the stage.
-    try lendStageValues(allocator, &staged);
+    try value_utilities.lendResultValues(allocator, &staged);
     const rest = try aa.create(ast.Query);
     rest.* = stage_part.*;
     rest.with_clause = null;
@@ -648,30 +1189,6 @@ fn initialStageThenPart(allocator: std.mem.Allocator, current_result_in: Executi
     rest.initial_with = null;
     rest.initial_where = null;
     return continueChain(allocator, staged, rest, context);
-}
-
-/// SONNY-6540 item 5: a stage's rows for the rest of the chain, which reads
-/// a part's values in place and frees only its arrays (`releasePart`), so
-/// the rows it returns may still read them. Under the statement's scratch
-/// arena (every transport installs one, GAP-0755) the values move to it and
-/// live until the response is sent; without one they stay the result's.
-fn lendStageValues(allocator: std.mem.Allocator, result: *ExecutionResult) !void {
-    const scratch = query_arena.currentScratchAllocator() orelse return;
-    var total: usize = 0;
-    for (result.rows) |row| total += row.len;
-    const copies = try scratch.alloc(Value, total);
-    var at: usize = 0;
-    for (result.rows) |row| for (row) |cell| {
-        copies[at] = try value_utilities.duplicateValue(scratch, cell);
-        at += 1;
-    };
-    at = 0;
-    for (result.rows) |row| for (row) |*cell| {
-        if (result.owns_value_memory) value_utilities.freeValue(allocator, cell.*);
-        cell.* = copies[at];
-        at += 1;
-    };
-    result.owns_value_memory = false;
 }
 
 /// SONNY-6540 item 5: the last part's RETURN over the rows of its WITH
@@ -704,7 +1221,16 @@ pub fn executeQueryChain(allocator: std.mem.Allocator, current_query: ast.Query,
     var current_query_standalone = try expandWithStar(star_arena.allocator(), current_query, &.{});
     current_query_standalone.next_query = null;
 
-    const first_result = try executeQueryWithContext(allocator, current_query_standalone, context);
+    var first_result = try executeQueryWithContext(allocator, current_query_standalone, context);
+    // The one row of a LET, or the rows of a MATCH that copies of a value of
+    // the WITH or LET before it are in. The chain frees no value of a part,
+    // whose later rows may read it: a list or a map stayed allocated.
+    const from_value = current_query.initial_with != null or current_query.is_initial_with or
+        (current_query.match.chains.len == 0 and current_query.call_clause == null and current_query.initial_call_subquery == null);
+    if (first_result.owns_value_memory and from_value) {
+        errdefer first_result.deinit(allocator);
+        try value_utilities.lendResultValues(allocator, &first_result);
+    }
     return continueChain(allocator, first_result, next_query_ptr, context);
 }
 
@@ -715,9 +1241,17 @@ fn continueChain(allocator: std.mem.Allocator, current_result_in: ExecutionResul
     // SONNY-6498: the first part's result, until a path below consumes it.
     var current_live = true;
     errdefer if (current_live) current_result.deinit(allocator);
-    if (try forAfterPart(allocator, next_query_ptr.*, current_result, context)) |result| {
+    if (try forAfterPart(allocator, next_query_ptr.*, &current_result, context)) |result| {
         current_live = false;
         return result;
+    }
+    if (readsWholeTable(next_query_ptr)) {
+        current_live = false;
+        return partOverTable(allocator, current_result, next_query_ptr.*, context);
+    }
+    if (laterTablePart(next_query_ptr)) |table_part| {
+        current_live = false;
+        return chainThenTablePart(allocator, current_result, next_query_ptr, table_part, context);
     }
 
     // CANARY(memory-safety): Validate current_result structure before accessing
@@ -764,7 +1298,7 @@ fn continueChain(allocator: std.mem.Allocator, current_result_in: ExecutionResul
         var staged = try chainStageRows(allocator, current_result, next_query_ptr, stage_part, context);
         const rest = stage_part.next_query orelse return finishStagePart(allocator, staged, stage_part.*, context);
         errdefer staged.deinit(allocator);
-        try lendStageValues(allocator, &staged);
+        try value_utilities.lendResultValues(allocator, &staged);
         return continueChain(allocator, staged, rest, context);
     }
 
@@ -776,9 +1310,15 @@ fn continueChain(allocator: std.mem.Allocator, current_result_in: ExecutionResul
         return chainFinalAggregate(allocator, current_result, next_query_ptr, context);
     }
 
-    // If current result has no rows, still execute next query once with empty bindings
+    // CANARY: REQ=REQ-AUDIT-CHAIN-EMPTY-TABLE; FEATURE="LinearComposition"; ASPECT=NoIncomingRow; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-22
+    // No row reaches the next part, so none leaves it (an aggregate over no
+    // rows is above): it runs once, with nothing bound, for its column names
+    // only. Its rows were returned: `FOR i IN [] MATCH (n) RETURN n` answered
+    // every node.
     if (current_result.rows.len == 0) {
-        const next_result = try executeQueryChainWithBindings(allocator, next_query_ptr.*, context, &.{}, &.{});
+        var next_result = try executeQueryChainWithBindings(allocator, next_query_ptr.*, context, &.{}, &.{});
+        errdefer next_result.deinit(allocator);
+        try execution.applyRowWindow(allocator, &next_result, 0, 0);
         current_live = false;
         releasePart(allocator, &current_result);
         return next_result;
@@ -789,6 +1329,8 @@ fn continueChain(allocator: std.mem.Allocator, current_result_in: ExecutionResul
     // SONNY-6498: collected by `ChainRows`, which owns what it took.
     var collected: ChainRows = .{ .allocator = allocator };
     defer collected.deinit();
+    var region = RowRegion.init(allocator);
+    defer region.deinit();
 
     for (current_result.rows) |current_row| {
         // Create parameter bindings from current row
@@ -818,7 +1360,7 @@ fn continueChain(allocator: std.mem.Allocator, current_result_in: ExecutionResul
         }
 
         // Execute the next query with these bindings as an initial environment
-        try collected.take(try executeQueryChainWithBindings(allocator, next_query_with_bindings, context, param_names.items, param_values.items));
+        try collected.take(try runForRow(allocator, &region, next_query_with_bindings, context, param_names.items, param_values.items));
     }
 
     // The rows hold the first part's nodes and relationships too.
@@ -858,6 +1400,18 @@ fn continueChain(allocator: std.mem.Allocator, current_result_in: ExecutionResul
     return result;
 }
 
+/// `q` for one incoming row. Unless it writes, what it took to run is freed,
+/// and what the result holds is charged to the statement (`RowRegion`).
+fn runForRow(allocator: std.mem.Allocator, region: *RowRegion, q: ast.Query, context: ExecutionContext, names: []const []const u8, row: []const Value) anyerror!ExecutionResult {
+    if (query_traits.isQueryMutating(&q)) return executeQueryChainWithBindings(allocator, q, context, names, row);
+    region.enter();
+    errdefer region.abandon();
+    var result = try executeQueryChainWithBindings(allocator, q, context, names, row);
+    errdefer result.deinit(allocator);
+    try region.leave(&result);
+    return result;
+}
+
 // Helper function to execute a query with pre-existing bindings from a previous query
 fn executeQueryChainWithBindings(allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext, binding_names: []const []const u8, binding_values: []const Value) anyerror!ExecutionResult {
     // Check if this query also has a next_query (multi-level chaining)
@@ -874,7 +1428,7 @@ fn executeQueryChainWithBindings(allocator: std.mem.Allocator, q: ast.Query, con
         // SONNY-6498: as in `executeQueryChain`.
         var current_live = true;
         errdefer if (current_live) current_result.deinit(allocator);
-        if (try forAfterPart(allocator, next_query_ptr.*, current_result, context)) |result| {
+        if (try forAfterPart(allocator, next_query_ptr.*, &current_result, context)) |result| {
             current_live = false;
             return result;
         }
@@ -919,6 +1473,8 @@ fn executeQueryChainWithBindings(allocator: std.mem.Allocator, q: ast.Query, con
         // SONNY-6498: collected by `ChainRows`, which owns what it took.
         var collected: ChainRows = .{ .allocator = allocator };
         defer collected.deinit();
+        var region = RowRegion.init(allocator);
+        defer region.deinit();
 
         for (current_result.rows) |current_row| {
             // Validate that current_row length matches columns length
@@ -942,7 +1498,7 @@ fn executeQueryChainWithBindings(allocator: std.mem.Allocator, q: ast.Query, con
                 try param_values.append(allocator, col_value);
             }
 
-            try collected.take(try executeQueryChainWithBindings(allocator, next_query_ptr.*, context, param_names.items, param_values.items));
+            try collected.take(try runForRow(allocator, &region, next_query_ptr.*, context, param_names.items, param_values.items));
         }
 
         // The rows hold this part's nodes and relationships too.
@@ -1092,13 +1648,7 @@ pub fn executeQueryWithBindingsImpl(allocator: std.mem.Allocator, q: ast.Query, 
 
             for (with_clause.items) |item| {
                 const val = try eval.evalExpr(lent, item.expr, env_for_with);
-                // Use alias if present, otherwise try to get identifier name from expression
-                const name = if (item.alias) |alias|
-                    alias
-                else if (item.expr == .Ident)
-                    item.expr.Ident.orig
-                else
-                    "?column?";
+                const name = item.boundName();
                 with_names.appendAssumeCapacity(name);
                 with_values.appendAssumeCapacity(val);
             }
@@ -1118,7 +1668,7 @@ pub fn executeQueryWithBindingsImpl(allocator: std.mem.Allocator, q: ast.Query, 
 
         // Check WHERE clause - if it evaluates to false, return empty result
         if (q.where_clause) |where_expr| {
-            const where_result = try eval.evalExpr(allocator, where_expr, env);
+            const where_result = try eval.evalCondition(where_expr, env);
             const passes_filter = switch (where_result) {
                 .Bool => |b| b,
                 else => false,
@@ -1181,7 +1731,7 @@ pub fn executeQueryWithBindingsImpl(allocator: std.mem.Allocator, q: ast.Query, 
 
         // Check WHERE clause first - if it evaluates to false, return empty result
         if (q.where_clause) |where_expr| {
-            const where_result = try eval.evalExpr(allocator, where_expr, env);
+            const where_result = try eval.evalCondition(where_expr, env);
             const passes_filter = switch (where_result) {
                 .Bool => |b| b,
                 else => false,
@@ -1232,7 +1782,7 @@ pub fn executeQueryWithBindingsImpl(allocator: std.mem.Allocator, q: ast.Query, 
     if (write_shape.bindsInitialWithRead(q)) return executeWithInitialWith(allocator, q, context, combined.names, combined.values, .query);
     // Extract current graph from session context for graph-isolated query execution
     const current_graph = if (context.session_state) |session| session.graph else null;
-    return executeMatchQueryImpl(allocator, q, combined.names, combined.values, &.{}, current_graph);
+    return executeMatchQueryImpl(allocator, q, combined.names, combined.values, q.inline_let_bindings, current_graph);
 }
 
 /// Execute a Common Table Expression (CTE) and return its result as a Value.
@@ -1282,6 +1832,13 @@ fn executeCTE(
                 try working_rows.append(allocator, row);
             }
 
+            // UNION keeps a row not seen before (22.12), by `RowSet`'s key.
+            var seen = set_operations.RowSet.init(allocator);
+            defer seen.deinit();
+            if (!rec.union_all) for (anchor_result.rows) |row| {
+                (try seen.copies(row)).left = 1;
+            };
+
             const columns = anchor_result.columns;
             const max_depth: u32 = RECURSIVE_CTE_MAX_ITERATIONS;
             var iteration: u32 = 0;
@@ -1289,6 +1846,7 @@ fn executeCTE(
             // Iterate: execute recursive term with working set as the CTE reference
             while (working_rows.items.len > 0 and iteration < max_depth) {
                 iteration += 1;
+                try read_budget.check();
 
                 // Build the CTE value from current working rows for self-reference
                 const working_result = ExecutionResult{
@@ -1320,16 +1878,12 @@ fn executeCTE(
                 if (rec_result.rows.len == 0) break;
 
                 for (rec_result.rows) |row| {
+                    try read_budget.check();
                     if (!rec.union_all) {
                         // UNION: skip duplicate rows
-                        var is_dup = false;
-                        for (all_rows.items) |existing| {
-                            if (rowsEqual(row, existing)) {
-                                is_dup = true;
-                                break;
-                            }
-                        }
-                        if (is_dup) continue;
+                        const c = try seen.copies(row);
+                        if (c.left != 0) continue;
+                        c.left = 1;
                     }
                     try working_rows.append(allocator, row);
                     try all_rows.append(allocator, row);
@@ -1363,25 +1917,6 @@ fn cteResultToValue(allocator: std.mem.Allocator, result: ExecutionResult) !Valu
     return .{ .List = rows };
 }
 
-/// Check if two value rows are equal (for UNION deduplication in recursive CTEs).
-fn rowsEqual(a: []const Value, b: []const Value) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |av, bv| {
-        if (!valuesEqual(av, bv)) return false;
-    }
-    return true;
-}
-
-/// Whether two values are not distinct (CTE UNION dedup).
-/// SONNY-738: UNION drops a row that is not distinct from one it has
-/// (ISO/IEC 39075:2024 22.12): numbers by value, lists by their elements,
-/// two nulls not distinct. Values of different types were always distinct
-/// here and a decimal never equalled itself, so `1.0` repeated a recursive
-/// UNION until its iteration cap.
-fn valuesEqual(a: Value, b: Value) bool {
-    return execution.valuesEqual(a, b);
-}
-
 // CANARY: REQ=REQ-SONNY-3248-LET-SCOPE; FEATURE="ParameterBinding"; ASPECT=LetShadowsRequest; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist_r4b.zig; OWNER=engine; UPDATED=2026-09-29
 /// SONNY-3248: bind each `LET $x = <expr>` of `lets` among the parameters
 /// (`names`, `values`), in order, each evaluated with the parameters and the
@@ -1400,7 +1935,9 @@ pub fn bindLetParams(allocator: std.mem.Allocator, lets: []const ast.LetBinding,
             .allocator = allocator,
             .exec_context = exec_ctx,
         };
-        const value = try eval.evalExpr(allocator, binding.value, let_env);
+        // The statement's (`lentAllocator`), as a FOR's list is: `LET $p = [1]
+        // ...` leaked the list on every run.
+        const value = try eval.evalExpr(value_utilities.lentAllocator(allocator), binding.value, let_env);
         for (names.items, 0..) |name, i| {
             if (std.mem.eql(u8, name, binding.variable)) {
                 values.items[i] = value;
@@ -1420,7 +1957,10 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
     // none, so `MATCH (n) WITH * RETURN n.t` answered NULL.
     var star_arena = std.heap.ArenaAllocator.init(allocator);
     defer star_arena.deinit();
-    const q = if (q_in.next_query == null and !q_in.is_initial_with) try expandWithStar(star_arena.allocator(), q_in, &.{}) else q_in;
+    var q = if (q_in.next_query == null and !q_in.is_initial_with) try expandWithStar(star_arena.allocator(), q_in, &.{}) else q_in;
+    q = try expandReturnStar(star_arena.allocator(), q);
+    // Here too, before the planned read takes the patterns.
+    q = try match_operations.mergeRepeatedNodes(star_arena.allocator(), q) orelse q;
     const prev_ctx = execution.pushActiveContext(&context);
     defer execution.popActiveContext(prev_ctx);
 
@@ -1552,8 +2092,9 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
     // without a MATCH) still keeps the GAP-ENT-0040 write budget below, so the
     // two scopes still never coexist.
     // SONNY-3040: a chained part's CREATE or MERGE runs as MATCH ... CREATE
-    // or MERGE (`chainedWriteAsOneQuery`): a write too.
-    const chain_writes = q.next_query != null and query_traits.isQueryMutating(&q);
+    // or MERGE (`chainedWriteAsOneQuery`): a write too, and so is a WITH ..
+    // FOR whose body writes.
+    const chain_writes = (q.next_query != null or q.for_statement != null) and query_traits.isQueryMutating(&q);
     const write_carrying = q.set_clauses.len > 0 or q.remove_clauses.len > 0 or
         q.delete_items.len > 0 or q.create_pattern != null or q.merge_statement != null or chain_writes;
     // SONNY-6747: a write query's nested queries (chained parts, CALL bodies)
@@ -1561,11 +2102,10 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
     const write_window: ?read_budget.WriteWindow = if (write_carrying) read_budget.beginWriteWindow() else null;
     defer if (write_window) |w| read_budget.endWriteWindow(w);
     var read_scope = read_budget.Scope.init();
-    const read_scope_active = !write_carrying and !read_budget.inWriteWindow() and
-        (read_scope.budget_bytes != read_budget.unlimited or
-            read_scope.cancel != null or read_scope.watchdog_cancel != null);
-    if (read_scope_active) read_budget.beginScope(&read_scope);
+    var read_wrapper: read_budget.MeteredAllocator = .{ .inner = allocator };
+    const read_scope_active = !write_carrying and read_budget.beginStatementScope(&read_scope);
     defer if (read_scope_active) read_budget.endScope(&read_scope);
+    const read_metered = if (read_scope_active) read_budget.meter(&read_scope, &read_wrapper, allocator) else allocator;
 
     if (q.match.chains.len > 0) {
         const count_pushdown_tenant = try tenancy.resolveTenantFilter(context.tenant_id);
@@ -1637,8 +2177,7 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
             // T5: the planned-read materializer runs on the metered allocator.
             // Its per-row loops also poll read_budget.check(); the allocator is
             // the hard backstop for any un-instrumented allocation path.
-            var read_metered = read_budget.MeteredAllocator{ .inner = allocator };
-            const planned_opt = planned_read_runtime.executeIfSupported(read_metered.allocator(), &q, context, param_names.items, param_values.items) catch |err| {
+            const planned_opt = planned_read_runtime.executeIfSupported(read_metered, &q, context, param_names.items, param_values.items) catch |err| {
                 if (read_scope.exceeded and err == error.OutOfMemory) return error.ReadQueryBudgetExceeded;
                 return err;
             };
@@ -1686,6 +2225,7 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
             q.create_pattern != null or q.merge_statement != null or chain_writes);
     if (budget_write_carrying) {
         var budget_scope = write_budget.Scope.init();
+        var metered: write_budget.MeteredAllocator = .{ .inner = allocator };
         const meter = budget_scope.budget_bytes != write_budget.unlimited;
         // SONNY-1841: install the write scope whenever the budget is finite OR a
         // per-stream/watchdog cancel source is present — a write-carrying
@@ -1695,13 +2235,13 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
         // when the budget is finite; a cancel-only scope runs on the caller's
         // allocator (no MeteredAllocator wrapper, so no repoint is needed).
         const scope_active = meter or
-            budget_scope.cancel != null or budget_scope.watchdog_cancel != null;
+            budget_scope.cancel != null or budget_scope.watchdog_cancel != null or
+            budget_scope.statement_cancel != null;
         if (scope_active) {
             write_budget.beginScope(&budget_scope);
             defer write_budget.endScope(&budget_scope);
             if (meter) {
-                var metered = write_budget.MeteredAllocator{ .inner = allocator };
-                var result = executeLegacyQueryWithResolvedParams(metered.allocator(), q, context, param_names.items, param_values.items) catch |err| {
+                var result = runQueryParts(write_budget.meter(&budget_scope, &metered, allocator), q, context, param_names.items, param_values.items) catch |err| {
                     if (budget_scope.exceeded and err == error.OutOfMemory) return error.WriteQueryBudgetExceeded;
                     return err;
                 };
@@ -1729,8 +2269,7 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
     // T5: legacy READ dispatch runs metered under the read scope (its
     // candidate loops poll read_budget.check() next to the write polls).
     if (read_scope_active) {
-        var legacy_metered = read_budget.MeteredAllocator{ .inner = allocator };
-        var legacy_result = executeLegacyQueryWithResolvedParams(legacy_metered.allocator(), q, context, param_names.items, param_values.items) catch |err| {
+        var legacy_result = runQueryParts(read_metered, q, context, param_names.items, param_values.items) catch |err| {
             if (read_scope.exceeded and err == error.OutOfMemory) return error.ReadQueryBudgetExceeded;
             return err;
         };
@@ -1745,6 +2284,12 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
     return executeLegacyQueryWithResolvedParams(allocator, q, context, param_names.items, param_values.items);
 }
 
+/// A query of several parts runs in a region of its own.
+fn runQueryParts(allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext, names: []const []const u8, values: []const Value) anyerror!ExecutionResult {
+    if (q.next_query == null and q.for_statement == null) return executeLegacyQueryWithResolvedParams(allocator, q, context, names, values);
+    return row_region.overStatement(allocator, executeLegacyQueryWithResolvedParams, .{ q, context, names, values });
+}
+
 /// T5 (GAP-ENT-0044): re-point allocator-CAPTURING result fields at the
 /// original allocator after a metered dispatch. The metered wrapper is a
 /// stack local of the dispatching frame; its PASS-THROUGH property makes all
@@ -1755,7 +2300,7 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
 /// through a dead vtable pointer (the 2 crashes the gap0044 regression
 /// caught). Audited capture sites: ExecutionResult.owned_graph_entities and
 /// ExecutionResult.variable_bindings; every other field is unmanaged.
-fn repointResultAllocators(result: *ExecutionResult, allocator: std.mem.Allocator) void {
+pub fn repointResultAllocators(result: *ExecutionResult, allocator: std.mem.Allocator) void {
     if (result.owned_graph_entities) |entities| entities.setAllocator(allocator);
     if (result.variable_bindings) |bindings| bindings.allocator = allocator;
     // A `Value.Map` in a result row is a managed std.StringHashMap that stored
@@ -1803,14 +2348,29 @@ pub fn executeLegacyQueryWithResolvedParams(
         return executeQueryChain(allocator, q, next_query_ptr, context);
     }
 
+    // CANARY: REQ=REQ-AUDIT-FOR-AFTER-WITH; FEATURE="WithClause"; ASPECT=WhereBeforeWith; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-22
+    // A read the planner does not take (row-level security, a graph with no
+    // storage engine) evaluated the WHERE before a WITH over the WITH's rows,
+    // where the MATCH's variables are gone: `MATCH (n) WHERE n.k < 3 WITH n.k
+    // AS k ...` kept no row.
+    if (q.pre_with_where != null and q.with_clause != null and !q.is_initial_with and q.match.chains.len != 0 and !query_traits.isQueryMutating(&q)) {
+        const graph = if (context.session_state) |session| session.graph else null;
+        const read = try match_operations.readPatternRows(allocator, q, resolved_param_names, resolved_param_values, q.inline_let_bindings, graph);
+        allocator.free(read.items);
+        var resolved = context;
+        resolved.query_param_names = resolved_param_names;
+        resolved.query_param_values = resolved_param_values;
+        return finishStagePart(allocator, read.rows, q, resolved);
+    }
+
     // CANARY: REQ=REQ-SONNY-3139-WRITE-SHAPES; FEATURE="WriteShapeValidator"; ASPECT=InitialWithBinding; STATUS=TESTED; TEST=tests/test_sonny3139_write_shapes.zig; OWNER=engine; UPDATED=2026-09-27
     // SONNY-3139 (C1): a part that writes after an initial WITH runs with the
     // WITH's values bound as parameters. The WITH was a projection applied
     // after the traversal had written every matched row (and its WHERE, which
     // was deferred past the WITH, dropped none of them).
     if (write_shape.bindsInitialWith(q)) return executeWithInitialWith(allocator, q, context, resolved_param_names, resolved_param_values, .legacy);
-    // SONNY-3144: a part that writes after an UNWIND runs once per element.
-    if (write_shape.unwindsEach(q)) return executeUnwindEach(allocator, q, context, resolved_param_names, resolved_param_values);
+
+    if (!read_shape.dispatcherCovers(q)) return headOverTable(allocator, q, context, resolved_param_names, resolved_param_values);
 
     // SONNY-3139: the executor the write-shape validator checked this part
     // against (`write_shape.table`).
@@ -2054,6 +2614,15 @@ pub fn executeLegacyQueryWithResolvedParams(
             defer call_result.deinit(allocator);
             try execution.applyQueryWindow(allocator, &call_result, body_window);
 
+            // The rest of the statement reads a column the body did not
+            // alias by the name its expression binds: `count` for
+            // `count(n)`, whose column is "count(n)". `*` shows the columns.
+            const body_columns = call_result.columns;
+            var bound_names = std.heap.ArenaAllocator.init(allocator);
+            defer bound_names.deinit();
+            call_result.columns = try namesBoundBy(bound_names.allocator(), call_subq, q, body_columns);
+            defer call_result.columns = body_columns;
+
             // CANARY: REQ=REQ-SONNY-3389-CALL-RETURN; FEATURE="CallSubquery"; ASPECT=SharedProjection; STATUS=TESTED; TEST=tests/test_sonny3184_optional_match_distinct_call.zig; OWNER=engine; UPDATED=2026-11-11
             // SONNY-3389, SONNY-3167: the rest of the statement over the
             // body's rows: the WITH (its GROUP BY and HAVING), its WHERE, then
@@ -2083,7 +2652,7 @@ pub fn executeLegacyQueryWithResolvedParams(
                         .allocator = allocator,
                         .exec_context = exec_ctx,
                     };
-                    const keep = switch (try eval.evalExpr(allocator, where_expr, env)) {
+                    const keep = switch (try eval.evalCondition(where_expr, env)) {
                         .Bool => |b| b,
                         else => false,
                     };
@@ -2106,7 +2675,12 @@ pub fn executeLegacyQueryWithResolvedParams(
             // body window above for a nested one. Applying it here too
             // skipped twice (`... RETURN k ORDER BY k SKIP 1 LIMIT 2`
             // answered one row).
-            return match_operations.projectReturnOverRows(allocator, q, input, param_names.items, param_values.items);
+            // `RETURN *`: the columns the body (or the WITH) passed on.
+            var star_names = std.heap.ArenaAllocator.init(allocator);
+            defer star_names.deinit();
+            var spelled = q;
+            spelled.ret.items = try spelledOutStar(star_names.allocator(), q.ret.items, input.columns);
+            return match_operations.projectReturnOverRows(allocator, spelled, input, param_names.items, param_values.items);
         },
 
         // Handle standalone WITH clause (e.g., WITH 5 AS x RETURN x)
@@ -2133,7 +2707,27 @@ pub fn executeLegacyQueryWithResolvedParams(
 
             // Check if there's a FOR statement to execute with WITH bindings
             if (q.for_statement) |for_stmt| {
-                return executeForWithBindings(allocator, for_stmt.*, with_result, context);
+                // The WITH's WHERE decides which of its rows the FOR extends.
+                if (q.initial_where) |where_expr| {
+                    // An initial WITH makes one row at most.
+                    std.debug.assert(with_result.rows.len <= 1);
+                    if (with_result.rows.len == 1) {
+                        const env = Env{
+                            .names = with_result.columns,
+                            .values = with_result.rows[0],
+                            .param_names = param_names.items,
+                            .param_values = param_values.items,
+                            .allocator = allocator,
+                            .exec_context = exec_ctx,
+                        };
+                        if (!truthy(try eval.evalCondition(where_expr, env))) try execution.applyRowWindow(allocator, &with_result, 0, 0);
+                    }
+                }
+                // The CTEs before the WITH are among the resolved parameters.
+                var for_context = context;
+                for_context.query_param_names = param_names.items;
+                for_context.query_param_values = param_values.items;
+                return executeForWithBindings(allocator, for_stmt.*, with_result, for_context);
             }
 
             // Now evaluate RETURN using the WITH results as environment
@@ -2167,16 +2761,8 @@ pub fn executeLegacyQueryWithResolvedParams(
             }
 
             // Get column names from RETURN clause (Phase 5.1.1 optimization: batch allocation)
-            var col_name_strings = try std.ArrayList([]const u8).initCapacity(allocator, q.ret.items.len);
-            defer col_name_strings.deinit(allocator);
-
-            for (q.ret.items) |item| {
-                const col_name = item.alias orelse switch (item.expr) {
-                    .Ident => |ident| ident.orig,
-                    else => "column",
-                };
-                try col_name_strings.append(allocator, col_name);
-            }
+            const col_names = try generateUniqueColumnNames(allocator, q.ret.items);
+            defer result_utils.freeColumnNames(allocator, col_names);
 
             // Each piece is the result's as soon as it is made, so an
             // error frees it (`errdefer result.deinit`).
@@ -2186,7 +2772,7 @@ pub fn executeLegacyQueryWithResolvedParams(
                 .flags = std.ArrayList([]const u8).empty,
             };
             errdefer result.deinit(allocator);
-            const col_result = try allocateColumnStrings(allocator, col_name_strings.items);
+            const col_result = try allocateColumnStrings(allocator, col_names);
             result.columns = col_result.columns;
             result.column_buffer = col_result.buffer;
             // The WITH's flags are the result's now.
@@ -2196,115 +2782,6 @@ pub fn executeLegacyQueryWithResolvedParams(
             // Apply ORDER BY if present
             // SONNY-2811: a key that fails to evaluate fails the sort.
             if (q.order_by) |order| try sortRows(allocator, &result, order);
-
-            return result;
-        },
-
-        // CANARY: REQ=REQ-GQL-UNWIND-001; FEATURE="UNWIND Clause"; ASPECT=Execution; STATUS=TESTED; TEST=geodetestlab/specs/gql_query_comprehensive.yml; OWNER=execution; UPDATED=2026-01-25
-        // Handle UNWIND clause: transforms a list into multiple rows
-        // UNWIND [1, 2, 3] AS x RETURN x  =>  rows with x=1, x=2, x=3
-        .unwind => {
-            const unwind = q.unwind_clause.?;
-            // Evaluate the list expression in an empty environment
-            const empty_env = Env{
-                .names = &.{},
-                .values = &.{},
-                .param_names = param_names.items,
-                .param_values = param_values.items,
-                .allocator = allocator,
-                .exec_context = exec_ctx,
-            };
-
-            const list_value = try eval.evalExpr(allocator, unwind.list_expr, empty_env);
-
-            // Extract list elements
-            const elements: []const Value = switch (list_value) {
-                .List => |l| l,
-                else => return error.UnwindRequiresList,
-            };
-
-            // Create result rows - one row per list element
-            var final_rows = try std.ArrayList([]Value).initCapacity(allocator, elements.len);
-            defer final_rows.deinit(allocator);
-
-            for (elements) |elem| {
-                // Create environment with the unwound variable
-                const unwind_names = [_][]const u8{unwind.variable};
-                const unwind_values = [_]Value{elem};
-                const unwind_env = Env{
-                    .names = &unwind_names,
-                    .values = &unwind_values,
-                    .param_names = param_names.items,
-                    .param_values = param_values.items,
-                    .allocator = allocator,
-                    .exec_context = exec_ctx,
-                };
-
-                // GAP-0859: apply the per-row WHERE filter BEFORE projecting RETURN
-                // items. Previously the UNWIND path ignored `q.where_clause`
-                // entirely, so a filtered UNWIND (e.g. the WHERE-bounded recursive
-                // term of a `WITH RECURSIVE` CTE) emitted every element and never
-                // terminated by predicate — it could only stop at the recursion
-                // iteration cap. The predicate is evaluated in the same environment
-                // the RETURN items see (the unwound variable bound). SONNY-6425:
-                // a row passes only when the WHERE is the Boolean True, as at every
-                // other WHERE site (ISO/IEC 39075 19.1 GR2; a non-zero Int counted
-                // as true here and at the CALL-path sites).
-                if (q.where_clause) |where_expr| {
-                    const where_result = try eval.evalExpr(allocator, where_expr, unwind_env);
-                    const passes_filter = switch (where_result) {
-                        .Bool => |b| b,
-                        .Null => false,
-                        else => false,
-                    };
-                    if (!passes_filter) continue;
-                }
-
-                // Evaluate RETURN items for this row
-                var return_row = try allocator.alloc(Value, q.ret.items.len);
-                for (q.ret.items, 0..) |item, i| {
-                    return_row[i] = try eval.evalExpr(allocator, item.expr, unwind_env);
-                }
-                try final_rows.append(allocator, return_row);
-            }
-
-            // Get column names from RETURN clause
-            var col_name_strings = try std.ArrayList([]const u8).initCapacity(allocator, q.ret.items.len);
-            defer col_name_strings.deinit(allocator);
-
-            for (q.ret.items) |item| {
-                const col_name = item.alias orelse switch (item.expr) {
-                    .Ident => |ident| ident.orig,
-                    else => "column",
-                };
-                try col_name_strings.append(allocator, col_name);
-            }
-
-            const col_result = try allocateColumnStrings(allocator, col_name_strings.items);
-
-            var result = ExecutionResult{
-                .columns = col_result.columns,
-                .rows = try final_rows.toOwnedSlice(allocator),
-                .flags = std.ArrayList([]const u8).empty,
-                .column_buffer = col_result.buffer,
-            };
-
-            // Apply ORDER BY if present
-            if (q.order_by) |order| {
-                sortRows(allocator, &result, order) catch |err| {
-                    // SONNY-2811: a key that fails to evaluate fails the sort.
-                    result.deinit(allocator);
-                    return err;
-                };
-            }
-
-            // Apply LIMIT if present (supports both literal and $param)
-            if (resolveLimitParam(q.limit, q.limit_param, param_names.items, param_values.items)) |lim| {
-                const end = @min(result.rows.len, lim);
-                if (end != result.rows.len) {
-                    try execution.applyRowWindow(allocator, &result, 0, end);
-                }
-            }
 
             return result;
         },
@@ -2417,7 +2894,7 @@ fn executeWithInitialWith(
     var runs = true;
     if (q.initial_where) |where_expr| {
         const env = Env{ .names = &.{}, .values = &.{}, .param_names = names, .param_values = values, .allocator = allocator, .exec_context = exec_ctx };
-        runs = truthy(try eval.evalExpr(allocator, where_expr, env));
+        runs = truthy(try eval.evalCondition(where_expr, env));
     }
     const offset_lit: ?usize = if (wc.offset) |o| @intCast(o) else null;
     const limit_lit: ?usize = if (wc.limit) |l| @intCast(l) else null;
@@ -2448,8 +2925,8 @@ fn executeWithInitialWith(
         },
     };
     errdefer result.deinit(allocator);
-    // `RETURN ids` (or `[ids]`, or an UNWIND element of it) returns the
-    // value: the result keeps it past the free above.
+    // `RETURN ids` (or `[ids]`) returns the value: the result keeps it past
+    // the free above.
     try ownIfHoldsEvaluated(allocator, &result, wc.items, values[0..n]);
     return result;
 }
@@ -2463,54 +2940,4 @@ fn ownIfHoldsEvaluated(allocator: std.mem.Allocator, result: *ExecutionResult, i
     for (items, values) |item, value| {
         if (value_utilities.rowsHoldEvaluated(result.rows, item.expr, value)) return value_utilities.ownResultValues(allocator, result);
     }
-}
-
-// CANARY: REQ=REQ-SONNY-3144-UNWIND-WRITES; FEATURE="WriteShapeValidator"; ASPECT=UnwindEach; STATUS=TESTED; TEST=tests/test_sonny3139_write_shapes.zig; OWNER=engine; UPDATED=2026-09-27
-/// SONNY-3144: a part that writes after an UNWIND (`write_shape.unwindsEach`)
-/// runs once per element, the element bound as a parameter, as a FOR body
-/// does. No executor honoured the UNWIND: `UNWIND [1, 2, 3] AS u CREATE (:U
-/// {u: u})` created one node with u null, and `... UNWIND l AS u MATCH (n)
-/// WHERE n.i = u SET ...` read u as null. The validator refused a RETURN that
-/// aggregates, is DISTINCT, or orders or windows the rows of all elements. A
-/// null list has no element.
-fn executeUnwindEach(
-    allocator: std.mem.Allocator,
-    q: ast.Query,
-    context: ExecutionContext,
-    resolved_param_names: []const []const u8,
-    resolved_param_values: []const Value,
-) anyerror!ExecutionResult {
-    const exec_ctx: *ExecutionContext = @constCast(&context);
-    const unwind = q.unwind_clause.?;
-    const env = Env{
-        .names = &.{},
-        .values = &.{},
-        .param_names = resolved_param_names,
-        .param_values = resolved_param_values,
-        .allocator = allocator,
-        .exec_context = exec_ctx,
-    };
-    const list_value = try eval.evalExpr(allocator, unwind.list_expr, env);
-    // SONNY-3148: a list the evaluation allocated (`UNWIND [5, 6] AS u`) was
-    // never freed. It is freed when every element has run; a result that
-    // still holds it (`RETURN u` of a list element) owns copies first.
-    defer value_utilities.freeEvaluatedValue(allocator, unwind.list_expr, list_value);
-    const elements: []const Value = switch (list_value) {
-        .List => |l| l,
-        .Null => &.{},
-        else => return error.UnwindRequiresList,
-    };
-    var body = q;
-    body.unwind_clause = null;
-    // Already evaluated into the resolved parameters.
-    body.let_bindings = &.{};
-    body.cte_list = null;
-    var body_ctx = context;
-    body_ctx.query_param_names = resolved_param_names;
-    body_ctx.query_param_values = resolved_param_values;
-    var result = try statement_handlers.executeQueryPerElement(allocator, unwind.variable, elements, &body, body_ctx);
-    errdefer result.deinit(allocator);
-    const list_item = [_]ast.ReturnItem{.{ .expr = unwind.list_expr, .alias = null }};
-    try ownIfHoldsEvaluated(allocator, &result, &list_item, &.{list_value});
-    return result;
 }

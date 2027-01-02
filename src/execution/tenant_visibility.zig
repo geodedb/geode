@@ -181,7 +181,7 @@
 //     `findShortestPath`, `countPatternMatches`, `executePatternComprehension`)
 //     is reached from `eval.zig:1860/1869/1880/1929`, i.e. from ordinary
 //     RETURN/WHERE evaluation, which a `tryParallelUnion` arm ALSO runs
-//     (`ArmJob.runnerEntry` -> `executeQueryNoLimitWithContext` -> the full
+//     (`ArmJob.runnerEntry` -> `executeSetOperand` -> the full
 //     query). So YES, these call sites can execute on a spawned arm thread —
 //     and measurement confirms it: a cold-store `WHERE EXISTS { (a)-[:R]->(:B) }`
 //     arm takes 300 declines through `countPatternMatches` ->

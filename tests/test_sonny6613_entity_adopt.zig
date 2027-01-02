@@ -78,3 +78,25 @@ test "SONNY-6613 item 5e: adopting into no tracker takes the tracker; adopting o
     try Tracker.adopt(&dst, other);
     try testing.expect(src.next == other and other.next == null);
 }
+
+test "a tracker that frees relationships in full never holds a copy that shares another's label and properties" {
+    const a = testing.allocator;
+    const Edge = geode.graph_store.Edge;
+    const full = try Tracker.init(a);
+    defer full.deinit();
+    full.destroy_node = &geode.execution.destroyOwnedNode;
+    full.destroy_edge = &geode.execution.destroyOwnedEdge;
+    const owned = try a.create(Edge);
+    owned.* = .{ .id = 1, .from_id = 2, .to_id = 3, .label = "", .properties = geode.graph_store.CompactPropertyMap.init(a), .graph_name = "", .tenant_id = "" };
+    full.trackEdge(owned) catch |err| {
+        a.destroy(owned);
+        return err;
+    };
+    owned.label = try a.dupe(u8, "KNOWS");
+    const first = try full.boxEdge(owned);
+    const second = try full.boxEdge(first);
+    try testing.expect(first != owned and first.label.ptr == owned.label.ptr and second.label.ptr == owned.label.ptr);
+    try testing.expectEqual(@as(usize, 1), full.edges.items.len);
+    try testing.expect(full.next.?.destroy_edge == null and full.next.?.next == null);
+    try testing.expectEqual(@as(usize, 2), full.next.?.edges.items.len);
+}

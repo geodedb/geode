@@ -1,0 +1,270 @@
+S	CREATE (:V0 {i: 1, k: 3, g: 1})
+S	CREATE (:V0 {i: 2, k: 0})
+S	CREATE (:V0 {i: 3, k: 3, g: 0})
+S	MATCH (a:V0 {i:3}),(b:V0 {i:3}) CREATE (a)-[:T0]->(b)
+S	MATCH (a:V0 {i:3}),(b:V0 {i:1}) CREATE (a)-[:T0]->(b)
+S	MATCH (a:V0 {i:2}),(b:V0 {i:1}) CREATE (a)-[:T0]->(b)
+Q	MATCH (a:V0), (b:V0) WHERE any(x2 IN [x1 IN [] | b.g] WHERE (coalesce(a.k, x2) > x2 OR x2 IS NOT NULL)) RETURN count(a.i) AS c, count(*) AS n	0, 0
+Q	MATCH (a:V0), (b:V0) WITH a, EXISTS { MATCH (a)-[:T0*0..1]-(s0:V0) WHERE NOT (a.i IS NOT NULL) } AS y, a WHERE NOT (a.i IS NOT NULL) RETURN a.i, y
+Q	CALL { MATCH (a:V0) WHERE a.k IS NOT NULL RETURN a.k, a.g AS y } RETURN y, k	0, 3|1, 3|null, 0
+Q	MATCH (a:V0) WHERE none(x3 IN range(1, 5) WHERE (coalesce(x3, x3) >= a.k AND a.g <> x3)) WITH a MATCH (a)-[:T0]->(b:V0) WHERE (a.k <= b.k AND a.i IS NOT NULL) LET b0 = a RETURN b0.i AS r0, b.i AS r1	2, 1
+Q	MATCH (a:V0), (b:V0) WHERE b.g <> b.i RETURN b.i AS r0, COUNT { MATCH (a), (s0:V0)-[:T0*1..2]->(s1:V0), (s1:V0)-[:T0*0..1]->(s1:V0) WHERE b.g <= b.g } AS r1, COUNT { MATCH (b) WHERE (a.i IS NOT NULL OR b.g IS NOT NULL) } AS r2	3, 2, 1|3, 2, 1|3, 2, 1
+Q	MATCH (a:V0)<-[:T0]-(b:V0), (a:V0) WHERE EXISTS { MATCH (s0:V0), (s1:V0), (b) WHERE s1.k >= a.i } RETURN min(b.i) AS c, count(*) AS n	2, 3
+Q	MATCH (a:V0)-[:T0]-(b:V0), (c:V0) WHERE EXISTS { MATCH (a)-[:T0]-(s0:V0), (s1:V0), (s2:V0)-[:T0*0..1]->(s3:V0) WHERE s1.k >= s1.i } RETURN sum(a.k) AS c, count(*) AS n	36, 15
+Q	CALL { MATCH (a:V0) WHERE NOT EXISTS { MATCH (a) WHERE a.k <= a.k } RETURN a.k, a.k AS y } RETURN y, k
+Q	MATCH (a:V0) WHERE (a.k IS NULL AND a.k >= a.g) LET y = a.k, b0 = a RETURN y, b0.i AS r0, y AS r1
+Q	MATCH (a:V0)<-[:T0]-(b:V0) WHERE NOT EXISTS { MATCH (s0:V0), (s0:V0)-[:T0]-(s1:V0), (s2:V0) WHERE s1.k > b.k } RETURN a.i AS r0, all(x4 IN range(0, a.i) WHERE (a.i < x4 AND b.g IS NULL)) AS r1	1, false|3, false
+Q	MATCH (a:V0)<-[:T0*0..1]-(b:V0), (b:V0)-[:T0]-(c:V0) WHERE any(x6 IN [x5 IN range(2, 1) WHERE (3 <> a.k AND coalesce(b.k, c.k) < c.g) | coalesce(b.g, x5)] WHERE coalesce(x6, x6) <> b.k) RETURN b.k NEXT MATCH (w:V0) WHERE k > w.k RETURN k, w.i
+Q	MATCH (a:V0)-[:T0]-(b:V0), (c:V0)-[:T0]->(d:V0) WHERE b.g = b.k RETURN d.i AS r0, 4 AS r1
+Q	MATCH (a:V0), (a:V0)<-[:T0]-(b:V0) WHERE b.k IS NULL RETURN a.k NEXT MATCH (w:V0) WHERE (w.k IS NOT NULL AND k IS NULL) RETURN k, w.i
+Q	MATCH (a:V0) WHERE NOT EXISTS { MATCH (s0:V0)<-[:T0*1..2]-(s0:V0) } WITH a MATCH (a)-[:T0]->(b:V0) WHERE a.g >= a.i LET b0 = a RETURN b0.i AS r0, b.i AS r1
+Q	MATCH (a:V0)<-[:T0]-(b:V0), (b:V0) WHERE NOT EXISTS { MATCH (b)-[:T0]->(s0:V0), (a), (s1:V0) WHERE coalesce(s1.k, a.i) >= s1.g } LET y = a.k, b0 = a RETURN y, b0.i AS r0, 4 AS r1
+Q	MATCH (a:V0) WHERE (a.i IS NOT NULL OR 4 >= a.g) RETURN a.i AS r0, single(x7 IN range(-1, 2, 2) WHERE (1 = a.k AND a.i >= x7)) AS r1	1, false|2, false|3, false
+Q	MATCH (a:V0)-[:T0]->(b:V0) WHERE all(x8 IN range(0, 2, 2) WHERE a.k = x8) RETURN b.i AS r0, [x9 IN range(2, 3) | x9] AS r1, 0 AS r2	1, [2], 0
+Q	MATCH (a:V0), (a:V0) WHERE a.g > a.g RETURN a.k NEXT MATCH (w:V0) WHERE w.k > w.i RETURN k, w.i
+Q	MATCH (a:V0), (a:V0) WHERE a.k IS NULL RETURN a.k NEXT MATCH (w:V0) WHERE w.k < w.k RETURN k, w.i
+Q	MATCH (a:V0)-[:T0]->(b:V0) WHERE a.k < b.g RETURN b.i AS r0, single(x10 IN [b.g, b.g, a.k] WHERE a.i IS NOT NULL) AS r1, [x12 IN [x11 IN [b.i, b.k] WHERE (x11 IS NULL OR a.i >= x11) | b.g] | a.k] AS r2	1, false, [0]
+Q	MATCH (a:V0)-[:T0*1..2]-(b:V0), (b:V0) WHERE any(x13 IN range(1, 5, -1) WHERE a.i IS NULL) WITH b, single(x14 IN range(0, a.k) WHERE a.i IS NULL) AS y WHERE b.k <= b.i RETURN b.i, COUNT { MATCH (s0:V0)-[:T0]->(s1:V0), (s2:V0), (s2:V0)-[:T0]-(s3:V0) WHERE b.k IS NULL } AS z
+Q	MATCH (a:V0), (b:V0) WHERE single(x15 IN [a.i, a.g, b.k] WHERE x15 = a.k) WITH a, coalesce(a.g, b.k) AS y, a.i + 1, a.i + 2 WHERE 0 >= a.k RETURN a.i, y	2, 0
+Q	MATCH (a:V0)-[:T0]->(b:V0), (c:V0)-[:T0*0..1]-(d:V0) RETURN d.i AS r0, [x16 IN range(0, c.k) | c.k] AS r1	1, [3, 3, 3]|1, [3, 3, 3]|1, [3, 3, 3]|1, [3, 3, 3]|1, [3, 3, 3]|1, [3, 3, 3]|1, []|1, []|1, []|2, [3, 3, 3]|2, [3, 3, 3]|2, [3, 3, 3]|2, []|2, []|2, []|3, [3, 3, 3]|3, [3, 3, 3]|3, [3, 3, 3]|3, [3, 3, 3]|3, [3, 3, 3]|3, [3, 3, 3]
+Q	MATCH (a:V0), (b:V0) WHERE NOT EXISTS { MATCH (a), (b) WHERE (b.k + b.k) > a.i } RETURN a.k NEXT MATCH (w:V0) WHERE k > w.g RETURN k, w.i	3, 1|3, 1|3, 3|3, 3
+Q	MATCH p = shortestPath((a:V0 {i: 2})-[:T0*]->(b:V0 {i: 3})) WHERE length(p) > 1 RETURN length(p)
+Q	MATCH (a:V0), (a:V0) WHERE NOT (a.g = a.k) LET y = 0, b0 = a RETURN y, b0.i AS r0, a.k AS r1	0, 1, 3|0, 3, 3
+Q	MATCH (a:V0)-[:T0*1..2]-(b:V0) RETURN a.i AS r0, single(x17 IN range(1, 5) WHERE x17 IS NULL) AS r1, size([(a)-[x19:T0*1..2]->(x18:V0) | 1]) AS r2	1, false, 0|1, false, 0|2, false, 1|2, false, 1|3, false, 1|3, false, 1
+Q	MATCH (a:V0)-[:T0]-(b:V0) WHERE any(x20 IN range(1, 5, 2) WHERE a.i IS NULL) RETURN b.k NEXT MATCH (w:V0) WHERE (w.g IS NULL AND w.k = k) RETURN k, w.i
+Q	MATCH (a:V0) RETURN a.i AS r0, EXISTS { MATCH (s0:V0)-[:T0]->(s1:V0), (s1:V0)-[:T0*0..1]->(s2:V0) } AS r1, size([(a)-[x22:T0*1..2]->(x21:V0) | x22]) AS r2	1, true, 0|2, true, 1|3, true, 1
+Q	MATCH (a:V0)-[:T0]-(b:V0) WHERE EXISTS { MATCH (s0:V0)<-[:T0*0..1]-(s0:V0), (a), (s1:V0) WHERE b.i <> b.g } RETURN sum(b.g) AS c, count(*) AS n	0, 2
+Q	CALL { MATCH (a:V0) RETURN max(a.k) AS v } WITH v WHERE v > 1 RETURN v	3
+Q	MATCH (a:V0)-[:T0]->(b:V0), (c:V0)-[:T0]-(c:V0) RETURN c.i AS r0, EXISTS { MATCH (s0:V0)-[:T0]-(s1:V0) WHERE ((s0.i + b.i) >= b.g AND s1.k < s0.k) } AS r1	3, true|3, true|3, true
+Q	MATCH (a:V0), (b:V0) WITH a MATCH (a)-[:T0]->(c:V0) WHERE (a.g IS NULL OR c.i > a.k) LET b0 = a RETURN b0.i AS r0, c.i AS r1	2, 1|2, 1|2, 1
+Q	MATCH (a:V0)<-[:T0]-(b:V0) WHERE a.k <= a.i LET y = b.k, b0 = a RETURN y, b0.i AS r0, a.k AS r1	3, 3, 3
+Q	MATCH (a:V0) WHERE (a.g >= a.g OR a.i IS NULL) OPTIONAL MATCH (a)-[:T0]->(b:V0) WHERE b.k = a.k RETURN b.i AS r0, a.i AS r1, b.k AS r2	1, 3, 3|3, 3, 3|null, 1, null
+Q	MATCH (a:V0), (a:V0) WHERE a.k > a.k WITH a, 2 AS y, a WHERE NOT (a.g <= a.i) RETURN a.i, y
+Q	MATCH (a:V0)-[:T0*1..2]->(b:V0) RETURN b.i AS r0, COUNT { MATCH (b)-[:T0]->(s0:V0), (b)-[:T0]-(s1:V0), (s2:V0) WHERE (a.g IS NOT NULL AND b.i IS NULL) } AS r1	1, 0|1, 0
+Q	CALL { MATCH (a:V0), (b:V0)-[:T0]->(b:V0) WHERE EXISTS { MATCH (s0:V0)<-[:T0*0..1]-(s0:V0), (s1:V0)-[:T0]->(s2:V0) WHERE NOT ((b.i + s1.k) <= b.k) } RETURN count(a.k) } WITH count WHERE count > 1 RETURN count	3
+Q	MATCH (a:V0) WHERE EXISTS { MATCH (a)-[:T0]-(s0:V0) WHERE a.k >= a.k } RETURN a.k NEXT MATCH (w:V0) WHERE (w.k <> w.k AND w.g IS NOT NULL) RETURN k, w.i
+Q	MATCH (a:V0)<-[:T0*1..2]-(a:V0), (b:V0) WHERE a.i IS NULL RETURN a.i AS r0, size([(a)-[x24:T0]-(x23:V0) WHERE (a.i < a.i AND (x23.i + x23.g) <= a.k) | 1]) AS r1, a.i AS r2
+Q	MATCH (a:V0), (a:V0) WHERE (a.i IS NOT NULL OR a.i IS NOT NULL) WITH a MATCH (a)-[:T0]->(b:V0) WHERE b.g > b.i LET b0 = a RETURN b0.i AS r0, b.i AS r1
+Q	MATCH (a:V0)-[:T0]->(b:V0) WITH a MATCH (a)-[:T0]->(c:V0) WHERE a.i <= a.i LET b0 = a RETURN b0.i AS r0, c.i AS r1	2, 1|3, 1|3, 1|3, 3|3, 3
+Q	MATCH p = shortestPath((a:V0 {i: 1})-[:T0*]->(b:V0 {i: 2})) WHERE length(p) > 0 RETURN count(*)	0
+Q	MATCH (a:V0) WHERE a.k IS NOT NULL WITH a, COUNT { MATCH (s0:V0)-[:T0]-(s1:V0), (s2:V0)<-[:T0]-(s3:V0), (s4:V0)-[:T0*1..2]->(s5:V0) WHERE (s1.i IS NULL AND s5.k <> a.k) } AS y, a WHERE coalesce(a.k, a.g) <> a.i RETURN a.i, y	1, 0|2, 0
+Q	MATCH p = shortestPath((a:V0 {i: 2})-[:T0*]->(b:V0 {i: 3})) WHERE length(p) > 1 RETURN count(*)	0
+Q	MATCH (a:V0), (a:V0)<-[:T0]-(b:V0) RETURN a.i AS r0, [x25 IN range(2, 3, 2) | [x26 IN range(-1, 4, -1) WHERE (a.k IS NOT NULL AND a.k IS NOT NULL) | x26]] AS r1	1, [[]]|1, [[]]|3, [[]]
+Q	MATCH (a:V0)-[:T0]->(b:V0), (b:V0)-[:T0]->(c:V0) WHERE EXISTS { MATCH (s0:V0), (b)<-[:T0]-(s1:V0), (s0:V0) WHERE b.k <> s0.i } RETURN a.i AS r0, size([(a)-[x28:T0]-(x27:V0) WHERE (a.g <> x27.g OR x27.i > a.g) | 1]) AS r1	3, 2|3, 2
+Q	CALL { MATCH (a:V0)<-[:T0*1..2]-(b:V0) WHERE NOT EXISTS { MATCH (b), (s0:V0)-[:T0*1..2]->(s1:V0) } RETURN count(a.k) } WITH count WHERE count > 1 RETURN count
+Q	MATCH (a:V0), (b:V0)<-[:T0*0..1]-(c:V0) WHERE (4 > a.k AND a.i < a.g) RETURN count(coalesce(a.k, b.k)) AS c, count(*) AS n	0, 0
+Q	MATCH (a:V0)<-[:T0]-(b:V0) WHERE (a.i + b.k) > a.i RETURN a.i AS r0, size([(b)-[x30:T0*1..2]->(x29:V0) | 1]) AS r1, b.i AS r2	1, 1, 3|3, 1, 3
+Q	MATCH (a:V0)-[:T0*0..1]-(b:V0), (c:V0)-[:T0*1..2]-(d:V0) WHERE a.k IS NULL WITH b, any(x32 IN [x31 IN range(0, d.k) WHERE coalesce(x31, c.i) < x31 | x31] WHERE (a.i < d.k AND c.k > x32)) AS y WHERE (b.k < b.i OR b.k IS NOT NULL) RETURN b.i, y
+Q	MATCH (a:V0), (b:V0)-[:T0*0..1]-(c:V0) WHERE EXISTS { MATCH (b)-[:T0*1..2]-(s0:V0), (a)-[:T0*0..1]-(s1:V0), (s2:V0) WHERE NOT (4 <> s1.k) } WITH a, COUNT { MATCH (s0:V0) WHERE a.k IS NOT NULL } AS y, a.i + 1, a.i + 2 WHERE (coalesce(a.k, a.k) = a.k OR 4 <> a.g) RETURN a.i, COUNT { MATCH (a)<-[:T0*1..2]-(s0:V0), (s1:V0)-[:T0*0..1]->(s2:V0) WHERE NOT (s0.k IS NOT NULL) } AS z
+Q	MATCH (a:V0), (b:V0) WHERE (a.k = b.k OR a.i IS NULL) RETURN count((a.k + b.g)) AS c, count(*) AS n	4, 5
+Q	MATCH (a:V0), (b:V0) WHERE b.g >= b.k LET y = (b.g + b.k), b0 = a RETURN y, b0.i AS r0, (y + y) AS r1
+Q	MATCH p = shortestPath((a:V0 {i: 2})-[:T0*]->(b:V0 {i: 1})) WHERE length(p) > 0 RETURN count(*) + 1	2
+Q	MATCH (a:V0), (b:V0) WITH a, coalesce(a.k, b.k) AS y WHERE NOT (a.k IS NULL) RETURN a.i, y	1, 3|1, 3|1, 3|2, 0|2, 0|2, 0|3, 3|3, 3|3, 3
+Q	CALL { MATCH (a:V0) WHERE none(x34 IN [x33 IN [a.k] | (a.k + a.k)] WHERE x34 = x34) RETURN count(a.i) } WITH count WHERE count > 1 RETURN count
+Q	MATCH (a:V0)-[:T0*0..1]-(a:V0), (b:V0) RETURN a.k NEXT MATCH (w:V0) WHERE (k <= w.i AND k IS NOT NULL) RETURN k, w.i	0, 1|0, 1|0, 1|0, 2|0, 2|0, 2|0, 3|0, 3|0, 3|3, 3|3, 3|3, 3|3, 3|3, 3|3, 3
+Q	MATCH (a:V0), (b:V0)-[:T0]-(c:V0) WHERE none(x35 IN range(1, 4) WHERE (x35 <> c.k AND b.i IS NULL)) RETURN a.i AS r0, size([(b)-[x37:T0*1..2]-(x36:V0) | x37]) AS r1	1, 2|1, 2|1, 2|1, 2|1, 2|2, 2|2, 2|2, 2|2, 2|2, 2|3, 2|3, 2|3, 2|3, 2|3, 2
+Q	MATCH (a:V0) WHERE EXISTS { MATCH (s0:V0)-[:T0]-(s1:V0), (s2:V0), (s3:V0)-[:T0]-(s4:V0) WHERE s2.i = s3.g } WITH a, a.k AS y WHERE a.i < y RETURN a.i, y	1, 3
+S	CREATE (:V1 {i: 1, k: 4, g: 2})
+S	CREATE (:V1 {i: 2, k: 0})
+S	CREATE (:V1 {i: 3, k: 0, g: 2})
+S	MATCH (a:V1 {i:1}),(b:V1 {i:2}) CREATE (a)-[:T1]->(b)
+S	MATCH (a:V1 {i:1}),(b:V1 {i:2}) CREATE (a)-[:T1]->(b)
+S	MATCH (a:V1 {i:1}),(b:V1 {i:2}) CREATE (a)-[:T1]->(b)
+S	MATCH (a:V1 {i:3}),(b:V1 {i:1}) CREATE (a)-[:T1]->(b)
+Q	MATCH (a:V1), (a:V1)-[:T1*0..1]->(b:V1) WHERE NOT (coalesce(a.k, a.k) >= b.i) WITH b, any(x38 IN range(2, 5) WHERE (b.g < x38 OR x38 IS NULL)) AS y WHERE b.g < b.g RETURN b.i, y
+Q	MATCH (a:V1)<-[:T1*1..2]-(b:V1), (c:V1)<-[:T1*1..2]-(d:V1) RETURN c.i AS r0, EXISTS { MATCH (s0:V1)<-[:T1*1..2]-(s1:V1) } AS r1	1, true|1, true|1, true|1, true|1, true|1, true|1, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true|2, true
+Q	MATCH (a:V1) WHERE any(x40 IN [x39 IN [] WHERE x39 <> x39 | 3] WHERE (1 > a.g AND a.k IS NULL)) WITH a, coalesce(a.k, a.k) AS y, a.i + 1, a.i + 2 WHERE (a.k IS NULL OR 0 = a.i) RETURN a.i, y
+Q	MATCH p = shortestPath((a:V1 {i: 2})-[:T1*]->(b:V1 {i: 3})) WHERE length(p) > 3 RETURN count(*)	0
+Q	MATCH (a:V1), (b:V1)-[:T1]-(c:V1) WHERE (coalesce(b.k, b.k) < c.k AND c.i > c.g) RETURN c.i AS r0, COUNT { MATCH (a), (s0:V1), (a)-[:T1]-(s1:V1) WHERE c.g > b.k } AS r1
+Q	CALL { MATCH (a:V1), (a:V1)<-[:T1]-(b:V1) WHERE all(x41 IN range(0, 0) WHERE (3 <> x41 OR a.k >= x41)) RETURN max(a.i) AS v } WITH v WHERE v > 1 RETURN v	2
+Q	MATCH (a:V1), (b:V1)<-[:T1*1..2]-(a:V1) WHERE single(x42 IN [b.i, a.k] WHERE (x42 IS NULL AND x42 IS NOT NULL)) LET y = b.k, b0 = b RETURN y, b0.i AS r0, a.k AS r1
+Q	MATCH (a:V1) LET y = a.g, b0 = a RETURN y, b0.i AS r0, y AS r1	2, 1, 2|2, 3, 2|null, 2, null
+Q	MATCH (a:V1), (b:V1)<-[:T1*0..1]-(b:V1) OPTIONAL MATCH (b)-[:T1]->(c:V1) WHERE b.g IS NULL RETURN c.i AS r0, b.i AS r1, coalesce(c.k, c.g) AS r2	null, 1, null|null, 1, null|null, 1, null|null, 2, null|null, 2, null|null, 2, null|null, 3, null|null, 3, null|null, 3, null
+Q	MATCH (a:V1)-[:T1*0..1]->(b:V1), (c:V1)-[:T1*1..2]->(d:V1) WITH d, any(x44 IN [x43 IN [] WHERE d.k < x43 | coalesce(x43, x43)] WHERE NOT (b.i IS NOT NULL)) AS y WHERE d.k IS NOT NULL RETURN d.i, COUNT { MATCH (s0:V1) WHERE d.k = d.i } AS z	1, 0|1, 0|1, 0|1, 0|1, 0|1, 0|1, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0
+Q	CALL { MATCH (a:V1)-[:T1]->(b:V1), (c:V1) WHERE NOT EXISTS { MATCH (c)-[:T1*1..2]-(s0:V1) WHERE (s0.i < b.k AND c.i >= s0.i) } RETURN max(c.k) AS v } WITH v WHERE v > 1 RETURN v	4
+Q	MATCH (a:V1)-[:T1*1..2]-(a:V1), (a:V1)<-[:T1]-(b:V1) WHERE (a.i >= b.k AND (a.k + a.g) <= a.k) OPTIONAL MATCH (b)-[:T1]->(c:V1) WHERE c.k IS NOT NULL RETURN c.i AS r0, b.i AS r1, b.i AS r2
+Q	MATCH (a:V1) WHERE NOT EXISTS { MATCH (a) WHERE NOT (a.i <> a.k) } RETURN sum(coalesce(a.g, a.g)) AS c, count(*) AS n	4, 3
+Q	MATCH (a:V1), (a:V1) RETURN a.i AS r0, COUNT { MATCH (a), (s0:V1), (s0:V1) WHERE (a.i IS NOT NULL OR s0.i IS NOT NULL) } AS r1, size([(a)-[x46:T1*1..2]-(x45:V1) WHERE (a.k < a.k OR a.k <> x45.i) | 1]) AS r2	1, 3, 4|2, 3, 6|3, 3, 4
+Q	MATCH (a:V1), (a:V1)-[:T1]->(b:V1) OPTIONAL MATCH (b)-[:T1]->(c:V1) WHERE b.k > b.k RETURN c.i AS r0, b.i AS r1, c.g AS r2	null, 1, null|null, 2, null|null, 2, null|null, 2, null
+Q	MATCH (a:V1)-[:T1*1..2]-(b:V1) RETURN b.k NEXT MATCH (w:V1) WHERE (w.k IS NULL OR w.k < k) RETURN k, w.i	4, 2|4, 2|4, 2|4, 2|4, 3|4, 3|4, 3|4, 3
+Q	MATCH (a:V1), (b:V1)-[:T1]->(c:V1) RETURN a.i AS r0, [x47 IN range(0, b.k) | coalesce(a.i, x47)] AS r1, [x48 IN [] | x48] AS r2	1, [1, 1, 1, 1], []|1, [1, 1, 1, 1], []|1, [1, 1, 1, 1], []|1, [], []|2, [2, 2, 2, 2], []|2, [2, 2, 2, 2], []|2, [2, 2, 2, 2], []|2, [], []|3, [3, 3, 3, 3], []|3, [3, 3, 3, 3], []|3, [3, 3, 3, 3], []|3, [], []
+Q	MATCH p = shortestPath((a:V1 {i: 2})-[:T1*]->(b:V1 {i: 3})) WHERE length(p) > 1 RETURN count(*) + 1	1
+Q	MATCH (a:V1)<-[:T1*1..2]-(b:V1) WHERE b.k <> b.i LET y = a.k, b0 = b RETURN y, b0.i AS r0, b.k AS r1	0, 1, 4|0, 1, 4|0, 1, 4|0, 3, 0|0, 3, 0|0, 3, 0|4, 3, 0
+Q	MATCH (a:V1)<-[:T1]-(b:V1), (b:V1)<-[:T1]-(c:V1) WITH a, COUNT { MATCH (s0:V1) } AS y, a WHERE y < y RETURN a.i, COUNT { MATCH (s0:V1)-[:T1]->(s1:V1) WHERE s0.i IS NOT NULL } AS z
+Q	CALL { MATCH (a:V1), (b:V1)-[:T1*1..2]-(c:V1) WHERE all(x49 IN range(1, 4, -1) WHERE (x49 <> x49 OR a.k = b.k)) RETURN sum(c.g) AS v } RETURN v	48
+Q	MATCH (a:V1), (b:V1) OPTIONAL MATCH (a)-[:T1]->(c:V1) WHERE NOT (a.i = a.g) RETURN c.i AS r0, a.i AS r1, c.k AS r2	1, 3, 4|1, 3, 4|1, 3, 4|2, 1, 0|2, 1, 0|2, 1, 0|2, 1, 0|2, 1, 0|2, 1, 0|2, 1, 0|2, 1, 0|2, 1, 0|null, 2, null|null, 2, null|null, 2, null
+Q	MATCH (a:V1), (b:V1)-[:T1*0..1]-(c:V1) WHERE none(x50 IN range(0, 5, 2) WHERE (c.k + x50) <= x50) RETURN b.i AS r0, [x51 IN range(1, 1, -1) | x51] AS r1, [x52 IN range(0, 4) | c.i] AS r2	1, [], [1, 1, 1, 1]|1, [], [1, 1, 1, 1]|1, [], [1, 1, 1, 1]|2, [], [1, 1, 1, 1]|2, [], [1, 1, 1, 1]|2, [], [1, 1, 1, 1]|2, [], [1, 1, 1, 1]|2, [], [1, 1, 1, 1]|2, [], [1, 1, 1, 1]|2, [], [1, 1, 1, 1]|2, [], [1, 1, 1, 1]|2, [], [1, 1, 1, 1]|3, [], [1, 1, 1, 1]|3, [], [1, 1, 1, 1]|3, [], [1, 1, 1, 1]
+Q	MATCH (a:V1)-[:T1]-(b:V1), (c:V1) RETURN max(c.k) AS c, count(*) AS n	4, 24
+Q	MATCH p = shortestPath((a:V1 {i: 1})-[:T1*]->(b:V1 {i: 3})) WHERE length(p) > 2 RETURN length(p)
+Q	MATCH (a:V1)-[:T1]->(b:V1) WHERE (a.k IS NULL OR a.g IS NOT NULL) LET y = a.i, b0 = b RETURN y, b0.i AS r0, b.i AS r1	1, 2, 2|1, 2, 2|1, 2, 2|3, 1, 1
+Q	MATCH (a:V1)-[:T1*0..1]->(a:V1) WHERE a.i = a.g WITH a, EXISTS { MATCH (s0:V1)-[:T1*0..1]->(s1:V1), (s1:V1)<-[:T1*1..2]-(s2:V1) } AS y WHERE (a.k >= a.g AND a.g >= a.g) RETURN a.i, COUNT { MATCH (a)-[:T1]-(s0:V1) WHERE a.k > s0.i } AS z
+Q	CALL { MATCH (a:V1) WHERE a.g IS NULL RETURN count(a.g) } WITH count WHERE count > 1 RETURN count
+Q	MATCH (a:V1) WHERE EXISTS { MATCH (s0:V1)-[:T1*0..1]-(s1:V1), (s0:V1) WHERE s1.k < a.k } RETURN a.i AS r0, none(x53 IN range(-1, 4, 2) WHERE a.i = x53) AS r1	1, false
+Q	MATCH (a:V1), (a:V1)<-[:T1]-(b:V1) RETURN a.i AS r0, any(x54 IN range(0, a.g) WHERE coalesce(b.g, a.k) = a.g) AS r1, single(x55 IN range(-1, 4, -1) WHERE (x55 = a.k AND x55 < b.k)) AS r2	1, true, false|2, false, false|2, false, false|2, false, false
+Q	MATCH (a:V1), (b:V1) WHERE b.k > a.k OPTIONAL MATCH (a)-[:T1]->(c:V1) WHERE a.k <> a.k RETURN c.i AS r0, a.i AS r1, a.g AS r2	null, 2, null|null, 3, 2
+Q	MATCH (a:V1)-[:T1]-(b:V1), (c:V1)-[:T1]-(d:V1) WHERE NOT EXISTS { MATCH (s0:V1)<-[:T1]-(s1:V1), (d) WHERE b.i IS NULL } WITH b, [x56 IN range(0, b.i) WHERE (a.k >= d.k AND x56 IS NOT NULL) | coalesce(c.i, d.k)] AS y, b WHERE (b.k <> b.g OR b.i IS NOT NULL) RETURN b.i, COUNT { MATCH (b) WHERE b.k = b.k } AS z	1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|1, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|2, 1|3, 1|3, 1|3, 1|3, 1|3, 1|3, 1|3, 1|3, 1
+Q	MATCH (a:V1), (b:V1) WHERE (b.k IS NOT NULL AND a.k IS NOT NULL) RETURN b.i AS r0, EXISTS { MATCH (a), (a)-[:T1*0..1]->(s0:V1), (s1:V1)-[:T1*1..2]->(s2:V1) WHERE (s0.i IS NOT NULL AND b.k IS NULL) } AS r1, [x57 IN range(-1, 5, 2) WHERE b.k <> x57 | a.k] AS r2	1, false, [0, 0, 0]|1, false, [0, 0, 0]|1, false, [4, 4, 4]|2, false, [0, 0, 0]|2, false, [0, 0, 0]|2, false, [4, 4, 4]|3, false, [0, 0, 0]|3, false, [0, 0, 0]|3, false, [4, 4, 4]
+Q	MATCH (a:V1)-[:T1*0..1]-(b:V1) WHERE EXISTS { MATCH (s0:V1), (b), (a) WHERE a.g = b.i } OPTIONAL MATCH (a)-[:T1]->(c:V1) WHERE 1 = a.g RETURN c.i AS r0, a.i AS r1, a.k AS r2	null, 1, 4|null, 1, 4|null, 1, 4
+Q	MATCH (a:V1)-[:T1]-(b:V1) WHERE NOT (b.k > b.g) RETURN b.i AS r0, coalesce(b.i, b.i) AS r1	3, 3
+Q	MATCH (a:V1) WHERE none(x58 IN range(1, 5, 2) WHERE NOT ((x58 + x58) <> a.i)) OPTIONAL MATCH (a)-[:T1]->(b:V1) WHERE (a.g IS NOT NULL AND b.k IS NULL) RETURN b.i AS r0, a.i AS r1, a.g AS r2	null, 1, 2|null, 3, 2
+Q	MATCH (a:V1), (b:V1)<-[:T1]-(a:V1) WHERE a.k > b.g RETURN b.i AS r0, COUNT { MATCH (s0:V1)<-[:T1*0..1]-(s1:V1) WHERE 4 = a.i } AS r1, b.g AS r2
+Q	MATCH (a:V1)<-[:T1*1..2]-(a:V1) WHERE none(x59 IN range(0, 3, -1) WHERE x59 IS NOT NULL) RETURN count(0) AS c, count(*) AS n	0, 0
+Q	MATCH (a:V1)-[:T1*0..1]->(b:V1), (b:V1) WHERE EXISTS { MATCH (s0:V1)-[:T1]-(s1:V1), (b) WHERE b.i = a.g } RETURN count(a.i) AS c, count(*) AS n	3, 3
+Q	MATCH (a:V1), (b:V1) WHERE b.k >= b.k RETURN a.k NEXT MATCH (w:V1) WHERE (k IS NULL AND k IS NOT NULL) RETURN k, w.i
+Q	MATCH (a:V1)<-[:T1*0..1]-(b:V1), (c:V1)-[:T1*1..2]->(c:V1) WITH a, size([(c)-[x61:T1*1..2]-(x60:V1) | [x60.k, x61]]) AS y WHERE a.k >= a.g RETURN a.i, COUNT { MATCH (s0:V1)-[:T1*0..1]->(s1:V1) } AS z
+Q	MATCH (a:V1)<-[:T1]-(b:V1), (a:V1) WITH a MATCH (a)-[:T1]->(c:V1) WHERE c.k <> c.i LET b0 = a RETURN b0.i AS r0, c.i AS r1	1, 2|1, 2|1, 2
+Q	MATCH p = shortestPath((a:V1 {i: 1})-[:T1*]->(b:V1 {i: 2})) WHERE length(p) > 1 RETURN count(p)	0
+Q	MATCH p = shortestPath((a:V1 {i: 3})-[:T1*]->(b:V1 {i: 1})) WHERE length(p) > 3 RETURN count(*) + 1	1
+Q	MATCH (a:V1)-[:T1]-(b:V1), (c:V1) WITH b MATCH (b)-[:T1]->(d:V1) WHERE (d.i IS NOT NULL OR b.g IS NULL) LET b0 = b RETURN b0.i AS r0, d.i AS r1	1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|1, 2|3, 1|3, 1|3, 1
+Q	MATCH (a:V1)<-[:T1]-(b:V1) RETURN a.k NEXT MATCH (w:V1) WHERE k < k RETURN k, w.i
+Q	MATCH (a:V1) WHERE a.g <= a.k WITH a, (a.k + a.k) AS y WHERE (0 < a.k OR y <= a.k) RETURN a.i, COUNT { MATCH (a), (a)-[:T1]->(s0:V1), (a) WHERE (s0.g IS NOT NULL OR a.k = a.i) } AS z	1, 0
+Q	MATCH p = shortestPath((a:V1 {i: 2})-[:T1*]->(b:V1 {i: 1})) WHERE length(p) > 0 RETURN count(*) + 1	1
+Q	MATCH (a:V1), (b:V1) LET y = coalesce(b.k, b.i), b0 = b RETURN y, b0.i AS r0, a.k AS r1	0, 2, 0|0, 2, 0|0, 2, 4|0, 3, 0|0, 3, 0|0, 3, 4|4, 1, 0|4, 1, 0|4, 1, 4
+Q	MATCH (a:V1)-[:T1]->(b:V1) WITH b, COUNT { MATCH (b)-[:T1*0..1]-(s0:V1), (s1:V1)-[:T1]-(s2:V1), (a)-[:T1*1..2]->(s3:V1) WHERE 0 > s2.k } AS y, b.i + 1, b.i + 2 WHERE (y IS NULL OR b.k IS NOT NULL) RETURN b.i, COUNT { MATCH (b)<-[:T1*0..1]-(s0:V1), (s1:V1) WHERE s1.g <> s0.i } AS z	1, 4|2, 6|2, 6|2, 6
+Q	MATCH (a:V1)-[:T1]->(b:V1) WHERE NOT (b.k <> b.g) LET y = b.k, b0 = a RETURN y, b0.i AS r0, (y + a.i) AS r1
+Q	MATCH (a:V1)-[:T1]->(b:V1) RETURN count(b.i) AS c, count(*) AS n	4, 4
+Q	MATCH (a:V1), (a:V1)-[:T1*0..1]-(b:V1) LET y = b.i, b0 = a RETURN y, b0.i AS r0, a.k AS r1	1, 1, 4|1, 2, 0|1, 2, 0|1, 2, 0|1, 3, 0|2, 1, 4|2, 1, 4|2, 1, 4|2, 2, 0|3, 1, 4|3, 3, 0
+Q	CALL { MATCH (a:V1), (b:V1)-[:T1*1..2]->(c:V1) RETURN b.k, c.k AS y } RETURN y, k	0, 0|0, 0|0, 0|0, 0|0, 0|0, 0|0, 0|0, 0|0, 0|0, 4|0, 4|0, 4|0, 4|0, 4|0, 4|0, 4|0, 4|0, 4|4, 0|4, 0|4, 0
+Q	MATCH (a:V1) RETURN a.k NEXT MATCH (w:V1) WHERE (k > k AND w.i IS NOT NULL) RETURN k, w.i
+Q	MATCH p = shortestPath((a:V1 {i: 3})-[:T1*]->(b:V1 {i: 2})) WHERE length(p) > 0 RETURN length(p)	2
+Q	MATCH (a:V1), (b:V1)<-[:T1*0..1]-(b:V1) WHERE EXISTS { MATCH (b)-[:T1]->(s0:V1), (s1:V1) WHERE (b.k IS NULL AND b.k IS NOT NULL) } OPTIONAL MATCH (a)-[:T1]->(c:V1) WHERE c.g <= c.k RETURN c.i AS r0, a.i AS r1, 2 AS r2
+Q	MATCH (a:V1) RETURN a.k NEXT MATCH (w:V1) WHERE coalesce(k, w.g) < k RETURN k, w.i
+Q	MATCH (a:V1)<-[:T1]-(b:V1), (b:V1) WHERE EXISTS { MATCH (s0:V1)-[:T1]->(s1:V1) WHERE s0.g < s0.k } WITH a, single(x63 IN [x62 IN range(0, a.k) | x62] WHERE a.k IS NULL) AS y, a.i + 1, a.i + 2 WHERE NOT (a.i >= a.k) RETURN a.i, y	1, false
+Q	MATCH (a:V1) WHERE NOT (a.k IS NULL) LET y = a.i, b0 = a RETURN y, b0.i AS r0, 3 AS r1	1, 1, 3|2, 2, 3|3, 3, 3
+S	CREATE (:V2 {i: 1, k: 3, g: 2})
+S	CREATE (:V2 {i: 2, k: 2, g: 2})
+S	CREATE (:V2 {i: 3, g: 2})
+S	CREATE (:V2 {i: 4, k: 2, g: 2})
+S	CREATE (:V2 {i: 5, k: 0, g: 2})
+S	MATCH (a:V2 {i:1}),(b:V2 {i:1}) CREATE (a)-[:T2]->(b)
+S	MATCH (a:V2 {i:2}),(b:V2 {i:4}) CREATE (a)-[:T2]->(b)
+S	MATCH (a:V2 {i:2}),(b:V2 {i:3}) CREATE (a)-[:T2]->(b)
+S	MATCH (a:V2 {i:2}),(b:V2 {i:4}) CREATE (a)-[:T2]->(b)
+Q	MATCH (a:V2)<-[:T2]-(b:V2) WITH b, 3 AS y WHERE y <= y RETURN b.i, COUNT { MATCH (b), (b)-[:T2]-(s0:V2), (s1:V2)<-[:T2]-(s2:V2) WHERE NOT (s1.i >= s1.g) } AS z	1, 1|2, 3|2, 3|2, 3
+Q	MATCH (a:V2)-[:T2]->(b:V2), (c:V2) RETURN a.i AS r0, COUNT { MATCH (s0:V2)<-[:T2*1..2]-(s1:V2) WHERE (a.k IS NOT NULL AND (c.k + s1.i) <= c.g) } AS r1, [x64 IN [c.i, a.g, a.g] | [x65 IN range(0, b.g) | a.g]] AS r2	1, 0, [[2, 2], [2, 2], [2, 2]]|1, 0, [[2, 2], [2, 2], [2, 2]]|1, 0, [[2, 2], [2, 2], [2, 2]]|1, 0, [[2, 2], [2, 2], [2, 2]]|1, 3, [[2, 2], [2, 2], [2, 2]]|2, 0, [[2, 2], [2, 2], [2, 2]]|2, 0, [[2, 2], [2, 2], [2, 2]]|2, 0, [[2, 2], [2, 2], [2, 2]]|2, 0, [[2, 2], [2, 2], [2, 2]]|2, 0, [[2, 2], [2, 2], [2, 2]]|2, 0, [[2, 2], [2, 2], [2, 2]]|2, 0, [[2, 2], [2, 2], [2, 2]]|2, 0, [[2, 2], [2, 2], [2, 2]]|2, 0, [[2, 2], [2, 2], [2, 2]]|2, 0, [[2, 2], [2, 2], [2, 2]]|2, 0, [[2, 2], [2, 2], [2, 2]]|2, 0, [[2, 2], [2, 2], [2, 2]]|2, 3, [[2, 2], [2, 2], [2, 2]]|2, 3, [[2, 2], [2, 2], [2, 2]]|2, 3, [[2, 2], [2, 2], [2, 2]]
+Q	MATCH (a:V2)-[:T2*1..2]-(a:V2) WHERE EXISTS { MATCH (s0:V2), (a)<-[:T2]-(s1:V2), (s2:V2) WHERE s0.g IS NOT NULL } WITH a, size([(a)-[x67:T2*1..2]-(x66:V2) WHERE x66.k <= x66.k | 1]) AS y WHERE (a.k IS NULL OR a.k < a.k) RETURN a.i, y
+Q	MATCH (a:V2)-[:T2*0..1]->(b:V2) WHERE (b.i IS NOT NULL AND a.k <> b.i) WITH b MATCH (b)-[:T2]->(c:V2) WHERE c.k <= b.g LET b0 = b RETURN b0.i AS r0, c.i AS r1
+Q	MATCH (a:V2) WHERE (a.i <= a.k AND a.i = a.g) RETURN a.i AS r0, a.k AS r1, 1 AS r2	2, 2, 1
+Q	CALL { MATCH (a:V2)-[:T2]-(a:V2), (a:V2)-[:T2*1..2]->(b:V2) WHERE (a.i <> a.k AND a.k > b.k) RETURN a.k, b.i AS y } RETURN y, k
+Q	MATCH (a:V2)-[:T2*1..2]-(b:V2), (c:V2) WHERE NOT EXISTS { MATCH (s0:V2) WHERE b.k < b.g } WITH a, all(x69 IN [x68 IN range(0, 4, -1) | x68] WHERE a.g < a.k) AS y, a.i + 1, a.i + 2 WHERE a.k < a.i RETURN a.i, COUNT { MATCH (s0:V2) WHERE (s0.i >= s0.g OR s0.k IS NOT NULL) } AS z	4, 5|4, 5|4, 5|4, 5|4, 5|4, 5|4, 5|4, 5|4, 5|4, 5|4, 5|4, 5|4, 5|4, 5|4, 5|4, 5|4, 5|4, 5|4, 5|4, 5
+Q	MATCH (a:V2), (a:V2)-[:T2*1..2]-(b:V2) WHERE none(x70 IN range(0, 1) WHERE (b.i IS NULL OR coalesce(a.g, b.k) <= x70)) WITH b, size([(a)-[x72:T2*1..2]-(x71:V2) | x72]) AS y, b.i + 1, b.i + 2 WHERE y IS NOT NULL RETURN b.i, COUNT { MATCH (s0:V2), (s1:V2) } AS z	2, 25|2, 25|2, 25|3, 25|3, 25|3, 25|4, 25|4, 25|4, 25|4, 25
+Q	MATCH (a:V2) WHERE EXISTS { MATCH (a), (s0:V2) WHERE (a.i + s0.k) < s0.k } WITH a, COUNT { MATCH (a)-[:T2*1..2]-(s0:V2), (s1:V2)-[:T2*1..2]-(s2:V2), (s3:V2)-[:T2]-(s4:V2) WHERE (s2.g >= s4.g OR coalesce(s2.i, s0.g) = s3.k) } AS y WHERE a.k < a.i RETURN a.i, y
+Q	CALL { MATCH (a:V2) WHERE (a.i IS NOT NULL OR a.i IS NOT NULL) RETURN sum(a.k) AS v } RETURN v	7
+Q	MATCH (a:V2)<-[:T2*0..1]-(b:V2), (c:V2)-[:T2*0..1]-(d:V2) WITH c, COUNT { MATCH (s0:V2), (c), (s1:V2)<-[:T2*1..2]-(s2:V2) } AS y, c.i + 1, c.i + 2 WHERE c.i <> y RETURN c.i, COUNT { MATCH (s0:V2)-[:T2]->(s1:V2), (s2:V2), (s3:V2) WHERE 1 = s2.k } AS z	1, 0|1, 0|1, 0|1, 0|1, 0|1, 0|1, 0|1, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|3, 0|3, 0|3, 0|3, 0|3, 0|3, 0|3, 0|3, 0|3, 0|3, 0|3, 0|3, 0|3, 0|3, 0|3, 0|3, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|5, 0|5, 0|5, 0|5, 0|5, 0|5, 0|5, 0|5, 0
+Q	CALL { MATCH (a:V2) WHERE NOT (a.k >= a.g) RETURN a.k, a.k AS y } RETURN y, k	0, 0
+Q	MATCH (a:V2)-[:T2]-(b:V2), (a:V2)<-[:T2*0..1]-(c:V2) WHERE (b.k IS NOT NULL AND b.k <> c.k) RETURN count(b.i) AS c, count(*) AS n	0, 0
+Q	MATCH (a:V2) WHERE NOT EXISTS { MATCH (a), (a)-[:T2]->(s0:V2), (s1:V2) WHERE coalesce(s0.k, s1.g) <> a.g } RETURN a.i AS r0, COUNT { MATCH (a)-[:T2]-(s0:V2), (a)<-[:T2]-(s1:V2) WHERE (s0.k = a.k AND s0.g <= a.i) } AS r1	2, 0|3, 0|4, 4|5, 0
+Q	MATCH (a:V2)-[:T2]-(b:V2), (c:V2)-[:T2*0..1]->(d:V2) RETURN a.i AS r0, any(x73 IN range(-1, 0, 2) WHERE (d.k >= x73 AND c.i IS NOT NULL)) AS r1, COUNT { MATCH (b)<-[:T2]-(s0:V2) WHERE d.i IS NOT NULL } AS r2	1, false, 1|1, false, 1|1, true, 1|1, true, 1|1, true, 1|1, true, 1|1, true, 1|1, true, 1|2, false, 1|2, false, 1|2, false, 2|2, false, 2|2, false, 2|2, false, 2|2, true, 1|2, true, 1|2, true, 1|2, true, 1|2, true, 1|2, true, 1|2, true, 2|2, true, 2|2, true, 2|2, true, 2|2, true, 2|2, true, 2|2, true, 2|2, true, 2|2, true, 2|2, true, 2|2, true, 2|2, true, 2|3, false, 0|3, false, 0|3, true, 0|3, true, 0|3, true, 0|3, true, 0|3, true, 0|3, true, 0|4, false, 0|4, false, 0|4, false, 0|4, false, 0|4, true, 0|4, true, 0|4, true, 0|4, true, 0|4, true, 0|4, true, 0|4, true, 0|4, true, 0|4, true, 0|4, true, 0|4, true, 0|4, true, 0
+Q	MATCH (a:V2) WHERE NOT EXISTS { MATCH (a) WHERE (a.i > a.g AND (a.i + a.k) < a.g) } RETURN a.i AS r0, a.g AS r1, any(x74 IN range(2, 0, -1) WHERE (x74 IS NULL OR a.k IS NOT NULL)) AS r2	1, 2, true|2, 2, true|3, 2, false|4, 2, true|5, 2, true
+Q	MATCH (a:V2)-[:T2*0..1]-(b:V2) RETURN b.i AS r0, size([(a)<-[x76:T2*1..2]-(x75:V2) WHERE a.g IS NOT NULL | 1]) AS r1	1, 0|2, 0|2, 1|2, 2|2, 2|3, 0|3, 1|4, 0|4, 0|4, 2|5, 0
+Q	MATCH (a:V2), (a:V2)-[:T2*1..2]->(b:V2) WITH a, EXISTS { MATCH (s0:V2)-[:T2]-(s1:V2) WHERE b.k <= b.k } AS y WHERE 0 <> a.i RETURN a.i, COUNT { MATCH (s0:V2)-[:T2*0..1]->(s1:V2) WHERE (s0.k IS NOT NULL AND a.g IS NULL) } AS z	2, 0|2, 0|2, 0
+Q	MATCH (a:V2), (a:V2) WHERE a.g < a.g WITH a MATCH (a)-[:T2]->(b:V2) WHERE a.g <> a.k LET b0 = a RETURN b0.i AS r0, b.i AS r1
+Q	MATCH (a:V2)-[:T2*0..1]-(b:V2), (a:V2)-[:T2*1..2]->(c:V2) WITH c MATCH (c)-[:T2]->(d:V2) WHERE d.i <> d.i LET b0 = c RETURN b0.i AS r0, d.i AS r1
+Q	MATCH (a:V2), (b:V2) RETURN a.i AS r0, all(x77 IN [] WHERE a.g < x77) AS r1, a.k AS r2	1, true, 3|1, true, 3|1, true, 3|1, true, 3|1, true, 3|2, true, 2|2, true, 2|2, true, 2|2, true, 2|2, true, 2|3, true, null|3, true, null|3, true, null|3, true, null|3, true, null|4, true, 2|4, true, 2|4, true, 2|4, true, 2|4, true, 2|5, true, 0|5, true, 0|5, true, 0|5, true, 0|5, true, 0
+Q	MATCH (a:V2)-[:T2*0..1]-(b:V2), (a:V2)-[:T2]-(a:V2) WHERE b.k <> b.k RETURN b.i AS r0, [x78 IN range(0, b.k) WHERE (a.k <> a.k OR a.g IS NOT NULL) | [x79 IN range(0, 5) WHERE 2 <= a.i | x79]] AS r1
+Q	MATCH p = shortestPath((a:V2 {i: 4})-[:T2*]->(b:V2 {i: 3})) WHERE length(p) > 0 RETURN count(*) + 1	1
+Q	MATCH (a:V2)<-[:T2]-(b:V2) WHERE a.i <= b.i WITH b MATCH (b)-[:T2]->(c:V2) WHERE coalesce(c.g, c.g) <= b.i LET b0 = b RETURN b0.i AS r0, c.i AS r1
+Q	CALL { MATCH (a:V2) WHERE NOT (a.g = a.k) RETURN count(a.i) } RETURN count	2
+Q	CALL { MATCH (a:V2), (a:V2) RETURN a.k, a.k AS y } RETURN y, k	0, 0|2, 2|2, 2|3, 3|null, null
+Q	MATCH (a:V2)-[:T2*1..2]->(a:V2), (a:V2)-[:T2*1..2]->(b:V2) WHERE EXISTS { MATCH (b)-[:T2*0..1]->(s0:V2), (s1:V2)-[:T2*0..1]->(s2:V2) WHERE s2.k > b.k } LET y = a.g, b0 = b RETURN y, b0.i AS r0, a.k AS r1
+Q	MATCH p = shortestPath((a:V2 {i: 4})-[:T2*]->(b:V2 {i: 5})) WHERE length(p) > 1 RETURN count(p)	0
+Q	MATCH (a:V2)-[:T2]-(b:V2), (c:V2)<-[:T2*0..1]-(d:V2) RETURN a.i AS r0, size([(d)<-[x81:T2]-(x80:V2) WHERE d.k < x80.i | x80]) AS r1	1, 0|1, 0|1, 0|1, 0|1, 0|1, 0|1, 0|1, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|2, 0|3, 0|3, 0|3, 0|3, 0|3, 0|3, 0|3, 0|3, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0|4, 0
+Q	MATCH (a:V2), (a:V2)<-[:T2]-(a:V2) WHERE EXISTS { MATCH (a), (s0:V2), (s0:V2) } RETURN a.k NEXT MATCH (w:V2) WHERE (w.i < k OR k IS NULL) RETURN k, w.i	3, 1|3, 2
+Q	MATCH (a:V2)<-[:T2]-(b:V2), (b:V2) RETURN count((a.i + b.g)) AS c, count(*) AS n	4, 4
+Q	MATCH (a:V2)-[:T2*1..2]->(b:V2), (c:V2)-[:T2]-(d:V2) WHERE none(x83 IN [x82 IN range(0, 3) WHERE coalesce(a.i, c.g) >= a.k | coalesce(c.k, c.k)] WHERE x83 <> b.k) RETURN sum(b.g) AS c, count(*) AS n	38, 19
+Q	MATCH (a:V2), (a:V2)-[:T2]-(b:V2) RETURN a.i AS r0, a.g AS r1, COUNT { MATCH (s0:V2), (s1:V2)-[:T2*1..2]->(s2:V2), (s3:V2)-[:T2*0..1]-(s4:V2) WHERE NOT (s4.i < s3.k) } AS r2	1, 2, 120|2, 2, 120|2, 2, 120|2, 2, 120|3, 2, 120|4, 2, 120|4, 2, 120
+Q	MATCH (a:V2)-[:T2*1..2]-(b:V2) WHERE any(x84 IN range(-1, 2) WHERE 1 < b.i) RETURN b.i AS r0, all(x85 IN range(1, 3, 2) WHERE a.i > b.i) AS r1, COUNT { MATCH (b)-[:T2]->(s0:V2), (b)<-[:T2]-(s1:V2) } AS r2	2, true, 0|2, true, 0|2, true, 0|3, false, 0|3, true, 0|3, true, 0|4, false, 0|4, false, 0|4, false, 0|4, false, 0
+Q	MATCH (a:V2)<-[:T2*0..1]-(b:V2) WHERE NOT EXISTS { MATCH (s0:V2) WHERE s0.k > b.g } RETURN a.i AS r0, COUNT { MATCH (s0:V2), (s1:V2)<-[:T2]-(s2:V2) WHERE s2.g > s2.k } AS r1
+Q	MATCH (a:V2)-[:T2]-(b:V2) WHERE single(x86 IN range(2, 0, 2) WHERE (b.k IS NULL OR a.k IS NULL)) OPTIONAL MATCH (a)-[:T2]->(c:V2) WHERE a.k < c.g RETURN c.i AS r0, a.i AS r1, a.k AS r2
+Q	MATCH (a:V2)-[:T2]-(b:V2), (c:V2) WHERE (c.g IS NOT NULL AND c.k IS NULL) LET y = c.g, b0 = b RETURN y, b0.i AS r0, c.k AS r1	2, 1, null|2, 2, null|2, 2, null|2, 2, null|2, 3, null|2, 4, null|2, 4, null
+Q	CALL { MATCH (a:V2) WHERE a.k <= a.k RETURN count(a.k) } RETURN count	4
+Q	MATCH (a:V2), (a:V2) WITH a MATCH (a)-[:T2]->(b:V2) WHERE NOT (a.k IS NOT NULL) LET b0 = a RETURN b0.i AS r0, b.i AS r1
+Q	CALL { MATCH (a:V2) RETURN min(a.k) AS v } RETURN v	0
+Q	MATCH (a:V2) LET y = a.g, b0 = a RETURN y, b0.i AS r0, a.g AS r1	2, 1, 2|2, 2, 2|2, 3, 2|2, 4, 2|2, 5, 2
+Q	CALL { MATCH (a:V2) WHERE single(x88 IN [x87 IN range(2, 4) | (a.k + x87)] WHERE (x88 < x88 AND coalesce(x88, a.k) < x88)) RETURN count(a.k) } RETURN count	0
+Q	MATCH (a:V2)-[:T2]->(b:V2) WHERE NOT EXISTS { MATCH (s0:V2)<-[:T2]-(s1:V2), (s2:V2)-[:T2*0..1]-(s3:V2), (s4:V2)-[:T2]-(s5:V2) WHERE (b.i IS NOT NULL AND s2.g IS NOT NULL) } WITH b, single(x89 IN range(-1, 2, -1) WHERE (x89 IS NOT NULL OR x89 IS NULL)) AS y, b.i + 1, b.i + 2 WHERE b.k > b.i RETURN b.i, COUNT { MATCH (b)<-[:T2]-(s0:V2), (s1:V2), (b) WHERE s0.g IS NOT NULL } AS z
+Q	CALL { MATCH (a:V2)<-[:T2]-(b:V2), (b:V2) RETURN count(b.k) } RETURN count	4
+Q	MATCH (a:V2) RETURN a.i AS r0, 4 AS r1	1, 4|2, 4|3, 4|4, 4|5, 4
+Q	MATCH (a:V2)-[:T2]->(b:V2) WITH b MATCH (b)-[:T2]->(c:V2) WHERE (b.i + c.i) > b.k LET b0 = b RETURN b0.i AS r0, c.i AS r1
+Q	MATCH p = shortestPath((a:V2 {i: 3})-[:T2*]->(b:V2 {i: 4})) WHERE length(p) > 1 RETURN length(p)
+Q	MATCH (a:V2)-[:T2]-(a:V2) WITH a MATCH (a)-[:T2]->(b:V2) WHERE a.i < b.i LET b0 = a RETURN b0.i AS r0, b.i AS r1
+Q	MATCH (a:V2) RETURN sum(a.i) AS c, count(*) AS n	15, 5
+Q	MATCH (a:V2)-[:T2*1..2]-(a:V2) RETURN a.i AS r0, a.k AS r1, a.k AS r2
+Q	MATCH (a:V2)-[:T2*1..2]-(b:V2), (c:V2) WHERE c.k = c.i RETURN c.i AS r0, all(x90 IN range(-1, 3, 2) WHERE x90 >= c.k) AS r1, c.k AS r2	2, false, 2|2, false, 2|2, false, 2|2, false, 2|2, false, 2|2, false, 2|2, false, 2|2, false, 2|2, false, 2|2, false, 2
+Q	MATCH p = shortestPath((a:V2 {i: 2})-[:T2*]->(b:V2 {i: 5})) WHERE length(p) > 1 RETURN length(p)
+Q	MATCH (a:V2)-[:T2]-(b:V2), (c:V2)<-[:T2*1..2]-(c:V2) RETURN a.k NEXT MATCH (w:V2) WHERE 0 <> w.i RETURN k, w.i
+Q	MATCH (a:V2)-[:T2]->(b:V2), (c:V2) WHERE a.k < a.k RETURN c.i AS r0, COUNT { MATCH (s0:V2)-[:T2]-(s1:V2), (s2:V2), (b) WHERE (s0.k IS NULL OR c.g IS NOT NULL) } AS r1, EXISTS { MATCH (s0:V2) } AS r2
+Q	MATCH (a:V2)-[:T2]->(a:V2) WITH a, size([(a)<-[x92:T2*1..2]-(x91:V2) WHERE NOT (x91.g IS NULL) | 1]) AS y, a WHERE a.i IS NOT NULL RETURN a.i, y	1, 0
+Q	MATCH (a:V2)<-[:T2*0..1]-(b:V2) RETURN a.i AS r0, a.i AS r1	1, 1|2, 2|3, 3|3, 3|4, 4|4, 4|4, 4|5, 5
+Q	MATCH (a:V2), (b:V2) RETURN a.i AS r0, [x93 IN range(-1, 3, -1) WHERE (b.k IS NOT NULL OR x93 = x93) | a.i] AS r1	1, []|1, []|1, []|1, []|1, []|2, []|2, []|2, []|2, []|2, []|3, []|3, []|3, []|3, []|3, []|4, []|4, []|4, []|4, []|4, []|5, []|5, []|5, []|5, []|5, []
+Q	MATCH (a:V2) RETURN a.i AS r0, EXISTS { MATCH (s0:V2) WHERE (s0.i IS NOT NULL OR a.k IS NOT NULL) } AS r1, none(x94 IN range(1, 4) WHERE a.k > x94) AS r2	1, true, false|2, true, false|3, true, true|4, true, false|5, true, true
+Q	MATCH (a:V2), (a:V2)-[:T2]-(b:V2) WHERE a.k > a.g WITH b, [x95 IN range(0, 5) | (b.i + a.i)] AS y WHERE (b.k IS NOT NULL OR 4 = b.k) RETURN b.i, y	1, [2, 2, 2, 2, 2]
+Q	CALL { MATCH (a:V2), (b:V2)-[:T2]->(a:V2) WHERE a.g = a.g RETURN min(a.g) AS v } RETURN v	2
+S	CREATE (:V3 {i: 1, k: 2, g: 0})
+S	CREATE (:V3 {i: 2, k: 4, g: 2})
+S	CREATE (:V3 {i: 3, k: 3})
+S	CREATE (:V3 {i: 4, g: 1})
+S	MATCH (a:V3 {i:1}),(b:V3 {i:3}) CREATE (a)-[:T3]->(b)
+S	MATCH (a:V3 {i:1}),(b:V3 {i:4}) CREATE (a)-[:T3]->(b)
+S	MATCH (a:V3 {i:3}),(b:V3 {i:4}) CREATE (a)-[:T3]->(b)
+S	MATCH (a:V3 {i:1}),(b:V3 {i:4}) CREATE (a)-[:T3]->(b)
+Q	MATCH (a:V3), (b:V3) WHERE single(x96 IN range(0, 3) WHERE x96 < x96) WITH a MATCH (a)-[:T3]->(c:V3) WHERE coalesce(c.k, a.k) > a.g LET b0 = a RETURN b0.i AS r0, c.i AS r1
+Q	MATCH (a:V3) WHERE a.k IS NOT NULL OPTIONAL MATCH (a)-[:T3]->(b:V3) WHERE (b.i IS NOT NULL OR b.k IS NULL) RETURN b.i AS r0, a.i AS r1, coalesce(b.g, a.k) AS r2	3, 1, 2|4, 1, 1|4, 1, 1|4, 3, 1|null, 2, 4
+Q	MATCH (a:V3)-[:T3*1..2]->(b:V3) WHERE a.k = b.g LET y = b.g, b0 = a RETURN y, b0.i AS r0, y AS r1
+Q	MATCH p = shortestPath((a:V3 {i: 4})-[:T3*]->(b:V3 {i: 3})) WHERE length(p) > 1 RETURN count(p)	0
+Q	MATCH (a:V3)<-[:T3*0..1]-(b:V3) WHERE (b.i IS NOT NULL OR a.k IS NOT NULL) WITH a, none(x97 IN range(0, a.k) WHERE ((x97 + b.k) <= b.k AND 3 >= x97)) AS y, a WHERE a.k > a.k RETURN a.i, y
+Q	MATCH (a:V3)<-[:T3*1..2]-(a:V3), (a:V3) RETURN a.i AS r0, size([(a)-[x99:T3]-(x98:V3) WHERE (x98.k + a.k) >= x98.i | 1]) AS r1
+Q	MATCH (a:V3)-[:T3]->(a:V3) RETURN count(a.k) AS c, count(*) AS n	0, 0
+Q	CALL { MATCH (a:V3) WHERE (a.i IS NOT NULL OR a.g <= a.g) RETURN a.k, coalesce(a.k, a.g) AS y } RETURN y, k	1, null|2, 2|3, 3|4, 4
+Q	MATCH p = shortestPath((a:V3 {i: 2})-[:T3*]->(b:V3 {i: 4})) WHERE length(p) > 3 RETURN count(p)	0
+Q	MATCH (a:V3)-[:T3]->(a:V3) RETURN count(a.k) AS c, count(*) AS n	0, 0
+Q	MATCH (a:V3) WHERE NOT (a.g IS NULL) OPTIONAL MATCH (a)-[:T3]->(b:V3) WHERE NOT (b.i <= b.k) RETURN b.i AS r0, a.i AS r1, b.g AS r2	null, 1, null|null, 2, null|null, 4, null
+Q	CALL { MATCH (a:V3)-[:T3*0..1]-(b:V3), (c:V3) RETURN b.k, c.k AS y } RETURN y, k	2, 2|2, 2|2, 2|2, 2|2, 3|2, 3|2, 3|2, 4|2, null|2, null|2, null|2, null|3, 2|3, 2|3, 2|3, 2|3, 3|3, 3|3, 3|3, 4|3, null|3, null|3, null|3, null|4, 2|4, 2|4, 2|4, 2|4, 3|4, 3|4, 3|4, 4|4, null|4, null|4, null|4, null|null, 2|null, 2|null, 2|null, 2|null, 3|null, 3|null, 3|null, 4|null, null|null, null|null, null|null, null
+Q	MATCH (a:V3), (a:V3) WHERE a.k <= a.g WITH a MATCH (a)-[:T3]->(b:V3) WHERE a.k = b.i LET b0 = a RETURN b0.i AS r0, b.i AS r1
+Q	CALL { MATCH (a:V3)-[:T3]->(b:V3) WHERE a.g IS NULL RETURN count(a.k) } RETURN count	1
+Q	MATCH (a:V3)-[:T3]->(b:V3), (a:V3) OPTIONAL MATCH (a)-[:T3]->(c:V3) WHERE a.k >= a.i RETURN c.i AS r0, a.i AS r1, 0 AS r2	3, 1, 0|3, 1, 0|3, 1, 0|4, 1, 0|4, 1, 0|4, 1, 0|4, 1, 0|4, 1, 0|4, 1, 0|4, 3, 0
+Q	MATCH (a:V3)-[:T3]-(b:V3) WHERE NOT EXISTS { MATCH (a)<-[:T3*0..1]-(s0:V3), (s0:V3)-[:T3]-(s1:V3), (s2:V3) WHERE coalesce(s2.g, b.g) = s1.i } RETURN b.i AS r0, b.k AS r1, any(x101 IN [x100 IN [a.k, b.k, b.k] WHERE a.k IS NOT NULL | 2] WHERE b.k IS NULL) AS r2	3, 3, false|4, null, true|4, null, true
+Q	MATCH (a:V3), (b:V3)<-[:T3]-(c:V3) WHERE NOT EXISTS { MATCH (c), (b) WHERE a.k IS NULL } RETURN b.i AS r0, any(x102 IN range(0, 4) WHERE x102 < x102) AS r1, size([(b)-[x104:T3*1..2]-(x103:V3) | x104]) AS r2	3, false, 6|3, false, 6|3, false, 6|4, false, 6|4, false, 6|4, false, 6|4, false, 6|4, false, 6|4, false, 6|4, false, 6|4, false, 6|4, false, 6
+Q	MATCH (a:V3), (b:V3) WITH b MATCH (b)-[:T3]->(c:V3) WHERE (b.i IS NOT NULL OR c.k IS NOT NULL) LET b0 = b RETURN b0.i AS r0, c.i AS r1	1, 3|1, 3|1, 3|1, 3|1, 4|1, 4|1, 4|1, 4|1, 4|1, 4|1, 4|1, 4|3, 4|3, 4|3, 4|3, 4
+Q	MATCH (a:V3)-[:T3*0..1]-(b:V3) WHERE (a.i IS NOT NULL AND a.k IS NULL) WITH a, EXISTS { MATCH (a)-[:T3]->(s0:V3), (b) } AS y, a WHERE a.i > a.k RETURN a.i, COUNT { MATCH (a)-[:T3]-(s0:V3), (s1:V3), (s2:V3)-[:T3*0..1]-(s3:V3) WHERE s3.g IS NOT NULL } AS z
+Q	MATCH (a:V3)-[:T3]->(b:V3), (b:V3) LET y = b.i, b0 = a RETURN y, b0.i AS r0, coalesce(a.k, y) AS r1	3, 1, 2|4, 1, 2|4, 1, 2|4, 3, 3
+Q	MATCH (a:V3)-[:T3]->(b:V3), (a:V3) WITH b, b.i AS y WHERE b.k = y RETURN b.i, y	3, 3
+Q	MATCH (a:V3)-[:T3]-(b:V3) RETURN count(a.k) AS c, count(*) AS n	5, 8
+Q	MATCH (a:V3) WHERE (a.i > a.k OR a.k IS NOT NULL) RETURN a.k NEXT MATCH (w:V3) WHERE (k >= w.k AND 4 = w.k) RETURN k, w.i	4, 2
+Q	MATCH (a:V3), (a:V3)-[:T3]->(b:V3) WHERE any(x105 IN range(-1, 3, -1) WHERE 3 <= x105) LET y = b.g, b0 = b RETURN y, b0.i AS r0, a.k AS r1
+Q	MATCH (a:V3)<-[:T3*0..1]-(b:V3) WHERE a.k >= b.k WITH b, [x107 IN [x106 IN [b.k, b.i] WHERE b.g >= x106 | a.g] | a.g] AS y, b WHERE (b.g + b.g) <> b.k RETURN b.i, COUNT { MATCH (s0:V3)-[:T3]-(s1:V3), (s2:V3), (s3:V3) WHERE s1.g IS NULL } AS z	1, 32|1, 32
+Q	MATCH (a:V3)-[:T3]->(b:V3) RETURN b.i AS r0, size([(b)<-[x109:T3]-(x108:V3) WHERE b.i < b.k | x108]) AS r1	3, 0|4, 0|4, 0|4, 0
+Q	CALL { MATCH (a:V3)-[:T3*0..1]->(b:V3), (c:V3)-[:T3]-(d:V3) WHERE EXISTS { MATCH (d), (s0:V3), (s1:V3)-[:T3*0..1]->(s2:V3) WHERE (d.i IS NULL AND b.i = s2.i) } RETURN count(b.g) } RETURN count	0
+Q	MATCH (a:V3), (b:V3)-[:T3*0..1]-(c:V3) WHERE any(x111 IN [x110 IN range(-1, 0, -1) WHERE coalesce(c.k, b.k) <> b.k | a.k] WHERE (x111 IS NULL AND c.k > x111)) LET y = coalesce(b.i, c.k), b0 = a RETURN y, b0.i AS r0, 0 AS r1
+Q	MATCH (a:V3)-[:T3*0..1]->(b:V3), (c:V3) WHERE none(x112 IN [] WHERE (x112 > x112 AND 3 > x112)) WITH c MATCH (c)-[:T3]->(d:V3) WHERE (c.k IS NOT NULL AND d.i > c.i) LET b0 = c RETURN b0.i AS r0, d.i AS r1	1, 3|1, 3|1, 3|1, 3|1, 3|1, 3|1, 3|1, 3|1, 4|1, 4|1, 4|1, 4|1, 4|1, 4|1, 4|1, 4|1, 4|1, 4|1, 4|1, 4|1, 4|1, 4|1, 4|1, 4|3, 4|3, 4|3, 4|3, 4|3, 4|3, 4|3, 4|3, 4
+Q	MATCH (a:V3), (b:V3)-[:T3]-(c:V3) WHERE EXISTS { MATCH (s0:V3)-[:T3*1..2]->(s1:V3) WHERE s0.g <= a.k } WITH a MATCH (a)-[:T3]->(d:V3) WHERE (a.g >= d.i AND a.k <> a.k) LET b0 = a RETURN b0.i AS r0, d.i AS r1
+Q	MATCH (a:V3)-[:T3]->(b:V3) RETURN b.k NEXT MATCH (w:V3) WHERE NOT (w.k IS NOT NULL) RETURN k, w.i	3, 4|null, 4|null, 4|null, 4
+Q	MATCH p = shortestPath((a:V3 {i: 4})-[:T3*]->(b:V3 {i: 3})) WHERE length(p) > 1 RETURN length(p)
+Q	MATCH (a:V3), (a:V3) WHERE any(x113 IN [a.k, a.i] WHERE x113 <> x113) OPTIONAL MATCH (a)-[:T3]->(b:V3) WHERE b.i < b.k RETURN b.i AS r0, a.i AS r1, coalesce(b.k, b.k) AS r2
+Q	MATCH (a:V3)-[:T3*1..2]->(b:V3) WITH b, none(x114 IN range(0, 3, -1) WHERE (a.k < x114 AND x114 >= b.g)) AS y, b.i + 1, b.i + 2 WHERE ((b.i + b.k) <= b.k OR b.i IS NOT NULL) RETURN b.i, COUNT { MATCH (s0:V3)<-[:T3]-(s1:V3) WHERE s0.k = b.g } AS z	3, 0|4, 0|4, 0|4, 0|4, 0
+Q	MATCH (a:V3)<-[:T3*1..2]-(b:V3) WHERE EXISTS { MATCH (s0:V3)-[:T3*1..2]-(s1:V3) WHERE (s0.k IS NOT NULL AND a.k IS NULL) } WITH a, b.g AS y, a.i + 1, a.i + 2 WHERE y <= a.i RETURN a.i, y	4, 0|4, 0|4, 0
+Q	MATCH (a:V3) WHERE none(x115 IN range(0, a.k) WHERE x115 <= a.i) RETURN a.i AS r0, a.i AS r1, [x116 IN range(-1, 0) WHERE NOT (a.k IS NULL) | x116] AS r2	4, 4, []
+Q	MATCH (a:V3)<-[:T3*0..1]-(a:V3), (a:V3)-[:T3]-(b:V3) WHERE (b.k IS NOT NULL AND b.k = a.g) WITH a, EXISTS { MATCH (s0:V3)<-[:T3]-(s1:V3), (s2:V3), (s3:V3) WHERE s2.i > b.i } AS y, a WHERE (a.i = a.k AND a.i IS NULL) RETURN a.i, COUNT { MATCH (s0:V3), (a)-[:T3]-(s0:V3), (a)-[:T3*1..2]-(s0:V3) } AS z
+Q	MATCH (a:V3), (b:V3) WHERE EXISTS { MATCH (a), (a)<-[:T3*0..1]-(s0:V3) WHERE b.k < s0.k } RETURN a.k NEXT MATCH (w:V3) WHERE (w.i <> w.k AND w.g > w.g) RETURN k, w.i
+Q	MATCH (a:V3)-[:T3*1..2]-(b:V3) WHERE any(x117 IN range(1, 2) WHERE (b.g IS NULL AND x117 <= a.k)) RETURN max(a.i) AS c, count(*) AS n	1, 3
+Q	MATCH (a:V3)<-[:T3*0..1]-(b:V3), (b:V3)-[:T3]-(c:V3) WHERE (c.k < b.k OR a.g IS NOT NULL) LET y = (c.g + a.k), b0 = b RETURN y, b0.i AS r0, coalesce(c.k, c.i) AS r1	3, 1, 4|3, 1, 4|3, 3, 2|null, 1, 3|null, 1, 3|null, 1, 3|null, 1, 4|null, 1, 4|null, 1, 4|null, 1, 4|null, 3, 2|null, 3, 4|null, 4, 2|null, 4, 2|null, 4, 3
+Q	MATCH (a:V3)-[:T3*1..2]-(b:V3), (b:V3)-[:T3]->(c:V3) WHERE c.k <> c.g RETURN count(b.k) AS c, count(*) AS n	0, 0
+Q	MATCH (a:V3), (a:V3) WITH a, [x118 IN range(1, 0) WHERE a.k >= a.i | [x119 IN [x118, a.g] | (x118 + x118)]] AS y, a WHERE a.i IS NOT NULL RETURN a.i, y	1, []|2, []|3, []|4, []
+Q	MATCH (a:V3) WHERE a.g > a.g RETURN count(a.k) AS c, count(*) AS n	0, 0
+Q	MATCH p = shortestPath((a:V3 {i: 4})-[:T3*]->(b:V3 {i: 1})) WHERE length(p) > 1 RETURN count(p)	0
+Q	CALL { MATCH (a:V3) RETURN sum(coalesce(a.k, a.i)) AS v } RETURN v	13
+Q	MATCH p = shortestPath((a:V3 {i: 1})-[:T3*]->(b:V3 {i: 4})) WHERE length(p) > 1 RETURN count(p)	0
+Q	MATCH (a:V3) RETURN a.i AS r0, size([(a)-[x122:T3*1..2]-(x121:V3) WHERE NOT (a.g IS NOT NULL) | x121]) AS r1	1, 0|2, 0|3, 6|4, 0
+Q	CALL { MATCH (a:V3)-[:T3]->(b:V3) RETURN max(a.i) AS v } RETURN v	3
+Q	MATCH (a:V3), (a:V3) WITH a, any(x123 IN range(0, a.i) WHERE NOT (a.k = a.k)) AS y, a WHERE (a.k >= a.k AND a.k <= a.g) RETURN a.i, COUNT { MATCH (s0:V3)-[:T3]-(s1:V3), (s2:V3) WHERE s2.i < a.k } AS z
+Q	MATCH (a:V3), (b:V3)-[:T3]->(c:V3) WHERE NOT EXISTS { MATCH (s0:V3)<-[:T3]-(s1:V3) WHERE (a.g IS NULL OR c.i >= b.k) } WITH c MATCH (c)-[:T3]->(d:V3) WHERE (c.k IS NULL AND d.k IS NOT NULL) LET b0 = c RETURN b0.i AS r0, d.i AS r1
+Q	CALL { MATCH (a:V3) RETURN max((a.k + a.i)) AS v } WITH v WHERE v > 1 RETURN v	6
+Q	MATCH (a:V3)<-[:T3]-(b:V3), (c:V3)-[:T3]->(a:V3) WHERE none(x124 IN range(1, 1) WHERE c.k <> b.g) WITH a, single(x125 IN range(0, 4, -1) WHERE a.k < c.i) AS y, a.i + 1, a.i + 2 WHERE (a.k IS NULL AND a.i = a.k) RETURN a.i, COUNT { MATCH (s0:V3)-[:T3*1..2]->(s1:V3), (s2:V3)<-[:T3*1..2]-(s3:V3) } AS z
+Q	MATCH (a:V3), (a:V3)-[:T3]-(b:V3) WHERE (a.k IS NOT NULL AND a.k < b.i) LET y = 4, b0 = b RETURN y, b0.i AS r0, y AS r1	4, 3, 4|4, 4, 4|4, 4, 4|4, 4, 4
+Q	MATCH (a:V3) WITH a, size([(a)<-[x127:T3*1..2]-(x126:V3) | x126]) AS y WHERE y IS NULL RETURN a.i, y
+Q	CALL { MATCH (a:V3)-[:T3]-(a:V3), (a:V3) WHERE NOT (a.i >= a.k) RETURN count(a.g) } RETURN count	0
+Q	MATCH (a:V3)-[:T3]-(b:V3) WHERE NOT (b.i > a.g) RETURN b.i AS r0, b.g AS r1, COUNT { MATCH (a), (s0:V3)-[:T3*0..1]-(s1:V3) } AS r2	1, 0, 12|1, 0, 12
+Q	MATCH (a:V3) WHERE NOT (a.g > a.i) RETURN a.i AS r0, [x128 IN range(-1, 4, -1) WHERE (a.i = a.k AND x128 IS NOT NULL) | a.k] AS r1, COUNT { MATCH (s0:V3), (s1:V3)-[:T3*0..1]-(s2:V3) } AS r2	1, [], 48|2, [], 48|4, [], 48
+Q	MATCH p = shortestPath((a:V3 {i: 3})-[:T3*]->(b:V3 {i: 4})) WHERE length(p) > 1 RETURN count(p)	0
+Q	MATCH (a:V3), (b:V3)-[:T3]->(c:V3) WITH b, size([(b)-[x130:T3]-(x129:V3) WHERE b.k > x129.g | x129]) AS y, b.i + 1, b.i + 2 WHERE (b.k IS NULL AND y >= b.i) RETURN b.i, y
+Q	MATCH (a:V3) RETURN a.i AS r0, size([(a)<-[x132:T3*1..2]-(x131:V3) WHERE coalesce(x131.k, x131.k) <> a.i | x131]) AS r1, all(x133 IN [a.k, a.k, a.k] WHERE x133 >= a.g) AS r2	1, 0, true|2, 0, true|3, 1, false|4, 4, false

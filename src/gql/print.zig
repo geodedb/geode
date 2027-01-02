@@ -156,8 +156,6 @@ fn tagName(st: ast.Statement) []const u8 {
     return switch (st) {
         .Query => "Query",
         .Union => "Union",
-        .Intersect => "Intersect",
-        .Except => "Except",
         .SessionSet => "SessionSet",
         .SessionReset => "SessionReset",
         .SessionClose => "SessionClose",

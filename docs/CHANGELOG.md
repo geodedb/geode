@@ -2,8 +2,250 @@
 
 ## [Unreleased] - Time-Series Audit and Gap Closure
 
+### Changed
+
+- A query part whose input has no rows now runs `NEXT` zero times; a following
+  `NEXT MATCH` ran once with NULLs.
+- `MATCH (a:Q), (a:Q)` binds `a` once; it repeated each row. `LET b = a` after
+  `WITH .. MATCH` reads `a`, not NULL, and a `shortestPath` pattern that finds
+  no path now produces no row (`count(*)` was 1).
+- An unaliased item after `CALL { }` keeps its column (`RETURN count(n)` read
+  back as NULL), `WITH k, k.k` is refused in either order, and an unknown name
+  is 42000 also after an unaliased `CALL` subquery and after `CALL .. YIELD`.
+- A `LET` after a pattern is evaluated on every match; after a quantified
+  relationship, and on in-memory, tenant-scoped and row-policy sessions after
+  other patterns, it read NULL.
+- On in-memory, tenant-scoped and row-policy sessions, the `WHERE` before a
+  `WITH` or `NEXT` filtered the `WITH`'s rows, not the match, so a condition
+  on a pattern variable kept or dropped the wrong rows.
+- A correlated `COUNT { }` or `EXISTS { }` frees its node copies when the
+  statement ends and reuses them across outer rows. Filters of list
+  comprehensions and nested comprehensions in quantifiers are charged to the
+  read budget, and lists consumed by `size`, `IN` and quantifiers are freed
+  once read.
+
+- **Breaking: variable names are case sensitive everywhere.** A reference that
+  differs from the variable only in case is refused (42000), and the message
+  names both. Most such references read NULL; `ORDER BY N.k`, `ORDER BY O` and,
+  over QUIC, `RETURN N` and `count(N)` worked. See
+  [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md).
+- **Breaking: a `LET` defines a new variable once.** `LET a = 1, a = 9`
+  answered 1, and `MATCH (n) LET n = 1` hid one of the two values: both are
+  42000.
+- A name that nothing binds is refused (42000), not read as NULL, also after
+  `VALUES`, inside and after a CTE, in the clauses after a `CALL` with no
+  `YIELD`, and in a `WHERE` or `FILTER` that reads a `LET` written after it.
+- A `CALL` followed by a name the procedure does not return is refused before it
+  runs. A procedure that changes something ran first, and the name read NULL.
+- `geode.auth.policy_create` answers 22023 for a condition with a character no
+  policy expression uses. It answered success with a row in a column `error`.
+- Each definition of a `LET` after a `MATCH` reads the ones before it on every
+  executor.
+- `ORDER BY` reads a variable that the `RETURN` or `WITH` does not pass on in
+  every place. After a `LET`, a `FOR` or `WITH *`, in a `WITH`, and beside a
+  `GROUP BY`, such rows could come back unsorted, and a `LIMIT` kept the wrong
+  ones.
+- `WITH ... LET ... FILTER` and `... NEXT LET ... FILTER` run; they were syntax
+  errors. A `WHERE` on a second `WITH` after `WITH ... LET` dropped every row.
+- The variable of a list comprehension or of `all`, `any`, `none` or `single`
+  hides an outer variable of the same name. `LET x = 3 RETURN [x IN [1, 2] | x]`
+  answered `[3, 3]`.
+- `RETURN *` and `WITH *` after a `LET` have the `LET`'s variables also when a
+  `WITH` or `NEXT` comes before it.
+- `VALUES ... <query>` runs the query once over all its rows. It ran once per
+  row, so an aggregate applied to each row alone; with no `MATCH`, an
+  `ORDER BY`, a `LIMIT` and a `LET` were ignored, and `sum(v)` was NULL.
+- **Breaking: an aggregate in a `LET` is refused** (42803), wherever the `LET`
+  stands, `LET $p = ...` included. `count(*)` was 1 on each row and `sum(v)`
+  NULL. Compute it in a `WITH` or `RETURN` first.
+- **Breaking: a sort key after a `GROUP BY` reads grouping keys, returned names
+  and aggregates only.** `GROUP BY n.g ORDER BY n.k` is 42000; it sorted by the
+  key of one row of each group, or not at all. A computed grouping key
+  (`ORDER BY 0 - n.k`) and an aggregate that is not returned sort now; they were
+  ignored, and a `LIMIT` kept the wrong rows.
+- A sort key may read an alias of the `RETURN` inside a list comprehension or a
+  subquery; it read NULL there.
+- **Breaking: a variable that holds a value is refused as a pattern element**
+  (42000), also in `EXISTS { }`, `COUNT { }`, a pattern comprehension and a
+  shortest path, where it matched nothing. `LET a = 1, b = a MATCH (b:P)` lost
+  the value of `b`.
+- A CTE is known in the query it stands before, not in the later operands of
+  its `UNION`, `EXCEPT` or `INTERSECT`: 42000 there.
+- `RETURN *` keeps a variable whose name starts with two underscores. A variable
+  or an alias named `` `*` `` is refused (0A000).
+- After `LET` or `WITH`, a `MATCH ... LET ... FILTER` or `MATCH ... FOR` reads
+  the names bound before the `MATCH`; they were refused as unknown.
+- **Breaking: names that hid another value are refused** (42000). Each form
+  answered, with one of two values lost:
+  - `WITH c AS (...) LET c = 5` and `WITH c AS (...) FOR c IN ...` hid the CTE.
+    Give the variable another name: `WITH c AS (...) LET d = 5`. The later
+    operands of a `UNION` do not know `c` and may use the name.
+  - `WITH c AS (...) MATCH (c:P)` hid it too: `WITH c AS (...) MATCH (n:P)`.
+    So did `c` in the pattern of a subquery: `COUNT { MATCH (c:P) }`.
+  - `WITH c AS (...), c AS (...)` answered with the first and dropped the
+    second. Name them apart: `WITH c AS (...), d AS (...)`.
+  - `VALUES (1, 2) AS (v)` dropped the second value, and a row with fewer values
+    than names read NULL. Name every value, and write NULL for a missing one:
+    `VALUES (1, 2), (3, NULL) AS (v, w)`.
+  - `VALUES (1, 2) AS (v, v)` hid one column: `VALUES (1, 2) AS (v, w)`.
+- `VALUES` followed by a `FOR` or a set operation answers 0A000, not 58000, and
+  the error for a clause that cannot follow another names it.
+- **Breaking: set operations require equal column names.** `UNION`, `EXCEPT`
+  and `INTERSECT` combine columns by name, not by position, and refuse operands
+  whose column names differ (42000). `RETURN 1 AS x UNION RETURN 2 AS y`
+  succeeded before, and swapped names put values under the wrong column. Give
+  both operands the same aliases.
+- A path variable over a node with no relationship (`MATCH p = (a)`) binds the
+  path of that node: `length(p)` is 0, `nodes(p)` has one node and
+  `relationships(p)` is empty. All three were NULL.
+- **Breaking: an error inside `EXISTS { }`, `COUNT { }`, a pattern
+  comprehension, a shortest path, `nullif` or an `ORDER BY` key fails the
+  statement.** A wrong argument, a refused read or a failed read was read as
+  false, 0, an empty list or NULL, so `NOT EXISTS` could be true for it, and
+  an `ORDER BY` over one row never evaluated its key.
+  An aggregate argument, a member read and `properties()` that fail no longer
+  become NULL or a missing key, and a typed literal that does not parse is an
+  error instead of NULL. On a persisted session a `WHERE` over the outer rows
+  still counts a comparison of mismatched types as no match (the SONNY-2811
+  divergence below); `1/0` (22012) and a wrong function argument such as
+  `upper(1)` (22G03) fail there too.
+- **Breaking: two `WITH` items of one name are refused (42000).** A `WITH` item
+  without `AS` is named after its variable, its property or the function it
+  calls, so `WITH a.k, b.k` and `WITH count(a), count(b)` need an alias. Items
+  without such a name (`n.k + 1`), and the same variable or property written
+  twice, are not refused.
+- **Breaking: one naming rule for a result column without `AS`.** A property
+  reference is named after the property (with the variable when two items share
+  it), a variable after itself, a function call as it was written, anything else
+  `column`. Names that change for a client:
+  - `count`, `sum`, `avg`, `min`, `max`, `upper`, `abs` and every other call
+    named after the function alone are now the call: `count(n)`, `sum(n.k)`;
+    `countDistinct` is `count(DISTINCT n)`.
+  - `count(*)` answered from a counter was `count(n)` or `count(r)`; it is
+    `count(*)`. A streamed `count(n)` was `count`.
+  - `expr` and `?column?` are `column`.
+  - An ordered property read (`RETURN n.k ORDER BY n.k`) was `n.k`; it is `k`.
+  - Two property references of one name were `k`, `k` on some paths; they are
+    `a.k`, `b.k`.
+
+  Brackets and literals are part of the name. These are the names of result
+  columns; inside a statement a `WITH` item keeps the short name (`count`,
+  `k`).
+
+  Set operations compare these names, so give operands the same alias where
+  their expressions differ.
+- **Breaking: each operand of a set operation owns its `ORDER BY`, `OFFSET`
+  and `LIMIT`.** Those of the first operand applied to the whole result, and
+  those of a middle operand were dropped. Those written after the last operand
+  still order and page the combined result (put the last operand in
+  parentheses to page it alone).
+- **A path variable is bound inside `COUNT { }`, `EXISTS { }` and pattern
+  comprehensions, and after a second `MATCH` on a persisted server** (it read
+  NULL).
+- **`RETURN *` after a `LET`, a `CALL { }`, `CALL ... YIELD`, or `WITH` or
+  `NEXT` followed by `MATCH` returns what they bound.**
+- **`RETURN *` after a `MATCH` returns the pattern's variables** (it returned
+  one column `*` holding NULL), and the `WHERE` of a `shortestPath` assignment
+  filters the path (it was ignored). Its end variables can be returned.
+- **An undirected self-loop is one match under every path mode**, as in a plain
+  hop.
+- **A `shortestPath` holds its relationship's property map on every
+  relationship of the path** (it was ignored). A map that reads a variable not
+  known before the path is walked is refused (0A000).
+- **Change of behaviour:** a property map or `WHERE` that fails to evaluate on a
+  pattern with a hop fails the statement (22012, 22G03), as without a hop. The
+  row was left out.
+- **A name nothing binds is 42000 whatever its characters** (`` `a b` ``,
+  `` `n.k` ``, `__x`); such a name read NULL.
+
+### Removed
+
+- **`UNWIND` is refused. BREAKING.** It is Cypher's clause; ISO/IEC 39075:2024
+  has `FOR x IN <list>` (14.8). `UNWIND <list> AS x` is a syntax error (42000)
+  in every position, and the message names `FOR`. There is no alias and no
+  compatibility flag. `UNWIND` stays an ordinary identifier.
+
+  | Before | Now |
+  |--------|-----|
+  | `UNWIND [1, 2] AS x RETURN x` | `FOR x IN [1, 2] RETURN x` |
+  | `MATCH (n) UNWIND n.tags AS t RETURN t` | `MATCH (n) FOR t IN n.tags RETURN t` |
+  | `UNWIND $rows AS r CREATE (:N {k: r.k})` | `FOR r IN $rows CREATE (:N {k: r.k})` |
+  | `UNWIND l AS x WITH x WHERE x > 1 RETURN x` | `FOR x IN l WITH x WHERE x > 1 RETURN x` |
+  | `... UNION ALL UNWIND nums AS p WHERE p.n < 5 RETURN ...` | `... UNION ALL FOR p IN nums FILTER p.n < 5 RETURN ...` |
+
+  What changes besides the spelling: `FOR` over a value that is no list is an
+  error (22G03), and over NULL it gives no rows. `FOR ... WHERE` was accepted
+  and is now 42000, since 14.8 has no `WHERE`: write `FILTER`. A `FOR` or a
+  `LET` after one that names a variable the statement has already bound is
+  42000. A statement that starts with a `FOR` now counts against the read or
+  write budget and can be cancelled.
+
+  `FOR` now stands wherever `UNWIND` could: after `MATCH`, `WITH` and `LET`,
+  before writes (`INSERT` included), in subqueries, in a CTE and its recursive
+  term, first in `EXISTS { }`, and as any operand of `UNION`, `EXCEPT` and
+  `INTERSECT`, in parentheses or not. `ORDER BY`, `OFFSET` and `LIMIT` after the
+  last operand apply to the whole operation. `FOR ... CREATE ... RETURN
+  count(*)` runs, and nested `FOR`s may stand before any write. `FILTER`, `LET`,
+  and `ORDER BY`, `OFFSET` and `LIMIT` may follow a `FOR` before anything, a
+  write or another `FOR` included (`FOR x IN l FILTER x > 1 CREATE (:N {k: x})`
+  was a syntax error). `RETURN *` and `CALL { }` work after a `FOR`, and a
+  `FILTER` may stand between a `MATCH` and its write, with a `FOR` or without.
+  `FOR ... MATCH ... <write>` reads its matches for every element before it
+  writes: `FOR x IN [1, 2, 3] MATCH (n:G) CREATE (:G)` matched the nodes that
+  the elements before had created. Its answer covers the whole statement too:
+  `FOR ... MATCH ... CREATE` with no `RETURN` returns one summary row (`2, 0`),
+  not one per element (`1, 0` twice), and the `RETURN` after a `SET` or `REMOVE`
+  shows the final values: with `n.v` 0, `FOR x IN [1, 2] MATCH (n:G) SET n.v =
+  n.v + 1 RETURN n.v` returns 2 and 2, not 1 and 2. Fixed on
+  the way: a `FOR` over a CTE returned nothing; a `LET` after a `FOR ... FILTER`
+  read NULL; a query part that no row reached still returned rows (`FOR i IN []
+  MATCH (n) RETURN n` answered every node, as did `MATCH ... WITH ... MATCH`
+  over no rows); a `WITH` before a `FOR` dropped its `WHERE`, its computed
+  columns and its page; after `FOR ... MATCH`, a `LET`, a path variable and a
+  `WITH` before the `RETURN` read NULL; a write that no row reached returned no
+  row for its `count(*)`; `[(1 + 2), 3]` was a syntax error; and `LET $p = [...]`
+  leaked its list. The
+  PROFILE operator `Unwind` and phase `UNWIND` are gone. Steps renamed:
+  `test-sonny6613-leading-unwind-write` to `test-sonny6613-leading-for-write`,
+  `test-sonny6613-leading-let-unwind` to `test-sonny6613-leading-let`.
+  Regression: `zig build test-audit-unwind-removed`.
+
 ### Fixed
 
+- **Variable-length patterns.** The fixed caps of 10,000 expansions and 5,000
+  queued paths are replaced by `GEODE_TRAVERSAL_MAX_EXPANSIONS` and
+  `GEODE_TRAVERSAL_MAX_QUEUE_MB` (see [GQL compliance](GQL_COMPLIANCE.md)), and
+  `LIMIT` / `EXISTS { }` stop the walk once answered. A path mode applies to
+  its own path pattern only, and may follow the path variable.
+- **Set operations.** `ORDER BY`, `LIMIT` and `OFFSET` on a parenthesised query
+  stay with that query; a parenthesised query may be a right operand; `CANCEL`
+  reaches the arms of a parallel `UNION`.
+- **A pattern comprehension that returns a relationship list no longer ends
+  the server.**
+- **Read budget.** Every node copy a read takes from a persisted graph,
+  `range()`, and the lists that comprehensions build are charged to
+  `GEODE_READ_EXECUTOR_BUDGET_MB`; a statement over it fails with 53200.
+  `all`, `any`, `none` and `single` over `range()` build no list and can be
+  cancelled.
+- **Cancel and limits of graph work.** `CANCEL` reaches `COUNT { }`,
+  `EXISTS { }`, shortest paths, a `FOR` after a `WITH` or `MATCH`, list comprehensions and every `algo.*`
+  procedure. An `algo.*` call now falls under the 60 s stall watchdog like any
+  other read. `COUNT { }`, `EXISTS { }` and pattern comprehensions no longer
+  hold memory for the matches their `WHERE` rejects. `algo.*`
+  procedures are read-only (a read-only user may call them, under the read
+  budget). The walk limits now add up over a statement, not per start node, and
+  a variable-length walk frees the memory it gives back to the budget. Each path a walk
+  hands out is also charged (about 256 bytes and 16 per relationship) for what
+  the statement keeps after looking at it, so a count whose `WHERE` drops every
+  path can no longer use many times `GEODE_READ_EXECUTOR_BUDGET_MB`.
+- **QUIC CANCEL is scoped to one statement of the sender's own connection
+  (SI-1).** It cancels the statement running on the named stream of the
+  connection it arrives on, and nothing else: the stream's later statements
+  run normally. `cancelled` is now `true` only when a statement was running
+  and its cancellation was requested (a statement that never checks for it
+  still completes); a CANCEL for an idle or unknown stream answers `false`,
+  so a client that sends it before the server has started the statement
+  should send it again.
 - **Document imports with combining marks (SONNY-3055).** Hash canonical
   strings directly after normalization. Repeating normalization on an
   already normalized combining sequence could exhaust the stack.

@@ -45,6 +45,7 @@ const txn_undo = @import("txn_undo_log.zig");
 // write executor. `chargeStoreBytes` is a no-op unless the query dispatcher
 // installed a thread-local budget scope (write-carrying MATCH shapes only).
 const write_budget = @import("write_budget.zig");
+const read_budget = @import("read_budget.zig");
 const id_map_mod = @import("storage/id_map.zig");
 /// SONNY-3180: the per-graph UUID <-> engine-slot map (`GraphStore.id_maps`).
 pub const IdMap = id_map_mod.IdMap;
@@ -1278,6 +1279,41 @@ pub const Node = struct {
 /// read/iterate/put/remove surface used across graph_store.
 pub const NodeCache = node_cache_mod.BoundedNodeCache(u64, Node);
 
+// CANARY: REQ=REQ-AUDIT-SUBQUERY-MEMORY; FEATURE="CountSubquery"; ASPECT=NodeCopies; STATUS=TESTED; TEST=tests/test_audit_query_review_server.zig; OWNER=engine; UPDATED=2026-12-23
+/// The node copies the COUNT { } and EXISTS predicates of one statement
+/// read: one per node however many outer rows read it, freed with the
+/// statement. Installed only while such a predicate runs, because nothing it
+/// reads leaves it (its answer is a number or a Boolean), and only for a
+/// statement that writes nothing.
+pub const ScanCopies = struct {
+    nodes: std.AutoHashMapUnmanaged(u64, *Node) = .empty,
+    /// The store that made the copies; its allocator frees them.
+    allocator: ?std.mem.Allocator = null,
+
+    threadlocal var t_active: ?*ScanCopies = null;
+
+    pub fn install(copies: ?*ScanCopies) ?*ScanCopies {
+        const prev = t_active;
+        t_active = copies;
+        return prev;
+    }
+
+    pub fn restore(prev: ?*ScanCopies) void {
+        t_active = prev;
+    }
+
+    pub fn deinit(c: *ScanCopies) void {
+        const allocator = c.allocator orelse return;
+        var it = c.nodes.valueIterator();
+        while (it.next()) |box| {
+            freeNodeValue(allocator, box.*);
+            allocator.destroy(box.*);
+        }
+        c.nodes.deinit(allocator);
+        c.* = .{};
+    }
+};
+
 /// Resident node-cache cap from `GEODE_NODE_CACHE_ENTRIES`.
 ///   unset   -> NodeCache.DEFAULT_CAP (1_000_000)
 ///   "0"     -> 0 (unbounded legacy mirror; for A/B + safety fallback)
@@ -1932,9 +1968,13 @@ fn fleWriteRefused(err: anyerror) FleWriteError {
 }
 
 fn copyPropertyValue(self: *GraphStore, value: PropertyValue) !PropertyValue {
+    return copyPropertyValueWithAllocator(self.allocator, value);
+}
+
+fn copyPropertyValueWithAllocator(allocator: std.mem.Allocator, value: PropertyValue) !PropertyValue {
     return switch (value) {
-        .String => |s| PropertyValue{ .String = try self.allocator.dupe(u8, s) },
-        .ExtValue => |ext| PropertyValue{ .ExtValue = try copyExtValue(self, ext) },
+        .String => |s| PropertyValue{ .String = try allocator.dupe(u8, s) },
+        .ExtValue => |ext| PropertyValue{ .ExtValue = try copyExtValue(allocator, ext) },
         else => value,
     };
 }
@@ -1955,7 +1995,7 @@ pub fn freeDetachedPropertyValue(allocator: std.mem.Allocator, value: PropertyVa
     freePropertyValueWithAllocator(allocator, value);
 }
 
-fn copyExtValue(self: *GraphStore, value: @import("eval_extended.zig").ExtValue) !@import("eval_extended.zig").ExtValue {
+fn copyExtValue(allocator: std.mem.Allocator, value: @import("eval_extended.zig").ExtValue) !@import("eval_extended.zig").ExtValue {
     const ext_eval = @import("eval_extended.zig");
     const bitstring_mod = @import("types/bitstring.zig");
     const jsonb_mod = @import("types/jsonb.zig");
@@ -1983,79 +2023,79 @@ fn copyExtValue(self: *GraphStore, value: @import("eval_extended.zig").ExtValue)
         .UUID => |v| ext_eval.ExtValue{ .UUID = v },
         .Enum => |v| ext_eval.ExtValue{ .Enum = v },
         .IntRange => |v| ext_eval.ExtValue{ .IntRange = v },
-        .Str => |s| ext_eval.ExtValue{ .Str = try self.allocator.dupe(u8, s) },
-        .Bytea => |b| ext_eval.ExtValue{ .Bytea = try self.allocator.dupe(u8, b) },
-        .Json => |j| ext_eval.ExtValue{ .Json = try self.allocator.dupe(u8, j) },
-        .Geometry => |g| ext_eval.ExtValue{ .Geometry = .{ .wkb = try self.allocator.dupe(u8, g.wkb) } },
-        .LanguageTag => |lt| ext_eval.ExtValue{ .LanguageTag = .{ .tag = try self.allocator.dupe(u8, lt.tag) } },
+        .Str => |s| ext_eval.ExtValue{ .Str = try allocator.dupe(u8, s) },
+        .Bytea => |b| ext_eval.ExtValue{ .Bytea = try allocator.dupe(u8, b) },
+        .Json => |j| ext_eval.ExtValue{ .Json = try allocator.dupe(u8, j) },
+        .Geometry => |g| ext_eval.ExtValue{ .Geometry = .{ .wkb = try allocator.dupe(u8, g.wkb) } },
+        .LanguageTag => |lt| ext_eval.ExtValue{ .LanguageTag = .{ .tag = try allocator.dupe(u8, lt.tag) } },
         .VectorF32 => |vec| ext_eval.ExtValue{ .VectorF32 = .{
             .dim = vec.dim,
-            .data = try self.allocator.dupe(f32, vec.data),
+            .data = try allocator.dupe(f32, vec.data),
         } },
         .VectorI32 => |vec| ext_eval.ExtValue{ .VectorI32 = .{
             .dim = vec.dim,
-            .data = try self.allocator.dupe(i32, vec.data),
+            .data = try allocator.dupe(i32, vec.data),
         } },
         .SmallInt => |v| ext_eval.ExtValue{ .SmallInt = v },
         .BigInt => |v| ext_eval.ExtValue{ .BigInt = v },
         .Real => |v| ext_eval.ExtValue{ .Real = v },
         .Double => |v| ext_eval.ExtValue{ .Double = v },
-        .Text => |s| ext_eval.ExtValue{ .Text = try self.allocator.dupe(u8, s) },
+        .Text => |s| ext_eval.ExtValue{ .Text = try allocator.dupe(u8, s) },
         .Char => |c| ext_eval.ExtValue{ .Char = .{
-            .data = try self.allocator.dupe(u8, c.data),
+            .data = try allocator.dupe(u8, c.data),
             .n = c.n,
         } },
         .Varchar => |v| ext_eval.ExtValue{ .Varchar = .{
-            .data = try self.allocator.dupe(u8, v.data),
+            .data = try allocator.dupe(u8, v.data),
             .n = v.n,
         } },
         .Hash => |h| ext_eval.ExtValue{ .Hash = heap_mod.Hash{
             .alg = h.alg,
-            .digest = try self.allocator.dupe(u8, h.digest),
-            .salt = if (h.salt) |s| try self.allocator.dupe(u8, s) else null,
+            .digest = try allocator.dupe(u8, h.digest),
+            .salt = if (h.salt) |s| try allocator.dupe(u8, s) else null,
             .params = h.params,
         } },
         .TimeTZ => |v| ext_eval.ExtValue{ .TimeTZ = v },
         .Timestamp => |v| ext_eval.ExtValue{ .Timestamp = v },
         .Url => |u| ext_eval.ExtValue{ .Url = url_mod.Url{
-            .scheme = try self.allocator.dupe(u8, u.scheme),
-            .host = try self.allocator.dupe(u8, u.host),
+            .scheme = try allocator.dupe(u8, u.scheme),
+            .host = try allocator.dupe(u8, u.host),
             .port = u.port,
-            .path = try self.allocator.dupe(u8, u.path),
-            .query = if (u.query) |q| try self.allocator.dupe(u8, q) else null,
-            .fragment = if (u.fragment) |f| try self.allocator.dupe(u8, f) else null,
+            .path = try allocator.dupe(u8, u.path),
+            .query = if (u.query) |q| try allocator.dupe(u8, q) else null,
+            .fragment = if (u.fragment) |f| try allocator.dupe(u8, f) else null,
         } },
         .Domain => |d| blk: {
-            const labels_copy = try self.allocator.alloc([]const u8, d.labels.len);
+            const labels_copy = try allocator.alloc([]const u8, d.labels.len);
             for (d.labels, 0..) |label, i| {
-                labels_copy[i] = try self.allocator.dupe(u8, label);
+                labels_copy[i] = try allocator.dupe(u8, label);
             }
             break :blk ext_eval.ExtValue{ .Domain = url_mod.Domain{ .labels = labels_copy } };
         },
         .Jsonb => |doc| ext_eval.ExtValue{ .Jsonb = jsonb_mod.JsonbDocument{
-            .data = try self.allocator.dupe(u8, doc.data),
-            .allocator = self.allocator,
+            .data = try allocator.dupe(u8, doc.data),
+            .allocator = allocator,
         } },
         .Xml => |doc| ext_eval.ExtValue{ .Xml = xml_mod.XmlDocument{
-            .data = try self.allocator.dupe(u8, doc.data),
+            .data = try allocator.dupe(u8, doc.data),
         } },
         .BitString => |bs| ext_eval.ExtValue{ .BitString = bitstring_mod.BitString{
-            .bytes = try self.allocator.dupe(u8, bs.bytes),
+            .bytes = try allocator.dupe(u8, bs.bytes),
             .bit_length = bs.bit_length,
         } },
         .VarBit => |bs| ext_eval.ExtValue{ .VarBit = bitstring_mod.BitString{
-            .bytes = try self.allocator.dupe(u8, bs.bytes),
+            .bytes = try allocator.dupe(u8, bs.bytes),
             .bit_length = bs.bit_length,
         } },
         .Array => |arr| ext_eval.ExtValue{ .Array = .{
             .elem_type = arr.elem_type,
-            .data = try self.allocator.dupe(u8, arr.data),
-            .allocator = self.allocator,
+            .data = try allocator.dupe(u8, arr.data),
+            .allocator = allocator,
         } },
         .List => |list| blk: {
-            const copied = try self.allocator.alloc(ext_eval.ExtValue, list.len);
+            const copied = try allocator.alloc(ext_eval.ExtValue, list.len);
             for (list, 0..) |item, i| {
-                copied[i] = try copyExtValue(self, item);
+                copied[i] = try copyExtValue(allocator, item);
             }
             break :blk ext_eval.ExtValue{ .List = copied };
         },
@@ -2757,6 +2797,83 @@ pub fn takeQuarantinedReadError() ?HydrationReadError {
     return err;
 }
 
+// CANARY: REQ=REQ-AUDIT-ROW-REGION; FEATURE="ReadExecutorBudget"; ASPECT=ScanBoxesFreedPerRow; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-23
+/// The detached boxes (`GraphStore.getNodePtrForScan`) this thread took while
+/// it was the active one: `execution/row_region.zig` frees those its row does
+/// not keep, and only the others are left to the graph's grace boundary.
+pub const ScanRegion = struct {
+    store: *GraphStore,
+    nodes: std.ArrayList(*Node) = .empty,
+    bytes: u64 = 0,
+    prev: ?*ScanRegion = null,
+
+    pub fn deinit(self: *ScanRegion) void {
+        self.release(null);
+        self.nodes.deinit(self.allocator());
+    }
+
+    fn allocator(self: *const ScanRegion) std.mem.Allocator {
+        return self.store.region_box_allocator orelse self.store.allocator;
+    }
+
+    /// A box taken: charged until the region frees it.
+    fn hold(self: *ScanRegion, bytes: u64) void {
+        self.bytes += bytes;
+        write_budget.chargeStoreBytes(bytes);
+        read_budget.charge(bytes);
+    }
+
+    fn drop(self: *ScanRegion, bytes: u64) void {
+        self.bytes -|= bytes;
+        write_budget.credit(bytes);
+        read_budget.credit(bytes);
+    }
+
+    /// Free every box but those `kept` marks, which go to the enclosing
+    /// region, or to the store and the statement's budget.
+    pub fn release(self: *ScanRegion, kept: ?*const std.AutoHashMapUnmanaged(usize, bool)) void {
+        const store = self.store;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        store.scan_hydrated_mutex.lockUncancelable(io);
+        defer store.scan_hydrated_mutex.unlock(io);
+        const outer = if (self.prev) |p| (if (p.store == store) p else null) else null;
+        self.drop(self.bytes);
+        for (self.nodes.items) |box| {
+            const keep = if (kept) |k| k.get(@intFromPtr(box)) orelse false else false;
+            if (!keep) {
+                _ = store.scan_box_set.remove(@intFromPtr(box));
+                freeNodeValue(self.allocator(), box);
+                self.allocator().destroy(box);
+                continue;
+            }
+            const bytes = GraphStore.approxDetachedNodeBytes(box);
+            // Out of memory: the box is never freed, as the rows read it.
+            (if (outer) |o|
+                o.nodes.append(o.allocator(), box)
+            else if (store.region_box_allocator != null)
+                store.region_boxes.append(store.allocator, box)
+            else
+                store.scan_hydrated_nodes.append(store.allocator, box)) catch continue;
+            if (outer) |o| o.hold(bytes) else {
+                write_budget.chargeStoreBytes(bytes);
+                read_budget.charge(bytes);
+            }
+        }
+        self.nodes.clearRetainingCapacity();
+    }
+};
+
+threadlocal var t_scan_region: ?*ScanRegion = null;
+
+pub fn pushScanRegion(region: ?*ScanRegion) ?*ScanRegion {
+    defer t_scan_region = region;
+    return t_scan_region;
+}
+
+pub fn popScanRegion(previous: ?*ScanRegion) void {
+    t_scan_region = previous;
+}
+
 pub const GraphStore = struct {
     allocator: std.mem.Allocator,
     nodes: NodeCache,
@@ -2780,6 +2897,10 @@ pub const GraphStore = struct {
     // a detached box (stable until the grace boundary). Guarded by
     // `scan_hydrated_mutex`, and kept in step with the list.
     scan_box_set: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    /// Where a `ScanRegion`'s boxes live when `allocator` is an arena, which
+    /// frees none (`QueryReadSession`), and the boxes such a region kept.
+    region_box_allocator: ?std.mem.Allocator = null,
+    region_boxes: std.ArrayList(*Node) = .empty,
     scan_hydrated_mutex: std.Io.Mutex = std.Io.Mutex.init,
     next_node_id: u64,
     next_edge_id: u64,
@@ -4473,6 +4594,8 @@ pub const GraphStore = struct {
     /// (it read as absent, and callers answered NodeNotFound or skipped it).
     pub fn getNodePtrForScan(self: *const GraphStore, node_id: u64) !?*Node {
         const mut: *GraphStore = @constCast(self);
+        const copies = ScanCopies.t_active;
+        if (copies) |c| if (c.nodes.get(node_id)) |box| return box;
         // SONNY-1979 (CWE-362, use-after-MOVE): a resident HIT must NOT return the
         // raw in-map `*Node`. The shard `map_lock` only makes the LOOKUP atomic;
         // the moment it is released, a concurrent (or later) hydration insert that
@@ -4484,21 +4607,34 @@ pub const GraphStore = struct {
         // shard's SHARED map_lock (so the resident value can't be moved/freed
         // mid-copy); that lock is a LEAF, released before box adoption, and never
         // spans the consumer's extended pointer use.
-        var built: Node = mut.snapshotResidentNodeForScan(node_id) orelse
+        // A box `copies` keeps outlives any region, so it is not the region's.
+        const region = if (copies != null) null else if (t_scan_region) |r| (if (r.store == mut) r else null) else null;
+        const box_allocator = if (region) |r| r.allocator() else mut.allocator;
+        var built: Node = mut.snapshotResidentNodeForScan(box_allocator, node_id) orelse
             // Miss: rebuild from the engine OUTSIDE every lock (slow I/O; leaf
             // discipline; the callback must not re-enter this cache).
-            ((try hydrateNodeCb(@ptrCast(mut), mut.allocator, node_id)) orelse return null);
-        const box = mut.allocator.create(Node) catch {
-            freeNodeValue(mut.allocator, &built);
+            ((try hydrateNodeCb(@ptrCast(mut), box_allocator, node_id)) orelse return null);
+        const box = box_allocator.create(Node) catch {
+            freeNodeValue(box_allocator, &built);
             return error.OutOfMemory;
         };
         box.* = built;
+        if (copies) |c| {
+            c.allocator = mut.allocator;
+            c.nodes.put(mut.allocator, node_id, box) catch {
+                freeNodeValue(mut.allocator, box);
+                mut.allocator.destroy(box);
+                return error.OutOfMemory;
+            };
+            return box;
+        }
         const io = std.Io.Threaded.global_single_threaded.io();
         mut.scan_hydrated_mutex.lockUncancelable(io);
         defer mut.scan_hydrated_mutex.unlock(io);
         adopt: {
             mut.scan_box_set.ensureUnusedCapacity(mut.allocator, 1) catch break :adopt;
-            mut.scan_hydrated_nodes.append(mut.allocator, box) catch break :adopt;
+            const owner = if (region) |r| &r.nodes else &mut.scan_hydrated_nodes;
+            owner.append(box_allocator, box) catch break :adopt;
             mut.scan_box_set.putAssumeCapacity(@intFromPtr(box), {});
             break :adopt;
         }
@@ -4506,8 +4642,8 @@ pub const GraphStore = struct {
             // Cannot adopt the box (OOM): free it and report a miss rather
             // than leak. The caller degrades to the pre-fix "row dropped"
             // behavior only under allocator exhaustion.
-            freeNodeValue(mut.allocator, box);
-            mut.allocator.destroy(box);
+            freeNodeValue(box_allocator, box);
+            box_allocator.destroy(box);
             return null;
         }
         // GAP (write-path OOM, 2026-07-04): detached boxes live until the
@@ -4517,8 +4653,31 @@ pub const GraphStore = struct {
         // write-executor budget scope (thread-local; no-op for read queries /
         // other threads). COARSE accounting by design: struct + name/label
         // bytes + per-property entry overhead + string payloads.
-        write_budget.chargeStoreBytes(approxDetachedNodeBytes(box));
+        const bytes = approxDetachedNodeBytes(box);
+        if (region) |r| r.hold(bytes) else write_budget.chargeStoreBytes(bytes);
         return box;
+    }
+
+    /// `box`, which `getNodePtrForScan` gave this statement, as its node is
+    /// now; false when there is no such node any more. The caller holds the
+    /// node's graph for writing, so nothing else reads the box.
+    pub fn refreshScanBox(self: *GraphStore, box: *Node) !bool {
+        const region = if (t_scan_region) |r| (if (r.store == self) r else null) else null;
+        const box_allocator = if (region) |r| r.allocator() else self.allocator;
+        const built: Node = self.snapshotResidentNodeForScan(box_allocator, box.id) orelse
+            ((try hydrateNodeCb(@ptrCast(self), box_allocator, box.id)) orelse return false);
+        const old = approxDetachedNodeBytes(box);
+        freeNodeValue(box_allocator, box);
+        box.* = built;
+        const new = approxDetachedNodeBytes(box);
+        if (region) |r| {
+            r.drop(old);
+            r.hold(new);
+        } else {
+            write_budget.credit(old);
+            write_budget.chargeStoreBytes(new);
+        }
+        return true;
     }
 
     // CANARY: REQ=REQ-SONNY-2679-GATE-MEMORY; FEATURE="TraversalRowVisibility"; ASPECT=TransientNodeRead; STATUS=TESTED; TEST=tests/test_sonny2679_rls_hop_targets.zig; OWNER=security; UPDATED=2026-09-25
@@ -4539,7 +4698,7 @@ pub const GraphStore = struct {
         comptime decide: fn (@TypeOf(ctx), *const Node) bool,
     ) ?bool {
         const mut: *GraphStore = @constCast(self);
-        var node: Node = mut.snapshotResidentNodeForScan(node_id) orelse
+        var node: Node = mut.snapshotResidentNodeForScan(mut.allocator, node_id) orelse
             ((hydrateNodeCb(@ptrCast(mut), mut.allocator, node_id) catch return null) orelse return null);
         defer freeNodeValue(mut.allocator, &node);
         return decide(ctx, &node);
@@ -4552,41 +4711,41 @@ pub const GraphStore = struct {
     /// free the value during the copy. LEAF lock — held only across the copy, no
     /// re-entrant cache call (uses `getPtrUnlocked`). On clone OOM returns null so
     /// the caller degrades to the engine path rather than the unstable in-map ptr.
-    fn snapshotResidentNodeForScan(self: *GraphStore, node_id: u64) ?Node {
+    fn snapshotResidentNodeForScan(self: *GraphStore, allocator: std.mem.Allocator, node_id: u64) ?Node {
         self.nodes.lockShardShared(node_id);
         defer self.nodes.unlockShardShared(node_id);
         const resident = self.nodes.getPtrUnlocked(node_id) orelse return null;
-        return self.cloneNodeOwned(resident) catch null;
+        return cloneNodeOwned(allocator, resident) catch null;
     }
 
     /// SONNY-1979: deep-copy a `Node` into a fresh caller-owned value (all heap
     /// duped: labels, property keys/values, graph_name, tenant_id). Touches NO
     /// cache or index — the copy is destined for a detached scan box freed at the
     /// per-graph grace boundary. Mirrors the copy half of `cloneOneNode`.
-    fn cloneNodeOwned(self: *GraphStore, src: *const Node) !Node {
-        const labels_copy = try self.allocator.alloc([]const u8, src.labels.len);
+    fn cloneNodeOwned(allocator: std.mem.Allocator, src: *const Node) !Node {
+        const labels_copy = try allocator.alloc([]const u8, src.labels.len);
         for (src.labels, 0..) |label, i| {
-            labels_copy[i] = try self.allocator.dupe(u8, label);
+            labels_copy[i] = try allocator.dupe(u8, label);
         }
-        var props = CompactPropertyMap.init(self.allocator);
+        var props = CompactPropertyMap.init(allocator);
         var prop_it = src.properties.iterator();
         while (prop_it.next()) |prop| {
-            const key = try self.allocator.dupe(u8, prop.key_ptr.*);
-            try props.put(key, try copyPropertyValue(self, prop.value_ptr.*));
+            const key = try allocator.dupe(u8, prop.key_ptr.*);
+            try props.put(key, try copyPropertyValueWithAllocator(allocator, prop.value_ptr.*));
         }
         return .{
             .id = src.id,
             .labels = labels_copy,
             .properties = props,
-            .graph_name = try self.allocator.dupe(u8, src.graph_name),
-            .tenant_id = try self.allocator.dupe(u8, src.tenant_id),
+            .graph_name = try allocator.dupe(u8, src.graph_name),
+            .tenant_id = try allocator.dupe(u8, src.tenant_id),
         };
     }
 
     /// Coarse per-box working-set estimate for the write-executor budget
     /// (page-granularity precision is acceptable — this feeds a tripwire, not
     /// an accounting ledger).
-    fn approxDetachedNodeBytes(node: *const Node) u64 {
+    pub fn approxDetachedNodeBytes(node: *const Node) u64 {
         var total: u64 = @sizeOf(Node) + node.graph_name.len;
         for (node.labels) |l| total += l.len + @sizeOf([]const u8);
         var it = node.properties.iterator();
@@ -4634,6 +4793,12 @@ pub const GraphStore = struct {
         }
         self.scan_hydrated_nodes.deinit(self.allocator);
         self.scan_hydrated_nodes = .empty;
+        for (self.region_boxes.items) |box| {
+            freeNodeValue(self.region_box_allocator.?, box);
+            self.region_box_allocator.?.destroy(box);
+        }
+        self.region_boxes.deinit(self.allocator);
+        self.region_boxes = .empty;
         self.scan_box_set.deinit(self.allocator);
         self.scan_box_set = .empty;
     }
@@ -19031,6 +19196,7 @@ pub const QueryReadSession = struct {
             source_store.schema_name,
         );
         errdefer session.snapshot.deinit();
+        session.snapshot.region_box_allocator = allocator;
 
         // CANARY: REQ=REQ-SONNY-6425-LISTINGS-AFTER-REOPEN; FEATURE="PerTenantIsolation"; ASPECT=SnapshotHydratesSource; STATUS=TESTED; TEST=tests/test_sonny6425_tenant_listings_reopen.zig; OWNER=storage; UPDATED=2026-11-12
         // SONNY-6425 item 3: the graphs the snapshot copies are hydrated

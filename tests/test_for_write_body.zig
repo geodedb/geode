@@ -35,8 +35,8 @@
 //
 // Per ISO/IEC 39075:2024 (grammar/ISO_IEC_39075(en).bnf.txt:413, 455, 288) FOR
 // is a <primitive query statement>; a <data-modifying statement> may follow it
-// and the RETURN is OPTIONAL. Cypher `UNWIND` is explicitly OUT OF SCOPE — it
-// is not ISO GQL and is not being added.
+// and the RETURN is OPTIONAL. Cypher's `UNWIND` is not GQL: it
+// is refused (tests/test_audit_unwind_removed.zig).
 //
 // CONTROLS that are green today and MUST stay green: `FOR x IN [1,2,3]
 // RETURN x`, `FOR i IN range(1,4) RETURN i`, and the WITH ORDINALITY form.

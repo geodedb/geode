@@ -35,6 +35,7 @@ const heapValueToEvalValue = type_promotion.heapValueToEvalValue;
 
 // Forward declaration for recursive evalExpr call
 const eval = @import("../eval.zig");
+const read_budget = @import("../read_budget.zig");
 
 // CANARY: REQ=REQ-SONNY-2739-CHECKED-NARROWING; FEATURE="NumericNarrowing"; ASPECT=MathAndCastFunctions; STATUS=TESTED; TEST=tests/test_sonny2739_float_narrowing.zig; OWNER=eval; UPDATED=2026-09-25
 /// A float as a scale-6 Decimal coefficient, rounded to the nearest, or
@@ -91,6 +92,86 @@ pub fn mapEvaluatorError(err: evaluator_functions.EvaluatorError) EvalError {
         // ENG-3922(b): the over-cap vector keeps its identity through this
         // mapper too, rather than joining the InvalidFormat -> TypeMismatch arm.
         evaluator_functions.EvaluatorError.VectorTooLarge => EvalError.VectorTooLarge,
+    };
+}
+
+/// What `range(start, stop [, step])` answers, without the list.
+pub const Range = struct {
+    start: i64,
+    step: i64,
+    len: usize,
+
+    pub fn at(self: Range, i: usize) Value {
+        // i128: the step past the last element may leave i64.
+        return .{ .Int = @intCast(@as(i128, self.start) + @as(i128, self.step) * @as(i128, i)) };
+    }
+};
+
+/// The range `args` (two or three of them) name, or null for a NULL argument.
+pub fn rangeSpec(args: []*ast.Expr, env: Env, allocator: std.mem.Allocator) EvalError!?Range {
+    // CANARY: REQ=REQ-SONNY-6587-LIST-FUNCTION-ARGS; FEATURE="ListFunctions"; ASPECT=RangeArguments; STATUS=TESTED; TEST=tests/test_sonny6587_list_functions.zig; OWNER=eval; UPDATED=2026-11-15
+    // SONNY-6587 item 4: NULL in is NULL out; a value that is not an
+    // integer is 22G03 and a zero step 22023 (both answered NULL). The
+    // end stays exclusive, as documented (SONNY-6466).
+    const start_val = try eval.evalExpr(allocator, args[0].*, env);
+    const stop_val = try eval.evalExpr(allocator, args[1].*, env);
+    const step_val: Value = if (args.len == 3) try eval.evalExpr(allocator, args[2].*, env) else .{ .Int = 1 };
+    if (start_val == .Null or stop_val == .Null or step_val == .Null) return null;
+    const start = rangeInt(start_val) orelse return EvalError.TypeMismatch;
+    const stop = rangeInt(stop_val) orelse return EvalError.TypeMismatch;
+    const step = rangeInt(step_val) orelse return EvalError.TypeMismatch;
+
+    if (step == 0) return EvalError.InvalidArgs;
+
+    // SONNY-2769: in i128, so a span or a step at the edge of i64
+    // (`range(minInt, maxInt)`, a step of minInt) no longer overflows
+    // and aborts the server; every element still fits i64.
+    const count: i128 = if (step > 0) blk: {
+        if (stop <= start) break :blk 0;
+        break :blk @divFloor(@as(i128, stop) - start + step - 1, step);
+    } else blk: {
+        if (stop >= start) break :blk 0;
+        break :blk @divFloor(@as(i128, start) - stop - step - 1, -@as(i128, step));
+    };
+    const max_range_size: i64 = 10_000_000;
+    if (count > max_range_size) return error.RangeTooLarge;
+    return .{ .start = start, .step = step, .len = @intCast(@max(count, 0)) };
+}
+
+/// What a comprehension or a quantifier reads its elements from: a list, or
+/// a `range()` call, whose list is then not built.
+pub const Elements = union(enum) {
+    list: []const Value,
+    range: Range,
+
+    pub fn len(self: Elements) usize {
+        return switch (self) {
+            .list => |l| l.len,
+            .range => |r| r.len,
+        };
+    }
+
+    pub fn at(self: Elements, i: usize) Value {
+        return switch (self) {
+            .list => |l| l[i],
+            .range => |r| r.at(i),
+        };
+    }
+};
+
+/// The elements of `source`, or null when it is not a list.
+pub fn elementsOf(allocator: std.mem.Allocator, source: ast.Expr, env: Env) EvalError!?Elements {
+    if (source == .Call) {
+        const call = source.Call;
+        if (call.callee.* == .Ident and std.mem.eql(u8, call.callee.Ident.orig, "range") and call.args.len >= 2 and call.args.len <= 3) {
+            const range = (try rangeSpec(call.args, env, allocator)) orelse return null;
+            return .{ .range = range };
+        }
+    }
+    const value = try eval.evalExpr(allocator, source, env);
+    return switch (value) {
+        .List => |l| .{ .list = l },
+        else => null,
     };
 }
 
@@ -1599,7 +1680,10 @@ pub fn evalCollectionFunction(
     // size/length(list/string/map)
     if (std.mem.eql(u8, function_name, "size") or std.mem.eql(u8, function_name, "length")) {
         if (args.len != 1) return EvalError.WrongArgumentCount;
-        const arg = try eval.evalExpr(allocator, args[0].*, env);
+        var consumed: eval.Consumed = .{};
+        const temporary = consumed.begin();
+        defer consumed.end();
+        const arg = try eval.evalExpr(temporary, args[0].*, env);
         // CANARY: REQ=REQ-SONNY-6555-NULL-ARGUMENTS; FEATURE="SizeFunction"; ASPECT=NullAndCharacterLength; STATUS=TESTED; TEST=tests/test_sonny6555_null_arguments.zig; OWNER=eval; UPDATED=2026-11-14
         // SONNY-6555 item 4: ISO/IEC 39075:2024 20.22 GR 1 b), 3 b), 4 e):
         // the length or cardinality of the null value is the null value (it
@@ -1639,6 +1723,7 @@ pub fn evalCollectionFunction(
     // head(list)
     if (std.mem.eql(u8, function_name, "head")) {
         if (args.len != 1) return EvalError.WrongArgumentCount;
+        if (try eval.scalarElement(allocator, args[0].*, .first, env)) |element| return element;
         const arg = try eval.evalExpr(allocator, args[0].*, env);
         switch (arg) {
             .List => |l| {
@@ -1677,6 +1762,7 @@ pub fn evalCollectionFunction(
     // last(list)
     if (std.mem.eql(u8, function_name, "last")) {
         if (args.len != 1) return EvalError.WrongArgumentCount;
+        if (try eval.scalarElement(allocator, args[0].*, .last, env)) |element| return element;
         const arg = try eval.evalExpr(allocator, args[0].*, env);
         switch (arg) {
             .List => |l| {
@@ -1726,46 +1812,12 @@ pub fn evalCollectionFunction(
         // SONNY-6587 item 4: NULL in is NULL out; a value that is not an
         // integer is 22G03 and a zero step 22023 (both answered NULL). The
         // end stays exclusive, as documented (SONNY-6466).
-        const start_val = try eval.evalExpr(allocator, args[0].*, env);
-        const stop_val = try eval.evalExpr(allocator, args[1].*, env);
-        const step_val: Value = if (args.len == 3) try eval.evalExpr(allocator, args[2].*, env) else .{ .Int = 1 };
-        if (start_val == .Null or stop_val == .Null or step_val == .Null) return Value{ .Null = {} };
-        const start = rangeInt(start_val) orelse return EvalError.TypeMismatch;
-        const stop = rangeInt(stop_val) orelse return EvalError.TypeMismatch;
-        const step = rangeInt(step_val) orelse return EvalError.TypeMismatch;
-
-        if (step == 0) return EvalError.InvalidArgs;
-
-        // SONNY-2769: in i128, so a span or a step at the edge of i64
-        // (`range(minInt, maxInt)`, a step of minInt) no longer overflows
-        // and aborts the server; every element still fits i64.
-        const count: i128 = if (step > 0) blk: {
-            if (stop <= start) break :blk 0;
-            break :blk @divFloor(@as(i128, stop) - start + step - 1, step);
-        } else blk: {
-            if (stop >= start) break :blk 0;
-            break :blk @divFloor(@as(i128, start) - stop - step - 1, -@as(i128, step));
-        };
-
-        if (count <= 0) {
-            return Value{ .List = &.{} };
-        }
-
-        const max_range_size: i64 = 10_000_000;
-        if (count > max_range_size) {
-            return error.RangeTooLarge;
-        }
-
-        const ucount = @as(usize, @intCast(count));
-        var result = try allocator.alloc(Value, ucount);
-
-        // i128: the step past the last element may leave i64.
-        var current: i128 = start;
-        for (0..ucount) |i| {
-            result[i] = Value{ .Int = @intCast(current) };
-            current += step;
-        }
-
+        const range = (try rangeSpec(args, env, allocator)) orelse return Value{ .Null = {} };
+        // Charged before it is built: a statement's arena keeps it.
+        read_budget.charge(range.len * @sizeOf(Value));
+        try read_budget.check();
+        const result = try allocator.alloc(Value, range.len);
+        for (result, 0..) |*slot, i| slot.* = range.at(i);
         return Value{ .List = result };
     }
 

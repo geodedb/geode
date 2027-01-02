@@ -2106,7 +2106,7 @@ pub fn makeStringParam(allocator: std.mem.Allocator, name: []const u8, value: []
 pub fn makeIntListParam(allocator: std.mem.Allocator, name: []const u8, values: []const i64) !schema.Param {
     var list_values = std.ArrayList(schema.Value).initCapacity(allocator, values.len) catch return error.OutOfMemory;
     for (values) |v| {
-        try list_values.append(.{ .kind = .{ .int_val = .{ .value = v, .kind = .INT } } });
+        try list_values.append(allocator, .{ .kind = .{ .int_val = .{ .value = v, .kind = .INT } } });
     }
     return .{
         .name = try allocator.dupe(u8, name),

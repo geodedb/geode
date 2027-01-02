@@ -237,7 +237,7 @@ test "GAP-0193: Performance - Cache efficiency" {
 
 // CANARY: REQ=REQ-PERF-004; FEATURE="Performance"; ASPECT=MemoryEfficiency; STATUS=IMPL; OWNER=engine; UPDATED=2026-11-14
 test "GAP-0193: Performance - Memory efficiency" {
-    var result = try geode.parse(testing.allocator, "UNWIND range(1, 100) AS n RETURN count(n)", .{});
+    var result = try geode.parse(testing.allocator, "FOR n IN range(1, 100) RETURN count(n)", .{});
     defer result.deinit();
     try testing.expect(result.program.statements.len > 0);
 }
@@ -368,7 +368,7 @@ test "GAP-0193: Engine - Plan generation" {
 
 // CANARY: REQ=REQ-ENGINE-003; FEATURE="Engine"; ASPECT=ResultStreaming; STATUS=IMPL; OWNER=engine; UPDATED=2026-11-14
 test "GAP-0193: Engine - Result streaming" {
-    var result = try geode.parse(testing.allocator, "UNWIND range(1, 1000) AS n RETURN n", .{});
+    var result = try geode.parse(testing.allocator, "FOR n IN range(1, 1000) RETURN n", .{});
     defer result.deinit();
     try testing.expect(result.program.statements.len > 0);
 }

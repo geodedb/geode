@@ -10,6 +10,8 @@ const type_helpers = @import("../eval/type_helpers.zig");
 const eval_extended = @import("../eval_extended.zig");
 const eval = @import("../eval.zig");
 const property_codec = @import("../property_value_codec.zig");
+const scope_check = @import("../execution/scope_check.zig");
+const set_operations = @import("../execution/set_operations.zig");
 const unique_constraints = @import("../execution/unique_constraints.zig");
 const storage_dispatch = @import("../execution/storage_dispatch.zig");
 const fle_integration = @import("../fle_integration.zig");
@@ -242,7 +244,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // limits. Both transports sent 42000. BREAKING.
         error.TenantConnectionQuotaExceeded => .{ .code = "53300", .message = "Connection quota exceeded for tenant" },
         error.TenantQueryQuotaExceeded => .{ .code = "53400", .message = "Query quota exceeded for tenant" },
-        error.UnionColumnCountMismatch => .{ .code = "42000", .message = "UNION column count mismatch" },
+        error.UnionColumnCountMismatch, error.UnionColumnNameMismatch => .{ .code = "42000", .message = set_operations.columnMismatchMessage() },
         // SONNY-2755: `YIELD path, path` used to free that column twice.
         error.DuplicateYieldColumn => .{ .code = "42702", .message = "YIELD names the same column more than once; name each column once" },
         // SONNY-2791: the __geode_* graphs are the engine's own.
@@ -502,8 +504,9 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // graph). A syntax error, refused before anything runs.
         // SONNY-3245: ISO/IEC 39075:2024 16.5 <insert graph pattern>.
         error.InvalidInsertPattern => .{ .code = "42000", .message = "Invalid CREATE / INSERT pattern: a variable a MATCH bound, or one declared earlier in the pattern, takes no label or property (use SET), and an inserted relationship points left or right and has one type (ISO/IEC 39075 16.5)" },
-        error.VariableNotInScope => .{ .code = "42000", .message = "Variable not in scope: a reference names a variable nothing before it binds (a MATCH, FOR, CALL ... YIELD or LET of the statement), or one a WITH (or NEXT) does not project; bind or project it, or write a parameter as $name (ISO/IEC 39075 20.12 SR 8)" },
-        error.VariableKindConflict => .{ .code = "42000", .message = "Variable kind conflict: a pattern names one variable as two kinds of element (a node, a relationship, a variable-length relationship list or a path), or names a variable that holds a value (a WITH expression's alias, a FOR variable); name each element with a variable of its own" },
+        error.VariableNotInScope => .{ .code = "42000", .message = scope_check.notInScopeMessage() },
+        error.VariableAlreadyBound => .{ .code = "42000", .message = "Variable already bound: a FOR or a LET defines new variables, and this name is bound before it; choose another name (ISO/IEC 39075:2024 14.7, 14.8)" },
+        error.VariableKindConflict => .{ .code = "42000", .message = "Variable kind conflict: a pattern names one variable as two kinds of element (a node, a relationship, a variable-length relationship list or a path), or names a variable that holds a value (a WITH expression's alias, a FOR or LET variable); name each element with a variable of its own" },
         // SONNY-3248 (round 4b-1 review m-2): a SKIP or LIMIT parameter that
         // is no non-negative integer read as "no window" (every row).
         error.InvalidWindowParameter => .{ .code = "22G03", .message = "Invalid SKIP or LIMIT value: a SKIP or LIMIT parameter must be a non-negative integer" },
@@ -518,7 +521,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // for the group. The same grouping_error class as a nested aggregate.
         // CANARY: REQ=REQ-SONNY-2675-GROUPED-HAVING; FEATURE="GroupedHaving"; ASPECT=SqlstateMapping; STATUS=TESTED; TEST=tests/test_sonny2675_grouped_having.zig; OWNER=engine; UPDATED=2026-09-25
         error.UngroupedHavingReference => .{ .code = "42803", .message = "Grouping error: a HAVING (or a WHERE after an aggregating RETURN) may reference only grouping keys, projected columns and aggregates" },
-        error.AggregateInRowFilter => .{ .code = "42803", .message = "Aggregate functions are not allowed in a WHERE after a RETURN that does not aggregate" },
+        error.AggregateInRowFilter => .{ .code = "42803", .message = "Aggregate functions are not allowed in a LET, in a FILTER or ORDER BY between a FOR and what follows it, nor in a WHERE after a RETURN that does not aggregate: compute the aggregate as an item of a WITH or RETURN first" },
         error.UnsupportedGroupedHavingPredicate => .{ .code = "0A000", .message = "A pattern or subquery predicate is not supported in a grouped HAVING or beside an aggregate in a RETURN or WITH item" },
         // SONNY-2675: a HAVING (or WHERE after RETURN) name that is no column,
         // binding or parameter; it used to evaluate to NULL (GAP-0926).
@@ -544,7 +547,9 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // SONNY-3046: a pattern naming a variable the incoming row binds where
         // the join cannot constrain it is refused, not answered by binding
         // the name again.
+        error.UnsupportedShortestPathMap => .{ .code = "0A000", .message = "The property map of a shortest path's relationship reads a variable of the pattern that is not known before the path is walked; bind that node in an earlier pattern" },
         error.UnsupportedBoundVariableJoin => .{ .code = "0A000", .message = "A variable bound before this MATCH (passed on by WITH or NEXT) is named in a part with an OPTIONAL MATCH, a shortest path, a variable-length relationship, or as a path where it is a node or relationship (or the reverse); joining it there is not supported. Match the pattern with a new variable and compare it in a WHERE" },
+        error.UnsupportedValuesChain => .{ .code = "0A000", .message = "VALUES followed by a FOR, a set operation or a statement that is no query is not supported: read the rows with RETURN, MATCH or LET, or start with FOR x IN <list>" },
         error.UnsupportedOptionalMatchShape => .{ .code = "0A000", .message = "A path variable or an inline LET in a query part with an OPTIONAL MATCH is not supported; return the pattern's nodes and relationships, and compute the value in a WITH after it" },
         error.OptionalPathVariable => .{ .code = "0A000", .message = "A path variable on an OPTIONAL MATCH pattern after the first is not supported; return the pattern's nodes and relationships instead" },
         error.VariableLengthPathWrite => .{ .code = "0A000", .message = "A SET or REMOVE cannot target a variable-length relationship variable (the list of its edges) or a path variable; target the path's nodes" },
@@ -555,7 +560,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // SONNY-3040, SONNY-3041, SONNY-3043: a write clause the statement's
         // shape does not apply is refused, before anything is written, rather
         // than dropped.
-        error.WriteClauseNotApplied => .{ .code = "0A000", .message = "This statement writes in a shape that is not supported: a statement that writes is accepted only in the allowlisted shapes (CREATE/INSERT; MERGE; MATCH ... [WHERE] SET/REMOVE/DELETE/CREATE/MERGE; MATCH ... WITH ... SET/REMOVE/DELETE, or one CREATE or MERGE; each after an optional WITH of values or an UNWIND, in a FOR body, under PROFILE, or in a UNION of MATCH ... SET parts), with every variable bound, and no write inside an expression. Split the statement" },
+        error.WriteClauseNotApplied => .{ .code = "0A000", .message = "This statement writes in a shape that is not supported: a statement that writes is accepted only in the allowlisted shapes (CREATE/INSERT; MERGE; MATCH ... [WHERE] [FILTER] SET/REMOVE/DELETE/CREATE/MERGE; MATCH ... WITH ... SET/REMOVE/DELETE, or one CREATE or MERGE; each after an optional WITH of values, after any number of FORs, under PROFILE, or in a UNION of MATCH ... SET parts), with every variable bound, and no write inside an expression. Split the statement" },
         // SONNY-6735: the write-shape check's variable-name limit
         // (`write_shape.Names.max`), named instead of the generic 0A000.
         error.TooManyWriteVariables => .{ .code = "54000", .message = "A statement that writes may name at most 4096 distinct variables and parameters" },
@@ -745,7 +750,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // materialization working set crossed the configured budget — a loud,
         // clean refusal instead of the OOM killer taking the server.
         // 53200 = SQLSTATE out_of_memory (class 53, insufficient resources).
-        error.ReadQueryBudgetExceeded => .{ .code = "53200", .message = "ReadQueryBudgetExceeded: this read query's working set exceeded GEODE_READ_EXECUTOR_BUDGET_MB (default 8192; 0 disables) and was aborted before exhausting server memory. No data was modified. Narrow the query (indexed GROUP BY/DISTINCT/count shapes are served O(distinct) from the index), add a LIMIT, or raise the budget" },
+        error.ReadQueryBudgetExceeded => .{ .code = "53200", .message = "ReadQueryBudgetExceeded: this read query's working set exceeded GEODE_READ_EXECUTOR_BUDGET_MB (default 8192; 0 disables), or a variable-length pattern exceeded its walk limit (GEODE_TRAVERSAL_MAX_EXPANSIONS, default 1000000; GEODE_TRAVERSAL_MAX_QUEUE_MB, default 256), and it was aborted rather than return a partial result. No data was modified. Narrow the query (indexed GROUP BY/DISTINCT/count shapes are served O(distinct) from the index), add a LIMIT, or raise the budget" },
         // GAP-ENT-0045 (T5): the client's connection closed / timed out (or the
         // stall watchdog aborted a wedged handler) while the read was running;
         // the executor stopped at the next row/batch boundary instead of

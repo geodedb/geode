@@ -125,7 +125,6 @@ fn clauseQuery(q: ast.Query, chains: []ast.Chain, where: ?ast.Expr) ast.Query {
     seg.for_statement = null;
     seg.cte_list = null;
     seg.call_clause = null;
-    seg.unwind_clause = null;
     seg.initial_call_subquery = null;
     seg.create_pattern = null;
     seg.merge_statement = null;
@@ -183,8 +182,13 @@ pub fn readOptionalRows(
     var pv: std.ArrayList(Value) = .empty;
     defer pv.deinit(allocator);
 
+    // SKIP + LIMIT when nothing after the clauses needs every record: the
+    // last clause stops there.
+    const window_end = match_operations.plainWindowEnd(q, param_names, param_values);
+
     var start: usize = 0;
-    for (q.match_clauses) |clause| {
+    for (q.match_clauses, 0..) |clause, clause_index| {
+        const cap: ?usize = if (clause_index + 1 == q.match_clauses.len) window_end else null;
         const end = @min(clause.end, q.match.chains.len);
         if (end < start) return error.UnsupportedOptionalMatchShape;
         const chains = try aa.dupe(ast.Chain, q.match.chains[start..end]);
@@ -205,6 +209,7 @@ pub fn readOptionalRows(
         var next: std.ArrayList([]Value) = .empty;
         defer freeRows(allocator, &next);
         for (rows.items) |row| {
+            if (cap) |c| if (next.items.len >= c) break;
             const known = columns.items[0..first_new];
             // A name bound to NULL (an earlier OPTIONAL MATCH found nothing
             // for it) matches no element.
@@ -222,7 +227,8 @@ pub fn readOptionalRows(
                 try pv.appendSlice(allocator, row);
                 try pn.appendSlice(allocator, param_names);
                 try pv.appendSlice(allocator, param_values);
-                var bindings = try match_operations.readPatternRows(allocator, seg, pn.items, pv.items, &.{}, current_graph);
+                const room: ?usize = if (clause.where == null) (if (cap) |c| c - next.items.len else null) else null;
+                var bindings = try match_operations.readPatternRowsCapped(allocator, seg, pn.items, pv.items, current_graph, room);
                 allocator.free(bindings.items);
                 defer releaseClauseRows(allocator, &bindings.rows, &entities) catch {};
                 for (bindings.rows.rows) |brow| {
@@ -235,7 +241,7 @@ pub fn readOptionalRows(
                     if (clause.where) |where_expr| {
                         // Evaluated on the arena: what it computes is scratch.
                         const env = Env{ .names = columns.items[0..width], .values = out, .param_names = param_names, .param_values = param_values, .allocator = aa };
-                        const keep = switch (try eval.evalExpr(aa, where_expr, env)) {
+                        const keep = switch (try eval.evalCondition(where_expr, env)) {
                             .Bool => |b| b,
                             else => false,
                         };
@@ -268,7 +274,7 @@ pub fn readOptionalRows(
         var kept: usize = 0;
         for (rows.items) |row| {
             const env = Env{ .names = columns.items, .values = row, .param_names = param_names, .param_values = param_values, .allocator = aa };
-            const keep = switch (try eval.evalExpr(aa, filter, env)) {
+            const keep = switch (try eval.evalCondition(filter, env)) {
                 .Bool => |b| b,
                 else => false,
             };

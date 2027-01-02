@@ -168,7 +168,6 @@ pub const DispatchResult = pattern_helpers.DispatchResult;
 pub const extractPatternInfo = pattern_helpers.extractPatternInfo;
 pub const checkAllSimpleNodes = pattern_helpers.checkAllSimpleNodes;
 pub const dispatchToMultiChainHandler = pattern_helpers.dispatchToMultiChainHandler;
-const containsVariableReference = pattern_helpers.containsVariableReference;
 const matchesLabels = pattern_helpers.matchesLabels;
 const matchesEdgeProperties = pattern_helpers.matchesEdgeProperties;
 const getWithExpressionName = pattern_helpers.getWithExpressionName;
@@ -177,7 +176,7 @@ const propertyValueToValue = pattern_helpers.propertyValueToValue;
 
 // Import result processing utilities (extracted for modularity)
 // CANARY: REQ=REQ-REFACTOR-MATCH-009; FEATURE="MatchOperationsRefactor"; ASPECT=ResultUtilsImport; STATUS=TESTED; OWNER=refactor; UPDATED=2026-01-30
-const result_utils = @import("result_utils.zig");
+pub const result_utils = @import("result_utils.zig");
 // SONNY-2674: a grouped RETURN's projection owns its values, as the planned
 // read's does (`adoptProjectionRowValues`).
 const value_utilities = @import("value_utilities.zig");
@@ -856,7 +855,7 @@ fn checkNodeProperty(
         .allocator = allocator,
     };
     const expected_val = eval.evalExpr(allocator, value_expr, prop_env) catch return true;
-    return valuesEqual(node_val, expected_val);
+    return pattern_helpers.mapValueMatches(node_val, expected_val);
 }
 
 /// Stage-1 decomposition helper for executeMatchQueryImpl:
@@ -872,7 +871,7 @@ fn returnItemsHaveAggregation(items: []const ast.ReturnItem) bool {
 // CANARY: REQ=REQ-PERF-COUNT-NODES-PUSHDOWN; FEATURE="UnlabeledMatchCountPushdown"; ASPECT=FastPath; STATUS=TESTED; TEST=tests/test_count_nodes_pushdown_perf.zig; OWNER=execution; UPDATED=2026-04-16
 const CountFastPathPlan = struct {
     label: ?[]const u8,
-    column_name: []const u8,
+    item: ast.ReturnItem,
 };
 
 /// What a clause of `ast.Query` is to a read fast path.
@@ -882,7 +881,7 @@ const FastPathClause = enum {
     /// parameters by the time the read runs).
     read,
     /// The clause writes, or runs a stage the fast path does not (a procedure
-    /// CALL, a CALL { } subquery, a chained or FOR query, an UNWIND). The fast
+    /// CALL, a CALL { } subquery, a chained or FOR query). The fast
     /// path answers by reading one pattern, so it would drop the clause.
     declines,
 };
@@ -893,10 +892,11 @@ const FastPathClause = enum {
 fn fastPathClause(comptime field: []const u8) FastPathClause {
     @setEvalBranchQuota(20_000);
     const declines = [_][]const u8{
-        "create_pattern", "merge_statement",       "set_clauses",    "remove_clauses", "delete_items",
-        "call_clause",    "initial_call_subquery", "next_query",     "for_statement",  "unwind_clause",
+        "create_pattern", "merge_statement",       "set_clauses", "remove_clauses", "delete_items",
+        "call_clause",    "initial_call_subquery", "next_query",  "for_statement",
         // SONNY-3139: the parts of an initial WITH and of a WHERE around a WITH.
-        "initial_with",   "initial_where",         "pre_with_where", "with_where",
+         "initial_with",
+        "initial_where",  "pre_with_where",        "with_where",
     };
     const reads = [_][]const u8{
         "let_bindings",  "inline_let_bindings", "optional_match",    "match",           "where_clause",
@@ -1072,7 +1072,7 @@ fn analyzeCountFastPath(q: ast.Query) ?CountFastPathPlan {
 
     return .{
         .label = if (head.labels.len == 1) head.labels[0] else null,
-        .column_name = item.alias orelse "count(n)",
+        .item = item,
     };
 }
 
@@ -1086,13 +1086,9 @@ fn countFastPathRlsAllowed() bool {
     return !rlsMayDenyForSession();
 }
 
-fn buildCountFastPathResult(allocator: std.mem.Allocator, column_name_src: []const u8, n: usize) !ExecutionResult {
-    const col_name = try allocator.dupe(u8, column_name_src);
-    errdefer allocator.free(col_name);
-
-    var columns = try allocator.alloc([]const u8, 1);
-    errdefer allocator.free(columns);
-    columns[0] = col_name;
+fn buildCountFastPathResult(allocator: std.mem.Allocator, item: ast.ReturnItem, n: usize) !ExecutionResult {
+    const columns = try generateUniqueColumnNames(allocator, &.{item});
+    errdefer result_utils.freeColumnNames(allocator, columns);
 
     var row = try allocator.alloc(Value, 1);
     errdefer allocator.free(row);
@@ -1192,7 +1188,7 @@ pub fn countNodesFastPath(
     // Build single-row `{<alias>: n}` result. Match the column-naming
     // conventions of `generateUniqueColumnNames`: prefer explicit alias,
     // fall back to a synthesized name derived from the expression shape.
-    return try buildCountFastPathResult(allocator, plan.column_name, n);
+    return try buildCountFastPathResult(allocator, plan.item, n);
 }
 
 // CANARY: REQ=REQ-QUIC-HC-146; FEATURE="QUIC High-Concurrency Reads"; ASPECT=GraphLockFreeLabelCount; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=execution; UPDATED=2026-05-28
@@ -1218,7 +1214,7 @@ pub fn countNodesLabelRefcountFastPath(
 
     const store = graph_store.getGlobalStore(allocator);
     const n = store.countNodesByLabel(filter_graph, label, null);
-    return try buildCountFastPathResult(allocator, plan.column_name, n);
+    return try buildCountFastPathResult(allocator, plan.item, n);
 }
 
 // GAP-ENT-0002: O(1) fast path for `MATCH ()-[r]->() RETURN count(r)` and the
@@ -1229,7 +1225,7 @@ pub fn countNodesLabelRefcountFastPath(
 // (no labels, no props); no WHERE/WITH/GROUP BY/HAVING/ORDER BY/DISTINCT/SET/
 // path-var/optional/shortest; RETURN is exactly one count(r)/count(*), no DISTINCT.
 const EdgeCountFastPathPlan = struct {
-    column_name: []const u8,
+    item: ast.ReturnItem,
     // When the single hop carries exactly one rel type (`[r:TYPE]`), this is
     // that type and the count is served O(1) from the per-(graph,type) counter.
     // null = untyped `[r]` → served from the untyped per-graph edge count.
@@ -1240,6 +1236,7 @@ fn analyzeEdgeCountFastPath(q: ast.Query) ?EdgeCountFastPathPlan {
     // Shape: single chain with exactly one hop.
     if (q.match.chains.len != 1) return null;
     const chain = q.match.chains[0];
+    if (chain.restrictsPaths()) return null;
     if (chain.hops.len != 1) return null;
     if (chain.is_optional) return null;
     if (chain.is_shortest) return null;
@@ -1310,7 +1307,7 @@ fn analyzeEdgeCountFastPath(q: ast.Query) ?EdgeCountFastPathPlan {
     if (!is_star and !is_rel_var) return null;
 
     return .{
-        .column_name = item.alias orelse "count(r)",
+        .item = item,
         .edge_type = if (hop.rel.types.len == 1) hop.rel.types[0] else null,
     };
 }
@@ -1350,7 +1347,7 @@ pub fn countEdgesFastPath(
         store.countEdgesByTypeForGraph(filter_graph, t)
     else
         store.countEdgesForGraph(filter_graph);
-    return try buildCountFastPathResult(allocator, plan.column_name, n);
+    return try buildCountFastPathResult(allocator, plan.item, n);
 }
 
 // GAP-0811 Task 2.2: property-aggregate fast-path shared types.
@@ -2031,14 +2028,7 @@ pub fn propertyAggregateFastPath(
         .max => acc.maxValue(),
     };
 
-    // --- Column name: prefer explicit alias, else synthesize `<agg>(var.key)` ---
-    const col_name: []const u8 = if (item.alias) |a|
-        try allocator.dupe(u8, a)
-    else
-        try std.fmt.allocPrint(allocator, "{s}({s}.{s})", .{ fname, match_var, target_key });
-
-    var columns = try allocator.alloc([]const u8, 1);
-    columns[0] = col_name;
+    const columns = try generateUniqueColumnNames(allocator, q.ret.items);
 
     var row = try allocator.alloc(Value, 1);
     row[0] = out_val;
@@ -2097,7 +2087,7 @@ pub fn propertyAggregateFastPath(
 // ROUTING TABLE (gates, in order — each miss = legacy):
 //   * single MATCH chain, head-only (no hops), non-optional, no path var
 //   * exactly ONE label, NO inline props, named variable
-//   * no UNWIND/CREATE/DELETE/MERGE/CALL/chained query/FOR/CTE/initial-CALL
+//   * no CREATE/DELETE/MERGE/CALL/chained query/FOR/CTE/initial-CALL
 //   * no WITH / FILTER / GROUP BY / HAVING / ORDER BY / DISTINCT
 //   * no OFFSET, no LIMIT/OFFSET params, LIMIT absent or >= 1
 //   * RETURN absent, or present without aggregation
@@ -2182,7 +2172,6 @@ pub fn pointWriteFastPath(
     const match_var = head.name orelse return null;
 
     // --- Shape gates on clauses ---
-    if (q.unwind_clause != null) return null;
     if (q.create_pattern != null) return null;
     if (q.delete_items.len != 0) return null;
     if (q.merge_statement != null) return null;
@@ -2509,8 +2498,7 @@ pub fn countFilteredFastPath(
                 graph_store.PropertyValue{ .String = seek_str },
             )) |posting_len| {
                 _ = g_filtered_count_index_served_total.fetchAdd(1, .monotonic);
-                const col: []const u8 = item.alias orelse "count(n)";
-                return try buildCountFastPathResult(allocator, col, posting_len);
+                return try buildCountFastPathResult(allocator, item, posting_len);
             } else |_| {
                 // Index unavailable (e.g. graph vanished mid-flight) — fall
                 // through to the exact full scan, which is always correct.
@@ -2547,8 +2535,7 @@ pub fn countFilteredFastPath(
                 if (!compareStoragePvLit(w_val, where_pred.op, where_pred.lit)) continue;
                 seek_matched += 1;
             }
-            const seek_col_name: []const u8 = item.alias orelse "count(n)";
-            return try buildCountFastPathResult(allocator, seek_col_name, seek_matched);
+            return try buildCountFastPathResult(allocator, item, seek_matched);
         } else |_| {
             // Seek unavailable (e.g. graph vanished mid-flight) — fall through to
             // the exact full scan, which is always correct.
@@ -2612,8 +2599,7 @@ pub fn countFilteredFastPath(
         }
     }
 
-    const col_name: []const u8 = item.alias orelse "count(n)";
-    return try buildCountFastPathResult(allocator, col_name, matched);
+    return try buildCountFastPathResult(allocator, item, matched);
 }
 
 // CANARY: REQ=GAP-ENT-0043; FEATURE="IndexServedAggregate"; ASPECT=Implementation; STATUS=TESTED; TEST=tests/test_gap0043_index_served_aggregate.zig; OWNER=execution; UPDATED=2026-07-05
@@ -2835,22 +2821,8 @@ pub fn indexServedGroupByFastPath(
         allocator.free(rows);
     }
 
-    const columns = try allocator.alloc([]const u8, n_items);
-    var n_cols_filled: usize = 0;
-    errdefer {
-        for (columns[0..n_cols_filled]) |col| allocator.free(col);
-        allocator.free(columns);
-    }
-    for (q.ret.items, 0..) |item, i| {
-        columns[i] = if (item.alias) |a|
-            try allocator.dupe(u8, a)
-        else switch (item_kinds[i]) {
-            .group_key => try allocator.dupe(u8, execution.getExpressionNameFromAst(item.expr)),
-            .count_star => try allocator.dupe(u8, "count(*)"),
-            .count_key => try std.fmt.allocPrint(allocator, "count({s}.{s})", .{ match_var, key_prop }),
-        };
-        n_cols_filled += 1;
-    }
+    const columns = try generateUniqueColumnNames(allocator, q.ret.items);
+    errdefer result_utils.freeColumnNames(allocator, columns);
 
     var ri: usize = 0;
     while (ri < n_rows) : (ri += 1) {
@@ -3314,29 +3286,8 @@ pub fn groupByAggregateFastPath(
         allocator.free(rows);
     }
 
-    const columns = try allocator.alloc([]const u8, n_items);
-    // C1: errdefer to free completed column strings (and the slice shell) on any inner OOM.
-    var n_cols_filled: usize = 0;
-    errdefer {
-        for (columns[0..n_cols_filled]) |col| allocator.free(col);
-        allocator.free(columns);
-    }
-
-    // Column names: prefer alias, then synthesize
-    for (q.ret.items, 0..) |item, i| {
-        columns[i] = if (item.alias) |a|
-            try allocator.dupe(u8, a)
-        else switch (item_kinds[i]) {
-            .group_key => try allocator.dupe(u8, execution.getExpressionNameFromAst(item.expr)),
-            .count_star => try allocator.dupe(u8, "count(*)"),
-            .count_prop => try std.fmt.allocPrint(allocator, "count({s}.{s})", .{ match_var, item_agg_prop[i].? }),
-            .sum => try std.fmt.allocPrint(allocator, "sum({s}.{s})", .{ match_var, item_agg_prop[i].? }),
-            .avg => try std.fmt.allocPrint(allocator, "avg({s}.{s})", .{ match_var, item_agg_prop[i].? }),
-            .min => try std.fmt.allocPrint(allocator, "min({s}.{s})", .{ match_var, item_agg_prop[i].? }),
-            .max => try std.fmt.allocPrint(allocator, "max({s}.{s})", .{ match_var, item_agg_prop[i].? }),
-        };
-        n_cols_filled += 1;
-    }
+    const columns = try generateUniqueColumnNames(allocator, q.ret.items);
+    errdefer result_utils.freeColumnNames(allocator, columns);
 
     // One row per group in insertion order
     for (group_keys_list.items, 0..) |key, ri| {
@@ -3704,15 +3655,7 @@ pub fn topKOrderedFastPath(
     const trail_nulls = if (nulls_first) 0 else @min(nulls, k - values.len);
 
     // --- Build ExecutionResult ---
-    // Column naming: mirror `generateUniqueColumnNames` — explicit alias,
-    // else `<var>.<key>`.
-    const col_name: []const u8 = if (ret_item.alias) |a|
-        try allocator.dupe(u8, a)
-    else
-        try std.fmt.allocPrint(allocator, "{s}.{s}", .{ match_var, ret_key });
-
-    var columns = try allocator.alloc([]const u8, 1);
-    columns[0] = col_name;
+    const columns = try generateUniqueColumnNames(allocator, q.ret.items);
 
     var rows = try allocator.alloc([]Value, lead_nulls + values.len + trail_nulls);
     for (rows[0..lead_nulls]) |*r| {
@@ -3926,16 +3869,8 @@ pub fn orderedScanFastPath(
         });
     }
 
-    // --- Build ExecutionResult (mirror topK's column naming) ---
-    const col_name: []const u8 = if (ret_item.alias) |a|
-        try allocator.dupe(u8, a)
-    else
-        try std.fmt.allocPrint(allocator, "{s}.{s}", .{ match_var, ret_key });
-    errdefer allocator.free(col_name);
-
-    const columns = try allocator.alloc([]const u8, 1);
-    errdefer allocator.free(columns);
-    columns[0] = col_name;
+    const columns = try generateUniqueColumnNames(allocator, q.ret.items);
+    errdefer result_utils.freeColumnNames(allocator, columns);
 
     const rows = try allocator.alloc([]Value, lead_nulls + values.items.len + trail_nulls);
     var built: usize = 0;
@@ -4014,29 +3949,84 @@ pub fn handleShortestPathAssignment(
                     // arrays; `owned = false` keeps a comprehension in RETURN
                     // from double-freeing them via `withBinding` (same reasoning
                     // as pointWriteFastPath above and the legacy loop at ~:11046).
-                    var path_env_names = try allocator.alloc([]const u8, param_names.len + 1);
-                    defer allocator.free(path_env_names);
-                    var path_env_values = try allocator.alloc(Value, param_values.len + 1);
-                    defer allocator.free(path_env_values);
-                    for (param_names, 0..) |name, i| {
-                        path_env_names[i] = name;
-                        path_env_values[i] = param_values[i];
+                    var path_env_names: std.ArrayList([]const u8) = .empty;
+                    defer path_env_names.deinit(allocator);
+                    var path_env_values: std.ArrayList(Value) = .empty;
+                    defer path_env_values.deinit(allocator);
+                    // A parameter is no name: `$p` beside a path `p` read
+                    // the parameter for `p`, and was not found as `$p`.
+                    try path_env_names.append(allocator, path_var);
+                    try path_env_values.append(allocator, path_result);
+                    // The pattern's end nodes, for RETURN and WHERE.
+                    if (path_result == .Path and path_result.Path.nodes.len != 0) {
+                        const found = path_result.Path.nodes;
+                        const ends = [_]struct { name: ?[]const u8, node: *const graph_store.Node }{
+                            .{ .name = chain.hops[0].left.name, .node = found[0] },
+                            .{ .name = chain.hops[0].right.name, .node = found[found.len - 1] },
+                        };
+                        for (ends) |end| if (end.name) |name| {
+                            try path_env_names.append(allocator, name);
+                            try path_env_values.append(allocator, .{ .Node = @constCast(end.node) });
+                        };
                     }
-                    path_env_names[param_names.len] = path_var;
-                    path_env_values[param_values.len] = path_result;
 
                     const path_env = Env{
-                        .names = path_env_names,
-                        .values = path_env_values,
+                        .names = path_env_names.items,
+                        .values = path_env_values.items,
+                        .param_names = param_names,
+                        .param_values = param_values,
                         .allocator = allocator,
                         .owned = false, // released by this frame's `defer`
                     };
+
+                    // CANARY: REQ=REQ-AUDIT-QUERY-ENGINE; FEATURE="ShortestPath"; ASPECT=Where; STATUS=TESTED; TEST=tests/test_audit_query_review.zig; OWNER=engine; UPDATED=2026-12-22
+                    // The WHERE filters the path selected; it was ignored.
+                    // Without a path there is no row (ISO/IEC 39075:2024
+                    // 16.4), except for an OPTIONAL MATCH.
+                    {
+                        // A first OPTIONAL MATCH marks its clause, not its chain.
+                        const optional = chain.is_optional or optional_match.hasOptionalClause(q);
+                        const matches = path_live and if (q.where_clause) |where_expr| blk: {
+                            const v = try eval.evalCondition(where_expr, path_env);
+                            break :blk v == .Bool and v.Bool;
+                        } else true;
+                        if (!matches) {
+                            if (path_live) {
+                                path_live = false;
+                                allocator.free(path_result.Path.nodes);
+                                allocator.free(path_result.Path.edges);
+                            }
+                            // An OPTIONAL MATCH keeps one record, with null.
+                            for (path_env_values.items) |*v| v.* = .{ .Null = {} };
+                            // An aggregate answers over the records there
+                            // are: count(*) over none is 0, not no row.
+                            for (q.ret.items) |item| {
+                                if (!return_and_sorting.isAggregationExpr(item.expr)) continue;
+                                var one = [_][]Value{path_env_values.items};
+                                var records = ExecutionResult{
+                                    .columns = path_env_names.items,
+                                    .rows = one[0..@intFromBool(optional)],
+                                    .flags = std.ArrayList([]const u8).empty,
+                                };
+                                const result = try projectReturnOverRows(allocator, q, &records, param_names, param_values);
+                                freeColumnNames(allocator, columns);
+                                return result;
+                            }
+                            if (!optional) return ExecutionResult{
+                                .columns = columns,
+                                .rows = try allocator.alloc([]Value, 0),
+                                .flags = std.ArrayList([]const u8).empty,
+                            };
+                        }
+                    }
 
                     // Evaluate RETURN expressions with path in environment
                     var row = try allocator.alloc(Value, q.ret.items.len);
                     errdefer allocator.free(row);
                     for (q.ret.items, 0..) |item, i| {
-                        row[i] = try eval.evalExpr(allocator, item.expr, path_env);
+                        // What an item computes on the way is the statement's
+                        // scratch (`size(nodes(p))` leaked its list).
+                        row[i] = try eval.evalExpr(value_utilities.lentAllocator(allocator), item.expr, path_env);
                     }
 
                     // OWNERSHIP: `findShortestPath` heap-allocated the node/edge
@@ -4073,10 +4063,8 @@ pub fn handleShortestPathAssignment(
 // Extracted MATCH operations from execution.zig for better modularity (M1 Phase 6)
 
 // GAP-0336 helper: check whether a node's properties satisfy every literal
-// property constraint in `pattern_props`.  Properties whose value expression
-// contains an unresolved variable reference are skipped (they'll be checked
-// later by the executor when the full env is available).  Returns true when
-// `pattern_props` is null/empty (no constraint).
+// property constraint in `pattern_props`, whose values read nothing but
+// `prop_env`.  Returns true when `pattern_props` is null/empty (no constraint).
 /// SONNY-6483 (4): a value of the map that fails to evaluate fails the
 /// statement (ISO/IEC 39075 19.1 GR 1); it was no match. What it computes is
 /// lent from the statement's scratch arena (`lentAllocator`).
@@ -4088,11 +4076,10 @@ fn nodeMatchesProps(
 ) !bool {
     const props = pattern_props orelse return true;
     for (props) |prop| {
-        if (containsVariableReference(prop.value.*)) continue;
         if (node.properties.get(prop.key)) |node_prop_val| {
             const node_val = try pattern_helpers.storedValueForMatch(allocator, pattern_helpers.nodeOwner(node), prop.key, node_prop_val);
             const expected_val = try eval.evalExpr(value_utilities.lentAllocator(allocator), prop.value.*, prop_env);
-            if (!valuesEqual(node_val, expected_val)) return false;
+            if (!pattern_helpers.mapValueMatches(node_val, expected_val)) return false;
         } else {
             return false;
         }
@@ -4408,13 +4395,34 @@ fn createAttachesEdgeTo(create_pattern: ast.GraphPattern, delete_items: []const 
 pub fn executeMatchCallQuery(allocator: std.mem.Allocator, q: ast.Query, context: ExecutionContext) !ExecutionResult {
     // SONNY-2683: this executor neither groups nor filters the RETURN.
     try validateGroupedReturnShape(q);
-    const call_clause = q.call_clause.?;
     const current_graph: ?[]const u8 = if (context.session_state) |session| session.graph else null;
     var pattern_q = q;
     pattern_q.call_clause = null;
     var bindings = try readPatternRows(allocator, pattern_q, context.query_param_names, context.query_param_values, q.inline_let_bindings, current_graph);
     defer bindings.deinit(allocator);
+    var called = try callProcedureOverRows(allocator, q.call_clause.?, &bindings.rows, context);
+    defer called.deinit(allocator);
+    return projectReturnOverRows(allocator, q, &called.rows, context.query_param_names, context.query_param_values);
+}
 
+/// Rows extended by a procedure's: they borrow the values of the rows they
+/// extend and of `calls`.
+pub const CalledRows = struct {
+    rows: ExecutionResult,
+    calls: std.ArrayList(ExecutionResult) = .empty,
+
+    pub fn deinit(self: *CalledRows, allocator: std.mem.Allocator) void {
+        self.rows.deinit(allocator);
+        for (self.calls.items) |*r| r.deinit(allocator);
+        self.calls.deinit(allocator);
+    }
+};
+
+// CANARY: REQ=REQ-AUDIT-CALL-OVER-TABLE; FEATURE="ProcedureYield"; ASPECT=ExtendsIncomingRows; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-23
+/// `input`'s rows, each extended by the rows the procedure yields for it (its
+/// arguments read the row), after the CALL's FILTER. Takes over the nodes and
+/// edges `input` owns.
+pub fn callProcedureOverRows(allocator: std.mem.Allocator, call_clause: ast.CallClause, input: *ExecutionResult, context: ExecutionContext) anyerror!CalledRows {
     const call_stmt = ast.CallStatement{ .Procedure = .{ .procedure = call_clause.procedure, .yield_items = call_clause.yield_items } };
     const yield_items: []const ast.ReturnItem = call_clause.yield_items orelse &.{};
 
@@ -4435,7 +4443,7 @@ pub fn executeMatchCallQuery(allocator: std.mem.Allocator, q: ast.Query, context
     }
 
     var calls: std.ArrayList(ExecutionResult) = .empty;
-    defer {
+    errdefer {
         for (calls.items) |*r| r.deinit(allocator);
         calls.deinit(allocator);
     }
@@ -4444,9 +4452,19 @@ pub fn executeMatchCallQuery(allocator: std.mem.Allocator, q: ast.Query, context
         for (joined_rows.items) |r| allocator.free(r);
         joined_rows.deinit(allocator);
     }
-    const match_columns = bindings.rows.columns;
-    for (bindings.rows.rows) |row| {
+    const match_columns = input.columns;
+    // An argument that is no node or relationship is read as a parameter.
+    const param_names = try std.mem.concat(allocator, []const u8, &.{ match_columns, context.query_param_names });
+    defer allocator.free(param_names);
+    const param_values = try allocator.alloc(Value, param_names.len);
+    defer allocator.free(param_values);
+    @memcpy(param_values[match_columns.len..], context.query_param_values);
+    for (input.rows) |row| {
+        try read_budget.check();
+        try write_budget.check();
         const width = @min(match_columns.len, row.len);
+        @memset(param_values[0..match_columns.len], .Null);
+        @memcpy(param_values[0..width], row[0..width]);
         var row_bindings = std.StringHashMap(Binding).init(allocator);
         defer row_bindings.deinit();
         for (match_columns[0..width], row[0..width]) |name, value| switch (value) {
@@ -4456,6 +4474,8 @@ pub fn executeMatchCallQuery(allocator: std.mem.Allocator, q: ast.Query, context
         };
         var row_context = context;
         row_context.bindings = &row_bindings;
+        row_context.query_param_names = param_names;
+        row_context.query_param_values = param_values;
         {
             var call_result = try executeCallStatement(allocator, call_stmt, row_context);
             calls.append(allocator, call_result) catch |err| {
@@ -4488,40 +4508,55 @@ pub fn executeMatchCallQuery(allocator: std.mem.Allocator, q: ast.Query, context
         }
     }
 
-    const names = try allocator.alloc([]const u8, match_columns.len + yield_names.items.len);
-    defer allocator.free(names);
-    @memcpy(names[0..match_columns.len], match_columns);
-    @memcpy(names[match_columns.len..], yield_names.items);
+    var names: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+    for (match_columns) |n| try appendOwnedName(allocator, &names, n);
+    for (yield_names.items) |n| try appendOwnedName(allocator, &names, n);
     // SONNY-6460 item 2: the FILTER statements after the CALL (ISO/IEC
     // 39075:2024 14.6) keep a joined row only when their condition is True
     // (19.1 GR 2); it sees the MATCH variables and the yielded columns.
-    var filtered: std.ArrayList([]Value) = .empty;
-    defer filtered.deinit(allocator);
-    var rows_after_filter: [][]Value = joined_rows.items;
-    if (call_clause.filter) |filter_ptr| {
-        const filter = filter_ptr.*;
+    if (call_clause.filter) |filter| {
         var scratch = std.heap.ArenaAllocator.init(allocator);
         defer scratch.deinit();
-        for (joined_rows.items) |joined_row| {
+        var kept: usize = 0;
+        for (joined_rows.items, 0..) |joined_row, i| {
             _ = scratch.reset(.retain_capacity);
             const env: eval.Env = .{
-                .names = names,
+                .names = names.items,
                 .values = joined_row,
                 .param_names = context.query_param_names,
                 .param_values = context.query_param_values,
                 .allocator = scratch.allocator(),
             };
-            const verdict = try eval.evalExpr(scratch.allocator(), filter, env);
-            if (verdict == .Bool and verdict.Bool) try filtered.append(allocator, joined_row);
+            const verdict = try eval.evalExpr(scratch.allocator(), filter.*, env);
+            if (verdict != .Bool or !verdict.Bool) continue;
+            joined_rows.items[i] = joined_rows.items[kept];
+            joined_rows.items[kept] = joined_row;
+            kept += 1;
         }
-        rows_after_filter = filtered.items;
+        for (joined_rows.items[kept..]) |r| allocator.free(r);
+        joined_rows.shrinkRetainingCapacity(kept);
     }
-    var joined = ExecutionResult{ .columns = names, .rows = rows_after_filter, .flags = .empty };
-    // The MATCH rows' nodes and relationships, which the result's rows point at.
-    joined.owned_graph_entities = bindings.rows.owned_graph_entities;
-    bindings.rows.owned_graph_entities = null;
-    defer if (joined.owned_graph_entities) |entities| entities.deinit();
-    return projectReturnOverRows(allocator, q, &joined, context.query_param_names, context.query_param_values);
+    const columns = try names.toOwnedSlice(allocator);
+    errdefer {
+        for (columns) |c| allocator.free(c);
+        allocator.free(columns);
+    }
+    const rows = try joined_rows.toOwnedSlice(allocator);
+    errdefer {
+        for (rows) |r| allocator.free(r);
+        allocator.free(rows);
+    }
+    for (calls.items) |*r| {
+        try execution.OwnedGraphEntities.adopt(&input.owned_graph_entities, r.owned_graph_entities);
+        r.owned_graph_entities = null;
+    }
+    const entities = input.owned_graph_entities;
+    input.owned_graph_entities = null;
+    return .{ .rows = .{ .columns = columns, .rows = rows, .flags = .empty, .owned_graph_entities = entities }, .calls = calls };
 }
 
 // CANARY: REQ=REQ-MULTI-GRAPH-011; FEATURE="MultiGraphIsolation"; ASPECT=MatchQueryWithParams; STATUS=TESTED; TEST=geodetestlab/specs/multi_graph.yml; OWNER=engine; UPDATED=2025-12-22
@@ -4594,6 +4629,7 @@ const MultiSeekResult = graph_store.GraphStore.MergeLookupResult;
 fn seekMultiNodeCandidate(
     allocator: std.mem.Allocator,
     store: *graph_store.GraphStore,
+    pattern: ast.GraphPattern,
     node_pattern: ast.NodePattern,
     filter_graph: []const u8,
     param_names: []const []const u8,
@@ -4617,7 +4653,7 @@ fn seekMultiNodeCandidate(
     for (props) |prop| {
         // A variable reference (e.g. `{k: a.x}`) is not a literal equality and
         // is resolved later in the cartesian verify; never seek on it.
-        if (containsVariableReference(prop.value.*)) continue;
+        if (pattern_helpers.readsPattern(pattern, prop.value.*, &.{})) continue;
         // Only equality on a key the exact index actually covers is seekable.
         if (!graph_store.shouldIndexProperty(prop.key)) continue;
 
@@ -4663,6 +4699,23 @@ fn seekMultiNodeCandidate(
     }
 
     return .not_indexable;
+}
+
+/// The nodes the relationship join tests against a labelled `pattern`, whose
+/// property values read only the parameters and the incoming row: the one a
+/// unique value names (`seekMultiNodeCandidate`), else every node of the
+/// labels.
+fn candidateIds(allocator: std.mem.Allocator, store: *graph_store.GraphStore, pattern: ast.NodePattern, filter_graph: []const u8, filter_tenant: ?[]const u8, env: Env) !std.ArrayList(u64) {
+    var id: u64 = undefined;
+    switch (seekMultiNodeCandidate(allocator, store, .{ .chains = &.{} }, pattern, filter_graph, env.param_names, env.param_values, &id)) {
+        .not_indexable => return store.getNodesByLabels(allocator, filter_graph, pattern.labels, storageTenantFilter(filter_tenant)),
+        .not_found => return .empty,
+        .found => {
+            var one: std.ArrayList(u64) = .empty;
+            try one.append(allocator, id);
+            return one;
+        },
+    }
 }
 
 // CANARY: REQ=REQ-GQL-COMMA-MATCH; FEATURE="CommaSeparatedMatches"; ASPECT=CartesianProduct; STATUS=TESTED; OWNER=engine; UPDATED=2025-10-12
@@ -4747,7 +4800,7 @@ pub fn executeMultiNodeMatch(allocator: std.mem.Allocator, q: ast.Query, param_n
             // is still re-verified by the unchanged loop body below, so results
             // are identical to the scan path.
             var seek_id: u64 = undefined;
-            const seek = seekMultiNodeCandidate(allocator, store, node_pattern, filter_graph, param_names, param_values, &seek_id);
+            const seek = seekMultiNodeCandidate(allocator, store, q.match, node_pattern, filter_graph, param_names, param_values, &seek_id);
 
             // `.not_indexable` -> scan; `.found` -> the one seeked id;
             // `.not_found` -> empty candidate set (authoritative unique miss).
@@ -4792,13 +4845,13 @@ pub fn executeMultiNodeMatch(allocator: std.mem.Allocator, q: ast.Query, param_n
                     };
 
                     for (props) |prop| {
-                        const has_var_ref = containsVariableReference(prop.value.*);
+                        const has_var_ref = pattern_helpers.readsPattern(q.match, prop.value.*, &.{});
                         if (has_var_ref) continue;
 
                         if (node.properties.get(prop.key)) |node_prop_val| {
                             const node_val = try pattern_helpers.storedValueForMatch(allocator, pattern_helpers.nodeOwner(node), prop.key, node_prop_val);
                             const expected_val = try eval.evalExpr(value_utilities.lentAllocator(allocator), prop.value.*, prop_env);
-                            if (!valuesEqual(node_val, expected_val)) {
+                            if (!pattern_helpers.mapValueMatches(node_val, expected_val)) {
                                 matches_pattern = false;
                                 break;
                             }
@@ -4850,13 +4903,13 @@ pub fn executeMultiNodeMatch(allocator: std.mem.Allocator, q: ast.Query, param_n
                     };
 
                     for (props) |prop| {
-                        const has_var_ref = containsVariableReference(prop.value.*);
+                        const has_var_ref = pattern_helpers.readsPattern(q.match, prop.value.*, &.{});
                         if (has_var_ref) continue;
 
                         if (node.properties.get(prop.key)) |node_prop_val| {
                             const node_val = try pattern_helpers.storedValueForMatch(allocator, pattern_helpers.nodeOwner(node), prop.key, node_prop_val);
                             const expected_val = try eval.evalExpr(value_utilities.lentAllocator(allocator), prop.value.*, prop_env);
-                            if (!valuesEqual(node_val, expected_val)) {
+                            if (!pattern_helpers.mapValueMatches(node_val, expected_val)) {
                                 matches_pattern = false;
                                 break;
                             }
@@ -4926,66 +4979,83 @@ pub fn executeMultiNodeMatch(allocator: std.mem.Allocator, q: ast.Query, param_n
         param_names: []const []const u8,
         param_values: []const Value,
         row_cap: ?usize, // LIMIT pushdown: max rows to collect
+        /// What deciding one combination allocates, reclaimed at the next.
+        /// Freed into the statement's arena it was kept, and a WHERE that
+        /// rejects most of a large product grew without bound.
+        scratch: *std.heap.ArenaAllocator,
+
+        /// Whether the combination passes the pattern's variable-referencing
+        /// properties and the WHERE; lent copies go to `env.allocator` too.
+        fn admits(self: @This(), env: Env, combo: []const *graph_store.Node) !bool {
+            const previous = query_arena.pushScratchAllocator(env.allocator);
+            defer query_arena.popScratchAllocator(previous);
+            // CANARY: REQ=REQ-GQL-MULTINODE-PROPVARREF-003; FEATURE="PropertyPatternVariableReference"; ASPECT=Verification; STATUS=EXEMPT; OWNER=engine; UPDATED=2025-12-26
+            // Check property patterns with variable references now that we have the full environment
+            for (self.q.match.chains, combo) |chain, node| {
+                if (chain.head) |node_pattern| {
+                    if (node_pattern.props) |props| {
+                        for (props) |prop| {
+                            // The scan checked the others.
+                            if (pattern_helpers.readsPattern(self.q.match, prop.value.*, &.{})) {
+                                // SONNY-6498: a value that fails fails the statement (it was NULL).
+                                const expected_val = try eval.evalExpr(env.allocator, prop.value.*, env);
+                                if (node.properties.get(prop.key)) |node_prop_val| {
+                                    const node_val = try pattern_helpers.storedValueForMatch(env.allocator, pattern_helpers.nodeOwner(node), prop.key, node_prop_val);
+                                    if (!pattern_helpers.mapValueMatches(node_val, expected_val)) {
+                                        return false;
+                                    }
+                                } else {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Evaluate WHERE clause
+            if (self.q.where_clause) |where_expr| {
+                const where_result = try eval.evalCondition(where_expr, env);
+                const passes = switch (where_result) {
+                    .Bool => |b| b,
+                    .Null => false,
+                    else => false,
+                };
+                if (!passes) return false;
+            }
+            return true;
+        }
 
         fn generateCombinations(self: @This(), current_combo: *std.ArrayList(*graph_store.Node), chain_idx: usize) !void {
+            // A product that rows are filtered out of runs long without
+            // holding more: poll for a cancel and the budget.
+            try read_budget.check();
+            try write_budget.check();
             // LIMIT pushdown: stop recursion when enough rows collected
             if (self.row_cap) |cap| {
                 if (self.rows.items.len >= cap) return;
             }
             if (chain_idx >= self.chain_matches.items.len) {
                 // We have a complete combination, evaluate it
-                var env_names = try self.allocator.alloc([]const u8, current_combo.items.len);
-                defer self.allocator.free(env_names);
-                var env_values = try self.allocator.alloc(Value, current_combo.items.len);
-                defer self.allocator.free(env_values);
+                _ = self.scratch.reset(.retain_capacity);
+                const tmp = self.scratch.allocator();
+                const env_names = try tmp.alloc([]const u8, current_combo.items.len);
+                const env_values = try tmp.alloc(Value, current_combo.items.len);
 
                 for (self.chain_vars.items, current_combo.items, 0..) |var_name, node, i| {
                     env_names[i] = var_name orelse "";
                     env_values[i] = Value{ .Node = node };
                 }
 
-                const env = Env{
+                var env = Env{
                     .names = env_names,
                     .values = env_values,
                     .param_names = self.param_names,
                     .param_values = self.param_values,
-                    .allocator = self.allocator,
+                    .allocator = tmp,
                 };
-
-                // CANARY: REQ=REQ-GQL-MULTINODE-PROPVARREF-003; FEATURE="PropertyPatternVariableReference"; ASPECT=Verification; STATUS=EXEMPT; OWNER=engine; UPDATED=2025-12-26
-                // Check property patterns with variable references now that we have the full environment
-                for (self.q.match.chains, current_combo.items) |chain, node| {
-                    if (chain.head) |node_pattern| {
-                        if (node_pattern.props) |props| {
-                            for (props) |prop| {
-                                // Only check properties that have variable references
-                                if (containsVariableReference(prop.value.*)) {
-                                    // SONNY-6498: a value that fails fails the statement (it was NULL).
-                                    const expected_val = try eval.evalExpr(value_utilities.lentAllocator(self.allocator), prop.value.*, env);
-                                    if (node.properties.get(prop.key)) |node_prop_val| {
-                                        const node_val = try pattern_helpers.storedValueForMatch(self.allocator, pattern_helpers.nodeOwner(node), prop.key, node_prop_val);
-                                        if (!valuesEqual(node_val, expected_val)) {
-                                            return; // Property doesn't match - skip this combination
-                                        }
-                                    } else {
-                                        return; // Property not found - skip this combination
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Evaluate WHERE clause
-                if (self.q.where_clause) |where_expr| {
-                    const where_result = try eval.evalExpr(value_utilities.lentAllocator(self.allocator), where_expr, env);
-                    const passes = switch (where_result) {
-                        .Bool => |b| b,
-                        .Null => false,
-                        else => false,
-                    };
-                    if (!passes) return;
-                }
+                if (!try self.admits(env, current_combo.items)) return;
+                env.allocator = self.allocator;
 
                 // Evaluate RETURN items or return matched nodes
                 var row: []Value = undefined;
@@ -5008,6 +5078,7 @@ pub fn executeMultiNodeMatch(allocator: std.mem.Allocator, q: ast.Query, param_n
                 }
                 errdefer self.allocator.free(row);
                 try self.rows.append(self.allocator, row);
+                read_budget.charge(@sizeOf([]Value) + row.len * @sizeOf(Value));
                 return;
             }
 
@@ -5024,7 +5095,10 @@ pub fn executeMultiNodeMatch(allocator: std.mem.Allocator, q: ast.Query, param_n
         }
     };
 
+    var candidate_scratch = std.heap.ArenaAllocator.init(allocator);
+    defer candidate_scratch.deinit();
     var context = Context{
+        .scratch = &candidate_scratch,
         .allocator = allocator,
         .chain_matches = &chain_matches,
         .chain_vars = &chain_vars,
@@ -5113,7 +5187,7 @@ pub fn executeMultiNodeMatch(allocator: std.mem.Allocator, q: ast.Query, param_n
 
                         // Evaluate WHERE clause
                         if (self.q.where_clause) |where_expr| {
-                            const where_result = try eval.evalExpr(value_utilities.lentAllocator(self.allocator), where_expr, env);
+                            const where_result = try eval.evalCondition(where_expr, env);
                             const passes = switch (where_result) {
                                 .Bool => |b| b,
                                 .Null => false,
@@ -5132,7 +5206,7 @@ pub fn executeMultiNodeMatch(allocator: std.mem.Allocator, q: ast.Query, param_n
                             if (chain.head) |node_pattern| {
                                 if (node_pattern.props) |props| {
                                     for (props) |prop| {
-                                        if (containsVariableReference(prop.value.*)) {
+                                        if (pattern_helpers.readsPattern(self.q.match, prop.value.*, &.{})) {
                                             // SONNY-6498: as above; the combination's names and values are this
                                             // frame's until the group takes them.
                                             const expected_val = eval.evalExpr(value_utilities.lentAllocator(self.allocator), prop.value.*, env) catch |err| {
@@ -5142,7 +5216,7 @@ pub fn executeMultiNodeMatch(allocator: std.mem.Allocator, q: ast.Query, param_n
                                             };
                                             if (node.properties.get(prop.key)) |node_prop_val| {
                                                 const node_val = try pattern_helpers.storedValueForMatch(self.allocator, pattern_helpers.nodeOwner(node), prop.key, node_prop_val);
-                                                if (!valuesEqual(node_val, expected_val)) {
+                                                if (!pattern_helpers.mapValueMatches(node_val, expected_val)) {
                                                     self.allocator.free(env_names);
                                                     self.allocator.free(env_values);
                                                     return; // Property doesn't match - skip
@@ -5362,92 +5436,86 @@ const VarLenTarget = struct {
     edges: []Value,
 };
 
-// CANARY: REQ=REQ-BUG731-MATCH-SCOPING; FEATURE="MultiChainRelationshipMatch"; ASPECT=VarLengthHop; STATUS=TESTED; TEST=tests/test_bug731_match_scoping.zig:327; OWNER=execution; UPDATED=2026-07-31
-/// Expand a variable-length relationship hop out of `start_node`, returning
-/// every endpoint whose path length satisfies the `*min..max` quantifier.
-/// Applies the relationship type/direction and properties, graph scoping,
-/// tenant filtering, RLS, and the pattern's right-node labels/properties.
-///
-/// Before this existed, `executeMultiChainRelationshipMatch` silently ignored
-/// `rel.min_len`/`rel.max_len` and degraded every quantified hop to a single
-/// fixed hop — so `-[:R*0..1]-(x)-[:S]->(y)` returned the *1..1 answer.
+/// The paths a quantified hop reaches from `start_node`, one at a time, so a
+/// LIMIT stops the walk that finds them.
 ///
 /// SONNY-2679: the scope gates every step of the walk, not just the endpoint,
 /// so a path through a node the session may not see is not followed.
-fn expandVarLengthHop(
-    allocator: std.mem.Allocator,
-    store: *graph_store.GraphStore,
-    nodes: *NodeCache,
-    scope: *HopScope,
-    start_node: *graph_store.Node,
+const VarLenCursor = struct {
+    iter: execution.PathIterator,
     hop: ast.Hop,
-    prop_env: Env,
-    path_mode: ast.PathMode,
-    out: *std.ArrayList(VarLenTarget),
-    /// What each target's relationship list is allocated on (SONNY-6637).
-    list_alloc: std.mem.Allocator,
-) !void {
-    const min_len = hop.rel.min_len orelse 0;
-    const max_len = hop.rel.max_len;
-    // SONNY-3318 (round 4b-1 review I-5): `[:A|B*1..2]` walks every type;
-    // the walk was given the first only. With more than one, it walks any
-    // type and each step's edge is checked below.
-    const rel_type: ?[]const u8 = if (hop.rel.types.len == 1) hop.rel.types[0] else null;
-    const rel_direction: u8 = switch (hop.rel.dir) {
-        .right => 'r',
-        .left => 'l',
-        .undirected => 'u',
-    };
+    /// The endpoint the hop's far node name is bound to already.
+    want_end: ?u64,
 
-    var path_iter = try execution.PathIterator.init(allocator, store, start_node.id, min_len, max_len, rel_type, rel_direction, path_mode, scope.pathStepFilter());
-    defer path_iter.deinit();
-
-    while (try path_iter.next()) |raw_path| {
-        var path = raw_path;
-        defer path.deinit(allocator);
-        // SONNY-3368 (round 4b-1b review I-C): a walk that finds many paths
-        // and keeps none is still polled.
-        try MultiChainJoin.poll();
-        if (path.nodes.items.len == 0) continue;
-
-        const end_id = path.nodes.items[path.nodes.items.len - 1];
-        const end_node = try nodes.get(end_id) orelse continue;
-        // Graph scoping + tenant + RLS on the endpoint, same as every other
-        // seeding site in this executor.
-        if (!scope.nodeVisibleCached(end_node)) continue;
-        if (!matchesLabels(end_node, hop.right.labels)) continue;
-        if (!try nodeMatchesProps(allocator, end_node, hop.right.props, prop_env)) continue;
-
-        var edge_values = try list_alloc.alloc(Value, path.edges.items.len);
-        var edges_ok = true;
-        for (path.edges.items, 0..) |eid, i| {
-            const ep = (try store.getEdgePtrHydratedChecked(eid)) orelse {
-                edges_ok = false;
-                break;
-            };
-            // GAP-0846 / SONNY-2679: graph and tenant check on every
-            // relationship traversed.
-            if (!scope.edgeVisible(ep)) {
-                edges_ok = false;
-                break;
-            }
-            if (!try matchesEdgeProperties(allocator, ep.*, hop.rel.props) or !MultiChainJoin.typeFits(hop.rel.types, ep.label)) {
-                edges_ok = false;
-                break;
-            }
-            edge_values[i] = Value{ .Edge = ep };
-        }
-        if (!edges_ok) {
-            list_alloc.free(edge_values);
-            continue;
-        }
-
-        out.append(allocator, .{ .node = end_node, .edges = edge_values }) catch |err| {
-            list_alloc.free(edge_values);
-            return err;
+    fn init(allocator: std.mem.Allocator, store: *graph_store.GraphStore, scope: *HopScope, start_node: *graph_store.Node, hop: ast.Hop, path_mode: ast.PathMode, want_end: ?u64) !VarLenCursor {
+        // SONNY-3318 (round 4b-1 review I-5): `[:A|B*1..2]` walks every type;
+        // the walk was given the first only. With more than one, it walks any
+        // type and each step's edge is checked below.
+        const rel_type: ?[]const u8 = if (hop.rel.types.len == 1) hop.rel.types[0] else null;
+        const rel_direction: u8 = switch (hop.rel.dir) {
+            .right => 'r',
+            .left => 'l',
+            .undirected => 'u',
+        };
+        return .{
+            .iter = try execution.PathIterator.init(allocator, store, start_node.id, hop.rel.min_len orelse 0, hop.rel.max_len, rel_type, rel_direction, path_mode, scope.pathStepFilter()),
+            .hop = hop,
+            .want_end = want_end,
         };
     }
-}
+
+    fn deinit(self: *VarLenCursor) void {
+        self.iter.deinit();
+    }
+
+    /// The next target; its relationship list is on `list_alloc`.
+    fn next(self: *VarLenCursor, store: *graph_store.GraphStore, nodes: *NodeCache, scope: *HopScope, prop_env: Env, list_alloc: std.mem.Allocator) !?VarLenTarget {
+        const hop = self.hop;
+        while (try self.iter.next()) |raw_path| {
+            var path = raw_path;
+            defer path.deinit(self.iter.allocator);
+            // SONNY-3368 (round 4b-1b review I-C): a walk that finds many
+            // paths and keeps none is still polled.
+            try MultiChainJoin.poll();
+            if (path.nodes.items.len == 0) continue;
+
+            const end_id = path.nodes.items[path.nodes.items.len - 1];
+            if (self.want_end) |want| if (want != end_id) continue;
+            const end_node = try nodes.get(end_id) orelse continue;
+            // Graph scoping + tenant + RLS on the endpoint, same as every
+            // other seeding site in this executor.
+            if (!scope.nodeVisibleCached(end_node)) continue;
+            if (!matchesLabels(end_node, hop.right.labels)) continue;
+            if (!try nodeMatchesProps(list_alloc, end_node, hop.right.props, prop_env)) continue;
+
+            var edge_values = try list_alloc.alloc(Value, path.edges.items.len);
+            var edges_ok = true;
+            for (path.edges.items, 0..) |eid, i| {
+                const ep = (try store.getEdgePtrHydratedChecked(eid)) orelse {
+                    edges_ok = false;
+                    break;
+                };
+                // GAP-0846 / SONNY-2679: graph and tenant check on every
+                // relationship traversed.
+                if (!scope.edgeVisible(ep)) {
+                    edges_ok = false;
+                    break;
+                }
+                if (!try matchesEdgeProperties(list_alloc, ep.*, hop.rel.props, prop_env) or !MultiChainJoin.typeFits(hop.rel.types, ep.label)) {
+                    edges_ok = false;
+                    break;
+                }
+                edge_values[i] = Value{ .Edge = ep };
+            }
+            if (!edges_ok) {
+                list_alloc.free(edge_values);
+                continue;
+            }
+            return .{ .node = end_node, .edges = edge_values };
+        }
+        return null;
+    }
+};
 
 // CANARY: REQ=REQ-SONNY-3318-PATH-BINDING; FEATURE="MultiChainRelationshipMatch"; ASPECT=PathVariable; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist_r4b.zig; OWNER=engine; UPDATED=2026-09-29
 /// SONNY-3318 (round 4b-1b review I-D): a chain `executeMultiChainRelationshipMatch`
@@ -5477,22 +5545,33 @@ fn pathChains(arena: std.mem.Allocator, q: ast.Query, out: *std.ArrayList(PathCh
     const chains = try arena.dupe(ast.Chain, q.match.chains);
     for (chains, 0..) |*chain, ci| {
         const name = chainPathName(q, chain.*, ci) orelse continue;
-        if (chain.head) |*head| {
-            if (head.name == null) head.name = try elementName(arena, ci, 'n', 0);
-        }
-        if (chain.hops.len > 0) {
-            const hops = try arena.dupe(ast.Hop, chain.hops);
-            for (hops, 0..) |*hop, k| {
-                if (hop.left.name == null) hop.left.name = if (k > 0) hops[k - 1].right.name else try elementName(arena, ci, 'n', 0);
-                if (hop.rel.name == null) hop.rel.name = try elementName(arena, ci, 'r', k);
-                if (hop.right.name == null) hop.right.name = try elementName(arena, ci, 'n', k + 1);
-            }
-            chain.hops = hops;
-        }
+        try nameElements(arena, ci, chain);
         try out.append(arena, .{ .name = name, .chain = chain.* });
     }
     named.match.chains = chains;
     return named;
+}
+
+// CANARY: REQ=REQ-AUDIT-QUERY-ENGINE; FEATURE="PathValues"; ASPECT=OneNodePath; STATUS=TESTED; TEST=tests/test_audit_query_review.zig; OWNER=engine; UPDATED=2026-12-22
+fn namesNodeOnlyPath(q: ast.Query) bool {
+    for (q.match.chains, 0..) |chain, ci| {
+        if (chain.hops.len == 0 and !chain.is_shortest and chainPathName(q, chain, ci) != null) return true;
+    }
+    return false;
+}
+
+fn nameElements(arena: std.mem.Allocator, ci: usize, chain: *ast.Chain) !void {
+    if (chain.head) |*head| {
+        if (head.name == null) head.name = try elementName(arena, ci, 'n', 0);
+    }
+    if (chain.hops.len == 0) return;
+    const hops = try arena.dupe(ast.Hop, chain.hops);
+    for (hops, 0..) |*hop, k| {
+        if (hop.left.name == null) hop.left.name = if (k > 0) hops[k - 1].right.name else try elementName(arena, ci, 'n', 0);
+        if (hop.rel.name == null) hop.rel.name = try elementName(arena, ci, 'r', k);
+        if (hop.right.name == null) hop.right.name = try elementName(arena, ci, 'n', k + 1);
+    }
+    chain.hops = hops;
 }
 
 fn chainPathName(q: ast.Query, chain: ast.Chain, index: usize) ?[]const u8 {
@@ -5501,7 +5580,7 @@ fn chainPathName(q: ast.Query, chain: ast.Chain, index: usize) ?[]const u8 {
 }
 
 fn elementName(arena: std.mem.Allocator, chain: usize, kind: u8, index: usize) ![]const u8 {
-    return std.fmt.allocPrint(arena, path_element_prefix ++ "{d}{c}{d}", .{ chain, kind, index });
+    return std.fmt.allocPrint(arena, "{s}{d}{c}{d}", .{ path_element_prefix, chain, kind, index });
 }
 
 /// The path `chain` bound in `binding`: its nodes and relationships in the
@@ -5606,7 +5685,41 @@ const MultiChainJoin = struct {
     filter_graph: []const u8,
     filter_tenant: ?[]const u8,
     prop_env: Env,
-    path_mode: ast.PathMode,
+    /// The path mode each step's quantified hop walks under: its own path
+    /// pattern's (ISO/IEC 39075:2024 16.3).
+    modes: []const ast.PathMode = &.{},
+    /// For each step, the path mode its hop extends a path under and the
+    /// step the path starts at; empty when no chain restricts its paths.
+    guards: []const ?Guard = &.{},
+
+    const Guard = struct { mode: ast.PathMode, start: usize };
+
+    /// Whether `choice` for the hop at `depth` keeps its path within its
+    /// mode. `path` is scratch: the path the earlier steps of the chain
+    /// chose, then the choice.
+    fn admits(self: MultiChainJoin, path: *execution.PathElements, levels: []const Level, guard: Guard, depth: usize, choice: Choice) !bool {
+        path.reset(.{ .nodes = 0, .edges = 0 });
+        const first = &levels[guard.start];
+        var cur = first.choices.items[first.next - 1].node.id;
+        _ = try path.start(self.allocator, cur);
+        for (guard.start + 1..depth + 1) |d| {
+            const c = if (d == depth) choice else levels[d].choices.items[levels[d].next - 1];
+            // What an earlier level chose was admitted then.
+            const mode: ast.PathMode = if (d == depth) guard.mode else .walk;
+            const whole: execution.PathElements.Mark = .{ .nodes = 0, .edges = 0 };
+            if (c.edges) |edges| {
+                for (edges) |value| {
+                    const edge = value.Edge;
+                    cur = if (edge.from_id == cur) edge.to_id else edge.from_id;
+                    if (!try path.extend(self.allocator, whole, mode, edge.id, cur)) return false;
+                }
+            } else if (c.edge) |edge| {
+                cur = c.node.id;
+                if (!try path.extend(self.allocator, whole, mode, edge.id, cur)) return false;
+            }
+        }
+        return true;
+    }
 
     /// May the statement bind `node` to `pattern`? `scratch` holds what
     /// evaluating the pattern's property values allocates.
@@ -5624,7 +5737,7 @@ const MultiChainJoin = struct {
         defer scratch.deinit();
         var seen: usize = 0;
         if (pattern.labels.len > 0) {
-            var ids = try self.store.getNodesByLabels(self.allocator, self.filter_graph, pattern.labels, storageTenantFilter(self.filter_tenant));
+            var ids = try candidateIds(self.allocator, self.store, pattern, self.filter_graph, self.filter_tenant, self.prop_env);
             defer ids.deinit(self.allocator);
             for (ids.items) |id| {
                 seen += 1;
@@ -5703,7 +5816,29 @@ const MultiChainJoin = struct {
         /// What finding `choices` allocated; reset each time they are found
         /// again, when every deeper level is undone.
         scratch: std.heap.ArenaAllocator,
+        /// A quantified hop's paths, one choice at a time, its relationship
+        /// list on `scratch`.
+        cursor: ?VarLenCursor = null,
+
+        fn closeCursor(self: *Level) void {
+            if (self.cursor) |*c| c.deinit();
+            self.cursor = null;
+        }
     };
+
+    /// The next choice of a quantified hop, or false when it has no other.
+    fn refill(self: MultiChainJoin, level: *Level) !bool {
+        const cursor = if (level.cursor) |*c| c else return false;
+        level.choices.clearRetainingCapacity();
+        level.next = 0;
+        _ = level.scratch.reset(.retain_capacity);
+        const target = try cursor.next(self.store, self.nodes, self.scope, self.prop_env, level.scratch.allocator()) orelse {
+            level.closeCursor();
+            return false;
+        };
+        try level.choices.append(self.allocator, .{ .node = target.node, .edges = target.edges });
+        return true;
+    }
 
     // CANARY: REQ=REQ-SONNY-3367-VARIABLE-KIND; FEATURE="MultiChainRelationshipMatch"; ASPECT=JoinKind; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist_r4b.zig; OWNER=engine; UPDATED=2026-09-28
     /// SONNY-3367: whether `name` is bound as a relationship or a
@@ -5716,14 +5851,18 @@ const MultiChainJoin = struct {
         return b.edge_vars.contains(n) or b.rel_list_vars.contains(n);
     }
 
-    /// The ways `step` extends binding `b`, into `out`. `start_cands` is
+    /// The ways `step` extends binding `b`, into `level`. `start_cands` is
     /// every candidate an unbound start pattern has (the same for every
     /// binding, so computed once per step).
-    /// `scratch`: what finding them allocates (a quantified hop's relationship
-    /// lists, a property value's evaluation), which lives until the step's
-    /// choices are found again (`Level.scratch`).
-    fn choicesFor(self: MultiChainJoin, comptime B: type, b: *const B, step: Step, tracker: []const u8, start_cands: *?std.ArrayList(*graph_store.Node), scratch: std.mem.Allocator, out: *std.ArrayList(Choice)) !void {
+    /// `Level.scratch`: what finding them allocates (a property value's
+    /// evaluation), which lives until the step's choices are found again.
+    fn choicesFor(self: MultiChainJoin, comptime B: type, b: *const B, step: Step, mode: ast.PathMode, tracker: []const u8, start_cands: *?std.ArrayList(*graph_store.Node), level: *Level) !void {
+        const out = &level.choices;
         out.clearRetainingCapacity();
+        level.next = 0;
+        level.closeCursor();
+        _ = level.scratch.reset(.retain_capacity);
+        const scratch = level.scratch.allocator();
         switch (step) {
             .start => |start| {
                 if (boundAsRelationship(B, b, start.name)) return;
@@ -5776,12 +5915,8 @@ const MultiChainJoin = struct {
                     if (!quantified and b.rel_list_vars.contains(rn)) return;
                 }
                 if (quantified) {
-                    var targets: std.ArrayList(VarLenTarget) = .empty;
-                    try expandVarLengthHop(scratch, self.store, self.nodes, self.scope, left, hop, self.prop_env, self.path_mode, &targets, scratch);
-                    for (targets.items) |target| {
-                        if (hop.right.name) |rv| if (b.vars.get(rv)) |bound| if (bound.id != target.node.id) continue;
-                        try out.append(self.allocator, .{ .node = target.node, .edges = target.edges });
-                    }
+                    const want_end: ?u64 = if (hop.right.name) |rv| (if (b.vars.get(rv)) |bound| bound.id else null) else null;
+                    level.cursor = try VarLenCursor.init(self.allocator, self.store, self.scope, left, hop, mode, want_end);
                     return;
                 }
                 const empty = [_]u64{};
@@ -5793,9 +5928,10 @@ const MultiChainJoin = struct {
                         scanned += 1;
                         if (scanned % poll_every == 0) try poll();
                         const edge = (try self.store.getEdgePtrHydratedChecked(edge_id)) orelse continue;
+                        if (side == 1 and hop.rel.dir == .undirected and edge.from_id == edge.to_id) continue;
                         if (!typeFits(hop.rel.types, edge.label)) continue;
                         if (!self.scope.edgeVisible(edge)) continue;
-                        if (!try matchesEdgeProperties(scratch, edge.*, hop.rel.props)) continue;
+                        if (!try matchesEdgeProperties(scratch, edge.*, hop.rel.props, self.prop_env)) continue;
                         if (hop.rel.name) |rn| if (b.edge_vars.get(rn)) |bound| if (bound.id != edge.id) continue;
                         const far_id = if (side == 0) edge.to_id else edge.from_id;
                         const right = try self.nodes.get(far_id) orelse continue;
@@ -5885,6 +6021,7 @@ const MultiChainJoin = struct {
         for (levels) |*l| l.* = .{ .scratch = std.heap.ArenaAllocator.init(self.allocator) };
         defer {
             for (levels) |*l| {
+                l.closeCursor();
                 l.choices.deinit(self.allocator);
                 l.scratch.deinit();
             }
@@ -5909,15 +6046,13 @@ const MultiChainJoin = struct {
             if (cands.items.len == 0) return;
         }
 
+        var path: execution.PathElements = .{};
+        defer path.deinit(self.allocator);
         for (seeds) |*seed| {
             try poll();
             // The step `depth` is choosing for; `depth == steps.len`: complete.
             var depth: usize = 0;
-            if (steps.len > 0) {
-                _ = levels[0].scratch.reset(.retain_capacity);
-                try self.choicesFor(B, seed, steps[0], tracker, &start_cands[0], levels[0].scratch.allocator(), &levels[0].choices);
-                levels[0].next = 0;
-            }
+            if (steps.len > 0) try self.choicesFor(B, seed, steps[0], self.modeOf(0), tracker, &start_cands[0], &levels[0]);
             while (true) {
                 if (depth == steps.len) {
                     try poll();
@@ -5935,7 +6070,7 @@ const MultiChainJoin = struct {
                     continue;
                 }
                 const level = &levels[depth];
-                if (level.next >= level.choices.items.len) {
+                if (level.next >= level.choices.items.len and !try self.refill(level)) {
                     if (depth == 0) break;
                     depth -= 1;
                     undoLevel(B, seed, &levels[depth]);
@@ -5944,15 +6079,20 @@ const MultiChainJoin = struct {
                 try poll();
                 const choice = level.choices.items[level.next];
                 level.next += 1;
+                if (self.guards.len > 0) {
+                    if (self.guards[depth]) |guard| {
+                        if (!try self.admits(&path, levels, guard, depth, choice)) continue;
+                    }
+                }
                 try apply(B, seed, level, steps[depth], tracker, choice);
                 depth += 1;
-                if (depth < steps.len) {
-                    _ = levels[depth].scratch.reset(.retain_capacity);
-                    try self.choicesFor(B, seed, steps[depth], tracker, &start_cands[depth], levels[depth].scratch.allocator(), &levels[depth].choices);
-                    levels[depth].next = 0;
-                }
+                if (depth < steps.len) try self.choicesFor(B, seed, steps[depth], self.modeOf(depth), tracker, &start_cands[depth], &levels[depth]);
             }
         }
+    }
+
+    fn modeOf(self: MultiChainJoin, step: usize) ast.PathMode {
+        return if (step < self.modes.len) self.modes[step] else .acyclic;
     }
 
     /// Whether `name` is bound before step `steps.len`: by the seeds (the
@@ -6072,6 +6212,15 @@ fn samePath(got: Value, want: Value) bool {
 /// pattern binds it to again: a binding whose path differs is no match.
 const BoundPath = struct { chain: ast.Chain, want: Value };
 
+/// `MultiChainJoin.modes` and `.guards` for `chain`, whose steps are
+/// `[first, end)`: its start, then its hops.
+fn appendGuards(allocator: std.mem.Allocator, modes: *std.ArrayList(ast.PathMode), guards: *std.ArrayList(?MultiChainJoin.Guard), chain: ast.Chain, first: usize, end: usize) !void {
+    try modes.appendNTimes(allocator, pathModeOf(chain), end - modes.items.len);
+    try guards.appendNTimes(allocator, null, end - guards.items.len);
+    if (!chain.restrictsPaths()) return;
+    for (guards.items[first + 1 .. end]) |*guard| guard.* = .{ .mode = chain.path_mode, .start = first };
+}
+
 /// SONNY-3046, SONNY-3376, SONNY-3388: the join steps of `chain` when the
 /// incoming row binds some of its variables (`bound` holds every name bound
 /// so far, and gets the names these steps bind). The chain is walked from a
@@ -6110,7 +6259,7 @@ fn appendBoundChainSteps(
             break;
         };
     }
-    const from = if (quantified) 0 else anchor orelse 0;
+    const from = if (quantified or chain.restrictsPaths()) 0 else anchor orelse 0;
     if (from == 0) {
         const first = hops[0];
         const first_quantified = first.rel.min_len != null or first.rel.max_len != null;
@@ -6152,7 +6301,7 @@ fn appendBoundChainSteps(
 // Handle multiple chains with relationships that share variables
 // e.g., MATCH (p:Person)-[:WORKS_FOR]->(c:Company), (p)-[:PURCHASED]->(pr:Product)
 // This function joins chains on shared variables
-fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Query, param_names: []const []const u8, param_values: []const Value, current_graph: ?[]const u8) !ExecutionResult {
+fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Query, param_names: []const []const u8, param_values: []const Value, lets: []const ast.LetBinding, current_graph: ?[]const u8) !ExecutionResult {
     // SONNY-3041: this executor applies a SET and a REMOVE to each binding;
     // refuse any other write it is handed.
     try refuseUnappliedWrites(q_in, .{ .set = true, .remove = true });
@@ -6162,7 +6311,20 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
     var path_arena = std.heap.ArenaAllocator.init(allocator);
     defer path_arena.deinit();
     var path_specs: std.ArrayList(PathChain) = .empty;
-    const q = try pathChains(path_arena.allocator(), q_in, &path_specs);
+    var q_bound = q_in;
+    if (pattern_helpers.propertiesReadPattern(q_in.match)) {
+        // With a WITH, they filter the match: the WHERE before it, not the
+        // one over its rows.
+        const staged = q_in.with_clause != null and !q_in.is_initial_with;
+        const split = q_in.pre_with_where != null or q_in.with_where != null;
+        const moved = try pattern_helpers.referencesInWhere(path_arena.allocator(), q_in.match, if (staged) q_in.pre_with_where else q_in.where_clause, &.{});
+        q_bound.match = moved.pattern;
+        if (staged) {
+            q_bound.pre_with_where = moved.where;
+            if (!split) q_bound.with_where = q_in.where_clause;
+        } else q_bound.where_clause = moved.where;
+    }
+    const q = try pathChains(path_arena.allocator(), q_bound, &path_specs);
     // CANARY: REQ=REQ-SONNY-3045-MULTIHOP-VARLEN-WRITE; FEATURE="VariableLengthPaths"; ASPECT=MultiHopRefusal; STATUS=TESTED; TEST=tests/test_sonny2707_varlen_set.zig; OWNER=engine; UPDATED=2026-09-27
     // SONNY-3045: a variable-length relationship variable binds the list of
     // its edges (`rel_list_vars`) and a path variable the path; neither has
@@ -6198,9 +6360,8 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
 
     // CANARY: REQ=REQ-BUG731-MATCH-SCOPING; FEATURE="MultiChainRelationshipMatch"; ASPECT=InlineNodeProps; STATUS=TESTED; TEST=tests/test_bug731_match_scoping.zig:201; OWNER=execution; UPDATED=2026-07-31
     // Env used to evaluate inline node-property predicates (`{k: <expr>}`).
-    // Only parameters are in scope; property expressions that reference a
-    // pattern variable are skipped by nodeMatchesProps and re-checked later
-    // by the WHERE evaluation once the full binding env exists.
+    // Only the parameters and the incoming row are in scope; the WHERE holds
+    // the properties that read a variable of the pattern (`referencesInWhere`).
     const prop_env = Env{
         .names = &.{},
         .values = &.{},
@@ -6305,6 +6466,15 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
     // The element is looked up again by id, so it is the store's copy, and
     // one that no longer exists matches nothing.
     const seeded = patternJoinsBoundElement(q, param_names, param_values);
+    // A path mode needs every element of its paths, so every chain is then a
+    // join step (from one empty binding when nothing is bound).
+    var restricted = false;
+    for (q.match.chains) |chain| restricted = restricted or chain.restrictsPaths();
+    // A quantified first hop too: the join streams its paths.
+    if (q.match.chains.len > 0 and q.match.chains[0].hops.len > 0) {
+        const rel = q.match.chains[0].hops[0].rel;
+        restricted = restricted or rel.min_len != null or rel.max_len != null;
+    }
     var bound_paths: std.ArrayList(BoundPath) = .empty;
     defer bound_paths.deinit(allocator);
     if (seeded) {
@@ -6355,6 +6525,10 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
     const needs_hop_tracking = first_chain.hops.len > 1;
     if (seeded) {
         // The seed above; every chain is a join step below.
+    } else if (restricted) {
+        var seed = MatchBinding.init(allocator);
+        errdefer seed.deinit();
+        try bindings.append(allocator, seed);
     } else if (first_chain.hops.len > 0) {
         // First chain has relationships
         const hop = first_chain.hops[0];
@@ -6374,60 +6548,10 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
         // Get relationship direction for proper edge traversal
         const rel_dir = hop.rel.dir;
 
-        // CANARY: REQ=REQ-BUG731-MATCH-SCOPING; FEATURE="MultiChainRelationshipMatch"; ASPECT=VarLengthFirstHop; STATUS=TESTED; TEST=tests/test_bug731_match_scoping.zig:327; OWNER=execution; UPDATED=2026-07-31
-        // A quantified first hop (`-[:R*min..max]-`) must expand paths, not a
-        // single edge. Seed the left candidates exactly like the fixed-hop
-        // branches below (label index when available, graph-scoped scan
-        // otherwise, always tenant + RLS + inline-property filtered), then
-        // expand each one through expandVarLengthHop.
-        if (hop.rel.min_len != null or hop.rel.max_len != null) {
-            var left_candidates: std.ArrayList(*graph_store.Node) = .empty;
-            defer left_candidates.deinit(allocator);
-
-            if (left_labels.len > 0) {
-                var label_node_ids = try store.getNodesByLabels(allocator, filter_graph, left_labels, storageTenantFilter(filter_tenant));
-                defer label_node_ids.deinit(allocator);
-                for (label_node_ids.items) |node_id| {
-                    const left_node = (try store.getNodePtrForScan(node_id)) orelse continue;
-                    if (!passesTenantFilter(left_node.*, filter_tenant)) continue;
-                    if (!passesRLSFilter(&rls_row_local, left_node.*)) continue;
-                    if (!try nodeMatchesProps(allocator, left_node, left_props, prop_env)) continue;
-                    try left_candidates.append(allocator, left_node);
-                }
-            } else {
-                var node_iter = store.iterateNodesInGraph(filter_graph);
-                while (try node_iter.next()) |left_node| {
-                    if (!passesTenantFilter(left_node.*, filter_tenant)) continue;
-                    if (!passesRLSFilter(&rls_row_local, left_node.*)) continue;
-                    if (!try nodeMatchesProps(allocator, left_node, left_props, prop_env)) continue;
-                    try left_candidates.append(allocator, left_node);
-                }
-            }
-
-            var targets: std.ArrayList(VarLenTarget) = .empty;
-            defer targets.deinit(allocator);
-            for (left_candidates.items) |left_node| {
-                targets.clearRetainingCapacity();
-                // SONNY-6637 item 4: a binding's relationship list is lent
-                // to the rows that read it (they borrow their cells), so it
-                // is allocated where the rows' computed values are; on
-                // `allocator` nothing freed it.
-                try expandVarLengthHop(allocator, store, &node_cache, &hop_scope, left_node, hop, prop_env, effectivePathMode(q), &targets, value_utilities.lentAllocator(allocator));
-                for (targets.items) |target| {
-                    var binding = MatchBinding.init(allocator);
-                    errdefer binding.deinit();
-                    if (hop.left.name) |v| try binding.vars.put(v, left_node);
-                    if (hop.right.name) |v| try binding.vars.put(v, target.node);
-                    if (hop.rel.name) |rn| try binding.rel_list_vars.put(rn, target.edges);
-                    if (needs_hop_tracking) try binding.vars.put(chain_last_right_key, target.node);
-                    if (same_ends and left_node.id != target.node.id) binding.deinit() else try bindings.append(allocator, binding);
-                }
-            }
-        }
         // CANARY: REQ=REQ-AUTO-INDEX-SCAN-002; FEATURE="AutoIdIndex"; ASPECT=RelationshipLabelIndexScan; STATUS=TESTED; TEST=geodetestlab/specs/geode_graph_algorithms.yml; OWNER=engine; UPDATED=2026-06-11
         // Find all matching relationships using label_index when labels are present
-        else if (left_labels.len > 0) {
-            var label_node_ids = try store.getNodesByLabels(allocator, filter_graph, left_labels, storageTenantFilter(filter_tenant));
+        if (left_labels.len > 0) {
+            var label_node_ids = try candidateIds(allocator, store, hop.left, filter_graph, filter_tenant, prop_env);
             defer label_node_ids.deinit(allocator);
 
             for (label_node_ids.items) |node_id| {
@@ -6451,7 +6575,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                     // SONNY-2693: the edge's own tag, like every other hop; the
                     // anchor was checked above and the far node is checked below.
                     if (!hop_scope.edgeVisible(edge)) continue;
-                    if (!try matchesEdgeProperties(allocator, edge.*, rel_props)) continue;
+                    if (!try matchesEdgeProperties(allocator, edge.*, rel_props, prop_env)) continue;
                     if ((try store.getNodePtrForScan(edge.to_id))) |right_node| {
                         if (!std.mem.eql(u8, right_node.graph_name, filter_graph)) continue;
                         if (!passesTenantFilter(right_node.*, filter_tenant)) continue;
@@ -6471,11 +6595,12 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
 
                 for (incoming_edge_ids) |edge_id| {
                     const edge = (try store.getEdgePtrHydratedChecked(edge_id)) orelse continue;
+                    if (rel_dir == .undirected and edge.from_id == edge.to_id) continue;
                     if (!MultiChainJoin.typeFits(rel_types, edge.label)) continue;
                     // SONNY-2693: the edge's own tag, like every other hop; the
                     // anchor was checked above and the far node is checked below.
                     if (!hop_scope.edgeVisible(edge)) continue;
-                    if (!try matchesEdgeProperties(allocator, edge.*, rel_props)) continue;
+                    if (!try matchesEdgeProperties(allocator, edge.*, rel_props, prop_env)) continue;
                     if ((try store.getNodePtrForScan(edge.from_id))) |right_node| {
                         if (!std.mem.eql(u8, right_node.graph_name, filter_graph)) continue;
                         if (!passesTenantFilter(right_node.*, filter_tenant)) continue;
@@ -6495,7 +6620,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
             }
         } else if (right_labels.len > 0) {
             // #558: No left labels but right labels present — use right label index, traverse edges backwards
-            var label_node_ids = try store.getNodesByLabels(allocator, filter_graph, right_labels, storageTenantFilter(filter_tenant));
+            var label_node_ids = try candidateIds(allocator, store, hop.right, filter_graph, filter_tenant, prop_env);
             defer label_node_ids.deinit(allocator);
 
             for (label_node_ids.items) |node_id| {
@@ -6519,7 +6644,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                     // just its endpoints (symmetry with the left-anchor branch at
                     // ~2813/2834). Fail-closed, cheap string compare.
                     if (!hop_scope.edgeVisible(edge)) continue;
-                    if (!try matchesEdgeProperties(allocator, edge.*, rel_props)) continue;
+                    if (!try matchesEdgeProperties(allocator, edge.*, rel_props, prop_env)) continue;
                     if ((try store.getNodePtrForScan(edge.from_id))) |left_node| {
                         if (!std.mem.eql(u8, left_node.graph_name, filter_graph)) continue;
                         if (!passesTenantFilter(left_node.*, filter_tenant)) continue;
@@ -6538,11 +6663,12 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
 
                 for (outgoing_from_right_ids) |edge_id| {
                     const edge = (try store.getEdgePtrHydratedChecked(edge_id)) orelse continue;
+                    if (rel_dir == .undirected and edge.from_id == edge.to_id) continue;
                     if (!MultiChainJoin.typeFits(rel_types, edge.label)) continue;
                     // GAP-0846 hardening: tenant-check the edge OBJECT itself
                     // (symmetry with the left-anchor branch). Fail-closed.
                     if (!hop_scope.edgeVisible(edge)) continue;
-                    if (!try matchesEdgeProperties(allocator, edge.*, rel_props)) continue;
+                    if (!try matchesEdgeProperties(allocator, edge.*, rel_props, prop_env)) continue;
                     if ((try store.getNodePtrForScan(edge.to_id))) |left_node| {
                         if (!std.mem.eql(u8, left_node.graph_name, filter_graph)) continue;
                         if (!passesTenantFilter(left_node.*, filter_tenant)) continue;
@@ -6580,7 +6706,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
 
                 for (typed_edge_ids) |edge_id| {
                     const edge_ptr = (try store.getEdgePtrHydratedChecked(edge_id)) orelse continue;
-                    if (!try matchesEdgeProperties(allocator, edge_ptr.*, rel_props)) continue;
+                    if (!try matchesEdgeProperties(allocator, edge_ptr.*, rel_props, prop_env)) continue;
                     const from_node = (try store.getNodePtrForScan(edge_ptr.from_id)) orelse continue;
                     const to_node = (try store.getNodePtrForScan(edge_ptr.to_id)) orelse continue;
 
@@ -6645,7 +6771,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                 for (outgoing_edge_ids) |edge_id| {
                     const edge = (try store.getEdgePtrHydratedChecked(edge_id)) orelse continue;
                     if (!hop_scope.edgeVisible(edge)) continue;
-                    if (!try matchesEdgeProperties(allocator, edge.*, rel_props)) continue;
+                    if (!try matchesEdgeProperties(allocator, edge.*, rel_props, prop_env)) continue;
                     if ((try store.getNodePtrForScan(edge.to_id))) |right_node| {
                         if (!std.mem.eql(u8, right_node.graph_name, filter_graph)) continue;
                         if (!passesTenantFilter(right_node.*, filter_tenant)) continue;
@@ -6665,7 +6791,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                 for (incoming_edge_ids) |edge_id| {
                     const edge = (try store.getEdgePtrHydratedChecked(edge_id)) orelse continue;
                     if (!hop_scope.edgeVisible(edge)) continue;
-                    if (!try matchesEdgeProperties(allocator, edge.*, rel_props)) continue;
+                    if (!try matchesEdgeProperties(allocator, edge.*, rel_props, prop_env)) continue;
                     if ((try store.getNodePtrForScan(edge.from_id))) |right_node| {
                         if (!std.mem.eql(u8, right_node.graph_name, filter_graph)) continue;
                         if (!passesTenantFilter(right_node.*, filter_tenant)) continue;
@@ -6691,7 +6817,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
     } else if (first_chain.head) |node_pattern| {
         // First chain is just a node pattern - use label_index when labels are present
         if (node_pattern.labels.len > 0) {
-            var label_node_ids = try store.getNodesByLabels(allocator, filter_graph, node_pattern.labels, storageTenantFilter(filter_tenant));
+            var label_node_ids = try candidateIds(allocator, store, node_pattern, filter_graph, filter_tenant, prop_env);
             defer label_node_ids.deinit(allocator);
 
             for (label_node_ids.items) |node_id| {
@@ -6737,7 +6863,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
     // wrote nothing; a later chain read only its first hop, ignored its
     // relationship's properties, and did not check that a variable an
     // earlier chain bound is the node it reaches.
-    const join = MultiChainJoin{
+    var join = MultiChainJoin{
         .allocator = allocator,
         .store = store,
         .nodes = &node_cache,
@@ -6746,8 +6872,11 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
         .filter_graph = filter_graph,
         .filter_tenant = filter_tenant,
         .prop_env = prop_env,
-        .path_mode = effectivePathMode(q),
     };
+    var modes: std.ArrayList(ast.PathMode) = .empty;
+    defer modes.deinit(allocator);
+    var guards: std.ArrayList(?MultiChainJoin.Guard) = .empty;
+    defer guards.deinit(allocator);
     var steps: std.ArrayList(MultiChainJoin.Step) = .empty;
     defer steps.deinit(allocator);
     if (seeded) {
@@ -6765,15 +6894,30 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                 try seed_edges.put(e.key_ptr.*, e.value_ptr.*);
             }
         }
-        for (q.match.chains) |chain| try appendBoundChainSteps(allocator, &steps, chain, &bound_names, &seed_edges);
-    } else {
-        if (first_chain.hops.len > 1) {
-            for (first_chain.hops[1..]) |extra_hop| try steps.append(allocator, .{ .hop = extra_hop });
+        for (q.match.chains) |chain| {
+            const first_step = steps.items.len;
+            try appendBoundChainSteps(allocator, &steps, chain, &bound_names, &seed_edges);
+            try appendGuards(allocator, &modes, &guards, chain, first_step, steps.items.len);
         }
-        for (q.match.chains[1..]) |chain| {
+    } else if (restricted) {
+        for (q.match.chains) |chain| {
+            const first_step = steps.items.len;
             const start: ast.NodePattern = if (chain.hops.len > 0) chain.hops[0].left else chain.head orelse continue;
             try steps.append(allocator, .{ .start = start });
             for (chain.hops) |hop| try steps.append(allocator, .{ .hop = hop });
+            try appendGuards(allocator, &modes, &guards, chain, first_step, steps.items.len);
+        }
+    } else {
+        if (first_chain.hops.len > 1) {
+            for (first_chain.hops[1..]) |extra_hop| try steps.append(allocator, .{ .hop = extra_hop });
+            try appendGuards(allocator, &modes, &guards, first_chain, 0, steps.items.len);
+        }
+        for (q.match.chains[1..]) |chain| {
+            const first_step = steps.items.len;
+            const start: ast.NodePattern = if (chain.hops.len > 0) chain.hops[0].left else chain.head orelse continue;
+            try steps.append(allocator, .{ .start = start });
+            for (chain.hops) |hop| try steps.append(allocator, .{ .hop = hop });
+            try appendGuards(allocator, &modes, &guards, chain, first_step, steps.items.len);
         }
     }
 
@@ -6824,6 +6968,8 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
     // old per-chain LIMIT cap, which was applied before the WHERE and cut
     // the answer short; it also held the whole product, so a LIMIT 1 over
     // two 1,500-pair chains held 2.25 million bindings.
+    join.guards = guards.items;
+    join.modes = modes.items;
     const where_in_join = steps.items.len > 0;
     if (where_in_join) {
         const join_cap: ?usize = if (plain_window) blk: {
@@ -6868,14 +7014,9 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                     try BindingEnv.fill(self.alloc, sa, self.store, self.paths, self.names, self.values, binding);
                     const env = Env{ .names = self.names.items, .values = self.values.items, .param_names = self.param_names, .param_values = self.param_values, .allocator = sa };
                     if (self.where) |where_expr| {
-                        // A limit the evaluator ran into (the read budget, a
-                        // cancel, memory) fails the query; any other error is
-                        // this row not matching, as every executor's WHERE
-                        // treats it (`execution.isQueryLevelEvalError`).
-                        const where_result = eval.evalExpr(sa, where_expr, env) catch |err| {
-                            if (execution.isQueryLevelEvalError(err)) return err;
-                            return true;
-                        };
+                        // A WHERE that fails to evaluate fails the statement
+                        // (ISO/IEC 39075 19.1 GR 1), with a hop as without.
+                        const where_result = try eval.evalCondition(where_expr, env);
                         const passes = switch (where_result) {
                             .Bool => |b| b,
                             else => false,
@@ -6887,7 +7028,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
                     // It was ignored, so `MATCH (g)-[:R]->(x), (q:Q) FILTER
                     // q.i = 3` returned every binding.
                     if (self.filter) |filter_expr| {
-                        if (!filterPasses(try eval.evalExpr(sa, filter_expr, env))) return true;
+                        if (!filterPasses(try eval.evalCondition(filter_expr, env))) return true;
                     }
                 }
                 var copy = try binding.clone();
@@ -6960,6 +7101,20 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
         _ = path_scratch.reset(.retain_capacity);
         // Build environment from binding — reuse pre-allocated lists
         try BindingEnv.fill(allocator, path_scratch.allocator(), &node_cache, path_specs.items, &env_names, &env_values, binding);
+        // CANARY: REQ=REQ-AUDIT-LET-JOIN; FEATURE="LetStatement"; ASPECT=OverJoinedRows; STATUS=TESTED; TEST=tests/test_audit_query_review.zig; OWNER=engine; UPDATED=2026-12-23
+        // A LET of the part, in order, each reading those before it
+        // (ISO/IEC 39075:2024 14.7).
+        for (lets) |let| {
+            const value = try eval.evalExpr(value_utilities.lentAllocator(allocator), let.value, .{
+                .names = env_names.items,
+                .values = env_values.items,
+                .param_names = param_names,
+                .param_values = param_values,
+                .allocator = allocator,
+            });
+            try env_names.append(allocator, let.variable);
+            try env_values.append(allocator, value);
+        }
 
         const env = Env{
             .names = env_names.items,
@@ -6971,10 +7126,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
 
         // Evaluate WHERE clause (the join applied it already, SONNY-3368)
         if (!where_in_join) if (q.where_clause) |where_expr| {
-            const where_result = eval.evalExpr(value_utilities.lentAllocator(allocator), where_expr, env) catch |err| {
-                if (execution.isQueryLevelEvalError(err)) return err;
-                continue;
-            };
+            const where_result = try eval.evalCondition(where_expr, env);
             const passes = switch (where_result) {
                 .Bool => |b| b,
                 else => false,
@@ -6983,7 +7135,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
         };
         // SONNY-3386: the FILTER, when the join did not apply it.
         if (!where_in_join) if (q.filter_clause) |filter_expr| {
-            if (!filterPasses(try eval.evalExpr(value_utilities.lentAllocator(allocator), filter_expr, env))) continue;
+            if (!filterPasses(try eval.evalCondition(filter_expr, env))) continue;
         };
 
         // CANARY: REQ=REQ-BUG731-MATCH-SCOPING; FEATURE="MultiChainRelationshipMatch"; ASPECT=SetClauses; STATUS=TESTED; TEST=tests/test_bug731_match_scoping.zig:248; OWNER=execution; UPDATED=2026-07-31
@@ -7162,9 +7314,11 @@ fn applyFinalOrderAndDistinct(
 /// default's result shape.
 fn effectivePathMode(q: ast.Query) ast.PathMode {
     if (q.match.chains.len == 0) return .acyclic;
-    const chain = q.match.chains[0];
-    if (!chain.path_mode_explicit) return .acyclic;
-    return chain.path_mode;
+    return pathModeOf(q.match.chains[0]);
+}
+
+fn pathModeOf(chain: ast.Chain) ast.PathMode {
+    return if (chain.path_mode_explicit) chain.path_mode else .acyclic;
 }
 
 // CANARY: REQ=REQ-BUG731-MATCH-SCOPING; FEATURE="WithClauseRelationshipVars"; ASPECT=EnvLayout; STATUS=TESTED; TEST=tests/test_bug731_match_scoping.zig:604; OWNER=execution; UPDATED=2026-07-31
@@ -7235,6 +7389,7 @@ fn executeVariableLengthPathTraversal(
     var_len_max: ?u32,
     rel_type: ?[]const u8,
     rel_direction: u8,
+    rel_props: ?[]ast.Property,
     right_labels: [][]const u8,
     right_props: ?[]ast.Property,
     left_node_var: ?[]const u8,
@@ -7276,6 +7431,7 @@ fn executeVariableLengthPathTraversal(
     // Stream paths via PathIterator instead of materializing all paths upfront
     const min_len = var_len_min orelse 0;
     const max_len = var_len_max;
+    const rel_env = Env{ .names = &.{}, .values = &.{}, .param_names = param_names, .param_values = param_values, .allocator = allocator };
 
     var path_iter = try execution.PathIterator.init(allocator, store, left_node.id, min_len, max_len, rel_type, rel_direction, path_mode, scope.pathStepFilter());
     defer path_iter.deinit();
@@ -7283,15 +7439,16 @@ fn executeVariableLengthPathTraversal(
     // Process each path found
     // CANARY: REQ=REQ-GQL-ZERO-LEN-PATH-003; FEATURE="ZeroLengthPaths"; ASPECT=FilterFix; STATUS=TESTED; TEST=geodetestlab/specs/gql_pattern_matching_comprehensive.yml; OWNER=engine; UPDATED=2025-12-28
     // B07 Fix: Allow single-node paths when min_len=0 (self-match / 0-length path)
-    while (try path_iter.next()) |raw_path| {
-        var path = raw_path;
-        defer path.deinit(allocator);
-
-        // LIMIT pushdown: stop early when enough rows collected
+    while (true) {
+        // LIMIT pushdown: stop early when enough rows collected, before the
+        // walk goes on (it may reach the traversal limit).
         if (limit) |lim| {
             if (rows.items.len >= lim) break;
         }
+        var path = (try path_iter.next()) orelse break;
+        defer path.deinit(path_iter.allocator);
         if (path.nodes.items.len == 0) continue; // Empty path is never valid
+        if (!try pattern_helpers.pathMatchesEdgeProperties(allocator, store, path.edges.items, rel_props, rel_env)) continue;
 
         // Get the last node in the path as the right node
         const right_node_id = path.nodes.items[path.nodes.items.len - 1];
@@ -7345,7 +7502,7 @@ fn executeVariableLengthPathTraversal(
                     // SONNY-6498: a value that fails fails the statement (the
                     // node did not match).
                     const prop_val = try eval.evalExpr(value_utilities.lentAllocator(allocator), prop.value.*, prop_env);
-                    if (!valuesEqual(node_val, prop_val)) {
+                    if (!pattern_helpers.mapValueMatches(node_val, prop_val)) {
                         passes_props = false;
                         break;
                     }
@@ -7440,7 +7597,7 @@ fn executeVariableLengthPathTraversal(
 
         // Evaluate WHERE clause if present
         if (where_clause) |where_expr| {
-            const where_result = try eval.evalExpr(value_utilities.lentAllocator(allocator), where_expr, env);
+            const where_result = try eval.evalCondition(where_expr, env);
             const passes_where = switch (where_result) {
                 .Bool => |b| b,
                 .Null => false,
@@ -7466,7 +7623,7 @@ fn executeVariableLengthPathTraversal(
 
         // Evaluate FILTER clause if present (ISO/IEC 39075:2024)
         if (filter_clause) |filter_expr| {
-            const filter_result = try eval.evalExpr(value_utilities.lentAllocator(allocator), filter_expr, env);
+            const filter_result = try eval.evalCondition(filter_expr, env);
             const passes_filter = switch (filter_result) {
                 .Bool => |b| b,
                 .Null => false,
@@ -7817,6 +7974,7 @@ fn executeSingleHopEdgeTraversal(
     has_with: bool,
     items: []const ast.ReturnItem,
 ) !void {
+    const rel_env = Env{ .names = &.{}, .values = &.{}, .param_names = param_names, .param_values = param_values, .allocator = allocator };
     // CANARY: REQ=REQ-GQL-UNDIRECTED-PATTERN-001; FEATURE="UndirectedPatternMatch"; ASPECT=SingleHopEdgeTraversal; STATUS=TESTED; TEST=geodetestlab/specs/undirected_pattern_matching.yml; OWNER=engine; UPDATED=2026-01-29
     // Get edges based on direction: outgoing for 'r'/undirected, incoming for 'l'/undirected
     const outgoing_edge_ids_std = if (rel_direction == 'r' or rel_direction == 'u') ((try store.getOutgoingEdgeIdsOrError(left_node.id)) orelse &[_]u64{}) else &[_]u64{};
@@ -7846,7 +8004,7 @@ fn executeSingleHopEdgeTraversal(
             // GAP-0509 / SONNY-2679: the edge's graph and tenant.
             if (!scope.edgeVisible(edge)) continue;
             // Filter by relationship properties if specified
-            if (!try matchesEdgeProperties(allocator, edge.*, rel_props_filter)) continue;
+            if (!try matchesEdgeProperties(allocator, edge.*, rel_props_filter, rel_env)) continue;
 
             // Get the target node
             const right_node_id = if (edge_set.use_from) edge.from_id else edge.to_id;
@@ -7901,7 +8059,7 @@ fn executeSingleHopEdgeTraversal(
                         };
                         // SONNY-6498: a value that fails fails the statement.
                         const prop_val = try eval.evalExpr(value_utilities.lentAllocator(allocator), prop.value.*, prop_env);
-                        if (!valuesEqual(node_val, prop_val)) {
+                        if (!pattern_helpers.mapValueMatches(node_val, prop_val)) {
                             passes_props = false;
                             break;
                         }
@@ -7974,7 +8132,7 @@ fn executeSingleHopEdgeTraversal(
 
             // Evaluate WHERE clause if present
             if (where_clause) |where_expr| {
-                const where_result = try eval.evalExpr(value_utilities.lentAllocator(allocator), where_expr, env);
+                const where_result = try eval.evalCondition(where_expr, env);
                 const passes_where = switch (where_result) {
                     .Bool => |b| b,
                     .Null => false,
@@ -7992,7 +8150,7 @@ fn executeSingleHopEdgeTraversal(
 
             // Evaluate FILTER clause if present (ISO/IEC 39075:2024)
             if (filter_clause) |filter_expr| {
-                const filter_result = try eval.evalExpr(value_utilities.lentAllocator(allocator), filter_expr, env);
+                const filter_result = try eval.evalCondition(filter_expr, env);
                 const passes_filter = switch (filter_result) {
                     .Bool => |b| b,
                     .Null => false,
@@ -8219,12 +8377,12 @@ fn writeBehindAggregate(q: ast.Query) bool {
 ///
 /// Not served: a DELETE, CREATE or MERGE (the rows the RETURN sees are not
 /// the bindings), a procedure CALL (its own executor), and the chained
-/// shapes (UNWIND, CALL { }, NEXT, FOR), which the parser does not let
+/// shapes (CALL { }, NEXT, FOR), which the parser does not let
 /// group or filter.
 fn sharedProjectionServes(q: ast.Query) bool {
     if (q.delete_items.len != 0) return false;
     if (q.create_pattern != null or q.merge_statement != null) return false;
-    if (q.call_clause != null or q.unwind_clause != null or q.initial_call_subquery != null) return false;
+    if (q.call_clause != null or q.initial_call_subquery != null) return false;
     if (q.next_query != null or q.for_statement != null) return false;
     return true;
 }
@@ -8242,7 +8400,7 @@ pub fn validateGroupedReturnShape(q: ast.Query) error{UnsupportedGroupedReturn}!
 /// `.call_subquery` executor, `projectReturnOverRows`), its GROUP BY and
 /// HAVING included, so a grouped RETURN after it is not refused.
 fn callSubqueryProjects(q: ast.Query) bool {
-    return q.unwind_clause == null and write_shape.queryExecutor(q) == .call_subquery;
+    return write_shape.queryExecutor(q) == .call_subquery;
 }
 
 fn appendNameOnce(allocator: std.mem.Allocator, names: *std.ArrayList([]const u8), name: []const u8) !void {
@@ -8346,7 +8504,31 @@ pub fn readPatternBindings(
     inline_let_bindings: []ast.LetBinding,
     current_graph: ?[]const u8,
 ) anyerror!PatternBindings {
-    return readBindings(allocator, q, param_names, param_values, inline_let_bindings, current_graph, .apply_set_remove);
+    return readBindings(allocator, q, param_names, param_values, inline_let_bindings, current_graph, .apply_set_remove, null);
+}
+
+/// SKIP + LIMIT of `q`, when its rows are returned as the pattern finds them
+/// (no FILTER, ORDER BY, DISTINCT, WITH, grouping, aggregate or write), else
+/// null.
+pub fn plainWindowEnd(q: ast.Query, param_names: []const []const u8, param_values: []const Value) ?usize {
+    if (q.filter_clause != null or q.order_by != null or q.ret.distinct or q.with_clause != null or
+        q.group_by != null or q.having != null or q.set_clauses.len != 0 or q.remove_clauses.len != 0 or
+        returnItemsHaveAggregation(q.ret.items)) return null;
+    const limit = resolveLimitParam(q.limit, q.limit_param, param_names, param_values) orelse return null;
+    return limit +| (resolveLimitParam(q.offset, q.offset_param, param_names, param_values) orelse 0);
+}
+
+/// `readPatternRows` for a caller that stops at `cap` rows of a pattern with
+/// no WITH.
+pub fn readPatternRowsCapped(
+    allocator: std.mem.Allocator,
+    q: ast.Query,
+    param_names: []const []const u8,
+    param_values: []const Value,
+    current_graph: ?[]const u8,
+    cap: ?usize,
+) anyerror!PatternBindings {
+    return readBindings(allocator, q, param_names, param_values, &.{}, current_graph, .rows_only, cap);
 }
 
 /// SONNY-3039, SONNY-3041: `readPatternBindings` without the statement's SET
@@ -8361,7 +8543,7 @@ pub fn readPatternRows(
     inline_let_bindings: []ast.LetBinding,
     current_graph: ?[]const u8,
 ) anyerror!PatternBindings {
-    return readBindings(allocator, q, param_names, param_values, inline_let_bindings, current_graph, .rows_only);
+    return readBindings(allocator, q, param_names, param_values, inline_let_bindings, current_graph, .rows_only, null);
 }
 
 fn readBindings(
@@ -8372,6 +8554,8 @@ fn readBindings(
     inline_let_bindings: []ast.LetBinding,
     current_graph: ?[]const u8,
     comptime mode: enum { apply_set_remove, rows_only },
+    /// The most rows the caller will use; null reads every row.
+    cap: ?usize,
 ) anyerror!PatternBindings {
     // SONNY-3140, SONNY-3141, SONNY-3142: a WITH after the MATCH is applied
     // in one place, over the pattern's rows (`readWithStageRows`).
@@ -8386,10 +8570,11 @@ fn readBindings(
             return bindings;
         }
     }
+    if (takeOuterRows()) |outer| return readForOuterRows(allocator, q, outer, param_names, param_values, inline_let_bindings, current_graph);
     var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(allocator);
     if (q.with_clause) |with_clause| {
-        for (with_clause.items) |item| try appendNameOnce(allocator, &names, item.alias orelse execution.getExpressionNameFromAst(item.expr));
+        for (with_clause.items) |item| try appendNameOnce(allocator, &names, item.boundName());
     } else {
         for (q.match.chains) |chain| {
             if (chain.name) |name| try appendNameOnce(allocator, &names, name);
@@ -8409,7 +8594,7 @@ fn readBindings(
     const items = try allocator.alloc(ast.ReturnItem, @max(names.items.len, 1));
     errdefer allocator.free(items);
     if (names.items.len == 0) {
-        items[0] = .{ .expr = .{ .Int = 1 }, .alias = "__row" };
+        items[0] = .{ .expr = .{ .Int = 1 }, .alias = "\x00row" };
     } else {
         for (names.items, items) |name, *item| item.* = .{ .expr = .{ .Ident = .{ .orig = name, .cnf = name } }, .alias = null };
     }
@@ -8418,7 +8603,7 @@ fn readBindings(
     bindings_query.group_by = null;
     bindings_query.having = null;
     bindings_query.order_by = null;
-    bindings_query.limit = null;
+    bindings_query.limit = cap;
     bindings_query.offset = null;
     bindings_query.limit_param = null;
     bindings_query.offset_param = null;
@@ -8433,6 +8618,119 @@ fn readBindings(
 
     const rows = try executeMatchQueryImpl(allocator, bindings_query, param_names, param_values, inline_let_bindings, current_graph);
     return .{ .rows = rows, .items = items };
+}
+
+// CANARY: REQ=REQ-AUDIT-FOR-MATCH-WRITE; FEATURE="ForStatement"; ASPECT=MatchesBeforeWrites; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-22
+/// The working table a writing `MATCH` extends: a FOR's rows. The statement's
+/// pattern is read for every one of them before it writes anything (ISO/IEC
+/// 39075:2024 14.1: a statement reads the working table the one before it
+/// left), so no row matches what an earlier row wrote.
+pub const OuterRows = struct {
+    columns: []const []const u8,
+    rows: []const []Value,
+    /// Hold the elements read as copies that survive the statement's writes.
+    detach: bool = true,
+};
+
+threadlocal var outer_rows: ?OuterRows = null;
+
+/// Hands `rows` to the next pattern read on this thread
+/// (`query_execution.runMatchWriteOverRows`).
+pub fn offerOuterRows(rows: OuterRows) void {
+    outer_rows = rows;
+}
+
+/// The offered rows, which are then no longer offered.
+pub fn takeOuterRows() ?OuterRows {
+    defer outer_rows = null;
+    return outer_rows;
+}
+
+/// `readPatternRows` for every row of `outer`, with its columns as the
+/// pattern's parameters: one table of the pattern's columns, then `outer`'s.
+/// The nodes and edges are detached from the store; computed values are the
+/// statement's (its scratch arena).
+fn readForOuterRows(
+    allocator: std.mem.Allocator,
+    q: ast.Query,
+    outer: OuterRows,
+    param_names: []const []const u8,
+    param_values: []const Value,
+    inline_let_bindings: []ast.LetBinding,
+    current_graph: ?[]const u8,
+) anyerror!PatternBindings {
+    const names = try std.mem.concat(allocator, []const u8, &.{ outer.columns, param_names });
+    defer allocator.free(names);
+    const values = try allocator.alloc(Value, names.len);
+    defer allocator.free(values);
+    @memcpy(values[outer.columns.len..], param_values);
+
+    var columns: [][]const u8 = &.{};
+    var rows: std.ArrayList([]Value) = .empty;
+    var entities: ?*execution.OwnedGraphEntities = null;
+    var items: []ast.ReturnItem = &.{};
+    errdefer {
+        for (columns) |c| allocator.free(c);
+        allocator.free(columns);
+        for (rows.items) |row| allocator.free(row);
+        rows.deinit(allocator);
+        if (entities) |e| e.deinit();
+        allocator.free(items);
+    }
+    // The rows stay, charged to the statement; what each read took is freed.
+    var region = @import("row_region.zig").RowRegion.init(allocator);
+    defer region.deinit();
+    for (outer.rows) |outer_row| {
+        try write_budget.check();
+        try read_budget.check();
+        @memcpy(values[0..outer_row.len], outer_row);
+        region.enter();
+        errdefer region.abandon();
+        var read = try readBindings(allocator, q, names, values, inline_let_bindings, current_graph, .rows_only, null);
+        defer read.deinit(allocator);
+        if (outer.detach) try stabilizeBindings(allocator, &read.rows);
+        try region.leave(&read.rows);
+        if (read.rows.owns_value_memory) try value_utilities.lendResultValues(allocator, &read.rows);
+        if (columns.len == 0) {
+            const all = try allocator.alloc([]const u8, read.rows.columns.len + outer_row.len);
+            var filled: usize = 0;
+            errdefer {
+                for (all[0..filled]) |c| allocator.free(c);
+                allocator.free(all);
+            }
+            for (all[0..read.rows.columns.len], read.rows.columns) |*c, name| {
+                c.* = try allocator.dupe(u8, name);
+                filled += 1;
+            }
+            for (all[read.rows.columns.len..], outer.columns) |*c, name| {
+                c.* = try allocator.dupe(u8, name);
+                filled += 1;
+            }
+            const own_items = try allocator.dupe(ast.ReturnItem, read.items);
+            items = own_items;
+            columns = all;
+        }
+        if (read.rows.owned_graph_entities) |owned| {
+            try execution.OwnedGraphEntities.adopt(&entities, owned);
+            read.rows.owned_graph_entities = null;
+        }
+        try rows.ensureUnusedCapacity(allocator, read.rows.rows.len);
+        for (read.rows.rows) |row| {
+            const joined = try allocator.alloc(Value, columns.len);
+            @memcpy(joined[0..row.len], row);
+            @memcpy(joined[row.len..], outer_row);
+            rows.appendAssumeCapacity(joined);
+        }
+    }
+    return .{
+        .rows = .{
+            .columns = columns,
+            .rows = try rows.toOwnedSlice(allocator),
+            .flags = .empty,
+            .owned_graph_entities = entities,
+        },
+        .items = items,
+    };
 }
 
 /// SONNY-6498: a copy of `name` appended to `names`, freed if the append
@@ -8485,7 +8783,7 @@ fn readWithStageRows(
     pattern_q.with_where = null;
     pattern_q.set_clauses = &.{};
     pattern_q.remove_clauses = &.{};
-    var pattern = try readBindings(allocator, pattern_q, param_names, param_values, inline_let_bindings, current_graph, .rows_only);
+    var pattern = try readBindings(allocator, pattern_q, param_names, param_values, inline_let_bindings, current_graph, .rows_only, null);
     defer pattern.deinit(allocator);
 
     var rows = try applyWithStage(allocator, q, with_clause, &pattern.rows, param_names, param_values);
@@ -8555,7 +8853,7 @@ pub fn applyWithStage(
         var kept: usize = 0;
         for (rows.rows, keep) |row, *k| {
             const env = Env{ .names = rows.columns, .values = row, .param_names = param_names, .param_values = param_values, .allocator = allocator };
-            k.* = switch (try eval.evalExpr(value_utilities.lentAllocator(allocator), where_expr, env)) {
+            k.* = switch (try eval.evalCondition(where_expr, env)) {
                 .Bool => |b| b,
                 else => false,
             };
@@ -8630,6 +8928,34 @@ fn ownWithStageValues(allocator: std.mem.Allocator, rows: *ExecutionResult, item
     }
 }
 
+/// `q` with the node-only patterns that declare one variable as one pattern,
+/// with the labels and properties of all of them; null when there is none to
+/// merge. A pattern with a hop, a path name or a mode is left to the join.
+pub fn mergeRepeatedNodes(arena: std.mem.Allocator, q: ast.Query) !?ast.Query {
+    if (q.match.chains.len < 2 or !checkAllSimpleNodes(q.match.chains) or q.path_variable != null) return null;
+    for (q.match.chains) |chain| {
+        if (chain.is_optional or chain.is_shortest or chain.name != null or chain.head == null) return null;
+    }
+    var chains: std.ArrayList(ast.Chain) = .empty;
+    next: for (q.match.chains) |chain| {
+        const node = chain.head.?;
+        if (node.name) |name| for (chains.items) |*kept| {
+            var head = kept.head.?;
+            if (head.name == null or !std.mem.eql(u8, head.name.?, name)) continue;
+            head.labels = try std.mem.concat(arena, @TypeOf(node.labels[0]), &.{ head.labels, node.labels });
+            const props = try std.mem.concat(arena, ast.Property, &.{ head.props orelse &.{}, node.props orelse &.{} });
+            head.props = if (props.len == 0) null else props;
+            kept.head = head;
+            continue :next;
+        };
+        try chains.append(arena, chain);
+    }
+    if (chains.items.len == q.match.chains.len) return null;
+    var out = q;
+    out.match.chains = chains.items;
+    return out;
+}
+
 // CANARY: REQ=REQ-SONNY-3039-WRITE-STEP; FEATURE="WriteStep"; ASPECT=SetRemoveShapes; STATUS=TESTED; TEST=tests/test_sonny3039_with_where_writes.zig; OWNER=engine; UPDATED=2026-09-27
 /// SONNY-3039, SONNY-3041: whether a SET or REMOVE goes through the write
 /// step. The traversals apply a SET or REMOVE as they read a single-node,
@@ -8642,6 +8968,7 @@ fn ownWithStageValues(allocator: std.mem.Allocator, rows: *ExecutionResult, item
 /// all. An initial WITH (before the MATCH) is not a projection of the rows.
 fn setRemoveNeedsWriteStep(q: ast.Query) bool {
     if (q.set_clauses.len == 0 and q.remove_clauses.len == 0) return false;
+    if (outer_rows != null) return true;
     if (q.with_clause != null and !q.is_initial_with) return true;
     return switch (dispatchToMultiChainHandler(q, checkAllSimpleNodes(q.match.chains))) {
         .multi_node_match, .match_with_optional_patterns => true,
@@ -8751,6 +9078,8 @@ pub fn applySetRemoveOverRows(
     // SONNY-3248: no SET clause assigns one property of an element twice.
     var group_elements: std.ArrayList(?Value) = .empty;
     defer group_elements.deinit(allocator);
+    var checks = @import("row_region.zig").RowRegion.init(allocator);
+    defer checks.deinit();
     for (rows.rows) |row| {
         var clause_groups = ast.SetClauseGroups.init(set_clauses, set_ends);
         while (clause_groups.next()) |group| {
@@ -8759,6 +9088,8 @@ pub fn applySetRemoveOverRows(
             try write_scope.refuseRepeatedTargets(group, group_elements.items);
         }
         const env = Env{ .names = rows.columns, .values = row, .param_names = param_names, .param_values = param_values, .allocator = allocator };
+        checks.enter();
+        defer checks.abandon();
         try write_precheck.checkSetClausesWritable(allocator, set_clauses, env, null, &.{});
         for (set_clauses, 0..) |sc, i| {
             const name = setTarget(sc);
@@ -8787,6 +9118,9 @@ pub fn applySetRemoveOverRows(
     // One clause's values, evaluated before any of its assignments.
     var values: std.ArrayList(Value) = .empty;
     defer values.deinit(allocator);
+    // The store copies what it keeps of them.
+    var region = @import("row_region.zig").RowRegion.init(allocator);
+    defer region.deinit();
     for (rows.rows) |row| {
         try write_budget.check();
         // What the rows before this one wrote.
@@ -8796,6 +9130,7 @@ pub fn applySetRemoveOverRows(
         while (groups.next()) |group| {
             // Every value against the row as it stands before the clause.
             values.clearRetainingCapacity();
+            region.enter();
             for (group) |sc| {
                 const cell = row[columnIndex(rows.columns, setTarget(sc)).?];
                 const bound = cell == .Node or cell == .Edge;
@@ -8833,6 +9168,7 @@ pub fn applySetRemoveOverRows(
                 }
                 try written.add(allocator, cell.*);
             }
+            region.abandon();
             // The next clause reads what this one wrote.
             for (row) |*other| try written.refresh(allocator, rows, other);
         }
@@ -8878,8 +9214,15 @@ const WrittenElements = struct {
     /// budget): at the start of every later row, after every clause group,
     /// and for the RETURN, so a written row kept several copies of its node
     /// and a node every row binds one copy per row per refresh.
-    fresh_nodes: std.AutoHashMapUnmanaged(u64, *graph_store.Node) = .empty,
-    fresh_edges: std.AutoHashMapUnmanaged(u64, *const graph_store.Edge) = .empty,
+    /// A written element's copy is read again in place: one copy per element,
+    /// however many rows write it. A cell can hold one only after a refresh,
+    /// and no value of a row is computed from it but the clause's own.
+    fresh_nodes: std.AutoHashMapUnmanaged(u64, Fresh(*graph_store.Node)) = .empty,
+    fresh_edges: std.AutoHashMapUnmanaged(u64, Fresh(*const graph_store.Edge)) = .empty,
+
+    fn Fresh(comptime Box: type) type {
+        return struct { box: Box, stale: bool = false };
+    }
 
     fn deinit(self: *WrittenElements, allocator: std.mem.Allocator) void {
         self.nodes.deinit(allocator);
@@ -8892,32 +9235,42 @@ const WrittenElements = struct {
         switch (value) {
             .Node => |node| {
                 try self.nodes.put(allocator, node.id, {});
-                _ = self.fresh_nodes.remove(node.id);
+                if (self.fresh_nodes.getPtr(node.id)) |fresh| fresh.stale = true;
             },
             .Edge => |edge| {
                 try self.edges.put(allocator, edge.id, {});
-                _ = self.fresh_edges.remove(edge.id);
+                if (self.fresh_edges.getPtr(edge.id)) |fresh| fresh.stale = true;
             },
             else => {},
         }
     }
 
-    /// The node `id` as written so far: a detached box, one per write.
+    /// The node `id` as written so far: a detached box, one per node.
     fn freshNode(self: *WrittenElements, allocator: std.mem.Allocator, store: *graph_store.GraphStore, id: u64) !*graph_store.Node {
-        if (self.fresh_nodes.get(id)) |node| return node;
+        if (self.fresh_nodes.getPtr(id)) |fresh| {
+            if (fresh.stale and !try store.refreshScanBox(fresh.box)) return error.NodeNotFound;
+            fresh.stale = false;
+            return fresh.box;
+        }
         try self.fresh_nodes.ensureUnusedCapacity(allocator, 1);
         const node = (try store.getNodePtrForScan(id)) orelse return error.NodeNotFound;
-        self.fresh_nodes.putAssumeCapacity(id, node);
+        self.fresh_nodes.putAssumeCapacity(id, .{ .box = node });
         return node;
     }
 
-    /// The edge `id` as written so far: a copy `rows` owns, one per write.
+    /// The edge `id` as written so far: a copy `rows` owns, one per edge.
     fn freshEdge(self: *WrittenElements, allocator: std.mem.Allocator, store: *graph_store.GraphStore, rows: *ExecutionResult, id: u64) !*const graph_store.Edge {
-        if (self.fresh_edges.get(id)) |edge| return edge;
-        try self.fresh_edges.ensureUnusedCapacity(allocator, 1);
+        const known = self.fresh_edges.getPtr(id);
+        if (known) |fresh| if (!fresh.stale) return fresh.box;
         const stored = (try store.getEdgePtrHydratedChecked(id)) orelse return error.EdgeBodyUnresolvable;
+        if (known) |fresh| {
+            @constCast(fresh.box).* = stored.*;
+            fresh.stale = false;
+            return fresh.box;
+        }
+        try self.fresh_edges.ensureUnusedCapacity(allocator, 1);
         const edge = try boxEdge(allocator, rows, stored);
-        self.fresh_edges.putAssumeCapacity(id, edge);
+        self.fresh_edges.putAssumeCapacity(id, .{ .box = edge });
         return edge;
     }
 
@@ -8994,19 +9347,16 @@ pub fn stabilizeValue(allocator: std.mem.Allocator, rows: *ExecutionResult, valu
     }
 }
 
-/// A copy of `edge` that `rows` owns. Its label and properties stay the edge
-/// cache's, which frees them at the graph's grace boundary.
+/// A copy of `edge` that `rows` owns (`OwnedGraphEntities.boxEdge`). Its label
+/// and properties stay the edge cache's, which frees them at the graph's grace
+/// boundary, or the row's own copy's.
 fn boxEdge(allocator: std.mem.Allocator, rows: *ExecutionResult, edge: *const graph_store.Edge) !*const graph_store.Edge {
     const entities = rows.owned_graph_entities orelse blk: {
         const created = try execution.OwnedGraphEntities.init(allocator);
         rows.owned_graph_entities = created;
         break :blk created;
     };
-    const box = try entities.allocator.create(graph_store.Edge);
-    errdefer entities.allocator.destroy(box);
-    box.* = edge.*;
-    try entities.trackEdge(box);
-    return box;
+    return entities.boxEdge(edge);
 }
 
 /// SONNY-2694: whether a RETURN after a CREATE, MERGE or DELETE is computed
@@ -9030,14 +9380,25 @@ pub fn projectReturnOverRows(
     // without one is a WHERE after RETURN (SONNY-2667), and SONNY-2698: a
     // GROUP BY and HAVING written after the RETURN are the RETURN's, as on
     // the planned read.
-    var projected = try execution.executeWithClauseWithGroupByAndParams(allocator, rows.*, .{ .items = q.ret.items }, q.returnStageGroupBy(), q.returnStageHaving(), param_names, param_values);
+    const order_key_columns = @import("order_key_columns.zig");
+    var items = q.ret.items;
+    var order_by = q.order_by;
+    var extended = if (order_by == null or q.ret.distinct) null else try order_key_columns.extend(allocator, rows.columns, items, q.returnStageGroupBy(), q.returnStageHaving(), order_by.?);
+    defer if (extended) |*e| e.deinit();
+    if (extended) |e| {
+        items = e.items;
+        order_by = e.order;
+    }
+    var projected = try execution.executeWithClauseWithGroupByAndParams(allocator, rows.*, .{ .items = items }, q.returnStageGroupBy(), q.returnStageHaving(), param_names, param_values);
     errdefer projected.deinit(allocator);
-    try value_utilities.adoptProjectionRowValues(allocator, &projected, q.ret.items);
+    try @import("result_utils.zig").nameReturnColumns(allocator, &projected, items);
+    try value_utilities.adoptProjectionRowValues(allocator, &projected, items);
     projected.owned_graph_entities = rows.owned_graph_entities;
     rows.owned_graph_entities = null;
 
     if (q.ret.distinct) try applyDistinct(allocator, &projected);
-    if (q.order_by) |order| try sortRowsEx(allocator, &projected, order, q.ret.items);
+    if (order_by) |order| try sortRowsEx(allocator, &projected, order, items);
+    if (extended) |e| try order_key_columns.drop(allocator, &projected, e.count);
     return projected;
 }
 
@@ -9049,19 +9410,22 @@ pub fn projectReturnOverRows(
 /// `MATCH p = (n)-[:R]->(x) DETACH DELETE p` and `DELETE r` on `[r:R*1..1]`
 /// deleted nothing. Any other value is no element: the write-shape validator
 /// refuses a DELETE of a variable that is not bound to one.
-pub fn appendDeleteTargets(allocator: std.mem.Allocator, nodes: *std.ArrayList(u64), edges: *std.ArrayList(u64), value: Value) !void {
+pub fn appendDeleteTargets(allocator: std.mem.Allocator, nodes: *IdSet, edges: *IdSet, value: Value) !void {
     switch (value) {
-        .Node => |node| if (std.mem.indexOfScalar(u64, nodes.items, node.id) == null) try nodes.append(allocator, node.id),
-        .Edge => |edge| if (std.mem.indexOfScalar(u64, edges.items, edge.id) == null) try edges.append(allocator, edge.id),
+        .Node => |node| try nodes.put(allocator, node.id, {}),
+        .Edge => |edge| try edges.put(allocator, edge.id, {}),
         .Path => |path| {
-            for (path.nodes) |node| if (std.mem.indexOfScalar(u64, nodes.items, node.id) == null) try nodes.append(allocator, node.id);
-            for (path.edges) |edge| if (std.mem.indexOfScalar(u64, edges.items, edge.id) == null) try edges.append(allocator, edge.id);
+            for (path.nodes) |node| try nodes.put(allocator, node.id, {});
+            for (path.edges) |edge| try edges.put(allocator, edge.id, {});
         },
         .List => |items| for (items) |item| try appendDeleteTargets(allocator, nodes, edges, item),
         .Null => {},
         else => return error.WriteClauseNotApplied,
     }
 }
+
+/// Element ids without repeats, in the order first added.
+pub const IdSet = std.array_hash_map.Auto(u64, void);
 
 /// SONNY-2694: the nodes and edges a statement deletes, for
 /// `projectReturnBeforeDelete`.
@@ -9070,15 +9434,14 @@ pub const DeletedElements = struct {
     edge_ids: []const u64 = &.{},
     /// Every edge of a deleted node is deleted with it.
     detach: bool,
-    /// Whether `node_ids` and `edge_ids` are this value's (`fromBindings`).
-    owned: bool = false,
+    /// What `node_ids` and `edge_ids` are the keys of (`fromBindings`).
+    nodes: IdSet = .empty,
+    edges: IdSet = .empty,
 
     /// The nodes and edges `items` name in `rows`, the rows a statement binds.
     pub fn fromBindings(allocator: std.mem.Allocator, items: []const ast.DeleteItem, rows: ExecutionResult, detach: bool) !DeletedElements {
-        var nodes: std.ArrayList(u64) = .empty;
-        defer nodes.deinit(allocator);
-        var edges: std.ArrayList(u64) = .empty;
-        defer edges.deinit(allocator);
+        var self: DeletedElements = .{ .detach = detach };
+        errdefer self.deinit(allocator);
         for (items) |item| {
             const name = switch (item) {
                 .Variable, .Node, .Relationship => |n| n,
@@ -9087,28 +9450,27 @@ pub const DeletedElements = struct {
                 if (!std.mem.eql(u8, col, name)) continue;
                 for (rows.rows) |row| {
                     if (ci >= row.len) continue;
-                    try appendDeleteTargets(allocator, &nodes, &edges, row[ci]);
+                    try appendDeleteTargets(allocator, &self.nodes, &self.edges, row[ci]);
                 }
                 break;
             }
         }
-        const node_ids = try nodes.toOwnedSlice(allocator);
-        errdefer allocator.free(node_ids);
-        return .{ .node_ids = node_ids, .edge_ids = try edges.toOwnedSlice(allocator), .detach = detach, .owned = true };
+        self.node_ids = self.nodes.keys();
+        self.edge_ids = self.edges.keys();
+        return self;
     }
 
     pub fn deinit(self: *DeletedElements, allocator: std.mem.Allocator) void {
-        if (!self.owned) return;
-        allocator.free(self.node_ids);
-        allocator.free(self.edge_ids);
+        self.nodes.deinit(allocator);
+        self.edges.deinit(allocator);
     }
 
     fn nodeDeleted(self: DeletedElements, id: u64) bool {
-        return std.mem.indexOfScalar(u64, self.node_ids, id) != null;
+        return self.nodes.contains(id);
     }
 
     fn edgeDeleted(self: DeletedElements, edge: *const graph_store.Edge) bool {
-        if (std.mem.indexOfScalar(u64, self.edge_ids, edge.id) != null) return true;
+        if (self.edges.contains(edge.id)) return true;
         return self.detach and (self.nodeDeleted(edge.from_id) or self.nodeDeleted(edge.to_id));
     }
 };
@@ -9335,6 +9697,14 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
     // SONNY-2683: a CREATE or MERGE after the MATCH reads its bindings here
     // first; refuse its grouped or filtered RETURN before anything is written.
     try validateGroupedReturnShape(q);
+    // CANARY: REQ=REQ-AUDIT-REPEATED-VARIABLE; FEATURE="CommaSeparatedMatches"; ASPECT=OneElementPerVariable; STATUS=TESTED; TEST=tests/test_audit_query_review.zig; OWNER=engine; UPDATED=2026-12-23
+    // A variable two node patterns declare is one node (ISO/IEC 39075:2024
+    // 16.4): `(a:Q), (a:V)` is `(a:Q&V)`. The node scans multiplied them.
+    var repeated_arena = std.heap.ArenaAllocator.init(allocator);
+    defer repeated_arena.deinit();
+    if (try mergeRepeatedNodes(repeated_arena.allocator(), q)) |merged| {
+        return executeMatchQueryImpl(allocator, merged, param_names, param_values, inline_let_bindings, current_graph);
+    }
     // SONNY-3041: this executor applies a SET and a REMOVE (below, or through
     // the write step). A CREATE, MERGE or DELETE reaches it only stripped by
     // the executor that runs it over the rows read here (`readPatternBindings`):
@@ -9357,7 +9727,10 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
     // aggregate, grouping, DISTINCT and ORDER BY go through the shared
     // projection over those records. A SET or REMOVE after it reads its rows
     // here too (`executeSetRemoveStep` above, without them).
-    if (q.set_clauses.len == 0 and q.remove_clauses.len == 0 and optional_match.hasOptionalClause(q)) {
+    // A part that is one OPTIONAL MATCH of a shortest path keeps the path
+    // search's executor, which answers one row with null for no path.
+    const optional_path_search = q.path_variable != null and q.match.chains.len == 1 and q.match.chains[0].is_shortest;
+    if (q.set_clauses.len == 0 and q.remove_clauses.len == 0 and optional_match.hasOptionalClause(q) and !optional_path_search) {
         if (q.with_clause != null and !q.is_initial_with) {
             return executeWithStageOrReturn(allocator, q, param_names, param_values, inline_let_bindings, current_graph);
         }
@@ -9387,12 +9760,14 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
     // the shared projection over the rows that join binds, as for any
     // multi-pattern read. A SET or REMOVE reads its rows through here too
     // (`executeSetRemoveStep` above).
-    if (q.set_clauses.len == 0 and q.remove_clauses.len == 0 and patternJoinsBoundElement(q, param_names, param_values)) {
+    // A path variable over a node pattern with no relationship is the join's
+    // too: it binds the path of one node, which the node scans never did.
+    if (q.set_clauses.len == 0 and q.remove_clauses.len == 0 and (patternJoinsBoundElement(q, param_names, param_values) or namesNodeOnlyPath(q))) {
         try refuseUnjoinableBoundElement(q, param_names, param_values);
         if (projectionAggregates(q) or returnUsesSharedProjection(q) or multiChainWithStage(q)) {
             return executeReturnOverBindings(allocator, q, param_names, param_values, inline_let_bindings, current_graph);
         }
-        return executeMultiChainRelationshipMatch(allocator, q, param_names, param_values, current_graph);
+        return executeMultiChainRelationshipMatch(allocator, q, param_names, param_values, inline_let_bindings, current_graph);
     }
     // The graph and tenant every read and write below is scoped to, derived
     // once, here: the session's graph (else "default") and its tenant filter
@@ -9494,6 +9869,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
     const has_relationship = pattern_info.has_relationship;
     const rel_type = pattern_info.rel_type;
     const rel_props_filter = pattern_info.rel_props;
+    const rel_env = Env{ .names = &.{}, .values = &.{}, .param_names = param_names, .param_values = param_values, .allocator = allocator };
     const left_node_var = pattern_info.left_node_var;
     const right_node_var = pattern_info.right_node_var;
     const rel_var = pattern_info.rel_var;
@@ -9507,6 +9883,14 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
     // Handle shortestPath assignment using helper function
     if (try handleShortestPathAssignment(allocator, q, param_names, param_values)) |result| {
         return result;
+    }
+
+    // A LET after the pattern is bound by the join alone, over each match: the
+    // node scans and the one-pattern traversals below bound it on some shapes
+    // and left it NULL on the others.
+    if (inline_let_bindings.len != 0 and q.match.chains.len != 0) {
+        if (projectionAggregates(q) or multiChainWithStage(q)) return executeReturnOverBindings(allocator, q, param_names, param_values, inline_let_bindings, current_graph);
+        return executeMultiChainRelationshipMatch(allocator, q, param_names, param_values, inline_let_bindings, current_graph);
     }
 
     // GAP-ENT-0002: O(1) edge-count fast path for untyped directed `MATCH ()-[r]->() RETURN count(r|*)`.
@@ -9526,7 +9910,8 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
     const aggregates = projectionAggregates(q);
     switch (dispatchToMultiChainHandler(q, all_simple_nodes)) {
         .multi_node_match => {
-            if (aggregates) return executeReturnOverBindings(allocator, q, param_names, param_values, inline_let_bindings, current_graph);
+            // Nor does this one apply a WITH: the RETURN read its names NULL.
+            if (aggregates or multiChainWithStage(q)) return executeReturnOverBindings(allocator, q, param_names, param_values, inline_let_bindings, current_graph);
             return executeMultiNodeMatch(allocator, q, param_names, param_values, inline_let_bindings, current_graph);
         },
         .multi_chain_relationship_match => {
@@ -9536,7 +9921,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
             // match. An aggregate goes through the shared projection over
             // the rows this executor binds.
             if (aggregates or multiChainWithStage(q)) return executeReturnOverBindings(allocator, q, param_names, param_values, inline_let_bindings, current_graph);
-            return executeMultiChainRelationshipMatch(allocator, q, param_names, param_values, current_graph);
+            return executeMultiChainRelationshipMatch(allocator, q, param_names, param_values, inline_let_bindings, current_graph);
         },
         .match_with_optional_patterns => {
             // SONNY-6437 item 4: an optional chain comes only with an
@@ -9616,6 +10001,11 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
     // When WITH clause exists, columns will be set later based on matched variables
     // When no WITH clause, set columns from RETURN expressions
     const has_with = q.with_clause != null;
+    // The WHERE before a WITH filters the pattern's rows, the one after it
+    // the WITH's (`where_clause` joins them, and alone is read after the WITH).
+    const split_where = !q.is_initial_with and (q.pre_with_where != null or q.with_where != null);
+    const match_where: ?ast.Expr = if (!has_with) q.where_clause else if (split_where) q.pre_with_where else null;
+    const stage_where: ?ast.Expr = if (split_where) q.with_where else q.where_clause;
     // CANARY(memory-safety): Always initialize columns from RETURN items
     // Even with WITH clauses, we need column names for the intermediate result
     var columns = try generateUniqueColumnNames(allocator, items);
@@ -9727,7 +10117,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                         // GAP-0509 / SONNY-2679: the edge's graph and tenant.
                         if (!hop_scope.edgeVisible(edge)) continue;
                         // Filter by relationship properties
-                        if (!try matchesEdgeProperties(allocator, edge.*, rel_props_filter)) continue;
+                        if (!try matchesEdgeProperties(allocator, edge.*, rel_props_filter, rel_env)) continue;
 
                         // Get the target node (to_id for outgoing edges)
                         const right_node_id = edge.to_id;
@@ -9797,7 +10187,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                         // Evaluate WHERE clause
                         if (q.where_clause) |where_expr| {
                             // SONNY-6498: a WHERE that fails fails the statement (it was false).
-                            const where_result = eval.evalExpr(value_utilities.lentAllocator(allocator), where_expr, env) catch |err| {
+                            const where_result = eval.evalCondition(where_expr, env) catch |err| {
                                 allocator.free(env_names);
                                 allocator.free(env_values);
                                 return err;
@@ -9820,6 +10210,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                     // Process incoming edges (use from_id as target) - for undirected patterns
                     for (incoming_edge_ids_agg) |edge_id| {
                         const edge = (try store.getEdgePtrHydratedChecked(edge_id)) orelse continue;
+                        if (rel_direction == 'u' and edge.from_id == edge.to_id) continue;
                         // Filter by relationship type
                         if (rel_type) |rt| {
                             if (!std.mem.eql(u8, edge.label, rt)) continue;
@@ -9827,7 +10218,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                         // GAP-0509 / SONNY-2679: the edge's graph and tenant.
                         if (!hop_scope.edgeVisible(edge)) continue;
                         // Filter by relationship properties
-                        if (!try matchesEdgeProperties(allocator, edge.*, rel_props_filter)) continue;
+                        if (!try matchesEdgeProperties(allocator, edge.*, rel_props_filter, rel_env)) continue;
 
                         // Get the target node (from_id for incoming edges)
                         const right_node_id = edge.from_id;
@@ -9895,7 +10286,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                         // Evaluate WHERE clause
                         if (q.where_clause) |where_expr| {
                             // SONNY-6498: a WHERE that fails fails the statement (it was false).
-                            const where_result = eval.evalExpr(value_utilities.lentAllocator(allocator), where_expr, env) catch |err| {
+                            const where_result = eval.evalCondition(where_expr, env) catch |err| {
                                 allocator.free(env_names);
                                 allocator.free(env_values);
                                 return err;
@@ -10007,7 +10398,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                                     .allocator = allocator,
                                 };
                                 const prop_val = try eval.evalExpr(value_utilities.lentAllocator(allocator), prop.value.*, empty_env);
-                                if (!valuesEqual(node_val, prop_val)) {
+                                if (!pattern_helpers.mapValueMatches(node_val, prop_val)) {
                                     passes_props = false;
                                     break;
                                 }
@@ -10032,8 +10423,9 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                     // A path with N nodes has N-1 edges. min_len specifies minimum edges.
                     while (try path_iter.next()) |raw_path| {
                         var path = raw_path;
-                        defer path.deinit(allocator);
+                        defer path.deinit(path_iter.allocator);
                         if (path.nodes.items.len == 0) continue; // Empty path is never valid
+                        if (!try pattern_helpers.pathMatchesEdgeProperties(allocator, store, path.edges.items, rel_props_filter, rel_env)) continue;
 
                         const target_node_id = path.nodes.items[path.nodes.items.len - 1];
                         const target_node_ptr = (try store.getNodePtrForScan(target_node_id)) orelse continue;
@@ -10078,7 +10470,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                                         .allocator = allocator,
                                     };
                                     const prop_val = try eval.evalExpr(value_utilities.lentAllocator(allocator), prop.value.*, empty_env);
-                                    if (!valuesEqual(node_val, prop_val)) {
+                                    if (!pattern_helpers.mapValueMatches(node_val, prop_val)) {
                                         passes_right_props = false;
                                         break;
                                     }
@@ -10266,7 +10658,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                                 .allocator = allocator,
                             };
                             const prop_val = try eval.evalExpr(value_utilities.lentAllocator(allocator), prop.value.*, empty_env);
-                            if (!valuesEqual(node_val, prop_val)) {
+                            if (!pattern_helpers.mapValueMatches(node_val, prop_val)) {
                                 passes_props = false;
                                 break;
                             }
@@ -10300,7 +10692,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                 // Evaluate WHERE clause if present
                 if (q.where_clause) |where_expr| {
                     const passes_where = blk: {
-                        const where_result = try eval.evalExpr(value_utilities.lentAllocator(allocator), where_expr, env);
+                        const where_result = try eval.evalCondition(where_expr, env);
                         break :blk switch (where_result) {
                             .Bool => |b| b,
                             .Null => false,
@@ -10315,7 +10707,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
 
                 // Evaluate FILTER clause if present
                 if (q.filter_clause) |filter_expr| {
-                    const filter_result = try eval.evalExpr(value_utilities.lentAllocator(allocator), filter_expr, env);
+                    const filter_result = try eval.evalCondition(filter_expr, env);
                     const passes_filter = switch (filter_result) {
                         .Bool => |b| b,
                         .Null => false,
@@ -10517,7 +10909,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                             // SONNY-6483 (4): a value that fails to
                             // evaluate fails the statement; it was no match.
                             const prop_val = try eval.evalExpr(value_utilities.lentAllocator(allocator), prop.value.*, prop_env);
-                            if (!valuesEqual(node_val, prop_val)) {
+                            if (!pattern_helpers.mapValueMatches(node_val, prop_val)) {
                                 passes_props = false;
                                 break;
                             }
@@ -10530,13 +10922,9 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                 }
 
                 // CANARY: REQ=REQ-GQL-WITH-WHERE-PRE-003; FEATURE="WithWherePreFilter"; ASPECT=RelationshipDeferToPostWith; STATUS=TESTED; TEST=tests/test_bug731_match_scoping.zig:573; OWNER=execution; UPDATED=2026-07-31
-                // The parser AND-s a post-WITH WHERE into the same q.where_clause
-                // as a pre-WITH one, so a match-level evaluation cannot resolve
-                // WITH-introduced aliases (`WITH ... length(path) AS L WHERE L > 2`
-                // dropped every row). Defer to the post-WITH filter, which is
-                // applied unconditionally below — the same rule the simple-node
-                // branch already follows.
-                const traversal_where = if (has_with) null else q.where_clause;
+                // Only the WHERE before a WITH filters here (`match_where`): the one
+                // after it may name the WITH's aliases.
+                const traversal_where = match_where;
 
                 // CANARY: REQ=REQ-GQL-080; FEATURE="VariableLengthPaths"; ASPECT=Execution; STATUS=TESTED; OWNER=engine; UPDATED=2025-10-09
                 // Check if we have a variable-length path pattern
@@ -10550,7 +10938,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                         resolveLimitParam(q.limit, q.limit_param, param_names, param_values)
                     else
                         null;
-                    try executeVariableLengthPathTraversal(allocator, store, &hop_scope, left_node, &rows, &row_entities, var_len_min, var_len_max, rel_type, rel_direction, right_labels, right_props, left_node_var, right_node_var, rel_var, chain_path_var, param_names, param_values, traversal_where, q.filter_clause, q.set_clauses, q.remove_clauses, has_with, items, limit_hint, effectivePathMode(q));
+                    try executeVariableLengthPathTraversal(allocator, store, &hop_scope, left_node, &rows, &row_entities, var_len_min, var_len_max, rel_type, rel_direction, rel_props_filter, right_labels, right_props, left_node_var, right_node_var, rel_var, chain_path_var, param_names, param_values, traversal_where, q.filter_clause, q.set_clauses, q.remove_clauses, has_with, items, limit_hint, effectivePathMode(q));
                 } else {
                     // Standard single-hop edge traversal — delegated to helper
                     try executeSingleHopEdgeTraversal(allocator, store, &hop_scope, left_node, &rows, &row_entities, rel_direction, rel_type, rel_props_filter, right_labels, right_props, left_node_var, rel_var, right_node_var, chain_path_var, param_names, param_values, traversal_where, q.filter_clause, q.set_clauses, q.remove_clauses, has_with, items);
@@ -10600,7 +10988,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                 match_labels.len == 1 and
                 match_props != null and
                 match_props.?.len == 1 and
-                !containsVariableReference(match_props.?[0].value.*))
+                !pattern_helpers.readsPattern(q.match, match_props.?[0].value.*, &.{}))
             {
                 const prop = match_props.?[0];
                 const prop_env = Env{
@@ -10735,7 +11123,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                             const node_val = try pattern_helpers.storedValueForMatch(allocator, pattern_helpers.nodeOwner(node), prop.key, node_prop_val);
                             // Evaluate expected value from pattern (with access to parameters)
                             const expected_val = try eval.evalExpr(value_utilities.lentAllocator(allocator), prop.value.*, prop_env);
-                            if (!valuesEqual(node_val, expected_val)) {
+                            if (!pattern_helpers.mapValueMatches(node_val, expected_val)) {
                                 props_match = false;
                                 break;
                             }
@@ -10799,13 +11187,11 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
 
                 // Evaluate WHERE clause if present
                 // CANARY: REQ=REQ-GQL-WITH-WHERE-PRE-003; FEATURE="WithWherePreFilter"; ASPECT=DeferToPostWith; STATUS=TESTED; TEST=geodetestlab/specs/gql_query_comprehensive.yml; OWNER=execution; UPDATED=2025-12-26
-                // When there's a WITH clause, skip pre-MATCH WHERE entirely and defer to post-WITH filtering
-                // This allows WHERE to reference WITH-aliased columns like "WHERE salary > 80000"
-                // where "salary" only exists after WITH transformation
-                if (q.where_clause) |where_expr| {
-                    // Skip WHERE at MATCH level when WITH clause exists - post-WITH WHERE will handle it
-                    const passes_where = if (has_with) true else blk: {
-                        const where_result = try eval.evalExpr(value_utilities.lentAllocator(allocator), where_expr, env);
+                // Only the WHERE before a WITH filters here (`match_where`): the one
+                // after it may name the WITH's columns.
+                if (match_where) |where_expr| {
+                    const passes_where = blk: {
+                        const where_result = try eval.evalCondition(where_expr, env);
                         break :blk switch (where_result) {
                             .Bool => |b| b,
                             .Null => false,
@@ -10824,7 +11210,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
 
                 // Evaluate FILTER clause if present (ISO/IEC 39075:2024)
                 if (q.filter_clause) |filter_expr| {
-                    const filter_result = try eval.evalExpr(value_utilities.lentAllocator(allocator), filter_expr, env);
+                    const filter_result = try eval.evalCondition(filter_expr, env);
                     const passes_filter = switch (filter_result) {
                         .Bool => |b| b,
                         .Null => false,
@@ -10914,7 +11300,8 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                 defer inline_let_values.deinit(allocator);
 
                 for (inline_let_bindings) |binding| {
-                    const value = try eval.evalExpr(allocator, binding.value, extended_env);
+                    // Lent: the rows borrow it, and nothing else frees it.
+                    const value = try eval.evalExpr(value_utilities.lentAllocator(allocator), binding.value, extended_env);
                     try inline_let_names.append(allocator, binding.variable);
                     try inline_let_values.append(allocator, value);
                 }
@@ -11115,7 +11502,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
             // CANARY: REQ=REQ-GQL-WITH-WHERE-POST-002; FEATURE="WithWherePostFilter"; ASPECT=NonAggPath; STATUS=TESTED; TEST=geodetestlab/specs/gql_query_comprehensive.yml; OWNER=execution; UPDATED=2025-12-26
             // Apply WHERE clause filtering AFTER WITH transformation (non-aggregation path)
             // This allows WHERE to reference WITH-aliased columns like "WHERE salary > 80000"
-            if (q.where_clause) |where_expr| {
+            if (stage_where) |where_expr| {
                 // SONNY-6351 item 1: every row is tested before any is
                 // freed, so a WHERE that fails leaves `with_result` whole
                 // for the errdefer above.
@@ -11130,7 +11517,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                         .param_values = param_values,
                         .allocator = allocator,
                     };
-                    const where_val = try eval.evalExpr(value_utilities.lentAllocator(allocator), where_expr, where_env);
+                    const where_val = try eval.evalCondition(where_expr, where_env);
                     k.* = switch (where_val) {
                         .Bool => |b| b,
                         .Null => false,

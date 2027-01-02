@@ -14,10 +14,10 @@
 //
 // CONTRACT verified here (the real `executeCTE` fixpoint evaluator):
 //   * The recursive term self-references the CTE working set as a bound
-//     `Value.List` of `Value.Map`; the term consumes it with `UNWIND <cte> AS x`.
-//   * A `WHERE` predicate in the recursive term IS applied per row (GAP-0859
-//     defect: the UNWIND path previously dropped `q.where_clause`, so a
-//     WHERE-bounded recursion never terminated by predicate and silently ran
+//     `Value.List` of `Value.Map`; the term consumes it with `FOR x IN <cte>`.
+//   * A `FILTER` in the recursive term IS applied per row (GAP-0859 defect:
+//     the executor then dropped the recursive term's predicate, so a
+//     bounded recursion never terminated by predicate and silently ran
 //     to the iteration cap).
 //   * `UNION ALL` keeps every produced row; `UNION` deduplicates against the
 //     accumulated set (which terminates a cycle that toggles among already-seen
@@ -121,7 +121,7 @@ test "GAP-0859 (a): recursive reachability over a 1->2->3->4 chain yields {2,3,4
         \\WITH RECURSIVE reach AS (
         \\  RETURN 2 AS node
         \\  UNION
-        \\  UNWIND reach AS r WHERE r.node < 4 RETURN r.node + 1 AS node
+        \\  FOR r IN reach FILTER r.node < 4 RETURN r.node + 1 AS node
         \\) RETURN reach
     );
 
@@ -147,7 +147,7 @@ test "GAP-0859 (a'): CASE-encoded edge transitions reach the full chain {1,2,3,4
         \\WITH RECURSIVE reach AS (
         \\  RETURN 1 AS node
         \\  UNION
-        \\  UNWIND reach AS r WHERE r.node < 4
+        \\  FOR r IN reach FILTER r.node < 4
         \\    RETURN CASE r.node WHEN 1 THEN 2 WHEN 2 THEN 3 WHEN 3 THEN 4 ELSE -1 END AS node
         \\) RETURN reach
     );
@@ -159,12 +159,12 @@ test "GAP-0859 (a'): CASE-encoded edge transitions reach the full chain {1,2,3,4
 }
 
 // ===========================================================================
-// (b) Bounded-depth recursion: a WHERE predicate in the recursive term must
+// (b) Bounded-depth recursion: a FILTER in the recursive term must
 // terminate the fixpoint BEFORE the iteration cap.  This is the GAP-0859
-// regression: pre-fix, the UNWIND execution path ignored `q.where_clause`, so
+// regression: pre-fix, the executor ignored the term's predicate, so
 // this produced 101 rows (anchor + 100 cap iterations) instead of 5.
 // ===========================================================================
-test "GAP-0859 (b): WHERE-bounded recursion terminates by predicate (n=1..5)" {
+test "GAP-0859 (b): FILTER-bounded recursion terminates by predicate (n=1..5)" {
     var h = try Harness.init(testing.allocator);
     defer h.deinit();
 
@@ -172,7 +172,7 @@ test "GAP-0859 (b): WHERE-bounded recursion terminates by predicate (n=1..5)" {
         \\WITH RECURSIVE nums AS (
         \\  RETURN 1 AS n
         \\  UNION ALL
-        \\  UNWIND nums AS prev WHERE prev.n < 5 RETURN prev.n + 1 AS n
+        \\  FOR prev IN nums FILTER prev.n < 5 RETURN prev.n + 1 AS n
         \\) RETURN nums
     );
 
@@ -192,12 +192,12 @@ test "GAP-0859 (c): cyclic UNION ALL recursion terminates at the iteration cap" 
     var h = try Harness.init(testing.allocator);
     defer h.deinit();
 
-    // anchor n=1; step: n -> 3 - n  (1->2->1->2->...). No WHERE, no dedup.
+    // anchor n=1; step: n -> 3 - n  (1->2->1->2->...). No FILTER, no dedup.
     const list = try h.cteList(
         \\WITH RECURSIVE c AS (
         \\  RETURN 1 AS n
         \\  UNION ALL
-        \\  UNWIND c AS prev RETURN 3 - prev.n AS n
+        \\  FOR prev IN c RETURN 3 - prev.n AS n
         \\) RETURN c
     );
 
@@ -222,7 +222,7 @@ test "GAP-0859 (d): UNION (distinct) dedups and terminates a cycle at {1,2}" {
         \\WITH RECURSIVE c AS (
         \\  RETURN 1 AS n
         \\  UNION
-        \\  UNWIND c AS prev RETURN 3 - prev.n AS n
+        \\  FOR prev IN c RETURN 3 - prev.n AS n
         \\) RETURN c
     );
 
@@ -244,7 +244,7 @@ test "SONNY-738: UNION dedups numbers by value (1.0 is a duplicate of 1)" {
         \\WITH RECURSIVE c AS (
         \\  RETURN 1 AS n
         \\  UNION
-        \\  UNWIND c AS prev RETURN 1.0 AS n
+        \\  FOR prev IN c RETURN 1.0 AS n
         \\) RETURN c
     );
     try testing.expectEqual(@as(usize, 1), list.len);
@@ -261,7 +261,7 @@ test "GAP-0859 (d'): UNION ALL bounded recursion keeps every produced row" {
         \\WITH RECURSIVE d AS (
         \\  RETURN 1 AS n
         \\  UNION ALL
-        \\  UNWIND d AS prev WHERE prev.n < 3 RETURN prev.n + 1 AS n
+        \\  FOR prev IN d FILTER prev.n < 3 RETURN prev.n + 1 AS n
         \\) RETURN d
     );
 

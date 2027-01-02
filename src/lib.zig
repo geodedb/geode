@@ -67,7 +67,6 @@ pub const ParseResult = struct {
     last_error: ?[]const u8 = null,
     has_double_solidus_comment: bool = false,
     has_double_dash_comment: bool = false,
-    has_unwind: bool = false,
 
     pub fn deinit(self: *ParseResult) void {
         self.arena.deinit();
@@ -123,7 +122,6 @@ pub fn parse(allocator: std.mem.Allocator, source: []const u8, options: ParseOpt
         .arena = arena,
         .has_double_solidus_comment = lexer.has_double_solidus_comment,
         .has_double_dash_comment = lexer.has_double_dash_comment,
-        .has_unwind = parser.has_unwind,
     };
 }
 
@@ -687,7 +685,7 @@ pub fn parseGqlOptions(src: []const u8, allocator: std.mem.Allocator, opts: Pars
     var lx = Lexer{ .src = src };
     var p = Parser{ .lx = &lx, .arena = &arena, .cur = lx.next(), .strict_order_keys = opts.strict_order_keys, .ident_order_only = opts.ident_order_only, .forbid_orderby_calls = opts.forbid_orderby_calls, .forbid_orderby_paths = opts.forbid_orderby_paths, .ts_extensions = opts.ts_extensions };
     const program = try p.parseProgram();
-    return .{ .program = program, .arena = arena, .last_error = p.last_error, .has_double_solidus_comment = lx.has_double_solidus_comment, .has_double_dash_comment = lx.has_double_dash_comment, .has_unwind = p.has_unwind };
+    return .{ .program = program, .arena = arena, .last_error = p.last_error, .has_double_solidus_comment = lx.has_double_solidus_comment, .has_double_dash_comment = lx.has_double_dash_comment };
 }
 
 pub const ParseOutcome = union(enum) {
@@ -698,7 +696,6 @@ pub const ParseOutcome = union(enum) {
         column: u32,
         token: @import("gql_lib").token.TokenKind,
         has_double_dash_comment: bool,
-        has_unwind: bool = false,
         /// SQLSTATE for the refusal (`parseErrorCode`): 42000 for a syntax
         /// error, 54000 / 54001 for a parser limit (SONNY-3190, SONNY-3244).
         code: []const u8 = "42000",
@@ -727,7 +724,7 @@ pub const ParseOutcome = union(enum) {
 /// in a part (SONNY-3190), too many statements in a request, or more parser
 /// memory than the request may take are 54000; queries nested too deep are
 /// 54001 (statement too complex). An undirected edge pattern is 0A000
-/// (feature not supported, SONNY-6433). Every other refusal is a syntax
+/// (feature not supported, SONNY-6433). An aggregate in a LET is 42803. Every other refusal is a syntax
 /// error, 42000. The limits' own messages name them (`Parser.max_*`).
 pub fn parseErrorCode(err: anyerror) []const u8 {
     return switch (err) {
@@ -740,6 +737,8 @@ pub fn parseErrorCode(err: anyerror) []const u8 {
         // NEXT with no result table to continue from, an inline CALL form);
         // the parser's message names it.
         error.UnsupportedQueryShape => "0A000",
+        // An aggregate as the value of a LET, as the executor answers one.
+        error.AggregateInRowFilter => "42803",
         else => "42000",
     };
 }
@@ -775,7 +774,6 @@ pub fn parseGqlOutcome(src: []const u8, allocator: std.mem.Allocator, opts: Pars
         const loc = p.cur.loc;
         const kind = p.cur.kind;
         const has_dd = lx.has_double_dash_comment;
-        const has_uw = p.has_unwind;
         // CRITICAL: dupe msg to the OUTER allocator BEFORE arena.deinit().
         // The parser's `last_error` is allocated via
         // `self.arena.allocator()` (see Parser.expect / unexpected), so
@@ -795,12 +793,11 @@ pub fn parseGqlOutcome(src: []const u8, allocator: std.mem.Allocator, opts: Pars
             .column = loc.column,
             .token = kind,
             .has_double_dash_comment = has_dd,
-            .has_unwind = has_uw,
             .code = parseErrorCode(parse_err),
             .msg_allocator = if (has_dynamic_msg) allocator else null,
         } };
     };
-    return .{ .Ok = .{ .program = program, .arena = arena, .last_error = p.last_error, .has_double_solidus_comment = lx.has_double_solidus_comment, .has_double_dash_comment = lx.has_double_dash_comment, .has_unwind = p.has_unwind } };
+    return .{ .Ok = .{ .program = program, .arena = arena, .last_error = p.last_error, .has_double_solidus_comment = lx.has_double_solidus_comment, .has_double_dash_comment = lx.has_double_dash_comment } };
 }
 
 // CANARY: REQ=REQ-PERF-QPS-0810; FEATURE="ParseCacheWrapper"; ASPECT=PublicSurface; STATUS=TESTED; TEST=tests/test_gap0810_parse_cache_wrapper.zig; OWNER=performance; UPDATED=2026-04-20

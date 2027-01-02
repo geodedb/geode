@@ -1308,3 +1308,36 @@ test "SONNY-6718 cluster: INSERT, a multi-chain CREATE and a list property repli
     try assertMutationReplicates(&cluster, "List", "CREATE (:Lst6718 {id: 1, l: [1, 2, 3]})", "MATCH (n:Lst6718) RETURN size(n.l) AS s", "\"s\":3");
     try expectNoNodeCrashed(&cluster);
 }
+
+// CANARY: REQ=REQ-AUDIT-FOR-MATCH-WRITE; FEATURE="ForStatement"; ASPECT=ClusterWrites; STATUS=TESTED; TEST=tests/test_cluster_replicable_mutations.zig; OWNER=distributed; UPDATED=2026-12-22
+test "audit cluster: a FOR before a write replicates, or is refused and writes nothing" {
+    if (skipPreflight()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    var cluster = try startCluster(gpa, arena.allocator(), threaded.io());
+    defer cluster.deinit();
+
+    try assertMutationReplicates(&cluster, "For#nested", "FOR x IN [1, 2] FOR y IN [x, 9] CREATE (:ForC {x: x, y: y})", "MATCH (n:ForC) RETURN count(n) AS c", "\"c\":4}");
+    try assertMutationReplicates(&cluster, "For#set", "FOR x IN [1, 2] MATCH (n:ForC {x: x, y: 9}) SET n.z = x", "MATCH (n:ForC) RETURN sum(n.z) AS s", "\"s\":3}");
+    for ([_][]const u8{
+        "FOR x IN [1, 2] MATCH (n:ForC) CREATE (:ForC {x: x})",
+        "FOR x IN [1, 2] MATCH (n:ForC {x: x}) SET n.x = 2",
+        "FOR x IN [1, 2] MATCH (n:ForC {x: x}) DELETE n",
+        // docs/CLUSTER_WRITES.md: no label, one node for two rows, a WHERE.
+        "FOR x IN [1, 2] MATCH (n {x: x, y: 9}) SET n.w = x",
+        "FOR x IN [1, 2, 1] MATCH (n:ForC {x: x, y: 9}) SET n.w = x",
+        "FOR x IN [1, 2] MATCH (n:ForC) WHERE n.x = x SET n.w = x",
+    }) |q| {
+        const out = try runOnLeader(&cluster, q);
+        defer gpa.free(out);
+        if (std.mem.indexOf(u8, out, "ClusterWriteNotReplicable") == null) {
+            std.debug.print("[repl] {s} answered {s}\n", .{ q, out });
+            return error.NotRefused;
+        }
+    }
+    try assertMutationReplicates(&cluster, "For#kept", "RETURN 1 AS x", "MATCH (n:ForC) RETURN count(n) AS c, sum(n.x) AS s", "\"c\":4,\"s\":6}");
+    try expectNoNodeCrashed(&cluster);
+}

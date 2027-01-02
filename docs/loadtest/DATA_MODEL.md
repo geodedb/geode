@@ -339,6 +339,7 @@ Phase 8: Generate Groups (10M)
    MATCH (u:User {id: $userId})
    OPTIONAL MATCH (u)-[:AUTHORED]->(p:Post)
    RETURN u, collect(p)[0..10] AS recent_posts
+   GROUP BY u
    ```
 
 3. **Post Detail** (15%)
@@ -349,6 +350,7 @@ Phase 8: Generate Groups (10M)
    OPTIONAL MATCH (p)-[:ATTACHED]->(m:Media)
    OPTIONAL MATCH (p)-[:TAGGED_WITH]->(t:Topic)
    RETURN p, a, collect(m) AS media, collect(t) AS topics
+   GROUP BY p, a
    ```
 
 4. **Search** (10%). Not supported as written: Geode has no `vector.search`

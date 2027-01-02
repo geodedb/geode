@@ -93,10 +93,10 @@ const queries = [_][]const u8{
     "MATCH (s:P6594 {i: 0}) CALL algo.bfs.stream(s, {maxDepth: 4}) YIELD path RETURN length(path) AS d ORDER BY d",
     // Centrality (centrality_algorithms).
     "MATCH (s:P6594 {i: 0}) CALL algo.dfs.stream(s, {maxDepth: 4}) YIELD path RETURN length(path) AS d ORDER BY d",
-    "CALL algo.betweenness.stream() YIELD node, score RETURN count(node) AS c, sum(score) AS s",
-    "CALL algo.closeness.stream() YIELD node, score RETURN count(node) AS c, sum(score) AS s",
-    "CALL algo.pagerank.stream() YIELD node, score RETURN count(node) AS c, sum(score) AS s",
-    "CALL algo.unionfind.stream() YIELD node, component RETURN count(DISTINCT component) AS c",
+    "CALL algo.betweenness.stream() YIELD nodeId, betweenness RETURN count(nodeId) AS c, sum(betweenness) AS s",
+    "CALL algo.closeness.stream() YIELD nodeId, closeness RETURN count(nodeId) AS c, sum(closeness) AS s",
+    "CALL algo.pagerank.stream() YIELD nodeId, score RETURN count(nodeId) AS c, sum(score) AS s",
+    "CALL algo.unionfind.stream() YIELD nodeId, setId RETURN count(DISTINCT setId) AS c",
 };
 
 fn seed(ga: std.mem.Allocator, s: []const u8) !void {

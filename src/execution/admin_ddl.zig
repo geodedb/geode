@@ -376,7 +376,7 @@ pub fn executeShowCapabilities(allocator: std.mem.Allocator) !ExecutionResult {
         // the vectors it covers) or by its first vector, recorded in the
         // catalog row (`IndexInfo.dimension`, the GSD1 trailer) and re-armed
         // from it after a restart, so every write path (executor CREATE /
-        // MERGE / SET / UNWIND, the QUIC fast paths, /*+BATCH*/ bulk MERGE)
+        // MERGE / SET / a FOR body, the QUIC fast paths, /*+BATCH*/ bulk MERGE)
         // and knn()'s query vector refuse another dimension (22000), with
         // every vector deleted too. A pre-upgrade row is pinned from its
         // vectors on first use and the pin recorded. The metric was already

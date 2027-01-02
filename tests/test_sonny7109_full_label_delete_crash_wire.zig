@@ -189,7 +189,7 @@ const cases = [_]Case{
     .{
         .name = "many nodes",
         .setup = &.{
-            .{ .q = "UNWIND range(0, 300) AS i CREATE (:B7109 {k: i})" },
+            .{ .q = "FOR i IN range(0, 300) CREATE (:B7109 {k: i})" },
             .{ .q = "MATCH (n:B7109) DETACH DELETE n" },
         },
         .checks = &.{
@@ -215,7 +215,7 @@ const cases = [_]Case{
     .{
         .name = "edges, half kept",
         .setup = &.{
-            .{ .q = "UNWIND range(0, 40) AS i CREATE (:D7109 {k: i})" },
+            .{ .q = "FOR i IN range(0, 40) CREATE (:D7109 {k: i})" },
             .{ .q = "MATCH (d:D7109) CREATE (:C7109 {k: d.k})-[:R7109]->(d)" },
             .{ .q = "MATCH (n:C7109) DETACH DELETE n" },
         },

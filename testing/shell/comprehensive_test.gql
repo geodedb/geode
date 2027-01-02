@@ -258,7 +258,7 @@ RETURN range(0, 10, 2) AS range_step;
 -- SECTION 8: AGGREGATION FUNCTIONS
 -- ============================================================================
 
--- Note: UNWIND with aggregations tested later in graph context
+-- Note: FOR with aggregations tested later in graph context
 -- Basic aggregation functions are tested in SECTION 18 with MATCH
 
 -- 8.1 Count on literal (simple test)
@@ -654,23 +654,21 @@ MATCH (p)-[:WORKS_FOR]->(c:Company)
 RETURN p.name, c.name;
 
 -- ============================================================================
--- SECTION 24: UNWIND
+-- SECTION 24: FOR (ISO/IEC 39075:2024 14.8)
 -- ============================================================================
 
--- NOTE: UNWIND is Cypher-specific and not part of GQL standard
--- GQL uses different syntax for list operations
--- 24.1 Basic UNWIND
--- UNWIND [1, 2, 3, 4, 5] AS num RETURN num * 2 AS doubled;
+-- 24.1 Basic FOR
+FOR num IN [1, 2, 3, 4, 5] RETURN num * 2 AS doubled;
 
--- 24.2 UNWIND with Filtering
--- UNWIND range(1, 10) AS num
--- WITH num WHERE num % 2 = 0
--- RETURN num AS even_numbers;
+-- 24.2 FOR with Filtering
+FOR num IN range(1, 10)
+WITH num WHERE num % 2 = 0
+RETURN num AS even_numbers;
 
--- 24.3 UNWIND to Create Nodes
--- UNWIND ['Red', 'Green', 'Blue'] AS color
--- CREATE (c:Color {name: color})
--- RETURN c.name;
+-- 24.3 FOR to Create Nodes
+FOR color IN ['Red', 'Green', 'Blue']
+CREATE (c:Color {name: color})
+RETURN c.name;
 
 -- ============================================================================
 -- SECTION 25: SUBQUERIES

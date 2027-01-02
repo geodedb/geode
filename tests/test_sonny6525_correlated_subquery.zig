@@ -40,7 +40,7 @@ const cases = [_]Case{
     // which no executor does; refused with 0A000 (error.Unsupported), never
     // matched afresh (it answered every row).
     .{ .q = "MATCH (n:C6525) WHERE 'x' IN (MATCH (n)-[:L6525]->(o) RETURN o.s) RETURN n.k AS k", .err = error.Unsupported },
-    .{ .q = "MATCH (n:C6525) WHERE 1 IN (UNWIND [1] AS n RETURN n) RETURN n.k AS k", .err = error.Unsupported },
+    .{ .q = "MATCH (n:C6525) WHERE 1 IN (FOR n IN [1] RETURN n) RETURN n.k AS k", .err = error.Unsupported },
     // A correlated subquery runs once per outer row.
     .{ .q = "MATCH (n:C6525) WHERE n.k IN (MATCH (m:C6525) WHERE m.t = n.t RETURN m.k) RETURN n.k AS k", .want = &.{ "1", "2", "3", "4" }, .subquery_runs = 4 },
     // An uncorrelated subquery answers as before.

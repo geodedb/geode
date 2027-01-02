@@ -9,6 +9,7 @@ const planner = @import("planner.zig");
 const printer = @import("gql/print.zig");
 const eval = @import("eval.zig");
 const return_and_sorting = @import("execution/return_and_sorting.zig");
+const value_order = @import("execution/value_order.zig");
 const eval_extended = @import("eval_extended.zig");
 const graph_store = @import("graph_store.zig");
 const stdx = std;
@@ -190,8 +191,8 @@ pub fn stableOrderByTemporal(rows: []Row, desc: bool, nulls_policy: ?ast.OrderBy
                 var arena = std.heap.ArenaAllocator.init(sc.allocator);
                 defer arena.deinit();
                 const env = eval.Env{ .names = &.{}, .values = &.{}, .allocator = arena.allocator() };
-                const va = eval.evalExpr(arena.allocator(), ra.key, env) catch return a < b;
-                const vb = eval.evalExpr(arena.allocator(), rb.key, env) catch return a < b;
+                const va = eval.evalExpr(arena.allocator(), ra.key, env) catch eval.Value{ .Null = {} };
+                const vb = eval.evalExpr(arena.allocator(), rb.key, env) catch eval.Value{ .Null = {} };
                 break :blk return_and_sorting.compareValuesWithNullsPolicy(va, vb, .default);
             };
             if (sc.desc) {
@@ -1338,33 +1339,11 @@ fn valueOrder(a: BindingValue, b: BindingValue) std.math.Order {
         },
         .Decimal => |ad| blk3: {
             const bd = b.Decimal;
-            // Align scales to compare
-            if (ad.scale == bd.scale) {
-                if (ad.coeff == bd.coeff) break :blk3 .eq;
-                break :blk3 if (ad.coeff < bd.coeff) .lt else .gt;
-            }
-            const maxs: u8 = if (ad.scale > bd.scale) ad.scale else bd.scale;
-            const lc = scaleToPow10(ad.coeff, ad.scale, maxs) catch {
-                // On overflow during scale, fallback to comparing by scale deterministically
-                if (ad.scale < bd.scale) {
-                    break :blk3 .lt;
-                } else if (ad.scale > bd.scale) {
-                    break :blk3 .gt;
-                } else {
-                    break :blk3 .eq;
-                }
-            };
-            const rc = scaleToPow10(bd.coeff, bd.scale, maxs) catch {
-                if (ad.scale < bd.scale) {
-                    break :blk3 .lt;
-                } else if (ad.scale > bd.scale) {
-                    break :blk3 .gt;
-                } else {
-                    break :blk3 .eq;
-                }
-            };
-            if (lc == rc) break :blk3 .eq;
-            break :blk3 if (lc < rc) .lt else .gt;
+            const order = value_order.compareNumbers(
+                .{ .exact = .{ .coeff = ad.coeff, .scale = ad.scale } },
+                .{ .exact = .{ .coeff = bd.coeff, .scale = bd.scale } },
+            );
+            break :blk3 if (order < 0) .lt else if (order > 0) .gt else .eq;
         },
         .Str => |as| std.mem.order(u8, as, b.Str),
         .List => .eq, // Lists compare equal for now

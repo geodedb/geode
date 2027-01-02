@@ -165,7 +165,7 @@ LIMIT 10
 // K-nearest neighbor search with HNSW index
 MATCH (p:Product)
 WITH vector_knn(p.features, Vector([0.1, 0.2, 0.3, 0.4]), 5, 'l2') AS neighbors
-UNWIND neighbors AS neighbor
+FOR neighbor IN neighbors
 MATCH (similar:Product {id: neighbor.id})
 RETURN similar.name, neighbor.score
 
@@ -248,7 +248,7 @@ RETURN store.name, store.delivery_fee
 // Planner uses HNSW index for vector_knn when available
 MATCH (doc:Document)
 WITH vector_knn(doc.embedding, $query_vec, 100, 'cosine') AS results
-UNWIND results AS r
+FOR r IN results
 MATCH (d:Document {id: r.id})
 RETURN d.title, r.score
 WHERE r.score > 0.85

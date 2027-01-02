@@ -240,7 +240,7 @@ RETURN raw.hash AS raw_hash,
 -- Verify pipeline integrity
 MATCH path = (:DataStage {stage: 'RAW'})-[:TRANSFORMED_TO*]->(:DataStage {stage: 'FINAL'})
 WITH nodes(path) AS stages, relationships(path) AS transforms
-UNWIND range(0, length(transforms)-1) AS i
+FOR i IN range(0, length(transforms)-1)
 WITH stages[i] AS input, stages[i+1] AS output, transforms[i] AS transform
 WHERE NOT hash_equals(
     transform.verification_hash,
@@ -292,7 +292,7 @@ RETURN bid.amount
 -- Simple proof of work for rate limiting
 WITH $challenge AS challenge,
      $difficulty AS difficulty  // Number of leading zeros required
-UNWIND range(0, 1000000) AS nonce
+FOR nonce IN range(0, 1000000)
 WITH challenge, nonce,
      HashData('BLAKE2s-256', challenge + ':' + toString(nonce)) AS hash
 WHERE substring(hash, 0, difficulty) = repeat('0', difficulty)

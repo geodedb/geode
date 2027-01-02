@@ -568,11 +568,18 @@ fn executeBulkSimpleCreate(
     else
         try eval_allocator.alloc(geode.graph_storage_adapter.StorageAdapter.PropKV, props_slice.len);
 
-    for (props_slice, 0..) |prop, i| {
+    // CANARY: REQ=REQ-AUDIT-FAST-CREATE-NULL; FEATURE="CreateStatement"; ASPECT=NullPropertyAbsent; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=transport; UPDATED=2026-12-24
+    // A null value leaves the property absent (SONNY-3245), as the executor
+    // does: the node held a null until the next restart, and `{k: x}` with a
+    // null x matched it.
+    var kept: usize = 0;
+    for (props_slice) |prop| {
         const v = try geode_eval.evalExpr(eval_allocator, prop.value.*, env);
-        const pv = try property_codec.valueToPropertyValue(eval_allocator, v);
-        kvs[i] = .{ .key = prop.key, .value = pv };
+        if (v == .Null) continue;
+        kvs[kept] = .{ .key = prop.key, .value = try property_codec.valueToPropertyValue(eval_allocator, v) };
+        kept += 1;
     }
+    kvs = kvs[0..kept];
 
     // CANARY: REQ=REQ-SONNY-6595-FAST-CREATE-DIM-GUARD; FEATURE="VectorIndex"; ASPECT=FastPathCreateDimensionGuard; STATUS=TESTED; TEST=tests/test_sonny6595_vector_write_paths.zig; OWNER=index; UPDATED=2026-11-15
     // SONNY-6595: the vector dimension guard the MERGE fast paths and the
@@ -883,6 +890,9 @@ fn executeBulkMatchCreateEdge(
     // error rather than silently falling back.
     const src_filter_val = try geode_eval.evalExpr(eval_allocator, spec.source.filter_value.*, env);
     const dst_filter_val = try geode_eval.evalExpr(eval_allocator, spec.target.filter_value.*, env);
+    // CANARY: REQ=REQ-AUDIT-FAST-EDGE-NULL-KEY; FEATURE="WriteFastPathParity"; ASPECT=NullEndpointKeyMatchesNothing; STATUS=TESTED; TEST=tests/test_audit_unwind_removed.zig; OWNER=engine; UPDATED=2026-12-24
+    // A null key matches nothing; the lookup finds the tombstone of a REMOVE.
+    if (src_filter_val == .Null or dst_filter_val == .Null) return false;
     const src_filter_pv = try property_codec.valueToPropertyValue(eval_allocator, src_filter_val);
     const dst_filter_pv = try property_codec.valueToPropertyValue(eval_allocator, dst_filter_val);
 
@@ -892,11 +902,15 @@ fn executeBulkMatchCreateEdge(
         kvs_buf[0..spec.props.len]
     else
         try eval_allocator.alloc(geode.graph_storage_adapter.StorageAdapter.PropKV, spec.props.len);
-    for (spec.props, 0..) |prop, i| {
+    // A null value leaves the property absent, as on a node.
+    var kept: usize = 0;
+    for (spec.props) |prop| {
         const v = try geode_eval.evalExpr(eval_allocator, prop.value.*, env);
-        const pv = try property_codec.valueToPropertyValue(eval_allocator, v);
-        kvs[i] = .{ .key = prop.key, .value = pv };
+        if (v == .Null) continue;
+        kvs[kept] = .{ .key = prop.key, .value = try property_codec.valueToPropertyValue(eval_allocator, v) };
+        kept += 1;
     }
+    kvs = kvs[0..kept];
 
     var mut_sample = mutation_timing.begin();
 
@@ -1148,12 +1162,17 @@ fn executeBulkMatchMergeEdge(
 
     const src_filters = try evalFilters(ea, env, spec.source.filters);
     const dst_filters = try evalFilters(ea, env, spec.target.filters);
+    // A null key matches nothing, and MERGE refuses one: the executor's.
+    for ([_][]const PropKV{ src_filters, dst_filters }) |filters| {
+        for (filters) |kv| if (kv.value == .Null) return false;
+    }
 
     // Edge properties: inline rel props + post-MERGE SET on the rel var.
     var props_list = std.ArrayList(PropKV).empty;
     defer props_list.deinit(ea);
     for (spec.inline_props) |p| {
         const v = try geode_eval.evalExpr(ea, p.value.*, env);
+        if (v == .Null) return false;
         try props_list.append(ea, .{ .key = p.key, .value = try property_codec.valueToPropertyValue(ea, v) });
     }
     if (spec.rel_var) |rv| {
@@ -2125,7 +2144,7 @@ pub const BufferedProtoReader = struct {
     /// per-connection stall watchdog groups and cancels readers by this,
     /// not by `peer_addr` (an IP shared by every client on one host).
     conn_id: usize = 0,
-    /// GAP-ENT-0045: per-stream executor cancel flag. Set by the stall
+    /// GAP-ENT-0045: the stall watchdog's executor cancel flag. Set by the
     /// watchdog (via the registry's requestCancel) when this stream's
     /// handler is wedged; the executor polls it at row/batch boundaries
     /// (read_budget.check()) and aborts with SQLSTATE 57014 instead of
@@ -2133,6 +2152,10 @@ pub const BufferedProtoReader = struct {
     /// connection-level `stream.shutdown_requested` (client disconnect),
     /// which the handler wires as the primary cancel source.
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// The connection's read generation when the watchdog last cancelled.
+    stall_cancel_generation: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// The statement in flight, which a client CANCEL may cancel.
+    statement: read_budget.StatementCancel = read_budget.StatementCancel.init(.idle),
     /// SONNY-1837: per-reader idle-reap deadline override (ms). When > 0 it
     /// supersedes the connection-scoped `g_idle_reap_deadline_ms` for THIS
     /// stream, so an idle-OPEN sibling (additional) stream can be reaped — and
@@ -2195,10 +2218,39 @@ pub const BufferedProtoReader = struct {
     }
 
     /// GAP-ENT-0045 registry callback: the stall watchdog requests abort of
-    /// this reader's in-flight executor (set-once; polled by read_budget).
+    /// this reader's executors, until the peer sends again (`beginStatement`).
     fn registryRequestCancel(ptr: *anyopaque) void {
         const self: *BufferedProtoReader = @ptrCast(@alignCast(ptr));
+        self.stall_cancel_generation.store(self.stream.readGeneration(), .release);
         self.cancel_requested.store(true, .release);
+    }
+
+    /// Registry callback for a client CANCEL: one compare-and-swap, so it
+    /// cannot land on a statement that starts after the check. A statement
+    /// already cancelled and still unwinding counts too.
+    fn registryCancelStatement(ptr: *anyopaque) bool {
+        const self: *BufferedProtoReader = @ptrCast(@alignCast(ptr));
+        const found = self.statement.cmpxchgStrong(.running, .cancelled, .acq_rel, .acquire) orelse return true;
+        return found == .cancelled;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-SI1-CANCEL-SCOPE; FEATURE="QUIC CANCEL"; ASPECT=StatementState; STATUS=TESTED; TEST=tests/test_audit_si1_cancel_scope.zig; OWNER=transport; UPDATED=2026-12-22
+    /// Only an EXECUTE runs a statement that polls for cancellation. A stall
+    /// cancel outlives it: messages already buffered must not get a new stall
+    /// window from a client that has vanished, so only data received since
+    /// the cancel clears it.
+    fn beginStatement(self: *BufferedProtoReader, msg: schema.QuicClientMessage) void {
+        if (msg != .execute) return;
+        if (self.cancel_requested.load(.acquire) and
+            self.stream.readGeneration() != self.stall_cancel_generation.load(.acquire))
+        {
+            self.cancel_requested.store(false, .release);
+        }
+        self.statement.store(.running, .release);
+    }
+
+    fn endStatement(self: *BufferedProtoReader) void {
+        self.statement.store(.idle, .release);
     }
 
     /// Build a registry handle pointing at this reader.  The caller is
@@ -2213,6 +2265,7 @@ pub const BufferedProtoReader = struct {
             .getPeerAddr = registryGetPeerAddr,
             .getConnId = registryGetConnId,
             .requestCancel = registryRequestCancel,
+            .cancelStatement = registryCancelStatement,
         };
     }
 
@@ -4102,7 +4155,7 @@ fn runStreamQueryLoopWithReader(
             // src/storage/graph_storage_adapter.zig:2237 and
             // tests/test_bsp_race_regression.zig.
 
-            handleClientMessage(gpa, state, stream, msg, disable_estimates, compact_profile, memcurve_profile, peer_ip) catch |err| {
+            dispatchStatement(line_reader, gpa, state, stream, msg, disable_estimates, compact_profile, memcurve_profile, peer_ip) catch |err| {
                 const dur_s = duration.seconds();
                 om.recordTransportRequest(op_name, dur_s, .error_, @errorName(err));
                 log.err("Protobuf process error", &.{Attr.string("error", @errorName(err))});
@@ -4767,7 +4820,7 @@ fn processFirstStreamPacket(
         defer om.decTransportInflight(op_name);
         const duration = om.DurationTimer.start();
 
-        handleClientMessage(gpa, state, stream, msg, disable_estimates, compact_profile, memcurve_profile, peer_ip) catch |err| {
+        dispatchStatement(line_reader, gpa, state, stream, msg, disable_estimates, compact_profile, memcurve_profile, peer_ip) catch |err| {
             const dur_s = duration.seconds();
             om.recordTransportRequest(op_name, dur_s, .error_, @errorName(err));
             log.err("Protobuf process error", &.{Attr.string("error", @errorName(err))});
@@ -5602,7 +5655,6 @@ fn isShardParallelMergeDisqualifier(token: []const u8) bool {
         std.ascii.eqlIgnoreCase(token, "RETURN") or
         std.ascii.eqlIgnoreCase(token, "ON") or
         std.ascii.eqlIgnoreCase(token, "CALL") or
-        std.ascii.eqlIgnoreCase(token, "UNWIND") or
         std.ascii.eqlIgnoreCase(token, "USE") or
         std.ascii.eqlIgnoreCase(token, "BEGIN") or
         std.ascii.eqlIgnoreCase(token, "COMMIT") or
@@ -6191,7 +6243,7 @@ pub fn handleQuicConnection(
             };
 
             // Process the message (should be HELLO, but handleClientMessage handles all types).
-            handleClientMessage(gpa, &state, stream, msg, disable_estimates, compact_profile, memcurve_profile, peer_ip) catch |err| {
+            dispatchStatement(&line_reader, gpa, &state, stream, msg, disable_estimates, compact_profile, memcurve_profile, peer_ip) catch |err| {
                 log.err("HELLO processing error", &.{Attr.string("error", @errorName(err))});
                 sendExecuteError(gpa, stream, "58000", "Internal Server Error", &.{}, &.{}) catch {
                     pre_hello_exit = .hello_processing_error;
@@ -7143,6 +7195,26 @@ fn readServedEngineDirect(
         planned_read_runtime.isStorageNativeReadShape(&target.Query);
 }
 
+/// `handleClientMessage` with the stream's statement marked in flight, so a
+/// client CANCEL reaches it. The statement is idle again on every return.
+fn dispatchStatement(
+    line_reader: *BufferedProtoReader,
+    gpa: std.mem.Allocator,
+    state: *ServerState,
+    stream: *quic_transport.QuicStream,
+    msg: schema.QuicClientMessage,
+    disable_estimates: bool,
+    compact_profile: bool,
+    memcurve_profile: bool,
+    peer_ip: []const u8,
+) !void {
+    line_reader.beginStatement(msg);
+    defer line_reader.endStatement();
+    read_budget.setStatementCancelSource(&line_reader.statement);
+    defer read_budget.setStatementCancelSource(null);
+    return handleClientMessage(gpa, state, stream, msg, disable_estimates, compact_profile, memcurve_profile, peer_ip);
+}
+
 fn handleClientMessage(
     gpa: std.mem.Allocator,
     state: *ServerState,
@@ -7161,9 +7233,9 @@ fn handleClientMessage(
     // when auth is disabled (no authentication concept to enforce).
     if (user_mgmt.isAuthEnabled() and state.authenticated_user == null) {
         const pre_auth_allowed = switch (msg) {
-            // SONNY-1841: CANCEL only flips an existing per-stream cancel flag on
-            // a stream this connection already owns; it exposes no data, so it is
-            // permitted pre-auth alongside the handshake and liveness probe.
+            // CANCEL reaches only streams of this same connection
+            // (`requestCancelStream`), so before authentication there is no
+            // statement it could stop.
             .hello, .ping, .cancel => true,
             else => false,
         };
@@ -9931,9 +10003,9 @@ fn handleClientMessage(
         },
         .cancel => |cancel_req| {
             // SONNY-1841: per-stream statement cancellation on the QUIC wire.
-            // Map the target stream id to its BufferedProtoReader's existing
-            // `cancel_requested` atomic (GAP-ENT-0045 plumbing). The executor /
-            // write-lock waiter polls it at the next row/batch boundary and
+            // Map the target stream id, on this connection, to its reader and
+            // cancel the statement it is running, if any. The executor /
+            // write-lock waiter polls that state at the next row/batch boundary and
             // aborts with SQLSTATE 57014, RELEASING the per-graph write lock so
             // the next writer on another connection is not blocked for the full
             // ~120s lock timeout. stream_id 0 targets this stream (self-cancel).
@@ -9942,7 +10014,7 @@ fn handleClientMessage(
             // runStreamQueryLoopWithReader (setStreamCancelSource); this message
             // is the explicit, still-connected cancel.
             const target: u64 = if (cancel_req.stream_id != 0) cancel_req.stream_id else stream.stream_id;
-            const n = g_proto_reader_registry.requestCancelByStreamId(target);
+            const n = g_proto_reader_registry.requestCancelStream(@intFromPtr(stream.connection), target);
             _ = g_stream_cancel_requests.fetchAdd(1, .monotonic);
             log.info("QUIC per-stream CANCEL", &.{
                 Attr.int("target_stream_id", @intCast(target)),
@@ -9950,10 +10022,28 @@ fn handleClientMessage(
             });
             try sendQuicMessage(gpa, stream, .{ .cancel = .{
                 .cancelled = n > 0,
-                .message = try gpa.dupe(u8, if (n > 0) "cancel requested" else "no matching in-flight stream"),
+                .message = try gpa.dupe(u8, if (n > 0) "cancel requested" else "no matching in-flight statement"),
             } });
         },
     }
+}
+
+test "SI-1 a repeated CANCEL of an unwinding statement still answers true" {
+    const dummy_transport: *quic_transport.QuicTransport = @ptrFromInt(0xDEAD_F00D_1000);
+    var stream: quic_transport.QuicStream = undefined;
+    stream.connection = @ptrFromInt(0xDEAD_F00D_2000);
+    var reader = try BufferedProtoReader.init(std.testing.allocator, dummy_transport, &stream);
+    defer reader.deinit();
+    const handle = reader.registryHandle();
+    const cancel = handle.cancelStatement.?;
+
+    try std.testing.expect(!cancel(handle.self)); // idle
+    reader.statement.store(.running, .release);
+    try std.testing.expect(cancel(handle.self));
+    try std.testing.expect(cancel(handle.self));
+    try std.testing.expectEqual(read_budget.StatementState.cancelled, reader.statement.load(.acquire));
+    reader.endStatement();
+    try std.testing.expect(!cancel(handle.self));
 }
 
 test "SharedConnState syncGraphFromState updates inherited graph" {

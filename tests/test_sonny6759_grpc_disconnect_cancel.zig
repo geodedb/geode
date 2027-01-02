@@ -31,6 +31,8 @@ const query_runner = geode.query_runner;
 
 /// 400^3 = 64 million bindings, each evaluated, none kept: minutes of work.
 const join_query = "MATCH (a:KP), (c:KP), (d:KP) WHERE a.i + c.i + d.i < 0 RETURN a.i";
+/// Four million rows made by FOR, then an aggregate over them.
+const long_for = "FOR a IN range(0, 2000) FOR b IN range(0, 2000) RETURN sum(a + b)";
 const idle_deadline_ms: i64 = 20_000;
 
 fn io() std.Io {
@@ -108,14 +110,15 @@ fn idleWithin(pid: std.posix.pid_t, limit_ms: i64) ?i64 {
 /// test knows the socket and the statement's stream id.
 const SlowQuery = struct {
     client: util.GrpcProtoClient,
+    query: []const u8,
     /// The HTTP/2 stream id the statement's Execute takes.
     stream_id: u31 = 0,
     done: std.atomic.Value(bool) = .init(false),
 
-    fn start(allocator: std.mem.Allocator, addr: []const u8) !*SlowQuery {
+    fn start(allocator: std.mem.Allocator, addr: []const u8, query: []const u8) !*SlowQuery {
         const self = try allocator.create(SlowQuery);
         errdefer allocator.destroy(self);
-        self.* = .{ .client = try util.GrpcProtoClient.connect(allocator, addr) };
+        self.* = .{ .query = query, .client = try util.GrpcProtoClient.connect(allocator, addr) };
         errdefer self.client.deinit();
         var h = try self.client.hello(allocator, util.defaultUsername(), util.defaultPassword());
         defer h.deinit(allocator);
@@ -131,7 +134,7 @@ const SlowQuery = struct {
         var transport = adapter.asTransport();
         var result = query_runner.collectQueryWithTransport(allocator, &transport, .{
             .session_id = self.client.session_id,
-            .query_text = join_query,
+            .query_text = self.query,
             .format = "json",
             .timeout_secs = 600,
             .page_size = 1000,
@@ -188,10 +191,10 @@ fn expectServerAnswers(allocator: std.mem.Allocator, addr: []const u8) !void {
 
 const Leave = enum { close_connection, reset_stream };
 
-/// Start the join, confirm the server is busy with it, leave as `how`, and
+/// Start `query`, confirm the server is busy with it, leave as `how`, and
 /// return how long the server took to go idle (null: still busy at 75 s).
-fn runCase(allocator: std.mem.Allocator, addr: []const u8, pid: std.posix.pid_t, how: Leave) !?i64 {
-    const q = try SlowQuery.start(allocator, addr);
+fn runCase(allocator: std.mem.Allocator, addr: []const u8, pid: std.posix.pid_t, query: []const u8, how: Leave) !?i64 {
+    const q = try SlowQuery.start(allocator, addr, query);
     const thread = try std.Thread.spawn(.{}, SlowQuery.run, .{q});
     defer q.finish(allocator, thread);
 
@@ -200,7 +203,7 @@ fn runCase(allocator: std.mem.Allocator, addr: []const u8, pid: std.posix.pid_t,
     sleepMs(1_000);
     const busy = procCpuTicks(pid) -| busy_from;
     if (busy < 50 or q.done.load(.acquire)) {
-        std.debug.print("SONNY-6759 {s}: the join was not running (ticks {d}, done {})\n", .{ @tagName(how), busy, q.done.load(.acquire) });
+        std.debug.print("SONNY-6759 {s}: the statement was not running (ticks {d}, done {})\n", .{ @tagName(how), busy, q.done.load(.acquire) });
         return error.SlowProbeWasNotSlow;
     }
 
@@ -254,9 +257,11 @@ test "SONNY-6759: a gRPC client that disconnects or resets its stream cancels it
     try seed(allocator, grpc_addr);
     if (idleWithin(pid, 60_000) == null) return error.ServerNeverIdleAfterSeed;
 
-    const closed = try runCase(allocator, grpc_addr, pid, .close_connection);
+    const closed = try runCase(allocator, grpc_addr, pid, join_query, .close_connection);
     try expectServerAnswers(allocator, grpc_addr);
-    const reset = try runCase(allocator, grpc_addr, pid, .reset_stream);
+    const reset = try runCase(allocator, grpc_addr, pid, join_query, .reset_stream);
+    try expectServerAnswers(allocator, grpc_addr);
+    const for_reset = try runCase(allocator, grpc_addr, pid, long_for, .reset_stream);
     try expectServerAnswers(allocator, grpc_addr);
 
     // The shutdown flag still cancels: SIGTERM exits 0.
@@ -266,6 +271,7 @@ test "SONNY-6759: a gRPC client that disconnects or resets its stream cancels it
 
     try testing.expect(closed != null and closed.? <= idle_deadline_ms);
     try testing.expect(reset != null and reset.? <= idle_deadline_ms);
+    try testing.expect(for_reset != null and for_reset.? <= idle_deadline_ms);
     const s = status orelse return error.ShutdownNotWithinDeadline;
     try testing.expect(linux.W.IFEXITED(s) and linux.W.EXITSTATUS(s) == 0);
 }

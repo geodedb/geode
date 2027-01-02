@@ -245,7 +245,7 @@ RETURN audit.id
 -- Verify audit log integrity
 MATCH path = (:AuditLog {previous_hash: Hash('BLAKE2b-512', '0000000000000000000000000000000000000000000000000000000000000000')})-[:NEXT*]->()
 WITH nodes(path) AS entries
-UNWIND range(1, length(entries)-1) AS i
+FOR i IN range(1, length(entries)-1)
 WITH entries[i-1] AS prev, entries[i] AS curr
 WHERE NOT hash_equals(curr.previous_hash, prev.entry_hash)
 RETURN curr.id AS tampering_detected_at, curr.timestamp

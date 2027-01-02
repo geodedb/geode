@@ -1,4 +1,5 @@
 const std = @import("std");
+const read_budget = @import("../read_budget.zig");
 const eval = @import("../eval.zig");
 const graph_store = @import("../graph_store.zig");
 const value_types = @import("../value_types.zig");
@@ -62,6 +63,7 @@ fn collectNodeIds(store: *graph_store.GraphStore, allocator: std.mem.Allocator, 
     var node_list = try std.ArrayList(u64).initCapacity(allocator, store.nodes.count());
     var node_iter = store.nodes.iterator();
     while (node_iter.next()) |entry| {
+        try read_budget.check();
         // SONNY-1318 / SONNY-2685: this is the node UNIVERSE every algorithm
         // in this file scores and returns. Filtering here keeps other graphs'
         // nodes, other tenants' nodes and RLS-hidden nodes out of the result
@@ -92,6 +94,7 @@ fn rawDegree(store: *graph_store.GraphStore, node_id: u64) !Degree {
 /// edges into other tenants' subgraphs and edges RLS hides. Calling thread
 /// only.
 fn visibleDegree(store: *graph_store.GraphStore, node_id: u64, scope: *AlgoScope) !Degree {
+    try read_budget.check();
     if (!scope.restricts()) return try rawDegree(store, node_id);
     var out_deg: u64 = 0;
     var in_deg: u64 = 0;
@@ -117,6 +120,7 @@ fn visibleEdgeCount(store: *graph_store.GraphStore, allocator: std.mem.Allocator
     defer allocator.free(ids);
     var n: usize = 0;
     for (ids) |eid| {
+        try read_budget.check();
         if (try scope.edgeIdTraversable(store, eid)) n += 1;
     }
     return n;
@@ -128,6 +132,7 @@ fn visibleNodeCount(store: *graph_store.GraphStore, scope: *AlgoScope) !usize {
     var n: usize = 0;
     var it = store.nodes.iterator();
     while (it.next()) |entry| {
+        try read_budget.check();
         if (scope.nodeVisible(entry.value_ptr)) n += 1;
     }
     return n;
@@ -181,6 +186,7 @@ fn getParallelPool() *ParallelPool {
 /// Get neighbors of a node using adjacency indexes (O(degree) instead of O(E)).
 /// Returns a caller-owned slice of neighbor node IDs.
 pub fn getNeighbors(store: *graph_store.GraphStore, node_id: u64, allocator: std.mem.Allocator, scope: *AlgoScope) ![]u64 {
+    try read_budget.check();
     var neighbors = std.ArrayList(u64).empty;
 
     // Use adjacency indexes for O(degree) lookup instead of full edge scan.
@@ -189,6 +195,7 @@ pub fn getNeighbors(store: *graph_store.GraphStore, node_id: u64, allocator: std
     // node, even across an edge that happens to carry the reader's own tag.
     if ((try store.getOutgoingEdgeIdsOrError(node_id))) |out_edge_ids| {
         for (out_edge_ids) |edge_id| {
+            try read_budget.check();
             if ((try store.getEdgeHydratedChecked(edge_id))) |edge| {
                 if (!scope.edgeTraversable(store, edge)) continue;
                 try neighbors.append(allocator, edge.to_id);
@@ -197,6 +204,7 @@ pub fn getNeighbors(store: *graph_store.GraphStore, node_id: u64, allocator: std
     }
     if ((try store.getIncomingEdgeIdsOrError(node_id))) |in_edge_ids| {
         for (in_edge_ids) |edge_id| {
+            try read_budget.check();
             if ((try store.getEdgeHydratedChecked(edge_id))) |edge| {
                 if (!scope.edgeTraversable(store, edge)) continue;
                 try neighbors.append(allocator, edge.from_id);
@@ -217,6 +225,7 @@ pub fn precomputeAdjacency(store: *graph_store.GraphStore, node_list: []const u6
         adj.deinit();
     }
     for (node_list) |node_id| {
+        try read_budget.check();
         const neighbors = try getNeighbors(store, node_id, allocator, scope);
         try adj.put(node_id, neighbors);
     }
@@ -243,6 +252,7 @@ pub fn buildNeighborSets(node_list: []const u64, store: *graph_store.GraphStore,
         sets.deinit();
     }
     for (node_list) |node| {
+        try read_budget.check();
         var set = NeighborSet.init(allocator);
         if ((try store.getOutgoingEdgeIdsOrError(node))) |out_edge_ids| {
             for (out_edge_ids) |edge_id| {
@@ -283,6 +293,7 @@ pub fn executeDegreeCentrality(allocator: std.mem.Allocator, store: *graph_store
     const rows = try allocator.alloc([]Value, n);
     // Pre-allocate all row arrays so parallel workers don't need the allocator
     for (rows) |*row| {
+        try read_budget.check();
         row.* = try allocator.alloc(Value, 2);
     }
 
@@ -317,6 +328,7 @@ pub fn executeDegreeCentrality(allocator: std.mem.Allocator, store: *graph_store
         const degs = try allocator.alloc(u64, n);
         errdefer allocator.free(degs);
         for (node_list.items, 0..) |node_id, i| {
+            try read_budget.check();
             const deg = try visibleDegree(store, node_id, scope);
             degs[i] = deg.out + deg.in;
         }
@@ -377,11 +389,13 @@ pub fn executeBetweennessCentrality(allocator: std.mem.Allocator, store: *graph_
     defer centrality.deinit();
 
     for (node_list.items) |node| {
+        try read_budget.check();
         try centrality.put(node, 0.0);
     }
 
     // Brandes algorithm
     for (node_list.items) |source| {
+        try read_budget.check();
         var stack = std.ArrayList(u64).empty;
         defer stack.deinit(allocator);
 
@@ -404,6 +418,7 @@ pub fn executeBetweennessCentrality(allocator: std.mem.Allocator, store: *graph_
         defer delta.deinit();
 
         for (node_list.items) |node| {
+            try read_budget.check();
             try paths.put(node, std.ArrayList(u64).empty);
             try sigma.put(node, 0.0);
             try dist.put(node, -1);
@@ -419,6 +434,7 @@ pub fn executeBetweennessCentrality(allocator: std.mem.Allocator, store: *graph_
 
         var front: usize = 0;
         while (front < queue.items.len) : (front += 1) {
+            try read_budget.check();
             const v = queue.items[front];
             try stack.append(allocator, v);
 
@@ -439,6 +455,7 @@ pub fn executeBetweennessCentrality(allocator: std.mem.Allocator, store: *graph_
         }
 
         while (stack.items.len > 0) {
+            try read_budget.check();
             const w_opt = stack.pop();
             if (w_opt == null) break;
             const w = w_opt.?;
@@ -458,6 +475,7 @@ pub fn executeBetweennessCentrality(allocator: std.mem.Allocator, store: *graph_
 
     var rows = try allocator.alloc([]Value, node_list.items.len);
     for (node_list.items, 0..) |node_id, i| {
+        try read_budget.check();
         var row = try allocator.alloc(Value, 2);
         row[0] = safeU64ToValue(node_id);
         const score = centrality.get(node_id).?;
@@ -484,6 +502,7 @@ pub fn executeClosenessCentrality(allocator: std.mem.Allocator, store: *graph_st
 
     var rows = try allocator.alloc([]Value, node_list.items.len);
     for (node_list.items, 0..) |node_id, i| {
+        try read_budget.check();
         var distances = std.AutoHashMap(u64, u32).init(allocator);
         defer distances.deinit();
 
@@ -495,6 +514,7 @@ pub fn executeClosenessCentrality(allocator: std.mem.Allocator, store: *graph_st
 
         var front: usize = 0;
         while (front < queue.items.len) : (front += 1) {
+            try read_budget.check();
             const current = queue.items[front];
             const current_dist = distances.get(current).?;
 
@@ -554,6 +574,7 @@ pub fn executeEigenvectorCentrality(allocator: std.mem.Allocator, store: *graph_
     var node_id_to_index = std.AutoHashMap(u64, usize).init(allocator);
     defer node_id_to_index.deinit();
     for (node_list.items, 0..) |node, idx| {
+        try read_budget.check();
         try node_id_to_index.put(node, idx);
     }
 
@@ -578,8 +599,10 @@ pub fn executeEigenvectorCentrality(allocator: std.mem.Allocator, store: *graph_
 
     var iteration: u32 = 0;
     while (iteration < max_iterations) : (iteration += 1) {
+        try read_budget.check();
         // Compute next scores from current using adjacency + flat index lookup
         for (node_list.items, 0..) |node, idx| {
+            try read_budget.check();
             var sum: f64 = 0;
             const neighbors = adj.get(node) orelse &[_]u64{};
             for (neighbors) |neighbor| {
@@ -615,6 +638,7 @@ pub fn executeEigenvectorCentrality(allocator: std.mem.Allocator, store: *graph_
 
     var rows = try allocator.alloc([]Value, n);
     for (node_list.items, 0..) |node_id, i| {
+        try read_budget.check();
         var row = try allocator.alloc(Value, 2);
         row[0] = safeU64ToValue(node_id);
         const score = current[i];
@@ -670,6 +694,7 @@ pub fn executePageRank(allocator: std.mem.Allocator, store: *graph_store.GraphSt
     var node_id_to_index = std.AutoHashMap(u64, usize).init(allocator);
     defer node_id_to_index.deinit();
     for (node_list.items, 0..) |node, idx| {
+        try read_budget.check();
         try node_id_to_index.put(node, idx);
     }
 
@@ -677,6 +702,7 @@ pub fn executePageRank(allocator: std.mem.Allocator, store: *graph_store.GraphSt
     var out_degrees = try allocator.alloc(f64, n);
     defer allocator.free(out_degrees);
     for (node_list.items, 0..) |node, idx| {
+        try read_budget.check();
         // SONNY-1318: out-degree over VISIBLE edges only, or a node's rank
         // would be diluted by links into tenants the session cannot see.
         const out_degree_count = (try visibleDegree(store, node, scope)).out;
@@ -697,9 +723,11 @@ pub fn executePageRank(allocator: std.mem.Allocator, store: *graph_store.GraphSt
 
     var iteration: u32 = 0;
     while (iteration < max_iterations) : (iteration += 1) {
+        try read_budget.check();
         const base_rank = (1.0 - damping_factor) / @as(f64, @floatFromInt(n));
 
         for (node_list.items, 0..) |node, idx| {
+            try read_budget.check();
             var rank_sum: f64 = 0;
 
             // Use incoming_edges adjacency index to find predecessors in O(in_degree)
@@ -738,6 +766,7 @@ pub fn executePageRank(allocator: std.mem.Allocator, store: *graph_store.GraphSt
 
     var rows = try allocator.alloc([]Value, n);
     for (node_list.items, 0..) |node_id, i| {
+        try read_budget.check();
         var row = try allocator.alloc(Value, 2);
         row[0] = safeU64ToValue(node_id);
         const score = current[i];
@@ -774,6 +803,7 @@ pub fn executeLouvainCommunities(allocator: std.mem.Allocator, store: *graph_sto
 
     // Initialize each node in its own community (use node_id as community id)
     for (node_list.items) |node| {
+        try read_budget.check();
         try communities.put(node, node);
     }
 
@@ -787,6 +817,7 @@ pub fn executeLouvainCommunities(allocator: std.mem.Allocator, store: *graph_sto
         // No edges: every node stays in its own community
         var rows = try allocator.alloc([]Value, node_list.items.len);
         for (node_list.items, 0..) |node_id, i| {
+            try read_budget.check();
             var row = try allocator.alloc(Value, 2);
             row[0] = safeU64ToValue(node_id);
             row[1] = safeU64ToValue(communities.get(node_id).?);
@@ -806,6 +837,7 @@ pub fn executeLouvainCommunities(allocator: std.mem.Allocator, store: *graph_sto
     var node_degree = std.AutoHashMap(u64, f64).init(allocator);
     defer node_degree.deinit();
     for (node_list.items) |node| {
+        try read_budget.check();
         const deg = try visibleDegree(store, node, scope);
         try node_degree.put(node, @floatFromInt(deg.out + deg.in));
     }
@@ -816,9 +848,11 @@ pub fn executeLouvainCommunities(allocator: std.mem.Allocator, store: *graph_sto
     var improved = true;
 
     while (improved and iteration < max_iterations) : (iteration += 1) {
+        try read_budget.check();
         improved = false;
 
         for (node_list.items) |node| {
+            try read_budget.check();
             const current_comm = communities.get(node).?;
             const k_i = node_degree.get(node).?;
 
@@ -860,6 +894,7 @@ pub fn executeLouvainCommunities(allocator: std.mem.Allocator, store: *graph_sto
             defer sigma_tot_map.deinit();
 
             for (node_list.items) |n| {
+                try read_budget.check();
                 const nc = communities.get(n).?;
                 if (candidate_comms.contains(nc)) {
                     const prev = sigma_tot_map.get(nc) orelse 0.0;
@@ -922,6 +957,7 @@ pub fn executeLouvainCommunities(allocator: std.mem.Allocator, store: *graph_sto
 
     var rows = try allocator.alloc([]Value, node_list.items.len);
     for (node_list.items, 0..) |node_id, i| {
+        try read_budget.check();
         var row = try allocator.alloc(Value, 2);
         row[0] = safeU64ToValue(node_id);
         row[1] = safeU64ToValue(communities.get(node_id).?);
@@ -944,6 +980,7 @@ pub fn executeLabelPropagation(allocator: std.mem.Allocator, store: *graph_store
     defer labels.deinit();
 
     for (node_list.items, 0..) |node, i| {
+        try read_budget.check();
         try labels.put(node, i);
     }
 
@@ -952,9 +989,11 @@ pub fn executeLabelPropagation(allocator: std.mem.Allocator, store: *graph_store
     var changed = true;
 
     while (changed and iteration < max_iterations) : (iteration += 1) {
+        try read_budget.check();
         changed = false;
 
         for (node_list.items) |node| {
+            try read_budget.check();
             const neighbors = try getNeighbors(store, node, allocator, scope);
             defer allocator.free(neighbors);
 
@@ -989,6 +1028,7 @@ pub fn executeLabelPropagation(allocator: std.mem.Allocator, store: *graph_store
 
     var rows = try allocator.alloc([]Value, node_list.items.len);
     for (node_list.items, 0..) |node_id, i| {
+        try read_budget.check();
         var row = try allocator.alloc(Value, 2);
         row[0] = safeU64ToValue(node_id);
         row[1] = safeU64ToValue(labels.get(node_id).?);
@@ -1014,6 +1054,7 @@ pub fn executeUnionFind(allocator: std.mem.Allocator, store: *graph_store.GraphS
     defer rank.deinit();
 
     for (node_list.items) |node| {
+        try read_budget.check();
         try parent.put(node, node);
         try rank.put(node, 0);
     }
@@ -1102,6 +1143,7 @@ pub fn executeUnionFind(allocator: std.mem.Allocator, store: *graph_store.GraphS
     defer components.deinit();
 
     for (node_list.items) |node| {
+        try read_budget.check();
         if (find(&parent, node)) |root| {
             try components.put(node, root);
         } else {
@@ -1111,6 +1153,7 @@ pub fn executeUnionFind(allocator: std.mem.Allocator, store: *graph_store.GraphS
 
     var rows = try allocator.alloc([]Value, node_list.items.len);
     for (node_list.items, 0..) |node_id, i| {
+        try read_budget.check();
         var row = try allocator.alloc(Value, 2);
         row[0] = safeU64ToValue(node_id);
         row[1] = safeU64ToValue(components.get(node_id).?);
@@ -1174,6 +1217,7 @@ pub fn executeSCC(allocator: std.mem.Allocator, store: *graph_store.GraphStore, 
     };
 
     for (node_list.items) |start_node| {
+        try read_budget.check();
         if (index_map.contains(start_node)) continue;
 
         // Begin iterative strongconnect from start_node
@@ -1195,6 +1239,7 @@ pub fn executeSCC(allocator: std.mem.Allocator, store: *graph_store.GraphStore, 
         });
 
         while (call_stack.items.len > 0) {
+            try read_budget.check();
             var frame = &call_stack.items[call_stack.items.len - 1];
 
             if (frame.neighbor_idx < frame.neighbors.len) {
@@ -1254,6 +1299,7 @@ pub fn executeSCC(allocator: std.mem.Allocator, store: *graph_store.GraphStore, 
 
     var rows = try allocator.alloc([]Value, node_list.items.len);
     for (node_list.items, 0..) |node_id, i| {
+        try read_budget.check();
         var row = try allocator.alloc(Value, 2);
         row[0] = safeU64ToValue(node_id);
         row[1] = safeU64ToValue(component.get(node_id) orelse 0);
@@ -1275,6 +1321,7 @@ pub fn executeHarmonicCentrality(allocator: std.mem.Allocator, store: *graph_sto
 
     var rows = try allocator.alloc([]Value, node_list.items.len);
     for (node_list.items, 0..) |node_id, i| {
+        try read_budget.check();
         var distances = std.AutoHashMap(u64, u32).init(allocator);
         defer distances.deinit();
 
@@ -1286,6 +1333,7 @@ pub fn executeHarmonicCentrality(allocator: std.mem.Allocator, store: *graph_sto
 
         var front: usize = 0;
         while (front < queue.items.len) : (front += 1) {
+            try read_budget.check();
             const current = queue.items[front];
             const current_dist = distances.get(current).?;
 
@@ -1330,6 +1378,7 @@ pub fn executeBridgeLeverageCentrality(allocator: std.mem.Allocator, store: *gra
 
     var rows = try allocator.alloc([]Value, node_list.items.len);
     for (node_list.items, 0..) |node_id, i| {
+        try read_budget.check();
         // Count components with the node vs without
         // Get neighbors of this node
         const neighbors = try getNeighbors(store, node_id, allocator, scope);
@@ -1370,6 +1419,7 @@ pub fn executeGreyCardinalComposite(allocator: std.mem.Allocator, store: *graph_
     defer closeness_map.deinit();
 
     for (node_list.items) |node_id| {
+        try read_budget.check();
         // Degree
         const neighbors = try getNeighbors(store, node_id, allocator, scope);
         defer allocator.free(neighbors);
@@ -1386,6 +1436,7 @@ pub fn executeGreyCardinalComposite(allocator: std.mem.Allocator, store: *graph_
 
         var front: usize = 0;
         while (front < queue.items.len) : (front += 1) {
+            try read_budget.check();
             const current = queue.items[front];
             const current_dist = distances.get(current).?;
 
@@ -1417,12 +1468,14 @@ pub fn executeGreyCardinalComposite(allocator: std.mem.Allocator, store: *graph_
     var max_degree: f64 = 1.0;
     var max_closeness: f64 = 1.0;
     for (node_list.items) |node_id| {
+        try read_budget.check();
         if (degree_map.get(node_id).? > max_degree) max_degree = degree_map.get(node_id).?;
         if (closeness_map.get(node_id).? > max_closeness) max_closeness = closeness_map.get(node_id).?;
     }
 
     var rows = try allocator.alloc([]Value, node_list.items.len);
     for (node_list.items, 0..) |node_id, idx| {
+        try read_budget.check();
         // Grey Cardinal = weighted combination of normalized centralities
         const norm_degree = degree_map.get(node_id).? / max_degree;
         const norm_closeness = closeness_map.get(node_id).? / max_closeness;
@@ -1452,6 +1505,7 @@ pub fn executeLeidenCommunities(allocator: std.mem.Allocator, store: *graph_stor
 
     // Initialize each node in its own community
     for (node_list.items, 0..) |node, idx| {
+        try read_budget.check();
         try communities.put(node, idx);
     }
 
@@ -1461,10 +1515,12 @@ pub fn executeLeidenCommunities(allocator: std.mem.Allocator, store: *graph_stor
     var changed = true;
 
     while (changed and iteration < max_iterations) : (iteration += 1) {
+        try read_budget.check();
         changed = false;
 
         // Local moving phase
         for (node_list.items) |node| {
+            try read_budget.check();
             const neighbors = try getNeighbors(store, node, allocator, scope);
             defer allocator.free(neighbors);
 
@@ -1501,6 +1557,7 @@ pub fn executeLeidenCommunities(allocator: std.mem.Allocator, store: *graph_stor
         // Refinement phase: singleton communities move to best neighbor community
         if (iteration % 5 == 0) {
             for (node_list.items) |node| {
+                try read_budget.check();
                 const neighbors = try getNeighbors(store, node, allocator, scope);
                 defer allocator.free(neighbors);
 
@@ -1524,6 +1581,7 @@ pub fn executeLeidenCommunities(allocator: std.mem.Allocator, store: *graph_stor
 
     var rows = try allocator.alloc([]Value, node_list.items.len);
     for (node_list.items, 0..) |node_id, idx| {
+        try read_budget.check();
         var row = try allocator.alloc(Value, 2);
         row[0] = safeU64ToValue(node_id);
         row[1] = safeU64ToValue(communities.get(node_id).?);
@@ -1554,6 +1612,7 @@ pub fn executeArticulationPoints(allocator: std.mem.Allocator, store: *graph_sto
     defer is_articulation.deinit();
 
     for (node_list.items) |node| {
+        try read_budget.check();
         try disc.put(node, -1);
         try low.put(node, -1);
         try parent.put(node, null);
@@ -1564,6 +1623,7 @@ pub fn executeArticulationPoints(allocator: std.mem.Allocator, store: *graph_sto
 
     // DFS from each unvisited node
     for (node_list.items) |start_node| {
+        try read_budget.check();
         if (disc.get(start_node).? != -1) continue;
 
         var stack = std.ArrayList(struct { node: u64, neighbor_idx: usize, child_count: u32 }).empty;
@@ -1575,6 +1635,7 @@ pub fn executeArticulationPoints(allocator: std.mem.Allocator, store: *graph_sto
         time_counter += 1;
 
         while (stack.items.len > 0) {
+            try read_budget.check();
             var current = &stack.items[stack.items.len - 1];
             const neighbors = try getNeighbors(store, current.node, allocator, scope);
             defer allocator.free(neighbors);
@@ -1626,6 +1687,7 @@ pub fn executeArticulationPoints(allocator: std.mem.Allocator, store: *graph_sto
     defer result_list.deinit(allocator);
 
     for (node_list.items) |node| {
+        try read_budget.check();
         if (is_articulation.get(node).?) {
             try result_list.append(allocator, node);
         }
@@ -1659,6 +1721,7 @@ pub fn executeBridges(allocator: std.mem.Allocator, store: *graph_store.GraphSto
     defer parent.deinit();
 
     for (node_list.items) |node| {
+        try read_budget.check();
         try disc.put(node, -1);
         try low.put(node, -1);
         try parent.put(node, null);
@@ -1670,6 +1733,7 @@ pub fn executeBridges(allocator: std.mem.Allocator, store: *graph_store.GraphSto
     var time_counter: i32 = 0;
 
     for (node_list.items) |start_node| {
+        try read_budget.check();
         if (disc.get(start_node).? != -1) continue;
 
         var stack = std.ArrayList(struct { node: u64, neighbor_idx: usize }).empty;
@@ -1681,6 +1745,7 @@ pub fn executeBridges(allocator: std.mem.Allocator, store: *graph_store.GraphSto
         time_counter += 1;
 
         while (stack.items.len > 0) {
+            try read_budget.check();
             var current = &stack.items[stack.items.len - 1];
             const neighbors = try getNeighbors(store, current.node, allocator, scope);
             defer allocator.free(neighbors);
@@ -1769,6 +1834,7 @@ pub fn executeBiconnectedComponents(allocator: std.mem.Allocator, store: *graph_
     defer parent.deinit();
 
     for (node_list.items) |node| {
+        try read_budget.check();
         try disc.put(node, -1);
         try low.put(node, -1);
         try parent.put(node, null);
@@ -1804,6 +1870,7 @@ pub fn executeBiconnectedComponents(allocator: std.mem.Allocator, store: *graph_
 
     // Process all connected components of the graph
     for (node_list.items) |start_node| {
+        try read_budget.check();
         if (disc.get(start_node).? != -1) continue;
 
         // Initialize DFS from start_node
@@ -1944,6 +2011,7 @@ pub fn executeBiconnectedComponents(allocator: std.mem.Allocator, store: *graph_
 
     var rows = try allocator.alloc([]Value, node_list.items.len);
     for (node_list.items, 0..) |node_id, idx| {
+        try read_budget.check();
         var row = try allocator.alloc(Value, 2);
         row[0] = safeU64ToValue(node_id);
         row[1] = safeU64ToValue(component.get(node_id) orelse 0);
@@ -1967,7 +2035,9 @@ pub fn executeBiconnectedComponents(allocator: std.mem.Allocator, store: *graph_
 pub fn executeGraphDensity(allocator: std.mem.Allocator, store: *graph_store.GraphStore, columns: [][]const u8, scope: *AlgoScope) !ExecutionResult {
     // SONNY-1318: density of the graph the session's tenant scope can see.
     const node_count = try visibleNodeCount(store, scope);
+    try read_budget.check();
     const edge_count = try visibleEdgeCount(store, allocator, scope);
+    try read_budget.check();
 
     const density: f64 = if (node_count > 1)
         @as(f64, @floatFromInt(edge_count)) / @as(f64, @floatFromInt(node_count * (node_count - 1)))
@@ -1996,6 +2066,7 @@ pub fn executeGraphDiameter(allocator: std.mem.Allocator, store: *graph_store.Gr
 
     // BFS from each node to find maximum shortest path
     for (node_list.items) |start_node| {
+        try read_budget.check();
         var distances = std.AutoHashMap(u64, u32).init(allocator);
         defer distances.deinit();
 
@@ -2007,6 +2078,7 @@ pub fn executeGraphDiameter(allocator: std.mem.Allocator, store: *graph_store.Gr
 
         var front: usize = 0;
         while (front < queue.items.len) : (front += 1) {
+            try read_budget.check();
             const current = queue.items[front];
             const current_dist = distances.get(current).?;
 
@@ -2049,6 +2121,7 @@ pub fn executeMeanDistance(allocator: std.mem.Allocator, store: *graph_store.Gra
 
     // BFS from each node
     for (node_list.items) |start_node| {
+        try read_budget.check();
         var distances = std.AutoHashMap(u64, u32).init(allocator);
         defer distances.deinit();
 
@@ -2060,6 +2133,7 @@ pub fn executeMeanDistance(allocator: std.mem.Allocator, store: *graph_store.Gra
 
         var front: usize = 0;
         while (front < queue.items.len) : (front += 1) {
+            try read_budget.check();
             const current = queue.items[front];
             const current_dist = distances.get(current).?;
 
@@ -2113,6 +2187,7 @@ pub fn executeGlobalClusteringCoefficient(allocator: std.mem.Allocator, store: *
     var total_triplets: u64 = 0;
 
     for (node_list.items) |node| {
+        try read_budget.check();
         const neighbors = try getNeighbors(store, node, allocator, scope);
         defer allocator.free(neighbors);
 
@@ -2126,6 +2201,7 @@ pub fn executeGlobalClusteringCoefficient(allocator: std.mem.Allocator, store: *
         for (neighbors, 0..) |n1, i| {
             const n1_set = neighbor_sets.getPtr(n1) orelse continue;
             for (neighbors[i + 1 ..]) |n2| {
+                try read_budget.check();
                 if (n1_set.contains(n2)) {
                     closed_triplets += 1;
                 }
@@ -2202,6 +2278,7 @@ pub fn executeKatzCentrality(allocator: std.mem.Allocator, store: *graph_store.G
     var node_id_to_index = std.AutoHashMap(u64, usize).init(allocator);
     defer node_id_to_index.deinit();
     for (node_list.items, 0..) |node, idx| {
+        try read_budget.check();
         try node_id_to_index.put(node, idx);
     }
 
@@ -2224,7 +2301,9 @@ pub fn executeKatzCentrality(allocator: std.mem.Allocator, store: *graph_store.G
     // Power iteration
     var iteration: u32 = 0;
     while (iteration < max_iterations) : (iteration += 1) {
+        try read_budget.check();
         for (node_list.items, 0..) |node, idx| {
+            try read_budget.check();
             var sum: f64 = beta;
             const neighbors = adj.get(node) orelse &[_]u64{};
             for (neighbors) |neighbor| {
@@ -2250,6 +2329,7 @@ pub fn executeKatzCentrality(allocator: std.mem.Allocator, store: *graph_store.G
 
     var rows = try allocator.alloc([]Value, n);
     for (node_list.items, 0..) |node_id, i| {
+        try read_budget.check();
         var row = try allocator.alloc(Value, 2);
         row[0] = safeU64ToValue(node_id);
         const score = current[i];
@@ -2301,6 +2381,7 @@ pub fn executeHITS(allocator: std.mem.Allocator, store: *graph_store.GraphStore,
 
     // Initialize scores
     for (node_list.items) |node| {
+        try read_budget.check();
         try hub.put(node, 1.0);
         try authority.put(node, 1.0);
     }
@@ -2328,6 +2409,7 @@ pub fn executeHITS(allocator: std.mem.Allocator, store: *graph_store.GraphStore,
     defer in_tmp.deinit(allocator);
 
     for (node_list.items) |node| {
+        try read_budget.check();
         out_tmp.clearRetainingCapacity();
         if ((try store.getOutgoingEdgeIdsOrError(node))) |edge_ids| {
             for (edge_ids) |eid| {
@@ -2355,6 +2437,7 @@ pub fn executeHITS(allocator: std.mem.Allocator, store: *graph_store.GraphStore,
     // Iterate
     var iteration: u32 = 0;
     while (iteration < max_iterations) : (iteration += 1) {
+        try read_budget.check();
         var new_authority = std.AutoHashMap(u64, f64).init(allocator);
         defer new_authority.deinit();
         var new_hub = std.AutoHashMap(u64, f64).init(allocator);
@@ -2362,6 +2445,7 @@ pub fn executeHITS(allocator: std.mem.Allocator, store: *graph_store.GraphStore,
 
         // Authority update: auth(p) = sum of hub(q) for all q pointing to p
         for (node_list.items) |node| {
+            try read_budget.check();
             var auth_sum: f64 = 0.0;
             if (incoming.get(node)) |in_nodes| {
                 for (in_nodes) |source| {
@@ -2373,6 +2457,7 @@ pub fn executeHITS(allocator: std.mem.Allocator, store: *graph_store.GraphStore,
 
         // Hub update: hub(p) = sum of auth(q) for all q that p points to
         for (node_list.items) |node| {
+            try read_budget.check();
             var hub_sum: f64 = 0.0;
             if (outgoing.get(node)) |out_nodes| {
                 for (out_nodes) |target| {
@@ -2386,6 +2471,7 @@ pub fn executeHITS(allocator: std.mem.Allocator, store: *graph_store.GraphStore,
         var auth_norm: f64 = 0.0;
         var hub_norm: f64 = 0.0;
         for (node_list.items) |node| {
+            try read_budget.check();
             const a = new_authority.get(node) orelse 0;
             const h = new_hub.get(node) orelse 0;
             auth_norm += a * a;
@@ -2398,6 +2484,7 @@ pub fn executeHITS(allocator: std.mem.Allocator, store: *graph_store.GraphStore,
 
         var max_diff: f64 = 0;
         for (node_list.items) |node| {
+            try read_budget.check();
             const new_auth = (new_authority.get(node) orelse 0) / auth_norm;
             const new_h = (new_hub.get(node) orelse 0) / hub_norm;
             const old_auth = authority.get(node) orelse 0;
@@ -2416,6 +2503,7 @@ pub fn executeHITS(allocator: std.mem.Allocator, store: *graph_store.GraphStore,
     // Return both hub and authority scores
     var rows = try allocator.alloc([]Value, node_list.items.len);
     for (node_list.items, 0..) |node_id, i| {
+        try read_budget.check();
         var row = try allocator.alloc(Value, 3);
         row[0] = safeU64ToValue(node_id);
         const hub_score = hub.get(node_id).?;
@@ -2450,6 +2538,7 @@ pub fn executeTriangleCounting(allocator: std.mem.Allocator, store: *graph_store
 
     // For each node, check pairs of neighbors using O(1) set lookup
     for (node_list.items) |node| {
+        try read_budget.check();
         const neighbors = try getNeighbors(store, node, allocator, scope);
         defer allocator.free(neighbors);
 
@@ -2459,6 +2548,7 @@ pub fn executeTriangleCounting(allocator: std.mem.Allocator, store: *graph_store
 
             const n1_set = neighbor_sets.getPtr(n1) orelse continue;
             for (neighbors[i + 1 ..]) |n2| {
+                try read_budget.check();
                 if (n2 <= n1) continue;
 
                 if (n1_set.contains(n2)) {
@@ -2492,6 +2582,7 @@ pub fn executeLocalClusteringCoefficient(allocator: std.mem.Allocator, store: *g
 
     var rows = try allocator.alloc([]Value, node_list.items.len);
     for (node_list.items, 0..) |node, idx| {
+        try read_budget.check();
         const neighbors = try getNeighbors(store, node, allocator, scope);
         defer allocator.free(neighbors);
 
@@ -2506,6 +2597,7 @@ pub fn executeLocalClusteringCoefficient(allocator: std.mem.Allocator, store: *g
             for (neighbors, 0..) |n1, i| {
                 const n1_set = neighbor_sets.getPtr(n1) orelse continue;
                 for (neighbors[i + 1 ..]) |n2| {
+                    try read_budget.check();
                     if (n1_set.contains(n2)) {
                         actual_triangles += 1;
                     }
@@ -2559,6 +2651,7 @@ pub fn executeKCore(allocator: std.mem.Allocator, store: *graph_store.GraphStore
     var node_id_to_index = std.AutoHashMap(u64, usize).init(allocator);
     defer node_id_to_index.deinit();
     for (node_list.items, 0..) |node, idx| {
+        try read_budget.check();
         try node_id_to_index.put(node, idx);
     }
 
@@ -2573,6 +2666,7 @@ pub fn executeKCore(allocator: std.mem.Allocator, store: *graph_store.GraphStore
     // Initialize degrees
     var max_deg: u32 = 0;
     for (node_list.items, 0..) |node, idx| {
+        try read_budget.check();
         const neighbors = adj.get(node) orelse &[_]u64{};
         deg[idx] = @intCast(neighbors.len);
         if (deg[idx] > max_deg) max_deg = deg[idx];
@@ -2617,6 +2711,7 @@ pub fn executeKCore(allocator: std.mem.Allocator, store: *graph_store.GraphStore
 
     // Batagelj-Zaversnik: process nodes in order of increasing degree
     for (0..n) |i| {
+        try read_budget.check();
         const v_idx = vert[i];
         core[v_idx] = deg[v_idx];
         const v_node = node_list.items[v_idx];
@@ -2646,6 +2741,7 @@ pub fn executeKCore(allocator: std.mem.Allocator, store: *graph_store.GraphStore
 
     var rows = try allocator.alloc([]Value, n);
     for (node_list.items, 0..) |node_id, idx| {
+        try read_budget.check();
         var row = try allocator.alloc(Value, 2);
         row[0] = safeU64ToValue(node_id);
         row[1] = Value{ .Int = @intCast(core[idx]) };

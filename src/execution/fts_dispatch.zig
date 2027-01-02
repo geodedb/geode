@@ -22,6 +22,7 @@
 /// pattern. The column is named `node` (not `node_id`) to match the
 /// spec-recommended `YIELD node, score` surface.
 const std = @import("std");
+const read_budget = @import("../read_budget.zig");
 const ast = @import("../gql/ast.zig");
 const graph_store = @import("../graph_store.zig");
 const value_types = @import("../value_types.zig");
@@ -111,6 +112,7 @@ fn refuseEncryptedFulltext(allocator: std.mem.Allocator, context: ExecutionConte
     const rows = try context.catalog.listIndexesForGraph(allocator, graph);
     defer allocator.free(rows);
     for (rows) |row| {
+        try read_budget.check();
         if (!std.mem.eql(u8, row.name, index_name)) continue;
         for (row.columns) |col| {
             if (fle_integration.fieldRequiresEncryption(row.table_name, col)) return error.IndexOnEncryptedField;
@@ -185,6 +187,7 @@ fn handleFtsSearch(
 
     const rows = try allocator.alloc([]Value, authorized.items.len);
     for (authorized.items, 0..) |hit, i| {
+        try read_budget.check();
         const row = try allocator.alloc(Value, 2);
         // FullTextIndex.SearchResult fields are `doc_id: u64` (== node id) and
         // `score: f64` (already widened from the engine's f32 in the facade).
@@ -470,6 +473,7 @@ fn filterAuthorizedHits(
     var authorized = try std.ArrayList(fulltext.FullTextIndex.SearchResult).initCapacity(allocator, hits.len);
     errdefer authorized.deinit(allocator);
     for (hits) |hit| {
+        try read_budget.check();
         var resident_node: ?graph_store.Node = null;
         {
             store.nodes.lockShardShared(hit.doc_id);
@@ -527,6 +531,7 @@ fn indexLabels(allocator: std.mem.Allocator, context: ExecutionContext, graph: [
         const rows = try context.catalog.listIndexesForGraph(allocator, graph);
         defer allocator.free(rows);
         for (rows) |row| {
+            try read_budget.check();
             if (!std.mem.eql(u8, row.name, index_name)) continue;
             try out.append(allocator, try allocator.dupe(u8, row.table_name));
         }
@@ -554,6 +559,7 @@ fn buildNodeScoreResult(
 
     const rows = try allocator.alloc([]Value, hits.len);
     for (hits, 0..) |hit, i| {
+        try read_budget.check();
         const row = try allocator.alloc(Value, 2);
         row[0] = Value{ .Int = @intCast(hit.doc_id) };
         row[1] = Value{ .Double = hit.score };

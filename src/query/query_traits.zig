@@ -1060,7 +1060,7 @@ pub fn explainOrProfileTargetRefused(program: *const ast.Program) bool {
 /// arm, which is built for queries.
 fn explainableTarget(stmt: *const ast.Statement) bool {
     return switch (stmt.*) {
-        .Query, .Union, .Intersect, .Except, .For => true,
+        .Query, .Union, .For => true,
         .Insert, .InsertValue, .Create, .Merge, .Delete => true,
         .Call => |*call| switch (call.*) {
             .Procedure => |proc| procedure_access.classifyCallProcedure(proc) == .read_only,
@@ -1127,7 +1127,6 @@ pub fn isStoreFreeQuery(q: *const ast.Query) bool {
     if (q.order_by != null) return false;
     if (q.limit != null or q.limit_param != null) return false;
     if (q.offset != null or q.offset_param != null) return false;
-    if (q.unwind_clause != null) return false;
     if (q.call_clause != null) return false;
     if (q.initial_call_subquery != null) return false;
     if (q.for_statement != null) return false;
@@ -1230,7 +1229,7 @@ pub fn isQueryMutating(q: *const ast.Query) bool {
 ///   - single literal label on the head node
 ///   - exactly one property equality with a parameter-or-literal value
 ///   - no WHERE / FILTER / WITH / CTE / GROUP BY / HAVING / ORDER BY /
-///     LIMIT / OFFSET / UNWIND / CALL / MERGE / FOR / chained query
+///     LIMIT / OFFSET / CALL / MERGE / FOR / chained query
 ///   - no mutations (caller should also check `isQueryMutating`)
 ///   - no OPTIONAL MATCH
 ///   - RETURN not DISTINCT
@@ -1247,7 +1246,6 @@ pub fn isPointReadQuery(q: *const ast.Query) bool {
     if (q.order_by != null) return false;
     if (q.limit != null) return false;
     if (q.offset != null) return false;
-    if (q.unwind_clause != null) return false;
     if (q.call_clause != null) return false;
     if (q.initial_call_subquery != null) return false;
     if (q.for_statement != null) return false;
