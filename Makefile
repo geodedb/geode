@@ -1295,7 +1295,7 @@ docker-test-singleton:
 	@if [ -x "./scripts/docker/test-ci.sh" ]; then \
 		./scripts/docker/test-ci.sh singleton || ($(MAKE) docker-down && exit 1); \
 	elif [ -x "./scripts/docker/test.sh" ]; then \
-		./scripts/docker/test.sh singleton || ($(MAKE) docker-down && exit 1); \
+		GEODE_DISPOSABLE_STACK=1 ./scripts/docker/test.sh singleton || ($(MAKE) docker-down && exit 1); \
 	else \
 		echo "Test script not found, running basic test..."; \
 		docker exec geode-singleton geode query "RETURN 1 AS x" --server 127.0.0.1:8443 --insecure || \
@@ -1312,7 +1312,7 @@ docker-test-distributed:
 	@if [ -x "./scripts/docker/test-ci.sh" ]; then \
 		./scripts/docker/test-ci.sh distributed || ($(MAKE) docker-down && exit 1); \
 	elif [ -x "./scripts/docker/test.sh" ]; then \
-		./scripts/docker/test.sh distributed || ($(MAKE) docker-down && exit 1); \
+		GEODE_DISPOSABLE_STACK=1 ./scripts/docker/test.sh distributed || ($(MAKE) docker-down && exit 1); \
 	else \
 		echo "Test script not found, running basic test..."; \
 		docker exec geode-leader geode query "RETURN 1 AS x" --server 127.0.0.1:8443 --insecure || \

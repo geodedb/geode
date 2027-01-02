@@ -5,6 +5,9 @@ const std = @import("std");
 // peer-initiated streams are capped separately to prevent resource exhaustion.
 pub const max_additional_streams_per_connection: u32 = 64;
 pub const max_total_streams_per_connection: u32 = max_additional_streams_per_connection + 1;
+/// Streams past the limit that are being told so.
+pub const max_refused_streams_per_connection: u32 = 16;
+const max_registered_streams = max_total_streams_per_connection + max_refused_streams_per_connection;
 
 // CANARY: REQ=PERF-P1-004; FEATURE="GlobalStreamThrottle"; ASPECT=ThreadExhaustionPrevention; STATUS=TESTED; OWNER=server; UPDATED=2026-04-10
 /// Default maximum number of concurrent stream handler threads across ALL
@@ -167,7 +170,7 @@ fn nowMonotonicNs() i128 {
 pub const ActiveStreamRegistry = struct {
     mu: std.Io.Mutex = std.Io.Mutex.init,
     len: usize = 0,
-    ids: [max_total_streams_per_connection]u64 = [_]u64{0} ** max_total_streams_per_connection,
+    ids: [max_registered_streams]u64 = [_]u64{0} ** max_registered_streams,
 
     pub fn register(self: *ActiveStreamRegistry, stream_id: u64) RegistryError!bool {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -243,7 +246,7 @@ test "ActiveStreamRegistry register and unregister" {
 
 test "ActiveStreamRegistry rejects when full" {
     var reg = ActiveStreamRegistry{};
-    for (0..max_total_streams_per_connection) |i| {
+    for (0..max_registered_streams) |i| {
         try std.testing.expect(try reg.register(@intCast(i + 100)));
     }
     try std.testing.expectError(error.StreamRegistryFull, reg.register(9999));

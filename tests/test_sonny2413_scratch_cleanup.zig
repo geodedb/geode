@@ -50,13 +50,14 @@ fn waitGone(path: []const u8, timeout_ms: u64) bool {
 /// Only paths this test's own child reported, under the temp root, are ever
 /// removed by the parent (and only to tidy up after a failed check).
 fn tidyReported(path: []const u8) void {
-    if (!std.mem.startsWith(u8, path, "/tmp/geode-test-")) return;
+    const parent = test_scratch.tempRoot() catch return;
+    if (!std.mem.startsWith(u8, path, parent) or std.mem.indexOf(u8, path, "/" ++ test_scratch.root_prefix) == null) return;
     const io = std.Io.Threaded.global_single_threaded.io();
     std.Io.Dir.cwd().deleteTree(io, path) catch {};
 }
 
 const Report = struct {
-    buf: [512]u8 = undefined,
+    buf: [1024]u8 = undefined,
     len: usize = 0,
 
     fn text(self: *const Report) []const u8 {
@@ -143,8 +144,13 @@ test "SONNY-2413 child entry (no-op unless re-executed as a child)" {
         try writeReport(data_dir);
         return;
     }
+    if (std.mem.eql(u8, mode, "root")) {
+        var scratch = try test_scratch.ScratchDir.create("root");
+        defer scratch.remove();
+        return writeReport(scratch.path());
+    }
     if (std.mem.eql(u8, mode, "killed")) {
-        var report_buf: [512]u8 = undefined;
+        var report_buf: [1024]u8 = undefined;
         // A scratch dir whose remove() never runs, and the default data dir
         // of a server (stopped first: a killed test leaves an orphan server
         // behind, which is a different leak).
@@ -179,7 +185,7 @@ fn expectGoneWithRoot(path: []const u8) !void {
         return error.ScratchDirLeaked;
     }
     const root = std.fs.path.dirname(path) orelse return error.NoScratchRoot;
-    try std.testing.expect(std.mem.startsWith(u8, root, test_scratch.temp_root ++ "/" ++ test_scratch.root_prefix));
+    try std.testing.expect(std.mem.eql(u8, std.fs.path.dirname(root).?, try test_scratch.tempRoot()));
     defer tidyReported(root);
     if (!waitGone(root, 10_000)) {
         std.debug.print("SONNY-2413: scratch root {s} survived its test process\n", .{root});
@@ -200,6 +206,59 @@ test "SONNY-2413: a test process killed with SIGKILL leaves no scratch dir behin
 
     try expectGoneWithRoot(scratch);
     try std.testing.expect(!pathExists(data_dir));
+}
+
+/// What a test process with this TMPDIR did: the scratch directory it made, or
+/// what it said when it failed. The caller owns it.
+fn withTmpDir(tmpdir: ?[]const u8) !struct { made: bool, text: []u8 } {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const report_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/report", .{tmp.sub_path});
+    defer gpa.free(report_path);
+    var env = try std.testing.environ.createMap(gpa);
+    defer env.deinit();
+    try env.put(child_mode_var, "root");
+    try env.put(child_report_var, report_path);
+    if (tmpdir) |t| try env.put("TMPDIR", t) else _ = env.swapRemove("TMPDIR");
+    const r = try std.process.run(gpa, std.testing.io, .{ .argv = &.{"/proc/self/exe"}, .environ_map = &env, .stdout_limit = .limited(1 << 20), .stderr_limit = .limited(1 << 20) });
+    gpa.free(r.stdout);
+    if (r.term != .exited or r.term.exited != 0) return .{ .made = false, .text = r.stderr };
+    gpa.free(r.stderr);
+    return .{ .made = true, .text = try tmp.dir.readFileAlloc(std.testing.io, "report", gpa, .limited(1024)) };
+}
+
+// CANARY: REQ=REQ-AUDIT-LIVE-TEST-TMPDIR; FEATURE="Test Infrastructure"; ASPECT=ScratchHonoursTmpDir; STATUS=TESTED; TEST=tests/test_sonny2413_scratch_cleanup.zig; OWNER=testing; UPDATED=2026-12-24
+test "scratch dirs are made in TMPDIR, in /tmp without it, and nowhere when it is unusable" {
+    if (childMode() != null) return error.SkipZigTest;
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(dir);
+    const slash = try std.fmt.allocPrint(gpa, "{s}/", .{dir});
+    defer gpa.free(slash);
+    const absent = try std.fmt.allocPrint(gpa, "{s}/absent", .{dir});
+    defer gpa.free(absent);
+
+    for ([_]?[]const u8{ dir, slash, null }) |tmpdir| {
+        const got = try withTmpDir(tmpdir);
+        defer gpa.free(got.text);
+        errdefer std.debug.print("TMPDIR={?s}: {s}\n", .{ tmpdir, got.text });
+        try std.testing.expect(got.made);
+        const root = std.fs.path.dirname(got.text).?;
+        try std.testing.expectEqualStrings(if (tmpdir == null) "/tmp" else dir, std.fs.path.dirname(root).?);
+        try std.testing.expect(std.mem.startsWith(u8, std.fs.path.basename(root), test_scratch.root_prefix));
+        try std.testing.expect(waitGone(root, 10_000));
+    }
+    for ([_][2][]const u8{ .{ "", "TMPDIR is \"\"" }, .{ "relative", "TMPDIR is \"relative\"" }, .{ absent, absent } }) |case| {
+        const got = try withTmpDir(case[0]);
+        defer gpa.free(got.text);
+        errdefer std.debug.print("TMPDIR={s}: {s}\n", .{ case[0], got.text });
+        try std.testing.expect(!got.made);
+        try std.testing.expect(std.mem.indexOf(u8, got.text, case[1]) != null);
+    }
 }
 
 /// Spawns a real server on `dir`, waits until it serves, and writes a node so
@@ -228,7 +287,7 @@ test "SONNY-2413: a scratch dir is removed after the server holding it stops" {
     const gpa = std.heap.smp_allocator;
     const live_before = test_scratch.liveCount();
 
-    var path_buf: [192]u8 = undefined;
+    var path_buf: [320]u8 = undefined;
     var path: []const u8 = undefined;
     {
         var scratch = try test_scratch.ScratchDir.create("success");
@@ -244,7 +303,7 @@ test "SONNY-2413: a scratch dir is removed after the server holding it stops" {
     try std.testing.expectEqual(live_before, test_scratch.liveCount());
 }
 
-fn failAfterServing(gpa: std.mem.Allocator, path_buf: *[192]u8, path: *[]const u8) !void {
+fn failAfterServing(gpa: std.mem.Allocator, path_buf: *[320]u8, path: *[]const u8) !void {
     var scratch = try test_scratch.ScratchDir.create("error");
     defer scratch.remove();
     path.* = try std.fmt.bufPrint(path_buf, "{s}", .{scratch.path()});
@@ -259,7 +318,7 @@ test "SONNY-2413: a scratch dir is removed when the test using it fails" {
     const gpa = std.heap.smp_allocator;
     const live_before = test_scratch.liveCount();
 
-    var path_buf: [192]u8 = undefined;
+    var path_buf: [320]u8 = undefined;
     var path: []const u8 = "";
     try std.testing.expectError(error.InjectedFailure, failAfterServing(gpa, &path_buf, &path));
     try std.testing.expect(path.len > 0);
@@ -276,7 +335,7 @@ test "SONNY-2413: the reaper removes the scratch root once its owner's pipe clos
     defer std.testing.allocator.free(dir);
     const io = std.testing.io;
     try std.Io.Dir.cwd().createDirPath(io, dir);
-    var file_buf: [256]u8 = undefined;
+    var file_buf: [400]u8 = undefined;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&file_buf, "{s}/f", .{dir}), .data = "x" });
 
     var reaper = try test_scratch.startReaper(io, dir);

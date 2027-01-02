@@ -594,7 +594,7 @@ const PatternWalk = struct {
                 // visible, and its type's RLS policies allow it (SONNY-2679).
                 if (!self.scope.edgeWalkable(self.store, edge)) continue;
                 if (hop.rel.props) |props| {
-                    if (!try nodeMatchesProperties(pattern_helpers.edgeOwner(edge), edge.properties, props, env, self.allocator)) continue;
+                    if (!try nodeMatchesProperties(pattern_helpers.edgeOwner(&edge), edge.properties, props, env, self.allocator)) continue;
                 }
                 if (bound_rel) |v| if (v.Edge.id != edge.id) continue;
                 const far_id = if (side == 0) edge.to_id else edge.from_id;
@@ -663,7 +663,7 @@ const PatternWalk = struct {
                 };
                 if (!typeAllowed(hop.rel.types, e.label)) edges_ok = false;
                 if (edges_ok) if (hop.rel.props) |props| {
-                    if (!try nodeMatchesProperties(pattern_helpers.edgeOwner(e), e.properties, props, env, self.allocator)) edges_ok = false;
+                    if (!try nodeMatchesProperties(pattern_helpers.edgeOwner(&e), e.properties, props, env, self.allocator)) edges_ok = false;
                 };
                 if (!edges_ok) break;
             }

@@ -28,9 +28,11 @@ const geode_test_bin = @import("geode_test_bin");
 const builtin = @import("builtin");
 const testing = std.testing;
 const geode = @import("geode");
+const schema = @import("schema");
 const grpc = @import("grpc_impl").impl;
 const util = @import("proto_test_util.zig");
 const fx = @import("sonny738_r12_grpc_fixture.zig");
+const undo = @import("audit_txn_undo_fixture.zig");
 
 const graph_store = geode.graph_store;
 
@@ -89,6 +91,172 @@ test "SONNY-3032: over gRPC a client that begins, writes and walks away: after t
     try testing.expect(f.sessions.reaped_total.load(.acquire) >= 1);
     // A session with no transaction is not closed by the transaction timeout.
     try testing.expect(f.sessions.getEntry(a) != null);
+}
+
+// CANARY: REQ=REQ-AUDIT-2026-12-22-TXN-TIMEOUT; FEATURE="Transactions"; ASPECT=GrpcTransactionTimeout; STATUS=TESTED; TEST=tests/test_sonny3032_grpc_session_expiry.zig; OWNER=transport; UPDATED=2026-12-22
+test "over gRPC a transaction open for transaction_timeout_ms ends however busy its client is, an unpulled result's too, but not a request" {
+    var f: fx.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const ga = f.ga();
+    f.sessions.config.idle_in_transaction_timeout_ms = 0;
+    f.sessions.config.session_idle_timeout_ms = 0;
+    f.sessions.config.transaction_timeout_ms = 400;
+    const a = try f.session("a");
+    try fx.expectRuns(ga, a, "CREATE (:K {v: 1})");
+
+    // Busy: each request renews the idle clock, not this one.
+    var b = try f.session("b1");
+    try fx.begin(ga, b);
+    try fx.expectRuns(ga, b, "MATCH (k:K) SET k.v = 2");
+    const began = grpc.monoMillis();
+    while (grpc.monoMillis() - began < 5000) : (fx.sleepMs(20)) if (try fx.outcome(ga, b, "RETURN 1")) |code| {
+        try testing.expectEqualStrings("28000", code);
+        break;
+    };
+    try testing.expect(grpc.monoMillis() - began >= 350);
+    try testing.expect(f.sessions.getEntry(b) == null);
+    try testing.expect(!(try fx.commit(ga, b)));
+    try fx.expectRuns(ga, a, "MATCH (k:K) SET k.v = 3");
+
+    // A COMMIT in time stays; the session outlives the limit, and its next
+    // transaction has the whole time again.
+    b = try f.session("b2");
+    try fx.begin(ga, b);
+    try fx.expectRuns(ga, b, "MATCH (k:K) SET k.v = 4");
+    try testing.expect(try fx.commit(ga, b));
+    fx.sleepMs(500);
+    try testing.expectEqual(@as(usize, 0), f.sessions.reap(grpc.monoMillis()));
+    try fx.begin(ga, b);
+    try fx.expectRuns(ga, b, "MATCH (k:K) SET k.v = 5");
+    try testing.expect(try fx.commit(ga, b));
+    // One too late fails, and nothing of it is kept.
+    try fx.begin(ga, b);
+    try fx.expectRuns(ga, b, "MATCH (k:K) SET k.v = 6");
+    fx.sleepMs(500);
+    try testing.expect(!(try fx.commit(ga, b)));
+    try undo.expectRows(ga, a, "MATCH (k:K) RETURN k.v", "5");
+
+    // A request that runs past the limit is not ended; the reaper ends the
+    // next pause, whatever the client has yet to pull.
+    b = try f.session("b3");
+    try fx.begin(ga, b);
+    try fx.expectRuns(ga, b, "MATCH (k:K) SET k.v = 7");
+    try fx.expectRuns(ga, b, "MATCH (k:K) RETURN k.v");
+    const held = f.sessions.acquire(b) orelse return error.SessionMissing;
+    fx.sleepMs(500);
+    try testing.expectEqual(@as(usize, 0), f.sessions.reap(grpc.monoMillis()));
+    try testing.expect(held.state.in_txn);
+    try testing.expect(held.state.active_result);
+    f.sessions.release(held);
+    try testing.expectEqual(@as(usize, 1), f.sessions.reap(grpc.monoMillis()));
+    try undo.expectRows(ga, a, "MATCH (k:K) RETURN k.v", "5");
+
+    // Off, a transaction may stay open.
+    f.sessions.config.transaction_timeout_ms = 0;
+    b = try f.session("b4");
+    try fx.begin(ga, b);
+    try fx.expectRuns(ga, b, "MATCH (k:K) SET k.v = 8");
+    fx.sleepMs(500);
+    try testing.expectEqual(@as(usize, 0), f.sessions.reap(grpc.monoMillis()));
+    try testing.expect(try fx.commit(ga, b));
+}
+
+/// The error a Pull is answered with, or null for a page.
+fn pullError(ga: std.mem.Allocator, session: []const u8) !?schema.Error {
+    const req = try fx.encodeProto(ga, schema.PullRequest{ .session_id = session, .page_size = 1 });
+    const pull = try fx.decodeProto(schema.PullResponse, ga, try grpc.handlePull(req, ga));
+    return switch (pull.response.?.payload.?) {
+        .@"error" => |e| e,
+        else => null,
+    };
+}
+
+/// The error of the last message a stream pushed.
+const Sent = struct {
+    ga: std.mem.Allocator,
+    err: ?schema.Error = null,
+
+    fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
+        const self: *Sent = @ptrCast(@alignCast(ctx));
+        const resp = try fx.decodeProto(schema.ExecutionResponse, self.ga, try self.ga.dupe(u8, bytes));
+        self.err = switch (resp.payload.?) {
+            .@"error" => |e| e,
+            else => null,
+        };
+    }
+};
+
+fn expectError(got: ?schema.Error, code: []const u8, names: []const u8) !void {
+    const e = got orelse return error.ExpectedRefusal;
+    if (std.mem.eql(u8, code, e.code) and std.mem.indexOf(u8, e.message, names) != null) return;
+    std.debug.print("{s} {s}, want {s} naming {s}\n", .{ e.code, e.message, code, names });
+    return error.UnexpectedAnswer;
+}
+
+// CANARY: REQ=REQ-AUDIT-2026-12-22-TIMEOUT-NAMED; FEATURE="GrpcSessionLifetime"; ASPECT=ClosedSessionReason; STATUS=TESTED; TEST=tests/test_sonny3032_grpc_session_expiry.zig; OWNER=transport; UPDATED=2026-12-23
+test "over gRPC no page follows a timeout, and the answer names it" {
+    var f: fx.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const ga = f.ga();
+    const cfg = &f.sessions.config;
+    cfg.idle_in_transaction_timeout_ms = 0;
+    cfg.session_idle_timeout_ms = 0;
+    const a = try f.session("a");
+    for (0..3) |_| try fx.expectRuns(ga, a, "CREATE (:K {v: 1})");
+    const Case = struct { names: []const u8, reaps: bool };
+    for ([_]Case{
+        .{ .names = "--transaction-timeout", .reaps = false },
+        .{ .names = "--transaction-timeout", .reaps = true },
+        .{ .names = "--idle-in-transaction-timeout", .reaps = true },
+        .{ .names = "--grpc-session-idle-timeout", .reaps = true },
+    }) |c| {
+        // The store frees its own when it closes the session.
+        const s = try ga.dupe(u8, try f.session("s"));
+        try fx.begin(ga, s);
+        try fx.expectRuns(ga, s, "MATCH (k:K) SET k.v = 2");
+        try fx.expectRuns(ga, s, "MATCH (k:K) RETURN k.v");
+        try testing.expect(try pullError(ga, s) == null);
+        const limit = if (std.mem.eql(u8, c.names, "--transaction-timeout")) &cfg.transaction_timeout_ms else if (std.mem.eql(u8, c.names, "--grpc-session-idle-timeout")) &cfg.session_idle_timeout_ms else &cfg.idle_in_transaction_timeout_ms;
+        limit.* = 50;
+        defer limit.* = 0;
+        try fx.expectRuns(ga, a, "RETURN 1");
+        fx.sleepMs(60);
+        if (c.reaps) {
+            const held = f.sessions.acquire(a).?;
+            defer f.sessions.release(held);
+            try testing.expectEqual(@as(usize, 1), f.sessions.reap(grpc.monoMillis()));
+        }
+        try expectError(try pullError(ga, s), "28000", c.names);
+        try expectError(try fx.expectRefused(ga, s, "RETURN 1", "28000"), "28000", c.names);
+        const req = try fx.encodeProto(ga, schema.CommitRequest{ .session_id = s });
+        const commit = try fx.decodeProto(schema.CommitResponse, ga, try grpc.handleCommit(req, ga));
+        try testing.expect(!commit.success);
+        try expectError(commit.@"error", "28000", c.names);
+        limit.* = 0;
+        try undo.expectRows(ga, a, "MATCH (k:K) RETURN sum(k.v)", "3");
+    }
+    try expectError(try pullError(ga, "no such session"), "28000", "Unknown session");
+
+    // Another request holds the session: it stays, without its transaction.
+    const s = try f.session("s");
+    try fx.begin(ga, s);
+    try fx.expectRuns(ga, s, "MATCH (k:K) SET k.v = 2");
+    try fx.expectRuns(ga, s, "MATCH (k:K) RETURN k.v");
+    try testing.expect(try pullError(ga, s) == null);
+    const held = f.sessions.acquire(s).?;
+    cfg.transaction_timeout_ms = 50;
+    fx.sleepMs(60);
+    try expectError(try pullError(ga, s), "25P02", "aborted");
+    // A stream that was pushing the result says so too.
+    var sent: Sent = .{ .ga = ga };
+    try testing.expectEqual(.no_result, grpc.pushResultPages(held, held.result_epoch, .{ .ctx = &sent, .writeFn = Sent.write }, ga));
+    try expectError(sent.err, "25P02", "aborted");
+    f.sessions.release(held);
+    try undo.expectRows(ga, a, "MATCH (k:K) RETURN sum(k.v)", "3");
+    try testing.expect(try fx.rollback(ga, s));
+    try expectError(try pullError(ga, s), "02000", "result");
 }
 
 test "SONNY-3032: the reaper closes a session idle past session_idle_timeout_ms, never one a request holds" {

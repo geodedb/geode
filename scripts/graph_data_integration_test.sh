@@ -1,288 +1,143 @@
 #!/usr/bin/env bash
-# Comprehensive Graph Data Integration Tests for Geode
-# Tests actual graph database functionality: vertex/edge creation, properties, traversal, etc.
-
-set -e
-
-echo "=== Geode Graph Data Integration Tests ==="
-echo
-
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
-
-TESTS_PASSED=0
-TESTS_FAILED=0
-
-# Test function
-run_test() {
-    local name="$1"
-    local cmd="$2"
-    local expected_pattern="$3"
-
-    echo -n "Testing $name... "
-    if eval "$cmd" 2>&1 | grep -q "$expected_pattern"; then
-        echo -e "${GREEN}PASS${NC}"
-        ((TESTS_PASSED++))
-    else
-        echo -e "${RED}FAIL${NC}"
-        echo "  Command: $cmd"
-        echo "  Expected: $expected_pattern"
-        echo "  Output:"
-        eval "$cmd" 2>&1 | head -3 | sed 's/^/    /'
-        ((TESTS_FAILED++))
-    fi
-}
-
-# Build first
-echo "Building Geode..."
-make build > /dev/null 2>&1
-
-echo -e "${BLUE}=== Data Cleanup (Start Fresh) ===${NC}"
-
-run_test "Delete all existing data" \
-    "./zig-out/bin/geode query 'MATCH (n) DETACH DELETE n' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-echo
-
-echo -e "${BLUE}=== Vertex Creation Tests ===${NC}"
-
-run_test "Create simple vertex" \
-    "./zig-out/bin/geode query 'CREATE (n)' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-run_test "Create vertex with label" \
-    "./zig-out/bin/geode query 'CREATE (p:Person)' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-run_test "Create vertex with properties" \
-    "./zig-out/bin/geode query 'CREATE (p:Person {name: \"Alice\", age: 30})' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-run_test "Create vertex with multiple labels" \
-    "./zig-out/bin/geode query 'CREATE (p:Person:Employee {name: \"Bob\", age: 25, department: \"Engineering\"})' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-run_test "Create vertex with complex properties" \
-    "./zig-out/bin/geode query 'CREATE (c:Company {name: \"TechCorp\", founded: 2010, employees: 500, active: true})' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-echo
-
-echo -e "${BLUE}=== Vertex Query Tests ===${NC}"
-
-run_test "Count all vertices" \
-    "./zig-out/bin/geode query 'MATCH (n) RETURN count(n) AS total' --server 127.0.0.1:3141 --insecure" \
-    "total"
-
-run_test "Find vertices by label" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) RETURN count(p) AS person_count' --server 127.0.0.1:3141 --insecure" \
-    "person_count"
-
-run_test "Find vertex by property" \
-    "./zig-out/bin/geode query 'MATCH (p:Person {name: \"Alice\"}) RETURN p.name AS name' --server 127.0.0.1:3141 --insecure" \
-    "Alice"
-
-run_test "Find vertices with property filter" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) WHERE p.age > 25 RETURN p.name AS name' --server 127.0.0.1:3141 --insecure" \
-    "name"
-
-run_test "Return vertex properties" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY p.name' --server 127.0.0.1:3141 --insecure" \
-    "name.*age"
-
-echo
-
-echo -e "${BLUE}=== Edge Creation Tests ===${NC}"
-
-run_test "Create simple edge" \
-    "./zig-out/bin/geode query 'MATCH (a:Person {name: \"Alice\"}), (b:Person {name: \"Bob\"}) CREATE (a)-[:KNOWS]->(b)' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-run_test "Create edge with properties" \
-    "./zig-out/bin/geode query 'MATCH (p:Person {name: \"Alice\"}), (c:Company {name: \"TechCorp\"}) CREATE (p)-[:WORKS_AT {since: 2020, position: \"Engineer\"}]->(c)' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-run_test "Create bidirectional relationship" \
-    "./zig-out/bin/geode query 'MATCH (a:Person {name: \"Alice\"}), (b:Person {name: \"Bob\"}) CREATE (a)-[:COLLABORATES_WITH]->(b), (b)-[:COLLABORATES_WITH]->(a)' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-echo
-
-echo -e "${BLUE}=== Edge Query Tests ===${NC}"
-
-run_test "Find relationships" \
-    "./zig-out/bin/geode query 'MATCH (a)-[r:KNOWS]->(b) RETURN a.name AS from_name, b.name AS to_name' --server 127.0.0.1:3141 --insecure" \
-    "from_name.*to_name"
-
-run_test "Find relationships with properties" \
-    "./zig-out/bin/geode query 'MATCH (p)-[r:WORKS_AT]->(c) RETURN p.name AS person, c.name AS company, r.position AS role' --server 127.0.0.1:3141 --insecure" \
-    "person.*company.*role"
-
-run_test "Count relationships" \
-    "./zig-out/bin/geode query 'MATCH ()-[r]->() RETURN count(r) AS total_edges' --server 127.0.0.1:3141 --insecure" \
-    "total_edges"
-
-run_test "Find relationship types" \
-    "./zig-out/bin/geode query 'MATCH ()-[r]->() RETURN DISTINCT type(r) AS relationship_type' --server 127.0.0.1:3141 --insecure" \
-    "relationship_type"
-
-echo
-
-echo -e "${BLUE}=== Graph Traversal Tests ===${NC}"
-
-# Add more data for traversal
-echo "Setting up additional test data..."
-./zig-out/bin/geode query 'CREATE (charlie:Person {name: "Charlie", age: 35})' --server 127.0.0.1:3141 --insecure > /dev/null 2>&1
-./zig-out/bin/geode query 'CREATE (diana:Person {name: "Diana", age: 28})' --server 127.0.0.1:3141 --insecure > /dev/null 2>&1
-./zig-out/bin/geode query 'MATCH (b:Person {name: "Bob"}), (c:Person {name: "Charlie"}) CREATE (b)-[:KNOWS]->(c)' --server 127.0.0.1:3141 --insecure > /dev/null 2>&1
-./zig-out/bin/geode query 'MATCH (c:Person {name: "Charlie"}), (d:Person {name: "Diana"}) CREATE (c)-[:KNOWS]->(d)' --server 127.0.0.1:3141 --insecure > /dev/null 2>&1
-
-run_test "Simple path traversal" \
-    "./zig-out/bin/geode query 'MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.name AS from_person, b.name AS to_person' --server 127.0.0.1:3141 --insecure" \
-    "from_person.*to_person"
-
-run_test "Two-hop traversal" \
-    "./zig-out/bin/geode query 'MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person) RETURN a.name AS start, b.name AS middle, c.name AS end' --server 127.0.0.1:3141 --insecure" \
-    "start.*middle.*end"
-
-run_test "Variable length path" \
-    "./zig-out/bin/geode query 'MATCH (a:Person)-[:KNOWS*1..2]->(b:Person) RETURN DISTINCT a.name AS from_person, b.name AS to_person' --server 127.0.0.1:3141 --insecure" \
-    "from_person.*to_person"
-
-run_test "Find all connections" \
-    "./zig-out/bin/geode query 'MATCH (a:Person)-[*]->(b:Person) WHERE a <> b RETURN DISTINCT a.name AS person1, b.name AS person2' --server 127.0.0.1:3141 --insecure" \
-    "person1.*person2"
-
-echo
-
-echo -e "${BLUE}=== Complex Graph Patterns ===${NC}"
-
-run_test "Find mutual connections" \
-    "./zig-out/bin/geode query 'MATCH (a:Person)-[:COLLABORATES_WITH]->(b:Person), (b)-[:COLLABORATES_WITH]->(a) RETURN a.name AS person1, b.name AS person2' --server 127.0.0.1:3141 --insecure" \
-    "person1.*person2"
-
-run_test "Find people who work at the same company" \
-    "./zig-out/bin/geode query 'MATCH (p1:Person)-[:WORKS_AT]->(c:Company)<-[:WORKS_AT]-(p2:Person) WHERE p1 <> p2 RETURN p1.name AS person1, p2.name AS person2, c.name AS company' --server 127.0.0.1:3141 --insecure" \
-    "person1.*person2.*company"
-
-run_test "Find isolated vertices" \
-    "./zig-out/bin/geode query 'MATCH (n) WHERE NOT (n)--() RETURN n AS isolated' --server 127.0.0.1:3141 --insecure" \
-    "isolated"
-
-run_test "Find vertices with specific degree" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) RETURN p.name AS person, size((p)--()) AS degree ORDER BY degree DESC' --server 127.0.0.1:3141 --insecure" \
-    "person.*degree"
-
-echo
-
-echo -e "${BLUE}=== Data Modification Tests ===${NC}"
-
-run_test "Update vertex property" \
-    "./zig-out/bin/geode query 'MATCH (p:Person {name: \"Alice\"}) SET p.age = 31' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-run_test "Add vertex property" \
-    "./zig-out/bin/geode query 'MATCH (p:Person {name: \"Bob\"}) SET p.city = \"San Francisco\"' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-run_test "Update edge property" \
-    "./zig-out/bin/geode query 'MATCH (a)-[r:WORKS_AT]->(c) SET r.salary = 75000' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-run_test "Verify property updates" \
-    "./zig-out/bin/geode query 'MATCH (p:Person {name: \"Alice\"}) RETURN p.age AS updated_age' --server 127.0.0.1:3141 --insecure" \
-    "31"
-
-echo
-
-echo -e "${BLUE}=== Data Deletion Tests ===${NC}"
-
-run_test "Delete specific edge" \
-    "./zig-out/bin/geode query 'MATCH (a:Person {name: \"Alice\"})-[r:COLLABORATES_WITH]->(b:Person) DELETE r' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-run_test "Delete vertex with edges" \
-    "./zig-out/bin/geode query 'MATCH (p:Person {name: \"Diana\"}) DETACH DELETE p' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-run_test "Verify deletion" \
-    "./zig-out/bin/geode query 'MATCH (p:Person {name: \"Diana\"}) RETURN count(p) AS diana_count' --server 127.0.0.1:3141 --insecure" \
-    '"diana_count":0'
-
-echo
-
-echo -e "${BLUE}=== Aggregation and Analytics ===${NC}"
-
-run_test "Count vertices by label" \
-    "./zig-out/bin/geode query 'MATCH (n) RETURN labels(n) AS label, count(n) AS count ORDER BY count DESC' --server 127.0.0.1:3141 --insecure" \
-    "label.*count"
-
-run_test "Average age of people" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) WHERE p.age IS NOT NULL RETURN avg(p.age) AS avg_age' --server 127.0.0.1:3141 --insecure" \
-    "avg_age"
-
-run_test "Find oldest and youngest person" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) WHERE p.age IS NOT NULL RETURN min(p.age) AS youngest, max(p.age) AS oldest' --server 127.0.0.1:3141 --insecure" \
-    "youngest.*oldest"
-
-run_test "Relationship type distribution" \
-    "./zig-out/bin/geode query 'MATCH ()-[r]->() RETURN type(r) AS rel_type, count(r) AS count ORDER BY count DESC' --server 127.0.0.1:3141 --insecure" \
-    "rel_type.*count"
-
-echo
-
-echo -e "${BLUE}=== Error Handling Tests ===${NC}"
-
-run_test "Query non-existent vertex" \
-    "./zig-out/bin/geode query 'MATCH (p:Person {name: \"NonExistent\"}) RETURN p.name AS name' --server 127.0.0.1:3141 --insecure" \
-    '{"columns":\[.*\],"rows":\[\]}'
-
-run_test "Invalid property access" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) RETURN p.nonexistent_property AS prop' --server 127.0.0.1:3141 --insecure" \
-    "prop.*null"
-
-run_test "Type mismatch in comparison" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) WHERE p.age = \"not_a_number\" RETURN p.name AS name' --server 127.0.0.1:3141 --insecure" \
-    '{"columns":\[.*\],"rows":\[\]}'
-
-echo
-
-echo -e "${BLUE}=== Final Cleanup ===${NC}"
-
-run_test "Clean up all test data" \
-    "./zig-out/bin/geode query 'MATCH (n) DETACH DELETE n' --server 127.0.0.1:3141 --insecure" \
-    "status_class.*00000"
-
-run_test "Verify cleanup" \
-    "./zig-out/bin/geode query 'MATCH (n) RETURN count(n) AS remaining_nodes' --server 127.0.0.1:3141 --insecure" \
-    '"remaining_nodes":0'
-
-echo
-
-# Summary
-echo -e "${BLUE}=== Summary ===${NC}"
-echo "Tests passed: $TESTS_PASSED"
-echo "Tests failed: $TESTS_FAILED"
-echo "Total tests: $((TESTS_PASSED + TESTS_FAILED))"
-
-if [ $TESTS_FAILED -eq 0 ]; then
-    echo -e "${GREEN}All graph data integration tests passed! 🎉${NC}"
-    echo
-    echo "Successfully tested:"
-    echo "  ✓ Vertex creation with labels and properties"
-    echo "  ✓ Edge creation with properties and relationships"
-    echo "  ✓ Graph traversal and pattern matching"
-    echo "  ✓ Complex graph queries and analytics"
-    echo "  ✓ Data modification and deletion"
-    echo "  ✓ Error handling and edge cases"
-    echo "  ✓ Aggregation and graph analysis"
-    exit 0
-else
-    echo -e "${RED}Some tests failed - review and fix issues${NC}"
-    exit 1
-fi
+# Graph data: vertices, edges, properties, traversal, aggregation, deletion.
+# Every check compares the returned values, or the GQLSTATE of a statement that
+# must be refused, against a throwaway server. Expectations follow ISO/IEC
+# 39075 and the documentation: treat a failure as a defect.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+# shellcheck source=scripts/lib/throwaway_server.sh
+source scripts/lib/throwaway_server.sh
+# shellcheck source=tests/lib/rows.sh
+source tests/lib/rows.sh
+
+make build >/dev/null
+start_throwaway_server
+
+nodes="MATCH (n) RETURN count(n) AS total"
+edges="MATCH ()-[r]->() RETURN count(r) AS total"
+
+echo "== Vertex creation"
+check_write "delete on an empty graph" "MATCH (n) DETACH DELETE n" "$nodes" '[{"total":0}]'
+check_write "simple vertex" "CREATE (n)" "$nodes" '[{"total":1}]'
+check_write "vertex with label" "CREATE (p:Person)" "$nodes" '[{"total":2}]'
+check_write "vertex with properties" "CREATE (p:Person {name: 'Alice', age: 30})" "$nodes" '[{"total":3}]'
+check_write "vertex with two labels" \
+    "CREATE (p:Person:Employee {name: 'Bob', age: 25, department: 'Engineering'})" \
+    "MATCH (p:Employee) RETURN p.name AS name, p.department AS department" \
+    '[{"name":"Bob","department":"Engineering"}]'
+check_write "vertex with several property types" \
+    "CREATE (c:Company {name: 'TechCorp', founded: 2010, employees: 500, active: true})" \
+    "MATCH (c:Company) RETURN c.founded AS founded, c.employees AS employees, c.active AS active" \
+    '[{"founded":2010,"employees":500,"active":true}]'
+
+echo "== Vertex queries"
+check_rows "count all vertices" "$nodes" '[{"total":5}]'
+check_rows "find by label" "MATCH (p:Person) RETURN count(p) AS person_count" '[{"person_count":3}]'
+check_rows "find by property" "MATCH (p:Person {name: 'Alice'}) RETURN p.name AS name" '[{"name":"Alice"}]'
+check_rows "property comparison" "MATCH (p:Person) WHERE p.age > 25 RETURN p.name AS name" '[{"name":"Alice"}]'
+check_rows "return properties in order" \
+    "MATCH (p:Person) WHERE p.name IS NOT NULL RETURN p.name AS name, p.age AS age ORDER BY p.name" \
+    '[{"name":"Alice","age":30},{"name":"Bob","age":25}]'
+
+echo "== Edge creation"
+check_write "simple edge" \
+    "MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Bob'}) CREATE (a)-[:KNOWS]->(b)" \
+    "$edges" '[{"total":1}]'
+check_write "edge with properties" \
+    "MATCH (p:Person {name: 'Alice'}), (c:Company {name: 'TechCorp'}) CREATE (p)-[:WORKS_AT {since: 2020, position: 'Engineer'}]->(c)" \
+    "MATCH ()-[r:WORKS_AT]->() RETURN r.since AS since, r.position AS position" \
+    '[{"since":2020,"position":"Engineer"}]'
+check_write "edges in both directions" \
+    "MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Bob'}) CREATE (a)-[:COLLABORATES_WITH]->(b), (b)-[:COLLABORATES_WITH]->(a)" \
+    "$edges" '[{"total":4}]'
+
+echo "== Edge queries"
+check_rows "find relationships" \
+    "MATCH (a)-[r:KNOWS]->(b) RETURN a.name AS from_name, b.name AS to_name" \
+    '[{"from_name":"Alice","to_name":"Bob"}]'
+check_rows "relationship properties" \
+    "MATCH (p)-[r:WORKS_AT]->(c) RETURN p.name AS person, c.name AS company, r.position AS role" \
+    '[{"person":"Alice","company":"TechCorp","role":"Engineer"}]'
+check_rows "count relationships" "$edges" '[{"total":4}]'
+check_row_set "relationship types" "MATCH ()-[r]->() RETURN DISTINCT type(r) AS rel_type" \
+    '{"rel_type":"KNOWS"}' '{"rel_type":"WORKS_AT"}' '{"rel_type":"COLLABORATES_WITH"}'
+
+echo "== Traversal"
+for statement in \
+    "CREATE (:Person {name: 'Charlie', age: 35})" \
+    "CREATE (:Person {name: 'Diana', age: 28})" \
+    "MATCH (b:Person {name: 'Bob'}), (c:Person {name: 'Charlie'}) CREATE (b)-[:KNOWS]->(c)" \
+    "MATCH (c:Person {name: 'Charlie'}), (d:Person {name: 'Diana'}) CREATE (c)-[:KNOWS]->(d)" \
+    "MATCH (b:Person {name: 'Bob'}), (c:Company) CREATE (b)-[:WORKS_AT]->(c)"; do
+    gq "$statement" >/dev/null 2>&1
+done
+
+check_row_set "one hop" \
+    "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.name AS source, b.name AS target" \
+    '{"source":"Alice","target":"Bob"}' '{"source":"Bob","target":"Charlie"}' \
+    '{"source":"Charlie","target":"Diana"}'
+check_row_set "two hops" \
+    "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person) RETURN a.name AS first_name, b.name AS second_name, c.name AS third_name" \
+    '{"first_name":"Alice","second_name":"Bob","third_name":"Charlie"}' \
+    '{"first_name":"Bob","second_name":"Charlie","third_name":"Diana"}'
+check_row_set "one or two hops" \
+    "MATCH (a:Person)-[:KNOWS]->{1,2}(b:Person) RETURN DISTINCT a.name AS source, b.name AS target" \
+    '{"source":"Alice","target":"Bob"}' '{"source":"Alice","target":"Charlie"}' \
+    '{"source":"Bob","target":"Charlie"}' '{"source":"Bob","target":"Diana"}' \
+    '{"source":"Charlie","target":"Diana"}'
+check_rows "reachable pairs" \
+    "MATCH (a:Person)-[]->{1,4}(b:Person) WHERE a <> b RETURN DISTINCT a.name AS source, b.name AS target NEXT RETURN count(*) AS pairs" \
+    '[{"pairs":7}]'
+
+echo "== Patterns"
+check_row_set "mutual connections" \
+    "MATCH (a:Person)-[:COLLABORATES_WITH]->(b:Person), (b)-[:COLLABORATES_WITH]->(a) RETURN a.name AS person1, b.name AS person2" \
+    '{"person1":"Alice","person2":"Bob"}' '{"person1":"Bob","person2":"Alice"}'
+check_row_set "same employer" \
+    "MATCH (p1:Person)-[:WORKS_AT]->(c:Company)<-[:WORKS_AT]-(p2:Person) WHERE p1 <> p2 RETURN p1.name AS person1, p2.name AS person2, c.name AS company" \
+    '{"person1":"Alice","person2":"Bob","company":"TechCorp"}' \
+    '{"person1":"Bob","person2":"Alice","company":"TechCorp"}'
+check_rows "isolated vertices" \
+    "MATCH (n) WHERE NOT EXISTS { MATCH (n)-[]-() } RETURN count(n) AS isolated" '[{"isolated":2}]'
+check_rows "degree of each person" \
+    "MATCH (p:Person)-[r]-() RETURN p.name AS person, count(r) AS degree GROUP BY person ORDER BY person" \
+    '[{"person":"Alice","degree":4},{"person":"Bob","degree":5},{"person":"Charlie","degree":2},{"person":"Diana","degree":1}]'
+
+echo "== Modification"
+alice="MATCH (p:Person {name: 'Alice'})"
+check_write "update vertex property" "$alice SET p.age = 31" "$alice RETURN p.age AS age" '[{"age":31}]'
+check_write "add vertex property" "MATCH (p:Person {name: 'Bob'}) SET p.city = 'San Francisco'" \
+    "MATCH (p:Person {name: 'Bob'}) RETURN p.city AS city" '[{"city":"San Francisco"}]'
+check_write "update edge property" "MATCH (a)-[r:WORKS_AT]->(c) SET r.salary = 75000" \
+    "MATCH ()-[r:WORKS_AT]->() WHERE r.salary = 75000 RETURN count(r) AS total" '[{"total":2}]'
+
+echo "== Deletion"
+check_write "delete one edge" "$alice MATCH (p)-[r:COLLABORATES_WITH]->() DELETE r" \
+    "MATCH ()-[r:COLLABORATES_WITH]->() RETURN count(r) AS total" '[{"total":1}]'
+check_write "delete vertex with edges" "MATCH (p:Person {name: 'Diana'}) DETACH DELETE p" \
+    "MATCH (p:Person {name: 'Diana'}) RETURN count(p) AS total" '[{"total":0}]'
+
+echo "== Aggregation"
+check_row_set "count by label" "MATCH (n) RETURN labels(n) AS label, count(n) AS total GROUP BY label" \
+    '{"label":[],"total":1}' '{"label":["Person"],"total":3}' \
+    '{"label":["Person","Employee"],"total":1}' '{"label":["Company"],"total":1}'
+check_rows "average age" "MATCH (p:Person) WHERE p.age > 25 RETURN avg(p.age) AS avg_age" '[{"avg_age":33}]'
+check_rows "youngest and oldest" \
+    "MATCH (p:Person) WHERE p.age IS NOT NULL RETURN min(p.age) AS youngest, max(p.age) AS oldest" \
+    '[{"youngest":25,"oldest":35}]'
+check_row_set "relationship type distribution" \
+    "MATCH ()-[r]->() RETURN type(r) AS rel_type, count(r) AS total GROUP BY rel_type" \
+    '{"rel_type":"KNOWS","total":2}' '{"rel_type":"WORKS_AT","total":2}' \
+    '{"rel_type":"COLLABORATES_WITH","total":1}'
+
+echo "== Errors"
+check_rows "no such vertex" "MATCH (p:Person {name: 'NonExistent'}) RETURN p.name AS name" '[]'
+check_rows "missing property is null" "$alice RETURN p.nonexistent_property AS prop" '[{"prop":null}]'
+check_rows "type mismatch matches nothing" \
+    "MATCH (p:Person) WHERE p.age = 'not_a_number' RETURN p.name AS name" '[]'
+
+echo "== Cleanup"
+check_write "remove all data" "MATCH (n) DETACH DELETE n" "$nodes" '[{"total":0}]'
+
+report_checks

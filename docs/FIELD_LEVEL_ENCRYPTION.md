@@ -12,7 +12,11 @@ Geode implements **native, application-level field-level encryption** that provi
 - **Equality search** on encrypted fields via blind indexes: designed, **not
   available** (see "Searchable fields today" below); `MERGE` on an encrypted
   field is refused (SONNY-6362)
-- **Online key rotation** with zero downtime
+- **Every property type**: numbers, booleans, lists, temporals and vectors as
+  well as strings (see "What is encrypted, and under which label")
+- **Key rotation: not available.** No key (master, TRK, SK or FEK) can be
+  rotated in this release, online or offline; `geode fle rotate-key` refuses
+  (see "Key Rotation")
 - **Hierarchical key management** (TRK → SK → FEK/BIK)
 - **AEAD encryption** using Zig `std.crypto` (AES-256-GCM, ChaCha20-Poly1305)
 
@@ -200,8 +204,11 @@ was meant to become a BI token lookup.
 
 ### DDL Annotations
 
-Not supported: Geode has no `CREATE NODE TYPE` statement and no field
-annotations (both are syntax errors). Declare an encrypted field with
+Not supported: Geode has no `CREATE NODE TYPE` statement (a syntax error), and
+`CREATE GRAPH TYPE` with a field annotation is refused with 0A000
+(`FieldAnnotationNotSupported`). Until the 2026-12-22 audit it answered OK and
+encrypted nothing: check with `CALL geode.fle.listEncryptedFields('<label>')` that a field you
+declared that way is configured. Declare an encrypted field with
 `CALL geode.fle.configureField` (below). The block sketches the intended
 schema form.
 
@@ -210,7 +217,7 @@ CREATE NODE TYPE Person (
   id UUID PRIMARY KEY,
   name STRING,
   ssn STRING
-    @encrypted(alg:"AES-256-GCM", key_scope:"field", rotate:"90d")
+    @encrypted(alg:"AES-256-GCM", key_scope:"field")
     @classify(tags:["PII","Restricted"])
     @visible(to_roles:["pii_reader"]),
   email STRING
@@ -221,10 +228,9 @@ CREATE NODE TYPE Person (
 
 **Annotations:**
 
-- `@encrypted(alg, key_scope, rotate)`: Enable encryption
+- `@encrypted(alg, key_scope)`: Enable encryption
   - `alg`: "AES-256-GCM" or "CHACHA20-POLY1305"
   - `key_scope`: "field" (per-field FEK) or "schema" (shared SK)
-  - `rotate`: Optional rotation interval hint
 
 - `@searchable(index)`: Enable equality search via blind index
   - `index`: "blind-hmac-sha256" (only supported option)
@@ -250,9 +256,7 @@ RETURN CIPHERTEXT(p.ssn)
 ### Admin Commands
 
 ```bash
-# Key rotation
-geode key rotate --tenant T --schema S --field F --scope [FEK|SK|TRK]
-geode show rotation-status --tenant T
+# Key rotation: not supported (`geode fle rotate-key` exits non-zero)
 
 # Access control
 geode policy grant plaintext S.F --role R
@@ -341,8 +345,8 @@ the files.
 
 `configureField` declares **which** fields are encrypted; it does **not** grant
 decryption. Reading decrypted plaintext is a separate, per-field authorization
-(the `visibility` roles set on the field plus the `decrypt_field` /
-`READ_PLAINTEXT` privilege) — see [Permissions](#permissions) below.
+(the `visibility` roles set on the field plus GPS `decrypt_field`, which only
+an Admin has today: see [Read semantics](#read-semantics-sonny-6327)).
 
 #### The internal security graph is never FLE-encrypted (GAP-0854)
 
@@ -440,15 +444,23 @@ map projection, `RETURN n` / `RETURN r` / paths over QUIC and gRPC, JSON):
 - a field that is not encrypted: the stored value;
 - the request's FLE role is in the field's visibility roles AND GPS
   allows `decrypt_field` for the authenticated principal on the session's
-  graph (SONNY-6334: the Admin builtin role, or an `ALLOW DECRYPT_FIELD`
-  policy; a `DENY DECRYPT_FIELD` refuses, Admin included): the decrypted
-  value; a value that does not decrypt is refused (58030,
+  graph (SONNY-6334; see the limitation below): the decrypted value; a value
+  that does not decrypt is refused (58030,
   `FleDecryptionFailed`), never shown as stored;
 - any other principal (role not listed, or GPS refuses): `[REDACTED]`; an
   `n.p` / `r.p` read of a searchable
   (blind-indexed) field is refused (42501, `SearchNotPermitted`). A
   predicate on the plaintext therefore never matches for that principal;
 - the FLE catalog cannot be loaded: refused (58030).
+
+**Limitation: only Admins can read a protected value.** GPS allows
+`decrypt_field` to the Admin builtin role, or by a policy with that action, and
+no statement creates such a policy: `CREATE POLICY ... FOR` takes READ, WRITE,
+MATCH, CREATE, UPDATE, DELETE and SCHEMA (`DECRYPT_FIELD` is a syntax error),
+and neither `GRANT` nor a procedure gives the privilege. A user who is not an
+Admin therefore reads `[REDACTED]` even when it holds a role on the field's
+`visibility` list; the role lets it remove values (below), not read them, nor
+remove the label. An Admin needs the role as well.
 
 The FLE role is the one the session's HELLO named (`role`), when its user
 holds it (`grantRole` above, SONNY-6341); GPS must also allow
@@ -475,18 +487,155 @@ write fast paths and the aggregate pushdowns decline to the executor.
 property) is refused (0A000, SONNY-6362) before anything is written: the
 stored value is randomized ciphertext, so the pattern value never matched
 it and MERGE created a duplicate every time. Any type, because a value is
-encrypted under its node's first label, which the pattern may not name.
+encrypted under a label of its node that the pattern may not name.
 MERGE on an unencrypted key and set the encrypted field with `ON CREATE
 SET` / `SET`. Matching on an encrypted value needs deterministic or
 blind-index encryption (SONNY-6350). The internal `__geode_security` graph
 is never encrypted and is exempt.
 
+#### What is encrypted, and under which label
+
+<!-- CANARY: REQ=REQ-AUDIT-GS1-GS2-FLE-DOC; FEATURE="FieldLevelEncryption"; ASPECT=DOCUMENTATION; STATUS=TESTED; TEST=tests/test_audit_fle_types_labels.zig; OWNER=security; UPDATED=2026-12-22 -->
+
+A value written to a configured field is encrypted before it is stored or
+logged (`src/fle_values.zig`), whatever its type. Until this change only
+strings were: numbers, booleans, lists, temporals and vectors of a configured
+field were stored in plaintext and returned to every role. NULL is not stored,
+so there is nothing to encrypt. A value that is not a string is stored as an
+envelope around its encoded form and comes back with its own type for a
+permitted role; every other role reads the string `"[REDACTED]"`. A value that
+would not come back unchanged is refused with `FleValueNotEncodable` rather
+than stored; no type a GQL literal or constructor produces is. A protected
+value holds at most 64 KiB (65536 bytes: a string's own, another type's stored
+form); a larger one is refused with 22001 and nothing is written.
+
+A node may carry several labels, in any order:
+
+- The field is protected when **any** of the node's labels configures it (it
+  was only when the first one did).
+- **A value stays governed by the label it was encrypted under** (its key and
+  its visibility roles) for as long as the node has that label and the label
+  configures the field, also when the value is rewritten. Adding a label never
+  moves a value to the added label's readers.
+- The **first** value of a property is governed by the **bytewise-smallest** of
+  the node's labels that configure the field. The order the labels were
+  written in does not matter.
+- A value already there **in plaintext** when a label arrives is encrypted
+  under a configured label the node already had, and only without one under
+  the arriving label.
+- **Removing the governing label** (`REMOVE n:Person`) neither exposes the
+  stored value nor makes it unreadable to the roles that could read it: it
+  stays encrypted under that label. The next value written is a first value
+  again, governed by the labels the node has then; when none of them
+  configures the field, that value is **not protected** and is stored as
+  written; the server logs a warning, once per property name.
+- **Who may remove.** Removing a node's protected value needs an FLE role from
+  the `visibility` list of its field, and nothing else: it reveals nothing, so
+  an account that is not an Admin can do it although it reads `[REDACTED]`,
+  and an Admin without the role cannot. **Removing a label that encrypts a
+  field ends the protection**: the next value may be stored as written, for
+  everybody, or go to another label's readers. It therefore needs what reading
+  needs, a role from the list of **every** field the label encrypts and GPS
+  `decrypt_field`: today an Admin acting under such a role, whether or not the
+  node has a value. The session acts under a role when its HELLO names it and
+  its user holds it (`grantRole`). Otherwise the statement answers 42501
+  (`FleRemovalNotPermitted`) and writes nothing. This holds for every form:
+  `REMOVE n.ssn`, `REMOVE n:Person`, `SET n.ssn = null`, `SET n = {...}` that
+  leaves the property out, `MERGE ... ON MATCH SET`, and in cluster mode. It
+  also covers a value still in plaintext that a label of the node protects. No
+  role is needed to overwrite the value (it stays governed as it was), to
+  remove another property or a label that encrypts nothing, or to delete the
+  node. A relationship has one type for life, so removing its properties is not
+  restricted.
+  - **An empty `visibility` list** lets nobody remove (or read) the value or
+    the label, Admins included. The way out is a **new role made for this
+    purpose**, not one in use: every Admin who acts under a role on the list
+    reads the locked values from then on. As an Admin:
+    1. `CALL geode.fle.grantPlaintext('<label>', '<property>', '<new role>')`,
+       for each field the label encrypts if the label is to go;
+    2. `CALL geode.fle.grantRole('<user>', '<new role>')`: for a value, an
+       account that is not an Admin will do, and it does not get to read the
+       value; for a label it must be an Admin, who can read the values while
+       the role lasts;
+    3. connect as that user with that role in the HELLO and remove the value or
+       the label;
+    4. `CALL geode.fle.revokePlaintext('<label>', '<property>', '<new role>')`
+       and `CALL geode.fle.revokeRole('<user>', '<new role>')`.
+
+    The same serves a label whose fields have no role in common. In cluster mode
+    these calls are refused: run them on each member started without the
+    cluster.
+  - **Adding a label is not restricted: any writer can.** Two consequences:
+    - Whoever adds a label that encrypts the field before the first value is
+      written may hand that value to the added label's readers (the
+      bytewise-smallest label governs a first value). Set the label and the
+      value in one statement, `CREATE (:Person {ssn: ...})` or
+      `SET n:Person, n.ssn = ...`, so that no other writer comes in between, and
+      check a node's labels before you write a first value to one that others
+      may change.
+    - A writer can add such a label to a node with public values. They are
+      encrypted at once, and everybody without the role, their owner included,
+      reads `[REDACTED]`. The owner can overwrite the value, but it stays
+      encrypted; to make it public again the label must go first, which needs
+      an Admin acting under a role of the label, and then the value must be
+      written again (removing the label does not decrypt it).
+- Adding a label (`SET n:Person`) encrypts the plaintext values the node
+  already holds in fields that label configures, before the label is there.
+  The old bytes are left in the store's free space and in the WAL until the
+  next full checkpoint (a clean shutdown, or an explicit one), which
+  overwrites them. After a crash in between, run `CALL geode.storage.scrub()`.
+
+Consequences:
+
+- A plaintext value written before its field was configured is not returned to
+  a role without access: it reads `"[REDACTED]"` until `migrateEncrypt`
+  encrypts it, whatever its type.
+- `knn` skips a protected vector. On another, unprotected label of the node, a
+  full-text or advanced (vector) index leaves the value out and an equality
+  index holds the envelope. A UNIQUE / NODE KEY constraint there refuses the
+  write, the label or the constraint itself (`IndexOnEncryptedField`, 0A000):
+  ciphertext cannot be compared.
+- Row-level policies that compare the property see the stored envelope.
+- In cluster mode a value written to a node that has the protected label never
+  enters the Raft log in plaintext. `MATCH ... SET` (and `MERGE ... ON MATCH
+  SET`) is encrypted by the leader before it proposes, on labels as new as its
+  log: a statement that writes a protected field or label first waits (up to
+  5 s, without holding a lock of the graph) until the leader's store has applied
+  the log, and is refused when its node changed its labels or protected values in between
+  (`ClusterFleStateNotCurrent`, 40001: retry). A label change encrypts the
+  values it protects in the same entry, or is refused before it is proposed. A
+  `CREATE`, or a `MERGE` that creates, setting a protected field is refused
+  (`EncryptedFieldNotReplicable`, 0A000): the record has no id to encrypt for
+  before the entry commits.
+- **A value written before its label arrived was not protected then**: the
+  entry that wrote it holds it in plaintext and stays in the Raft log
+  (`raft/entries.wal`) until the log is compacted past it by a snapshot
+  (`GEODE_RAFT_SNAPSHOT_ENTRIES` / `GEODE_RAFT_SNAPSHOT_BYTES`). Entries an
+  older build logged do too. Set the label first, or `GEODE_TDE_KEY`, which
+  encrypts the log.
+- **Upgrading is one-way.** A build from before this change
+  - fails with 58030 on writing a value that is not a string and on every
+    query that returns one this build encrypted;
+  - returns the raw envelope bytes of a value governed by a label that is not
+    the node's first;
+  - encrypts both a second time in its `migrateEncrypt` and reports
+    `complete = true`.
+
+  Take a backup before upgrading; going back means restoring it. In a cluster,
+  upgrade every node before writing a protected value. Never run an older
+  build's `migrateEncrypt` on a store this build has written. If it was run,
+  run this build's `migrateEncrypt` for the field: it unwraps such values and
+  counts them as `repaired`. A single value can be repaired by a role that may
+  read it: `MATCH (n:Person) WHERE ... SET n.ssn = n.ssn` (once per extra
+  layer), which reads one layer off and writes the value back.
+
 #### Encryption identity (SONNY-6335, SONNY-6347)
 
-Every encrypted string property is encrypted, and decrypted, under one
-identity (`fle_integration.recordIdentity`): the record's stored tenant, the
-node's first label or the edge's type, the field, and the record id `<id>`
-(node) or `edge_<id>` (edge). The executor's FLE hook and the graph-store
+Every encrypted property is encrypted, and decrypted, under one identity
+(`fle_integration.recordIdentity`): the record's stored tenant, the node's
+governing label (above) or the edge's type, the field, and the record id
+`<id>` (node) or `edge_<id>` (edge), with `;typed` appended for a value that
+is not a string. The executor's FLE hook and the graph-store
 write primitives (which encrypt a plaintext value that reaches them without
 the hook: raft apply, internal callers) both use it. Because the tenant is
 the record's, a parent tenant that the tenant hierarchy lets read a child
@@ -617,7 +766,8 @@ enforced per field, not per row.
 ### Future enhancement
 
 First-class FLE DDL (honoring `@encrypted` / `@visible` / `@searchable` on
-`CREATE` / `ALTER`) is planned but **not** currently implemented. The `CALL
+`CREATE` / `ALTER`) is planned but **not** currently implemented; `CREATE GRAPH
+TYPE` with an annotation is refused (0A000). The `CALL
 geode.fle.*` surface above is the stable contract; do not depend on annotation
 DDL for encryption configuration.
 
@@ -692,27 +842,10 @@ src/exec/
 
 ## Key Rotation
 
-### FEK Re-Encryption (vN → vN+1)
-
-1. **Create vN+1:** `KeyManager.rotateFEK(tenant, schema, field)`
-2. **New writes:** Use vN+1
-3. **Background migration:**
-
-   ```zig
-   for record in all_records:
-     pt = decrypt(record.value, FEK_vN, AAD_vN)
-     env = encrypt(pt, FEK_vN+1, AAD_vN+1)
-     record.value = env
-   ```
-
-4. **Mixed-version reads:** KeyManager supports both vN and vN+1 simultaneously
-5. **Opportunistic re-encrypt:** On read, if vN detected, re-encrypt to vN+1
-
-### SK/TRK Rewrap (No Data Re-Encryption)
-
-1. **Rewrap child keys:** Decrypt with old parent, re-encrypt with new parent
-2. **Update metadata:** Rotate timestamps
-3. **No data rewrite:** Actual field values unchanged
+Not available in this release, online or offline. `geode fle rotate-key`
+exits non-zero (SONNY-6386), no procedure rotates a key, and nothing
+re-encrypts stored values under another key. An envelope carries a key
+version so that a later release can add rotation.
 
 ---
 
@@ -838,9 +971,9 @@ fields are encrypted and who may read them in plaintext.
   another or no `GEODE_TDE_KEY`, a symbolic link, unreadable) stops the
   server at startup with the file and the cause. An embedded or CLI session
   gets `FleCatalogUnavailable` (58030) from every use of the catalog, and
-  every string property write and string property read is refused until
+  every property write and property read is refused until
   it is restored. An absent file is an empty catalog.
-- A string value that must be encrypted and cannot be is refused
+- A value that must be encrypted and cannot be is refused
   (`EncryptionRequired`, 58030), never stored in plaintext.
 
 ---
@@ -865,7 +998,6 @@ GeodeTestLab specs in `geodetestlab/specs/encryption/`:
 
 - `encryption_basic.yml` - Encrypt-on-write, decrypt-on-projection, RBAC
 - `encryption_blind_index.yml` - Equality search via BI
-- `encryption_rotation.yml` - Online FEK rotation
 - `encryption_migration.yml` - Plaintext → encrypted backfill
 - `encryption_rbac.yml` - Grant/revoke READ_PLAINTEXT
 
@@ -875,7 +1007,7 @@ Run: `python3 extended_test_runner.py`
 
 1. **Correctness:** AEAD auth fails closed; AAD binds context
 2. **Transparency:** Authorized users see plaintext; unauthorized see redaction
-3. **Rotation:** Rewrap/re-encrypt online with progress telemetry
+3. **Rotation:** not met: there is no key rotation (see "Key Rotation")
 4. **Search:** Equality predicates on @searchable fields work (not met: see
    "Searchable fields today")
 5. **Performance:** <250 µs encrypt+BI; <10 µs key cache hit
@@ -905,12 +1037,20 @@ Run: `python3 extended_test_runner.py`
    It sends `CALL geode.fle.migrateEncrypt('Person', 'ssn', 1000,
    'default')` (Admin only, audited; refused in cluster mode and inside an
    explicit transaction). In one graph (`default` unless the fifth argument
-   names one), every node whose first label is the type and every
-   relationship of the type that holds a plaintext string in the field is
-   rewritten sealed under the FLE record identity, so a permitted role
-   reads it as before and any other role reads `"[REDACTED]"`.
+   names one), every node carrying the type at any position among its
+   labels and every relationship of the type that holds a plaintext value of
+   any type in the field is rewritten encrypted, so a permitted role reads it
+   as before, with its type, and any other role reads `"[REDACTED]"`.
+   `non_string` counts values of a type that cannot be encrypted and
+   `too_large` values over 64 KiB. They stay in plaintext, each is named in
+   the server log (graph, record id, type, field, reason), and the others are
+   encrypted all the same. `values_left` is the number of plaintext values
+   the call left, including those it skipped (tenancy and row policies
+   below); while it is not 0, `complete` is false. Shorten or remove a value
+   that is too large, then run the call again.
    - Tenancy: only the session's tenant's records (a tenant argument must
-     be the session's own; an unscoped session may name one). Row policies:
+     be the session's own; an unscoped session may name one). Another
+     tenant's value that is still plaintext makes `complete` false. Row policies:
      a node the session may not see is skipped and counted
      (`skipped_rls`, `complete = false`).
    - Batched and crash-safe: each batch's envelopes are written ahead to
@@ -919,16 +1059,22 @@ Run: `python3 extended_test_runner.py`
      the next server start. Every write is a durable commit; the opt-in
      deferred WAL mode is refused.
    - Resumable: values already sealed are recognized and skipped
-     (`already_encrypted`); run it again after an interruption.
+     (`already_encrypted`); run it again after an interruption. A value an
+     older build encrypted twice (see "Upgrading is one-way") is written back
+     encrypted once and counted as `repaired`, not as `already_encrypted`.
    - At rest (SONNY-6692): when the call returns `complete = true`, no
-     plaintext of the field is in any file of the data directory. Each
+     plaintext of the field is in any file of that graph (run it for each graph
+     that uses the type). Each
      value is removed (its record's property blob rewritten in place, the
      freed bytes zeroed) before its envelope is written; then the graph's
      dead space is overwritten (graph-storage `scrubDeadSpace`: free
      property and var-store pages, including the spill pages of values
      larger than a page, and tombstoned slab blobs, including the copies
      an update before the migration left) and the graph is checkpointed in
-     full, which writes the cleared pages and truncates the WAL. This runs
+     full, which writes the cleared pages and truncates the WAL, and its
+     hydration snapshot of property values (`hydration_merge.snap`) is
+     removed; one that cannot be removed fails the call. The next start of
+     that graph may be slower: it rebuilds the index from the store. This runs
      under the request's write lock on the graph. While another
      transaction is open on the graph the scrub is refused (55006): the
      values are migrated; run the call again once it has ended.
@@ -936,10 +1082,11 @@ Run: `python3 extended_test_runner.py`
      An administrator can overwrite every graph's dead space at any time
      with `CALL geode.storage.scrub()` (SONNY-6700; Admin only, audited,
      the only statement in its request): it also clears freed var-store
-     slab runs and allocated pages no live record owns.
+     slab runs and allocated pages no live record owns, and removes each
+     graph's hydration snapshot of property values.
    - YIELDs `graph, scanned, encrypted, already_encrypted, non_string,
      skipped_tenant, skipped_rls, batches, complete, dead_pages_zeroed,
-     dead_bytes_zeroed`.
+     dead_bytes_zeroed, repaired, too_large, values_left`.
 
 4. **Access during migration:**
    - Authorized users: still see values (plaintext or decrypted)
@@ -964,7 +1111,7 @@ Run: `python3 extended_test_runner.py`
 
 - **GDPR:** Encryption at rest, pseudonymization, right to erasure (key destruction)
 - **HIPAA:** PHI encryption, access controls, audit logging
-- **PCI-DSS:** Cardholder data encryption, key rotation
+- **PCI-DSS:** Cardholder data encryption (its key-rotation requirement is not met: there is no key rotation)
 - **SOC 2:** Confidentiality controls, security monitoring
 
 ---

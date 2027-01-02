@@ -2,8 +2,260 @@
 
 ## [Unreleased] - Time-Series Audit and Gap Closure
 
+### Changed (breaking)
+
+- **An idle server with open QUIC connections no longer keeps polling, and a
+  client that vanished is dropped (audit 2026-12-22, LIVE-C and LIVE-F).** One
+  idle connection kept all poll workers awake, about 0.6 of a core. They now
+  wait for a packet, a write or a timer. A QUIC connection whose client has sent
+  no packet for `--idle-timeout` (300000 ms by default) and has no open stream is
+  closed; it used to stay for good. A client that keeps an unused connection
+  longer than that must send keep-alives or connect again. 0 does not turn this
+  off: it means the default.
+  `zig build test-audit-live-idle`.
+- **`geode storage repair --dangling-relationships --target <dir> --confirm`
+  writes a copy of a store without the relationships of deleted nodes (audit
+  2026-12-22).** Offline, and the data directory is not changed. Each removed
+  relationship goes with all its properties to the new file
+  `<dir>.removed-relationships.jsonl` (mode 0600). For an encrypted store that
+  file needs `--removed-file-not-encrypted`; fields under field-level encryption
+  stay encrypted in it. `__geode_security` is copied as it is. The copy is
+  checked, UNIQUE constraints included, before `<dir>` exists.
+  `geode storage verify` now also compares the relationships as found from their
+  start and from their end. See [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md).
+  `zig build test-audit-live-dangling-repair`.
+- **`geode storage verify` finds relationships of deleted nodes (audit
+  2026-12-22).** Older versions could delete a node and leave a relationship that
+  led from or to it, and a query that follows one fails with 58000
+  `NodeNotFound`. verify now counts them per graph and type and then exits 1;
+  `--list-dangling` prints the ids, and `--check graph_store` adds `dangling`
+  to its JSON. A node counts as deleted only if its own record says so; a lost or
+  unreadable record is reported as damage. In `__geode_security` they are listed
+  as "should be checked" and do not fail the check.
+  `zig build test-audit-live-dangling-edges`.
+- **A damaged exact property index is rebuilt, not trusted (audit 2026-12-22).**
+  `prop_exact.idx` and `prop_rev.idx` had no checksum, and without
+  `GEODE_TDE_KEY` they were written in place and not synced. An entry lost
+  through a bad byte let MERGE and a UNIQUE constraint create a second node for a
+  key that existed. The files now end in a hash that is checked before they are
+  used, and a new file replaces the old one only when it is on disk. The data
+  itself was not affected, but duplicates made in this way stay: CREATE
+  CONSTRAINT ... UNIQUE refuses while there are any.
+  **Upgrade:** a file of an earlier version is not used, so the index of each
+  graph is built from the data once; the first start takes longer on a large
+  store. See [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md).
+  `zig build test-audit-live-exact-index-damage`.
+- **`geode storage verify` fails on every graph that cannot be read, and changes
+  nothing (audit 2026-12-22, LIVE-E).** It answered `PASS` and exit 0 on a store
+  whose graph no server could open, and wrote to the store. It now opens every
+  graph, those the registry does not name and `__geode_security` included, reads
+  every record and page, names each graph and file that fails, and then exits 1.
+  It works on a copy beside the data directory (`--work-dir <dir>` for another
+  place) and needs that much free space, except where the file system can share
+  blocks. The copy leaves out `server.key`, `server.crt`, `.geode_hmac_key`,
+  `.geode_admin_password` and the audit signing seeds: no check needs them. A copy
+  that a killed verify left is deleted by the next one (`zig build
+  test-audit-live-verify-copy`). It no longer creates a missing data directory; without `--check` that
+  is an error. `--check graph_store` adds `graphs` and `files` to its JSON.
+  `geode storage repair --tde-page-tail` fails when a graph still cannot be read
+  after it. `zig build test-audit-live-damaged-store`.
+- **A stop that did not save the data files exits non-zero (audit 2026-12-22,
+  LIVE-G).** The server printed `data flush complete` and exited 0 after a
+  checkpoint that failed, and exited 0 after a flush that ran out of time. It now
+  prints `[shutdown] ERROR` and exits 74 (failed) or 75 (out of time); the next
+  start recovers from the write-ahead log. A graph registry that could not be saved
+  and a graph that could not be closed count as failed too, and an explicit full
+  checkpoint reports a registry it could not save. Exit codes and the grace period that
+  Docker and Kubernetes need: [SERVER_FEATURES.md](SERVER_FEATURES.md#15-stopping-the-server).
+  `zig build test-audit-live-stop-status`.
+- **A node page that reads as empty fails the query (audit 2026-12-22, LIVE-E).**
+  Over gRPC a scan left out the nodes of a page that held only zeros, so counts
+  and sums were too small. It now answers 58000, as QUIC did.
+  `zig build test-audit-live-damaged-store`.
+- **A stop while an index is being saved in the background no longer uses freed
+  memory (audit 2026-12-22).** The server freed its store before it waited for the
+  background index builds, which still used it, so a stop at that moment could
+  crash. It now cancels and waits for them first.
+  `zig build test-audit-live-stop-index-worker`.
+- **A refused allocation in an ordered index no longer damages memory (audit
+  2026-12-22).** When memory ran out while an ordered index was built or changed,
+  the storage library could free the same memory twice, and the server could crash.
+  Each such failure can still lose some memory until the library is fixed.
+  `zig build test-audit-live-ordered-tree-refusal`.
+- **`ORDER BY n.k LIMIT m` no longer answers from an unfinished index (audit
+  2026-12-22).** When a background build of the ordered index failed, for want of
+  memory or on a damaged page, the part it had built could be used: rows came back
+  as NULL (0.8.27) or were missing (0.8.23), and a restart kept the fault. Such an
+  index is no longer used. An index that an older version saved is not used either
+  until it has been rebuilt, once, by a clean stop or by a full checkpoint; until
+  then these queries sort in full. Each graph directory gets a small
+  file `ordered_index.whole`; older versions ignore it.
+  `zig build test-audit-live-ordered-build`.
+- **A node created while `ORDER BY n.k LIMIT m` runs is no longer a NULL row
+  (audit 2026-12-22).** `zig build test-audit-live-ordered-build`.
+- **A write that overlaps another open transaction's change answers 40001
+  (audit 2026-12-22, QR-3).** It used to run, and undoing the first transaction
+  then lost data: a crash could delete a committed node and leave a
+  relationship without its end node, a ROLLBACK could leave half of a created
+  node, two nodes with one UNIQUE key, or a node without a required property.
+  Refused: changing, deleting or linking what an open transaction changed or
+  created, a MERGE that finds it, taking a UNIQUE key it holds or gave up (23505
+  before), and CREATE CONSTRAINT and DROP TENANT on such data. Repeat an
+  auto-commit statement; in a transaction, which the failure rolled back,
+  repeat the whole transaction. See
+  [ENHANCED_TRANSACTION_ISOLATION.md](ENHANCED_TRANSACTION_ISOLATION.md).
+  `zig build test-audit-txn-claims`.
+  **Before you upgrade, end all transactions and stop the server cleanly.** A
+  start on the undo log of an earlier version that was killed with transactions
+  open undoes them, and can undo with them what auto-commit statements of other
+  sessions had changed over theirs. It logs a warning that names the graphs.
+- **`--idle-in-transaction-timeout` (10 minutes) covers QUIC sessions too.**
+  The transaction is rolled back; the session answers 25P02 until the client
+  ends it. On both transports a transaction whose user was dropped or changed
+  is rolled back at once, not at the session's next request.
+  `zig build test-audit-txn-wire`.
+- **`geode serve` refuses a timeout or limit that is not a whole number** (exit
+  2), on the command line and in the config file: `--idle-timeout`,
+  `--idle-in-transaction-timeout`, `--transaction-timeout`,
+  `--grpc-session-idle-timeout`, `--grpc-max-sessions-per-principal`,
+  `--max-connections`, `--persist-interval`. `--transaction-timeout 10s` used to
+  mean never. An unquoted number in the config file, ignored before, now counts.
+  **Before you upgrade, check unquoted numbers there: times are milliseconds
+  (`idle_timeout: 30` drops idle connections after 30 ms), and 0 turns the
+  transaction and gRPC limits off.**
+  `zig build test-sonny6442-serve-unknown-options`.
+- **`geode serve` also refuses a malformed or out-of-range `--cluster-port`,
+  `--lsp-port`, `--auth-lockout-attempts`, `--auth-lockout-secs` and
+  `--auth-lockout-ip-attempts`** (exit 2), and `GEODE_LSP_PORT`,
+  `GEODE_QUIC_MAX_CONNECTIONS` and the `GEODE_AUTH_RATE_*` variables behind them.
+  `--auth-lockout-secs 1h` used to mean 60 seconds. An address ceiling at or
+  under the attempts per user is refused too; an empty variable counts as unset.
+  `GEODE_CLUSTER_PORT=0` is refused. The timeouts have a maximum: 4294967295 ms
+  for `--idle-timeout`, above which the server crashed at startup, and
+  9223372036854 ms for the others.
+  `zig build test-sonny6442-serve-unknown-options`, `test-cluster-bootstrap`.
+
+### Changed
+
+- **Removing a field-level encrypted value needs an FLE role from the field's
+  `visibility` list; removing a label that encrypts a field needs an Admin
+  acting under such a role (audit 2026-12-22).** Any writer could run
+  `REMOVE n:Person` or `REMOVE n.ssn` and so have the next value stored in
+  plaintext or handed to another label's readers. Such a statement now answers 42501 without the role, for an Admin too, in every form
+  (`SET n.ssn = null` and `SET n = {...}` included) and in cluster mode; for a
+  label also when the node has no value yet, and for each field the label
+  encrypts. Overwriting the value and deleting the node stay allowed. **A
+  service account that removes such values needs a role from the list
+  (`CALL geode.fle.grantRole`) and must name it when it connects; it need not
+  be an Admin. Labels that encrypt a field are an Admin's to remove.** The
+  server also warns, once per property, when a value of a protected property is
+  stored on a node without a protected label. Regression:
+  `zig build test-audit-fle-label-removal`.
+
+### Added
+
+- **`--transaction-timeout <ms>`** (config `transaction_timeout`, default 0 =
+  never) ends a transaction open that long, however busy its client is, over
+  QUIC and gRPC. `zig build test-audit-txn-wire`,
+  `test-sonny3032-grpc-session-expiry`.
+- **Limits for open transactions**, in changed nodes, relationships, properties,
+  labels and UNIQUE keys: 4,000,000 for one transaction and for one user's
+  together, 8,000,000 for all. The statement past one answers 53200, which names
+  the limit, and its transaction is rolled back. Every transaction may change
+  1,000 whatever the others hold.
+  `zig build test-audit-txn-claims`.
+
 ### Fixed
 
+- **Idle streams no longer keep other clients out (audit 2026-12-22, High).**
+  Every open QUIC stream beyond a connection's first kept one of at most 64
+  shared workers until it closed, also while it was idle. Later streams were
+  accepted and never answered: one account, a read-only one too, that held about
+  64 idle streams stopped every other client that needs a second stream, as the
+  Go client does. More than 256 idle connections had the same effect. Each stream
+  now has a thread of its own, started on demand, and only running statements are
+  limited to `GEODE_QUIC_STREAM_WORKERS` (64). One account may hold at most half
+  of `GEODE_QUIC_MAX_GLOBAL_STREAM_THREADS` (1024) streams and run seven eighths
+  of those statements. Statements of open transactions and those with a slow
+  client are counted apart, with the same limits. A stream or statement past a limit is answered with 53300
+  and may be tried again; it was closed or left without an answer. See
+  [performance/quic-high-concurrency.md](performance/quic-high-concurrency.md#streams-threads-and-statements).
+  `zig build test-audit-live-streams`.
+- **A graph with a page that cannot be read no longer answers fewer rows over
+  QUIC (audit 2026-12-22, LIVE-E, T6).** A `MATCH (n:Label) ... RETURN` left out
+  the nodes it could not read; when a whole page failed, the client got no
+  answer until it gave up after two minutes. The query now fails at once with
+  its SQLSTATE. `zig build test-audit-live-damaged-store`.
+- **QUIC CANCEL is scoped to one statement of the sender's own connection
+  (SI-1).** It cancels the statement running on the named stream of the
+  connection it arrives on, and nothing else: the stream's later statements
+  run normally. `cancelled` is now `true` only when a statement was running
+  and its cancellation was requested (a statement that never checks for it
+  still completes); a CANCEL for an idle or unknown stream answers `false`,
+  so a client that sends it before the server has started the statement
+  should send it again.
+- **`CREATE GRAPH TYPE` with a field annotation is refused (audit
+  2026-12-22).** `ssn text @encrypted(...)` answered OK and did nothing: a
+  graph type is parsed, not stored, so the field stayed in plaintext. It is
+  now refused with 0A000 and names `CALL geode.fle.configureField`; the editor
+  and MCP suggestions recommend that call too, not the annotation. No version
+  stored an annotation, so none is left behind in a data directory: **if you
+  declared a field that way, it is not encrypted; configure it and run
+  `migrateEncrypt`.** Regression: `zig build test-audit-fle-annotation`.
+- **In a cluster, writers and Raft snapshots no longer block each other
+  (audit 2026-12-22).** With a field-level encrypted field configured, every
+  replicated `MATCH ... SET` waited for the leader's store while it held the
+  graph's lock, which a snapshot needed before it let the store go on: each
+  such write took up to 5 s and could answer 40001. The wait now holds no
+  lock, and a statement that touches no protected field or label does not
+  wait. Regression: `zig build test-audit-fle-cluster-log`.
+- **`migrateEncrypt` goes on past a value it cannot encrypt (audit
+  2026-12-22).** One value over 64 KiB stopped it (58000) and left every other
+  value in plaintext. It is now logged with its record id and counted (new
+  columns `too_large` and `values_left`), the others are encrypted and
+  `complete` is false. A write of such a value answers 22001 and names the
+  limit. Regression: `zig build test-audit-fle-types-labels`.
+- **Field-level encryption covers every value type and every label (audit
+  2026-12-22 GS-1, GS-2, GD-1, GD-2).** Only strings of a protected field were
+  encrypted: numbers, booleans, lists, temporals and vectors were stored in
+  plaintext and returned to every role. And only a node's first label was
+  looked at: `(:Audit:Person {ssn})` stayed plaintext, as did a value already
+  there when the protected label was added later, and
+  `geode.fle.migrateEncrypt` skipped such nodes yet reported
+  `complete = true`. Every value is now encrypted and comes back with its own
+  type for a permitted role; any label of the node protects the field (the
+  bytewise-smallest governs the first value when several do; the label a value
+  was encrypted under keeps governing it, also when it is rewritten, so adding
+  a label hands it to no other role); adding a label encrypts the values it
+  protects; `migrateEncrypt` converts both kinds and repairs values encrypted
+  twice (new column `repaired`). **After upgrading, run `migrateEncrypt` for every configured
+  field.** Behaviour changes: a role without access reads `"[REDACTED]"`
+  where it read a number; a cluster refuses a `CREATE` that sets a
+  protected field (0A000; the Raft log held its plaintext) and replicates a
+  `MATCH ... SET` of one sealed; a UNIQUE constraint on another label of the
+  node refuses a protected value (0A000). **Upgrading is one-way: back up
+  first, upgrade every node of a cluster before writing protected values, and
+  never run an older build's `migrateEncrypt` on the upgraded store** (it
+  encrypts the new values a second time and reports `complete = true`); an
+  older build fails with 58030 on a new value that is not a string. The documentation no longer claims online key
+  rotation, which does not exist. See
+  [FIELD_LEVEL_ENCRYPTION.md](FIELD_LEVEL_ENCRYPTION.md). Regression:
+  `zig build test-audit-fle-types-labels`.
+- **A cluster leader no longer decides on labels older than its log (audit
+  2026-12-22 GD-2).** A proposal is answered once committed, before it is
+  applied, so `MATCH (n:L) SET n:Person` followed by `SET n.ssn = ...` put the
+  value into `raft/entries.wal` in plaintext. With a field configured, the
+  leader now waits for its store to apply the log and refuses a write whose
+  node changed meanwhile (`ClusterFleStateNotCurrent`, 40001: retry); a label
+  change that cannot encrypt what it protects is refused before it is
+  proposed. Regression: `zig build test-audit-fle-cluster-log`.
+- **No old value stays in the hydration snapshot after `migrateEncrypt` or
+  `geode.storage.scrub` (audit 2026-12-22 SR-2).** Both cleared the store
+  files and the WAL but left `<graph dir>/hydration_merge.snap`, which holds
+  indexed property values in plaintext, until the next start. Both now remove
+  it before they report success and fail if they cannot; no snapshot written
+  later in the run holds a removed value. The next start may rebuild that
+  index from the store. Regression: `zig build test-audit-fle-types-labels`.
 - **Document imports with combining marks (SONNY-3055).** Hash canonical
   strings directly after normalization. Repeating normalization on an
   already normalized combining sequence could exhaust the stack.
@@ -16,6 +268,36 @@
 - **UTF-8 input (SONNY-6487, SONNY-6477).** Preserve editing boundaries next
   to malformed or incomplete sequences with the strict strings iterator.
 
+- **A rollback that could not be recorded no longer undoes later commits
+  (audit 2026-12-22, QR-3).** When a ROLLBACK's end record failed to reach
+  `txn_undo.wal` (a full disk), the server went on accepting writes and the
+  next start undid the transaction again, over them. Writes are now refused
+  with 40000 until the record is written. A rollback or a failed
+  statement that could not undo every change (40003) is no longer recorded
+  as undone: its graph (only that one) is quarantined (58000) until the
+  restart that undoes it. A full disk alone does not make a rollback
+  incomplete. `zig build test-audit-txn-functions`.
+- **A restart that could not undo every change keeps `txn_undo.wal` (audit
+  2026-12-22, QR-3).** It was emptied, and the uncommitted changes stayed for
+  good. The graphs concerned refuse reads and writes (58000) until a restart
+  undoes the rest. `zig build test-audit-txn-claims`.
+- **Read-only transactions are enforced (QR-8).** `BeginRequest.read_only`
+  (QUIC and gRPC) and `START TRANSACTION READ ONLY` were ignored; a change in
+  such a transaction now answers 25G03 (invalid transaction state, read-only
+  GQL-transaction).
+- **The MCP `query` tool refuses `USE GRAPH`, `START TRANSACTION`, `COMMIT`
+  and other session statements sent alone (QR-7).** Each call is a session of
+  its own, so they reported success and did nothing; the next write went to
+  the default graph and committed. Send them with their statements in one
+  query. See [MCP_SERVER.md](MCP_SERVER.md).
+- **`round()` with negative digits, `cosine()` and `jaccard()` (QR-4, QR-5,
+  QR-6).** `round(-19, -1)` is -20 (it was -10): integers round half away from
+  zero as decimals and doubles do. `cosine()` over lists reads every numeric
+  element (it skipped DOUBLE ones), answers NULL for a NULL element and 22G03
+  for a non-number. `jaccard()` compares its lists as sets (`jaccard([1,1],
+  [1])` was 2.00), numbers by value (`jaccard([1], [1.0])` is 1.00).
+- **An empty `MATCH (n:L) RETURN n` declares its column `NODE` on gRPC as on
+  QUIC (QR-9).** It was `NULL`.
 - **A server killed after deleting every node under a label restarts with
   its graph online (SONNY-7109).** A SIGKILL that cut short a checkpoint
   after it wrote its pages but before its manifest left the deleted nodes'

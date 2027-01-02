@@ -316,6 +316,26 @@ const SyncSet = struct {
     }
 };
 
+/// fsync every file and directory below `root`, `root` and its parent, once
+/// they are written. Linux only.
+pub fn syncTree(allocator: std.mem.Allocator, root: []const u8) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var written: SyncSet = .{};
+    defer written.deinit(allocator);
+    try written.addDir(allocator, root);
+    if (std.fs.path.dirname(root)) |parent| try written.addDir(allocator, parent);
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |e| {
+        const path = try std.fs.path.join(allocator, &.{ root, e.path });
+        defer allocator.free(path);
+        if (e.kind == .directory) try written.addDir(allocator, path) else try written.addFile(allocator, root, path);
+    }
+    _ = try written.syncAll();
+}
+
 const SyncJob = struct {
     paths: []const [:0]u8,
     directory: bool,

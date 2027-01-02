@@ -44,6 +44,15 @@ pub fn resetOrderedScanFastPathHits() void {
     g_ordered_scan_fastpath_hits.store(0, .monotonic);
 }
 
+/// TEST-ONLY: called by `orderedScanFastPath` once it has read the index's
+/// size (and not yet the label's), and once it has the node ids (and not yet
+/// their values).
+pub const OrderedScanStage = enum { sized, scanned };
+var g_test_ordered_scan_hook: ?*const fn (OrderedScanStage) void = null;
+pub fn setOrderedScanHookForTest(hook: ?*const fn (OrderedScanStage) void) void {
+    g_test_ordered_scan_hook = hook;
+}
+
 // SONNY-6499: the same signal for `topKOrderedFastPath` (the bounded heap):
 // incremented once per query it SERVES; a decline leaves it unchanged.
 var g_topk_fastpath_hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
@@ -2345,7 +2354,7 @@ pub fn pointWriteFastPath(
     }
     for (q.remove_clauses) |rc| {
         const pa = rc.Property; // gated above
-        property_mutation.removeNodeProperty(store, node_ptr, pa.property);
+        try property_mutation.removeNodeProperty(store, node_ptr, pa.property);
     }
 
     // --- Build the result exactly like the legacy loop ---
@@ -3871,6 +3880,7 @@ pub fn orderedScanFastPath(
     //     would return missing/mis-ordered rows. Serve from the index ONLY when it
     //     reflects every committed write on every shard; otherwise fall back to
     //     the heap (correct, slower). Strictly narrows the gate (one more AND). ---
+    const rebuilds = adapter.orderedRebuilds(filter_graph, label) orelse return null;
     if (!adapter.isOrderedIndexFresh(filter_graph, label, ret_key)) return null;
 
     // --- SONNY-6499: the column as a whole. The trees hold only the nodes
@@ -3882,6 +3892,9 @@ pub fn orderedScanFastPath(
     //     class on every shard but not the same class on all is declined. ---
     const column = adapter.orderedIndexColumn(filter_graph, label, ret_key) orelse return null;
     if (!column.strings_canonical or !column.one_class) return null;
+    if (comptime @import("builtin").is_test) {
+        if (g_test_ordered_scan_hook) |hook| hook(.sized);
+    }
     const label_nodes: u64 = graph_store.getGlobalStore(allocator).countNodesByLabel(filter_graph, label, null);
     if (label_nodes < column.entries) return null; // counts disagree: let the heap count
     const nulls: usize = std.math.cast(usize, label_nodes - column.entries) orelse return null;
@@ -3897,6 +3910,9 @@ pub fn orderedScanFastPath(
     const ids = adapter.orderedScan(filter_graph, label, ret_key, scan_dir, k - lead_nulls, allocator) catch return null;
     defer allocator.free(ids);
     const trail_nulls = if (nulls_first) 0 else @min(nulls, k - ids.len);
+    if (comptime @import("builtin").is_test) {
+        if (g_test_ordered_scan_hook) |hook| hook(.scanned);
+    }
 
     // --- Project the order key of each id (topK's Value builder). A node
     //     that lost the key, or holds a kind the index does not order,
@@ -3925,6 +3941,15 @@ pub fn orderedScanFastPath(
             else => return null,
         });
     }
+
+    // CANARY: REQ=REQ-AUDIT-LIVE-ORDERED-SCAN-RACE; FEATURE="TopKOrderedFastPath"; ASPECT=WriteDuringOrderedScan; STATUS=TESTED; TEST=tests/test_audit_live_ordered_build.zig; OWNER=execution; UPDATED=2026-12-23
+    // The bulk writers share the graph's lock with this read. A node created
+    // since the first freshness check is in the label's count and not in the
+    // trees (a NULL row); a value changed since is not where its node was
+    // sorted. Fresh trees that were not rebuilt meanwhile did not change
+    // (`orderedRebuilds`); anything else is sorted in full.
+    if (!adapter.isOrderedIndexFresh(filter_graph, label, ret_key)) return null;
+    if (adapter.orderedRebuilds(filter_graph, label) != rebuilds) return null;
 
     // --- Build ExecutionResult (mirror topK's column naming) ---
     const col_name: []const u8 = if (ret_item.alias) |a|
@@ -7032,7 +7057,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
             switch (remove_clause) {
                 .Property => |prop| {
                     if (binding.vars.get(prop.object)) |target_node| {
-                        property_mutation.removeNodeProperty(store, target_node, prop.property);
+                        try property_mutation.removeNodeProperty(store, target_node, prop.property);
                     } else if (binding.edge_vars.get(prop.object)) |target_edge| {
                         property_mutation.removeEdgeProperty(store, target_edge, prop.property);
                     }
@@ -7728,7 +7753,7 @@ fn applyPathEndWrites(
     for (remove_clauses) |rc| {
         switch (rc) {
             .Property => |prop| if (pathEnd(prop.object, left, right, left_var, right_var)) |node| {
-                property_mutation.removeNodeProperty(store, node, prop.property);
+                try property_mutation.removeNodeProperty(store, node, prop.property);
             },
             .Labels => |lr| if (pathEnd(lr.node, left, right, left_var, right_var)) |node| {
                 for (lr.labels) |label| try property_mutation.removeNodeLabel(store, node.id, label);
@@ -8071,11 +8096,11 @@ fn executeSingleHopEdgeTraversal(
                             property_mutation.removeEdgeProperty(store, edge_ptr, prop.property);
                         } else if (left_node_var != null and std.mem.eql(u8, prop.object, left_node_var.?)) {
                             if (try store.nodes.getOrHydratePtr(left_node.id)) |node_ptr| {
-                                property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                             }
                         } else if (right_node_var != null and std.mem.eql(u8, prop.object, right_node_var.?)) {
                             if (try store.nodes.getOrHydratePtr(right_node_ptr.id)) |node_ptr| {
-                                property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                             }
                         }
                     },
@@ -8842,7 +8867,7 @@ pub fn applySetRemoveOverRows(
                 .Node => |node| switch (rc) {
                     .Property => |prop| {
                         const node_ptr = (try store.nodes.getOrHydratePtr(node.id)) orelse return error.NodeNotFound;
-                        property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                        try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                     },
                     .Labels => |lr| for (lr.labels) |label| try property_mutation.removeNodeLabel(store, node.id, label),
                 },
@@ -10370,7 +10395,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                         .Property => |prop| {
                             if (std.mem.eql(u8, prop.object, match_variable orelse "")) {
                                 if (try store.nodes.getOrHydratePtr(node.id)) |node_ptr| {
-                                    property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                    try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                                 }
                             }
                         },
@@ -10890,7 +10915,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                                 // (post-warm-reopen) nodes. Safe: REMOVE runs on the
                                 // write path (per-graph EXCLUSIVE lock).
                                 if (try store.nodes.getOrHydratePtr(node.id)) |node_ptr| {
-                                    property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                    try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                                 }
                             }
                         },

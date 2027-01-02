@@ -918,13 +918,8 @@ const LspBootstrapConfig = struct {
 fn parseLspBootstrapConfig(allocator: std.mem.Allocator) LspBootstrapConfig {
     var cfg: LspBootstrapConfig = .{};
     if (posixGetenv("GEODE_LSP_PORT")) |v| {
-        cfg.port = std.fmt.parseUnsigned(u16, v, 10) catch blk: {
-            log.warn("GEODE_LSP_PORT is not a port number; using the default", &.{
-                Attr.string("value", v),
-                Attr.int("port", @as(i64, cfg.port)),
-            });
-            break :blk cfg.port;
-        };
+        // cli_args refused a malformed port, here and below; a blank one is unset.
+        cfg.port = std.fmt.parseUnsigned(u16, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.port;
     }
     const args = process_args.getArgs(allocator) catch return cfg;
     defer allocator.free(args);
@@ -999,6 +994,21 @@ var g_shutdown_flush_done = std.atomic.Value(bool).init(false);
 /// shutdown yet), so the last teardown line can report the whole shutdown.
 var g_shutdown_started_ms = std.atomic.Value(i64).init(0);
 
+/// Exit codes of a stop that did not save the data files (docs/SERVER_FEATURES.md,
+/// "Stopping the server"). Committed writes are in the write-ahead log.
+const exit_flush_failed: u8 = 74; // EX_IOERR
+const exit_flush_timeout: u8 = 75; // EX_TEMPFAIL
+
+/// What a stop reports once nothing more is retried.
+fn shutdownExitCode() u8 {
+    if (!graph_store.cleanShutdownUnflushed()) return 0;
+    std.debug.print(
+        "[shutdown] ERROR: the data flush failed; this was not a clean stop, the next start recovers from the write-ahead log (exit code {d})\n",
+        .{exit_flush_failed},
+    );
+    return exit_flush_failed;
+}
+
 fn compat_sleepMs(ms: u64) void {
     if (comptime @import("builtin").os.tag == .linux) {
         const req = std.os.linux.timespec{
@@ -1029,7 +1039,7 @@ fn compat_sleepMs(ms: u64) void {
 /// completed, so by the time it can fire, everything durable is already on disk
 /// and WAL replay makes the next open clean. It then gives the remaining
 /// teardown (pool joins, store free, transport deinit) a bounded budget and
-/// force-exits rc=0 if the budget lapses — a stalled QUIC handler must never
+/// force-exits (rc=0 after a good flush) if the budget lapses — a stalled QUIC handler must never
 /// turn a graceful shutdown into a SIGKILL-only hang. (GAP-0065 FIX D moved the
 /// FULL checkpoint before this arm point to guarantee the reload snapshots are
 /// written; its own — much more generous — first-stage watchdog,
@@ -1042,11 +1052,12 @@ fn shutdownTeardownWatchdogMain(budget_ms: u64) void {
         compat_sleepMs(slice);
         remaining -= slice;
     }
+    const code = shutdownExitCode();
     std.debug.print(
-        "[shutdown] teardown watchdog: forcing process exit rc=0 after {d}ms — a connection handler or pool join is wedged (gap 0039); the data flush completed before the watchdog was armed\n",
-        .{budget_ms},
+        "[shutdown] teardown watchdog: forcing process exit rc={d} after {d}ms — a connection handler or pool join is wedged (gap 0039)\n",
+        .{ code, budget_ms },
     );
-    std.process.exit(0);
+    std.process.exit(code);
 }
 
 /// Spawn the detached gap-0039 teardown watchdog. Best-effort: if the thread
@@ -1070,7 +1081,7 @@ fn armShutdownTeardownWatchdog(budget_ms: u64) void {
 /// flips a flag; quic.zig relies on this watchdog for that case). Because FIX D
 /// runs that flush before the gap-0039 teardown watchdog is armed, a wedge would
 /// otherwise HANG THE PROCESS FOREVER (only external SIGKILL ends it). This
-/// watchdog force-exits rc=0 if the flush has not completed within a GENEROUS
+/// watchdog force-exits rc=75 if the flush has not completed within a GENEROUS
 /// budget (default 30 min, `GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS`) — comfortably
 /// longer than a legitimate full 14.27M checkpoint + snapshot write, so a normal
 /// clean shutdown is NEVER prematurely killed; a genuine deadlock still
@@ -1093,10 +1104,10 @@ fn shutdownFlushWatchdogMain(budget_ms: u64) void {
     }
     if (g_shutdown_flush_done.load(.acquire)) return;
     std.debug.print(
-        "[shutdown] durability flush exceeded {d}ms budget (GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS) — a graph-lock holder is wedged; force-exiting rc=0. The next reopen replays the WAL tail and rebuilds (no data loss).\n",
-        .{budget_ms},
+        "[shutdown] ERROR: durability flush exceeded {d}ms budget (GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS) — a graph-lock holder is wedged; this was not a clean stop, force-exiting rc={d}. The next start recovers from the write-ahead log.\n",
+        .{ budget_ms, exit_flush_timeout },
     );
-    std.process.exit(0);
+    std.process.exit(exit_flush_timeout);
 }
 
 /// Spawn the detached GAP-0065 first-stage flush watchdog. Best-effort: if the
@@ -1522,6 +1533,8 @@ pub fn main() !void {
             "[shutdown] teardown complete ({d}ms after the signal)\n",
             .{compat_milliTimestamp() - g_shutdown_started_ms.load(.acquire)},
         );
+        const code = shutdownExitCode();
+        if (code != 0) std.process.exit(code);
     };
     var gpa_instance = ServerAllocator{};
     defer {
@@ -1546,7 +1559,7 @@ pub fn main() !void {
     // usage error (exit 2, as `geode backup create`); the parser has printed
     // which argument.
     const config_opt = cli_args.parseArgs(gpa) catch |err| switch (err) {
-        error.UnknownServeOption, error.MissingArgument => std.process.exit(2),
+        error.UnknownServeOption, error.MissingArgument, error.InvalidServeOptionValue => std.process.exit(2),
         // SONNY-1336: a --listen-grpc address the listener cannot bind as given.
         error.InvalidGrpcListenPort, error.GrpcListenAddressNotIpv4, error.GrpcPortOnlyListenNotIpv4 => std.process.exit(2),
         else => return err,
@@ -2733,6 +2746,7 @@ pub fn main() !void {
             .shared_optimizer = init_ctx.shared_optimizer,
             // SONNY-3032: session lifetimes (the reaper `start` runs).
             .idle_in_transaction_timeout_ms = config.grpc_idle_in_transaction_timeout_ms,
+            .transaction_timeout_ms = config.transaction_timeout_ms,
             .session_idle_timeout_ms = config.grpc_session_idle_timeout_ms,
             .max_sessions_per_principal = config.grpc_max_sessions_per_principal,
         };
@@ -2804,6 +2818,8 @@ pub fn main() !void {
         // GAP-0927: wire --idle-timeout into the per-connection idle-reap
         // deadline too (previously hardcoded 300000ms, decoupled from the flag).
         quic_connection_handler.BufferedProtoReader.setIdleReapDeadlineMs(@intCast(config.idle_timeout_ms));
+        quic_connection_handler.setIdleInTransactionTimeoutMs(config.grpc_idle_in_transaction_timeout_ms);
+        quic_connection_handler.setTransactionTimeoutMs(config.transaction_timeout_ms);
         // CANARY: REQ=REQ-QUIC-HC-021; FEATURE="HighFanoutConnectionLimit"; ASPECT=ServerEnv; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-05-26
         quic_init_cfg.max_connections = if (config.max_connections > 0)
             config.max_connections
@@ -3119,6 +3135,10 @@ pub fn main() !void {
             2,
             64,
         );
+        // The streams' threads are `quic_connection_handler.stream_threads`,
+        // started on demand; this many of them run a statement at once. The
+        // pool below only tells refused streams so.
+        quic_connection_handler.setStatementSlots(@intCast(quic_stream_worker_count));
         const quic_stream_queue_capacity = envUsize(
             gpa,
             "GEODE_QUIC_STREAM_QUEUE_CAPACITY",
@@ -3160,6 +3180,11 @@ pub fn main() !void {
             .deinit_timeout_ns = 2 * std.time.ns_per_s,
         });
         defer stream_pool.deinit();
+        // Their connections are closed by now, so they end at once.
+        defer {
+            const left = quic_connection_handler.stream_threads.stop(2 * std.time.ns_per_s);
+            if (left > 0) log.warn("QUIC stream threads still running at teardown", &.{Attr.int("threads", @intCast(left))});
+        }
 
         // 2026-04-28: bumped from 4 → 64 threads.  Each accepted QUIC
         // connection used to submit ONE long-lived accept task (an infinite
@@ -3301,8 +3326,8 @@ pub fn main() !void {
         // CANARY: REQ=REQ-QUIC-HC-044; FEATURE="QUIC High-Concurrency Requests"; ASPECT=BoundedDetachedFirstStreams; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-06-11
         //
         // Cap detached first-stream owners independently from stream admission.
-        // Overflow first streams remain accepted and run on the shared stream
-        // pool, which avoids a 512+ thread storm starving the QUIC poller.
+        // The statements of these first streams take no slot; those of the
+        // others do, which keeps 512+ busy threads from starving the poller.
         const max_detached_first_stream_threads = envUsize(
             gpa,
             "GEODE_QUIC_DETACHED_FIRST_STREAM_THREADS",
@@ -4056,6 +4081,7 @@ pub fn main() !void {
         // signals every tracked connection (per-connection shutdown flag +
         // best-effort CONNECTION_CLOSE).
         transport.requestShutdown();
+        quic_connection_handler.stream_threads.beginStop();
         // REQ-TRANSPORT-GRPC-SHUTDOWN-002: refuse new gRPC handlers from this
         // instant (mirrors transport.requestShutdown for QUIC). The in-flight
         // drain happens below, after the QUIC connection drain.
@@ -4227,15 +4253,20 @@ pub fn main() !void {
         graph_store.flushForCleanShutdown();
         g_shutdown_flush_done.store(true, .release); // disarm the first-stage watchdog
         persistence_flushed_eagerly = true;
-        std.debug.print(
-            "[shutdown] data flush complete ({d}ms, checkpoint runs since the signal: {d})\n",
-            .{ compat_milliTimestamp() - flush_t0, graph_store.checkpointRunsTotal() -| checkpoint_runs_at_signal },
-        );
+        const flush_ms = compat_milliTimestamp() - flush_t0;
+        if (graph_store.cleanShutdownUnflushed()) {
+            std.debug.print("[shutdown] ERROR: data flush failed after {d}ms; the teardown retries it once\n", .{flush_ms});
+        } else {
+            std.debug.print(
+                "[shutdown] data flush complete ({d}ms, checkpoint runs since the signal: {d})\n",
+                .{ flush_ms, graph_store.checkpointRunsTotal() -| checkpoint_runs_at_signal },
+            );
+        }
 
         // ── Gap 0039: bounded teardown ──────────────────────────────────
         // Everything durable is on disk. If the remaining LIFO teardown
         // (pool joins, store free, transport deinit) wedges on a stalled
-        // handler, the watchdog force-exits rc=0 instead of hanging forever.
+        // handler, the watchdog force-exits instead of hanging forever.
         // 5 s floor: a HEALTHY idle teardown already spends ~2 s in pool
         // deinit drain budgets, so the floor must clear that comfortably —
         // the watchdog exists for the wedged-forever case, not to shave

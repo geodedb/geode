@@ -208,10 +208,14 @@ key_path: '/etc/geode/key.pem'
 log_level: 'info'
 ```
 
-The others are `idle_timeout`, `persist_interval`,
-`idle_in_transaction_timeout`, `grpc_session_idle_timeout`,
+The others are `idle_timeout` (0 = the default, 300000), `persist_interval`,
+`idle_in_transaction_timeout`, `transaction_timeout` (how long a transaction may
+be open in all; `--transaction-timeout`, 0 = never), `grpc_session_idle_timeout`,
 `grpc_max_sessions_per_principal` and `require_capability_profile`
-(`src/server/cli_args.zig` `mergeFileConfig`).
+(`src/server/cli_args.zig` `mergeFileConfig`). Timeouts and limits are whole
+numbers, quoted or not, times in milliseconds; `geode serve` refuses to start
+(exit 2) on any other value, such as `10s`, and on one past the option's maximum,
+which the error names, here and on the command line.
 
 ### Environment Variables (Updated Set)
 

@@ -19,8 +19,10 @@ fn tmpDirRealpathAlloc(allocator: std.mem.Allocator, tmp_sub_path: []const u8) !
 }
 
 const fle_integration = @import("fle_integration.zig");
+const fle_values = @import("fle_values.zig");
 // SONNY-3348 (round 18): the statement undo record the write methods fill.
 const statement_undo = @import("statement_undo.zig");
+const undo_conflicts = @import("undo_conflicts.zig");
 const txn_durable_undo = @import("txn_durable_undo.zig");
 const value_types = @import("value_types.zig");
 
@@ -520,6 +522,15 @@ pub fn refuseIfUniqueFenced(graph: []const u8) error{UniqueConstraintFastPathCon
 /// of storing plaintext.
 pub fn refuseIfFleConfigured() error{EncryptionRequired}!void {
     if (fle_integration.hasEncryptedFields()) return error.EncryptionRequired;
+}
+
+/// For a bulk (fast-path) writer that changes or links to existing data,
+/// called with the lock held that covers the write: it records no undo and
+/// claims nothing, so it declines a graph where an open transaction has
+/// changes (`undo_conflicts`). The executor, which checks change by change,
+/// takes the write.
+pub fn refuseIfClaimed(graph: []const u8) error{TransactionConflict}!void {
+    return undo_conflicts.live.refuseIn(graph);
 }
 
 /// Whether a property `key` should be added to the exact + merge property
@@ -1920,15 +1931,19 @@ pub fn parsePersistedPublicId(text: []const u8) ?u64 {
 /// Format: alg_id(1) + key_version(2) + nonce(12) + tag(16) + ciphertext_len(4) + ciphertext
 /// Used to prevent double-encryption when callers already encrypted before setNodeProperty.
 // CANARY: REQ=REQ-SONNY-6324-FLE-CATALOG-FAIL-CLOSED; FEATURE="FieldLevelEncryption"; ASPECT=WriteRefusedNotPlaintext; STATUS=TESTED; TEST=tests/test_sonny6324_fle_catalog_fail_closed.zig; OWNER=security; UPDATED=2026-11-11
-/// SONNY-6324: a string value the FLE catalog says must be encrypted (or,
+/// SONNY-6324: a value the FLE catalog says must be encrypted (or,
 /// with the catalog unavailable, may have to be) and that could not be
 /// encrypted is refused, never written as plaintext. The four write sites
 /// below fell back to the plaintext value on any encryption error, which an
 /// unloadable catalog turned into "every value in plaintext".
-const FleWriteError = error{ EncryptionRequired, FleCatalogUnavailable };
+/// Out of memory is this node's, now: a Raft apply that meets it is retried.
+const FleWriteError = error{ EncryptionRequired, FleCatalogUnavailable, FleValueNotEncodable, FleValueTooLarge, OutOfMemory };
 
 fn fleWriteRefused(err: anyerror) FleWriteError {
-    return if (err == error.FleCatalogUnavailable) error.FleCatalogUnavailable else error.EncryptionRequired;
+    return switch (err) {
+        error.OutOfMemory, error.FleCatalogUnavailable, error.FleValueNotEncodable, error.FleValueTooLarge => |e| e,
+        else => error.EncryptionRequired,
+    };
 }
 
 fn copyPropertyValue(self: *GraphStore, value: PropertyValue) !PropertyValue {
@@ -4273,7 +4288,12 @@ pub const GraphStore = struct {
         defer adapter.unpinGraph(mg);
         // Labels.
         const labels = graph_storage_adapter.StorageAdapter.getNodeLabelsPinned(mg, slot_id, allocator) catch |err| switch (err) {
-            error.NodeNotFound => return null,
+            error.NodeNotFound => {
+                // LIVE-E: the callers got this slot from the IdMap, which
+                // names a slot only after its record is written.
+                if (try graph_storage_adapter.StorageAdapter.nodePageLostPinned(mg, slot_id)) return error.DataCorruption;
+                return null;
+            },
             else => return err,
         };
         // SONNY-3314 (round 16): the labels and the name copy are freed here
@@ -6078,6 +6098,7 @@ pub const GraphStore = struct {
         try refuseFlaggedNodeId(reserved_id); // SONNY-6362
         try statementWriteFence(); // SONNY-3348
         try statement_undo.reserve(1); // SONNY-3348 (round 18): room to record the node
+        try claimCreate(graph_name, .{ .create_node = reserved_id });
         // SONNY-2979: in a transaction, the id is on disk before the create.
         try txn_durable_undo.noteCreateIntent(.{ .CreateNode = .{ .node_id = reserved_id, .graph_name = "" } });
         // PHASE 1b chokepoint: build the graph's resident indexes BEFORE this
@@ -6099,9 +6120,11 @@ pub const GraphStore = struct {
         try self.ensureGraph(graph_name);
 
         if (adapter_node) |persisted_node| {
-            try persistNodePublicId(persisted_node.vt, graph_name, persisted_node.slot_id, reserved_id);
             // GAP-0891 (RC-2): round-trip the tenant tag (no-op for default).
+            // Before the public id: a node found by its id, after a crash
+            // here too, is its tenant's.
             try persistNodeTenantId(persisted_node.vt, graph_name, persisted_node.slot_id, tenant);
+            try persistNodePublicId(persisted_node.vt, graph_name, persisted_node.slot_id, reserved_id);
             const im = try self.getOrCreateIdMap(graph_name);
             try im.insertNodeWithSlot(@as(u128, reserved_id), persisted_node.slot_id);
         }
@@ -6129,6 +6152,7 @@ pub const GraphStore = struct {
         try refuseFlaggedNodeId(reserved_id); // SONNY-6362
         try statementWriteFence(); // SONNY-3348
         try statement_undo.reserve(1); // SONNY-3348 (round 18): room to record the node
+        try claimCreate(graph_name, .{ .create_node = reserved_id });
         self.ensureGraphHydrated(graph_name); // PHASE 1b chokepoint (hydrate before write)
         try self.ensureGraph(graph_name);
         const im = try self.getOrCreateIdMap(graph_name);
@@ -6308,6 +6332,7 @@ pub const GraphStore = struct {
         // Generate UUIDv7-based time-sortable unique ID. SONNY-2979: before
         // the create, so a transaction's durable undo log names it first.
         const id = generateTimeBasedId();
+        try claimCreate(graph_name, .{ .create_node = id });
         try txn_durable_undo.noteCreateIntent(.{ .CreateNode = .{ .node_id = id, .graph_name = "" } });
 
         const adapter_node: ?struct {
@@ -6422,6 +6447,7 @@ pub const GraphStore = struct {
         const public_ids = try out_allocator.alloc(u64, n);
         errdefer out_allocator.free(public_ids);
         for (public_ids) |*pid| pid.* = generateTimeBasedId();
+        for (public_ids) |pid| try claimCreate(graph_name, .{ .create_node = pid });
         if (txn_durable_undo.wantsCreateIntents()) { // SONNY-6658: or an auto-commit statement
             const intents = try self.allocator.alloc(txn_undo.UndoEntry, n);
             defer self.allocator.free(intents);
@@ -8994,51 +9020,12 @@ pub const GraphStore = struct {
         _ = try self.nodes.getOrHydratePtr(node_id);
         if (isInternalPersistedPropertyKey(key)) return error.ReservedPropertyKey;
         try self.undoRecordNodeProperty(node_id, key, false); // SONNY-3348 (round 18)
-        // FLE defense-in-depth: encrypt String values before adapter write and in-memory storage.
-        // Some callers already encrypt; sealStoredString keeps a value that
-        // authenticates as this record's envelope (SONNY-6347).
-        // `owned_encrypted` tracks the freshly-allocated FLE envelope (if any) so
-        // it can be released after the adapter write / in-memory copy / WAL
-        // notification have all consumed it — otherwise the envelope leaks on
-        // every encrypted property write.
-        var owned_encrypted: ?[]const u8 = null;
-        defer if (owned_encrypted) |buf| self.allocator.free(buf);
-        const effective_value = switch (value) {
-            .String => |s| blk: {
-                if (fle_integration.hasEncryptedFields()) {
-                    const maybe_node = self.nodes.get(node_id);
-                    const node_type: []const u8 = if (maybe_node) |n|
-                        (if (n.labels.len > 0) n.labels[0] else "Unknown")
-                    else
-                        "Unknown";
-                    // GAP-0854: never FLE-encrypt the internal security graph.
-                    const in_security_graph = if (maybe_node) |n| isSecurityGraphName(n.graph_name) else false;
-                    if (!in_security_graph and fle_integration.fieldRequiresEncryption(node_type, key)) {
-                        // SONNY-6335: the one encryption identity (fle_integration.recordIdentity),
-                        // the executor hook's and the readers'. SONNY-6347: the record's
-                        // stored tenant, and a value is kept as stored only when it
-                        // authenticates as this record's envelope (the shape test
-                        // isLikelyFleEnvelope let a crafted plaintext through unencrypted).
-                        const encrypted = fle_integration.sealStoredString(
-                            self.allocator,
-                            .node,
-                            node_type,
-                            key,
-                            s,
-                            node_id,
-                            if (maybe_node) |r| r.tenant_id else fle_integration.tenantPreferringActiveContext(),
-                        ) catch |err| return fleWriteRefused(err);
-                        if (!std.mem.eql(u8, encrypted, s)) {
-                            owned_encrypted = encrypted;
-                            break :blk PropertyValue{ .String = encrypted };
-                        }
-                        // encryptFieldIfNeeded returned the input unchanged — nothing to free.
-                    }
-                }
-                break :blk value;
-            },
-            else => value,
-        };
+        // FLE: the value is sealed before the adapter write and the in-memory
+        // copy (whatever its type; a value the executor sealed is kept). The
+        // envelope is freed once both have copied it.
+        const sealed = try self.applyFleEncryption(node_id, key, value);
+        defer if (sealed.owned) |buf| self.allocator.free(buf);
+        const effective_value = sealed.value;
 
         // SONNY-6268: failure-atomic. Everything that can fail runs before
         // anything is written: the value's copy, the map slot of a new key
@@ -9513,44 +9500,62 @@ pub const GraphStore = struct {
         owned: ?[]const u8 = null,
     };
 
-    /// Apply FLE encryption to a property value if required.  Factored out
-    /// so both `setNodeProperty` and `setNodePropertiesBatch` share the
-    /// same logic.
+    /// What a write of `value` to the node's `key` stores: the value sealed
+    /// when one of the node's labels configures the field, whatever its type
+    /// (`fle_values.seal`), and kept when it is this record's envelope
+    /// already. Shared by every node property write.
     fn applyFleEncryption(self: *GraphStore, node_id: u64, key: []const u8, value: PropertyValue) FleWriteError!FleApplyResult {
-        switch (value) {
-            .String => |s| {
-                if (fle_integration.hasEncryptedFields()) {
-                    const maybe_node = self.nodes.get(node_id);
-                    const node_type: []const u8 = if (maybe_node) |n|
-                        (if (n.labels.len > 0) n.labels[0] else "Unknown")
-                    else
-                        "Unknown";
-                    // GAP-0854: never FLE-encrypt the internal security graph.
-                    const in_security_graph = if (maybe_node) |n| isSecurityGraphName(n.graph_name) else false;
-                    if (!in_security_graph and fle_integration.fieldRequiresEncryption(node_type, key)) {
-                        // SONNY-6335: the one encryption identity (fle_integration.recordIdentity),
-                        // the executor hook's and the readers'. SONNY-6347: the record's
-                        // stored tenant, and a value is kept as stored only when it
-                        // authenticates as this record's envelope (the shape test
-                        // isLikelyFleEnvelope let a crafted plaintext through unencrypted).
-                        const encrypted = fle_integration.sealStoredString(
-                            self.allocator,
-                            .node,
-                            node_type,
-                            key,
-                            s,
-                            node_id,
-                            if (maybe_node) |r| r.tenant_id else fle_integration.tenantPreferringActiveContext(),
-                        ) catch |err| return fleWriteRefused(err);
-                        if (!std.mem.eql(u8, encrypted, s)) {
-                            return .{ .value = PropertyValue{ .String = encrypted }, .owned = encrypted };
-                        }
-                    }
-                }
-                return .{ .value = value };
-            },
-            else => return .{ .value = value },
+        if (!fle_integration.hasEncryptedFields()) return .{ .value = value };
+        const node = self.nodes.get(node_id) orelse return .{ .value = value };
+        // GAP-0854: never FLE-encrypt the internal security graph.
+        if (isSecurityGraphName(node.graph_name)) return .{ .value = value };
+        const sealed = fle_values.seal(self.allocator, fle_values.nodeOwner(&node), key, value) catch |err| return fleWriteRefused(err);
+        // An envelope over the value stored in plaintext (a cluster leader
+        // seals it into the entry that adds the label): as in
+        // `sealForArrivingLabel`, the old bytes go with the next checkpoint.
+        if (sealed.value == .String and fle_values.looksSealed(sealed.value.String) and fle_integration.fieldEncryptedInAnyType(key)) {
+            if (node.properties.get(key)) |old| if (old != .Null and (old != .String or !fle_values.looksSealed(old.String))) {
+                if (global_adapter) |adapter| adapter.requestScrub(node.graph_name);
+            };
         }
+        if (sealed.owned == null and value != .Null and !(value == .String and fle_values.looksSealed(value.String)) and
+            fle_integration.fieldEncryptedInAnyType(key)) fle_values.warnUnprotected(key);
+        return .{ .value = sealed.value, .owned = sealed.owned };
+    }
+
+    // CANARY: REQ=REQ-AUDIT-GS2-FLE-LABEL-ARRIVES; FEATURE="FieldLevelEncryption"; ASPECT=SealBeforeLabelAdd; STATUS=TESTED; TEST=tests/test_audit_fle_types_labels.zig; OWNER=security; UPDATED=2026-12-22
+    /// Audit GS-2: `label` is about to be added to the node: seal the values
+    /// it holds in plaintext that `label` configures, before the label is
+    /// there, so a failure or a crash in between leaves them sealed. Each is a
+    /// property write of its own (undone after the label is, which puts the
+    /// old value back). A value already sealed under another label is kept.
+    fn sealForArrivingLabel(self: *GraphStore, node_id: u64, label: []const u8) !void {
+        if (!fle_integration.hasEncryptedFields()) return;
+        const node = self.nodes.get(node_id) orelse return error.NodeNotFound;
+        if (isSecurityGraphName(node.graph_name)) return;
+        for (node.labels) |l| if (std.mem.eql(u8, l, label)) return;
+
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var owner = fle_values.nodeOwner(&node);
+        owner.arriving = &.{label};
+
+        // Collected first: the writes change the map.
+        const Write = struct { key: []const u8, value: PropertyValue };
+        var writes: std.ArrayListUnmanaged(Write) = .empty;
+        for (node.properties.entries) |entry| {
+            if (isInternalPersistedPropertyKey(entry.key)) continue;
+            if (!fle_integration.fieldRequiresEncryption(label, entry.key)) continue;
+            const sealed = fle_values.seal(arena, owner, entry.key, entry.value) catch |err| return fleWriteRefused(err);
+            if (sealed.owned == null) continue;
+            try writes.append(arena, .{ .key = try arena.dupe(u8, entry.key), .value = sealed.value });
+        }
+        if (writes.items.len == 0) return;
+        const graph_name = try arena.dupe(u8, node.graph_name);
+        for (writes.items) |w| try self.setNodeProperty(node_id, w.key, w.value);
+        // The replaced plaintext is in the engine's dead space until then.
+        if (global_adapter) |adapter| adapter.requestScrub(graph_name);
     }
 
     // CANARY: REQ=REQ-SONNY-6327-FLE-READ-POLICY; FEATURE="FieldLevelEncryption"; ASPECT=GraphStoreCheckedRead; STATUS=TESTED; TEST=tests/test_sonny6327_fle_read_gaps.zig; OWNER=security; UPDATED=2026-11-11
@@ -9564,8 +9569,8 @@ pub const GraphStore = struct {
     }
 
     /// SONNY-6327: the node's property as the requesting principal may see
-    /// it: a string through the shared FLE read policy
-    /// (`fle_integration.readStoredString`, the one eval uses): decrypted
+    /// it, through the shared FLE read policy (`fle_values.read`, the one
+    /// eval uses): decrypted
     /// for a role that may read it, "[REDACTED]" or `SearchNotPermitted`
     /// for one that may not, `FleDecryptionFailed` when it does not
     /// decrypt, `FleCatalogUnavailable` while the catalog cannot be loaded.
@@ -9576,11 +9581,9 @@ pub const GraphStore = struct {
     pub fn getNodePropertyChecked(self: *GraphStore, allocator: std.mem.Allocator, node_id: u64, key: []const u8) !?PropertyValue {
         const node = (try self.nodes.getOrHydratePtr(node_id)) orelse return null;
         const value = node.properties.get(key) orelse return null;
-        if (value != .String) return value;
         // GAP-0854: the internal security graph is never FLE-encrypted.
         if (isSecurityGraphName(node.graph_name)) return value;
-        const type_name = if (node.labels.len > 0) node.labels[0] else "Unknown";
-        return PropertyValue{ .String = try fle_integration.readStoredString(allocator, .node, type_name, key, value.String, node_id, node.tenant_id) };
+        return (try fle_values.read(allocator, fle_values.nodeOwner(node), key, value)).value;
     }
 
     /// SONNY-6327: the edge's property as the requesting principal may see
@@ -9588,9 +9591,8 @@ pub const GraphStore = struct {
     pub fn getEdgePropertyChecked(self: *GraphStore, allocator: std.mem.Allocator, edge_id: u64, key: []const u8) !?PropertyValue {
         const edge = (try self.getEdgeHydratedChecked(edge_id)) orelse return null;
         const value = edge.properties.get(key) orelse return null;
-        if (value != .String) return value;
         if (isSecurityGraphName(edge.graph_name)) return value;
-        return PropertyValue{ .String = try fle_integration.readStoredString(allocator, .edge, edge.label, key, value.String, edge_id, edge.tenant_id) };
+        return (try fle_values.read(allocator, fle_values.edgeOwner(&edge), key, value)).value;
     }
 
     /// Get a node property value (simplified version without FLE decryption).
@@ -9716,6 +9718,9 @@ pub const GraphStore = struct {
     pub fn addNodeLabel(self: *GraphStore, node_id: u64, label: []const u8) !void {
         try statementWriteFence(); // SONNY-3348
         self.ensureNodeGraphHydrated(node_id); // PHASE 1b chokepoint (hydrate before write)
+        // A node that is not resident (after a restart) would pass the seal by.
+        _ = try self.nodes.getOrHydratePtr(node_id);
+        try self.sealForArrivingLabel(node_id, label);
         try self.undoRecordNodeLabel(node_id, label, true); // SONNY-3348 (round 18)
         const adapter_add: ?AdapterVTable = if (global_vtable) |vt| (if (vt.addNodeLabelFn != null) vt else null) else null;
         const node_meta = self.nodes.get(node_id) orelse {
@@ -10250,6 +10255,21 @@ pub const GraphStore = struct {
             };
             const lock = maybe_lock orelse continue; // dropped since it was listed
             defer releaseGraphLock(lock);
+            // An open transaction's undo restores the tags it recorded.
+            if (!dry_run and undo_conflicts.live.openIn(graph_name)) {
+                try entries.ensureUnusedCapacity(allocator, 1);
+                entries.appendAssumeCapacity(.{
+                    .edge_id = null,
+                    .action = .failed,
+                    .graph_name = try allocator.dupe(u8, graph_name),
+                    .edge_type = null,
+                    .edge_tenant = null,
+                    .from_tenant = null,
+                    .to_tenant = null,
+                    .reason = @errorName(error.TransactionConflict),
+                });
+                continue;
+            }
             try self.backfillGraphEdgeTags(allocator, graph_name, dry_run, &entries);
         }
         return entries.toOwnedSlice(allocator);
@@ -11066,6 +11086,7 @@ pub const GraphStore = struct {
         // adapter create so it rides INLINE in the durable adjacency records
         // (GAP-ENT-0024) — no `__geode_internal_edge_id` property page.
         const id = generateTimeBasedId();
+        try claimCreate(graph_name, .{ .create_edge = .{ .id = id, .from = from_id, .to = to_id } });
         // SONNY-2979: in a transaction, the id is on disk before the create
         // (its engine transaction is on shard(from), which commits it at once
         // when that is not the session's shard).
@@ -11686,44 +11707,10 @@ pub const GraphStore = struct {
         // it was a successful no-op, so a SET on it reported success.
         if ((try self.getEdgeHydratedChecked(edge_id)) == null) return error.EdgeNotFound;
         try self.undoRecordEdgeProperty(edge_id, key, false); // SONNY-3348 (round 18)
-        // FLE defense-in-depth: encrypt String values before adapter write and in-memory storage.
-        // `owned_encrypted` tracks the freshly-allocated FLE envelope (if any) so
-        // it is released after the adapter write / in-memory copy / WAL
-        // notification have consumed it (see setNodeProperty for rationale).
-        var owned_encrypted: ?[]const u8 = null;
-        defer if (owned_encrypted) |buf| self.allocator.free(buf);
-        const effective_value = switch (value) {
-            .String => |s| blk: {
-                if (fle_integration.hasEncryptedFields()) {
-                    const maybe_edge = (try self.getEdgeHydratedChecked(edge_id));
-                    const edge_type: []const u8 = if (maybe_edge) |e| e.label else "Unknown";
-                    // GAP-0854: never FLE-encrypt the internal security graph.
-                    const in_security_graph = if (maybe_edge) |e| isSecurityGraphName(e.graph_name) else false;
-                    if (!in_security_graph and fle_integration.fieldRequiresEncryption(edge_type, key)) {
-                        // SONNY-6335: the one encryption identity (fle_integration.recordIdentity),
-                        // the executor hook's and the readers'. SONNY-6347: the record's
-                        // stored tenant, and a value is kept as stored only when it
-                        // authenticates as this record's envelope (the shape test
-                        // isLikelyFleEnvelope let a crafted plaintext through unencrypted).
-                        const encrypted = fle_integration.sealStoredString(
-                            self.allocator,
-                            .edge,
-                            edge_type,
-                            key,
-                            s,
-                            edge_id,
-                            if (maybe_edge) |r| r.tenant_id else fle_integration.tenantPreferringActiveContext(),
-                        ) catch |err| return fleWriteRefused(err);
-                        if (!std.mem.eql(u8, encrypted, s)) {
-                            owned_encrypted = encrypted;
-                            break :blk PropertyValue{ .String = encrypted };
-                        }
-                    }
-                }
-                break :blk value;
-            },
-            else => value,
-        };
+        // FLE: sealed before the adapter write, as in setNodeProperty.
+        const sealed = try self.applyFleEncryptionForEdge(edge_id, key, value);
+        defer if (sealed.owned) |buf| self.allocator.free(buf);
+        const effective_value = sealed.value;
 
         // SONNY-6268: the value's copy and, for a new key, the map slot are
         // made before the adapter write, so the in-memory write after it
@@ -11868,42 +11855,14 @@ pub const GraphStore = struct {
         }
     }
 
-    /// Apply FLE encryption to an edge property value if required.  Factored
-    /// out so both `setEdgeProperty` and `setEdgePropertiesBatch` share the
-    /// same logic.  Mirrors `applyFleEncryption` (the node variant) at line
-    /// 2132.
+    /// `applyFleEncryption` for an edge, whose type configures the field.
     fn applyFleEncryptionForEdge(self: *GraphStore, edge_id: u64, key: []const u8, value: PropertyValue) !FleApplyResult {
-        switch (value) {
-            .String => |s| {
-                if (fle_integration.hasEncryptedFields()) {
-                    const maybe_edge = (try self.getEdgeHydratedChecked(edge_id));
-                    const edge_type: []const u8 = if (maybe_edge) |e| e.label else "Unknown";
-                    // GAP-0854: never FLE-encrypt the internal security graph.
-                    const in_security_graph = if (maybe_edge) |e| isSecurityGraphName(e.graph_name) else false;
-                    if (!in_security_graph and fle_integration.fieldRequiresEncryption(edge_type, key)) {
-                        // SONNY-6335: the one encryption identity (fle_integration.recordIdentity),
-                        // the executor hook's and the readers'. SONNY-6347: the record's
-                        // stored tenant, and a value is kept as stored only when it
-                        // authenticates as this record's envelope (the shape test
-                        // isLikelyFleEnvelope let a crafted plaintext through unencrypted).
-                        const encrypted = fle_integration.sealStoredString(
-                            self.allocator,
-                            .edge,
-                            edge_type,
-                            key,
-                            s,
-                            edge_id,
-                            if (maybe_edge) |r| r.tenant_id else fle_integration.tenantPreferringActiveContext(),
-                        ) catch |err| return fleWriteRefused(err);
-                        if (!std.mem.eql(u8, encrypted, s)) {
-                            return .{ .value = PropertyValue{ .String = encrypted }, .owned = encrypted };
-                        }
-                    }
-                }
-                return .{ .value = value };
-            },
-            else => return .{ .value = value },
-        }
+        if (!fle_integration.hasEncryptedFields()) return .{ .value = value };
+        const edge = (try self.getEdgeHydratedChecked(edge_id)) orelse return .{ .value = value };
+        // GAP-0854: never FLE-encrypt the internal security graph.
+        if (isSecurityGraphName(edge.graph_name)) return .{ .value = value };
+        const sealed = fle_values.seal(self.allocator, fle_values.edgeOwner(&edge), key, value) catch |err| return fleWriteRefused(err);
+        return .{ .value = sealed.value, .owned = sealed.owned };
     }
 
     pub fn removeEdgeProperty(self: *GraphStore, edge_id: u64, key: []const u8) void {
@@ -13266,8 +13225,8 @@ pub const GraphStore = struct {
     const HYDRATION_LABELS_FILE = "hydration_labels.snap";
     const HYDRATION_LABELS_TMP = "hydration_labels.snap.tmp";
     const HYDRATION_MERGE_MAGIC: [8]u8 = "GHYDMRG1".*;
-    const HYDRATION_MERGE_FILE = "hydration_merge.snap";
-    const HYDRATION_MERGE_TMP = "hydration_merge.snap.tmp";
+    const HYDRATION_MERGE_FILE = hydration_snapshot.MERGE_FILE;
+    const HYDRATION_MERGE_TMP = hydration_snapshot.MERGE_TMP;
 
     /// Kill switch: GEODE_DISABLE_HYDRATION_SNAPSHOTS=1 disables both writing
     /// and loading the loop2-product snapshots (hydration falls back to the
@@ -13447,6 +13406,15 @@ pub const GraphStore = struct {
                 Attr.string("error", @errorName(err)),
             });
         };
+        // Audit SR-2: not while a scrub removes the file, and not at all when
+        // the index still names a value scrubbed off the disk: the next open
+        // scans instead.
+        hydration_snapshot.merge_file_mutex.lockUncancelable(io);
+        defer hydration_snapshot.merge_file_mutex.unlock(io);
+        if (adapter.graphKeepsScrubbedKeys(graph_name)) {
+            hydration_snapshot.deleteFiles(dir, HYDRATION_MERGE_FILE, HYDRATION_MERGE_TMP);
+            return;
+        }
         self.saveHydrationMergeSnapshot(dir, graph_name, epoch, covered) catch |err| {
             hydration_snapshot.deleteFiles(dir, HYDRATION_MERGE_FILE, HYDRATION_MERGE_TMP);
             log.warn("failed to write hydration merge-index snapshot", &.{
@@ -13454,6 +13422,24 @@ pub const GraphStore = struct {
                 Attr.string("error", @errorName(err)),
             });
         };
+    }
+
+    /// Audit SR-2: may `graph_name`'s merge index name a value no node holds
+    /// any more? An unresolved entry (`merge_entry_shared` alone) outlives its
+    /// last holder until a lookup settles it, and a hydration under way may be
+    /// loading one from the old snapshot.
+    pub fn mayKeepSupersededMergeKeys(self: *GraphStore, graph_name: []const u8) bool {
+        if (self.hasRunningHydrationBuild(graph_name)) return true;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        for (&self.merge_prop_index.shards) |*shard| {
+            shard.mutex.lockUncancelable(io);
+            defer shard.mutex.unlock(io);
+            var it = shard.map.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.* == merge_entry_shared and mergeKeyMatchesGraph(e.key_ptr.*, graph_name)) return true;
+            }
+        }
+        return false;
     }
 
     /// Task 3 (hydration persist-on-complete): persist ONE graph's hydration
@@ -14116,12 +14102,19 @@ pub const GraphStore = struct {
     /// graph: a statement batch whose entry wrote another graph hydrated it
     /// through `createNodeWithId` WITH the persist, and a reader holding that
     /// graph's lock stopped the whole Raft node meanwhile. Nests.
+    ///
+    /// The apply is no part of a statement either, should the thread have one
+    /// open (a proposer that drains the node): another transaction's claim
+    /// must not refuse it, nor a failed statement undo it, on this node alone.
     pub fn enterReplicatedApply() void {
         t_replicated_apply_depth += 1;
+        statement_undo.beginApply();
     }
 
     pub fn leaveReplicatedApply() void {
-        if (t_replicated_apply_depth > 0) t_replicated_apply_depth -= 1;
+        if (t_replicated_apply_depth == 0) return;
+        t_replicated_apply_depth -= 1;
+        statement_undo.endApply();
     }
 
     /// Returns this call's build error when the build failed transiently
@@ -16591,6 +16584,7 @@ pub const GraphStore = struct {
         // nothing, and ROLLBACK then had nothing to undo.
         const node = (try self.nodes.getOrHydratePtr(node_id)) orelse return;
         const old = node.properties.get(key);
+        try undo_conflicts.claim(node.graph_name, .{ .node_property = .{ .id = node_id, .key = key } });
         try statement_undo.append(self, try undoPropertyEntry(node_id, key, old, removing, false) orelse return);
     }
 
@@ -16600,6 +16594,7 @@ pub const GraphStore = struct {
         if (isInternalPersistedPropertyKey(key)) return;
         const edge = (try self.getEdgeHydratedChecked(edge_id)) orelse return;
         const old = edge.properties.get(key);
+        try undo_conflicts.claim(edge.graph_name, .{ .edge_property = .{ .id = edge_id, .key = key } });
         try statement_undo.append(self, try undoPropertyEntry(edge_id, key, old, removing, true) orelse return);
     }
 
@@ -16640,12 +16635,13 @@ pub const GraphStore = struct {
                 break;
             }
         }
+        try undo_conflicts.claim(node.graph_name, .{ .node_label = .{ .id = node_id, .label = label } });
         if (adding == has) return;
         const label_copy = try statement_undo.allocator.dupe(u8, label);
-        const entry: txn_undo.UndoEntry = if (adding)
-            .{ .AddNodeLabel = .{ .node_id = node_id, .label = label_copy } }
+        const entry: txn_undo.UndoEntry = if (has)
+            .{ .RemoveNodeLabel = .{ .node_id = node_id, .label = label_copy } }
         else
-            .{ .RemoveNodeLabel = .{ .node_id = node_id, .label = label_copy } };
+            .{ .AddNodeLabel = .{ .node_id = node_id, .label = label_copy } };
         try statement_undo.append(self, entry);
     }
 
@@ -16722,7 +16718,19 @@ pub const GraphStore = struct {
     fn undoRecordDeleteEdge(self: *GraphStore, edge_id: u64) !void {
         if (!statement_undo.capturing()) return;
         const edge = (try self.getEdgeHydratedChecked(edge_id)) orelse return;
+        try claimEdgeDelete(edge);
         try statement_undo.append(self, try undoEdgeImage(edge));
+    }
+
+    fn claimEdgeDelete(edge: Edge) !void {
+        try undo_conflicts.claim(edge.graph_name, .{ .tenant_row = edge.tenant_id });
+        try undo_conflicts.claim(edge.graph_name, .{ .delete_edge = .{ .id = edge.id, .from = edge.from_id, .to = edge.to_id } });
+    }
+
+    /// A node or relationship is about to be created: before its intent is
+    /// logged and anything is written.
+    fn claimCreate(graph_name: []const u8, change: undo_conflicts.Change) !void {
+        if (statement_undo.capturing()) try undo_conflicts.claim(graph_name, change);
     }
 
     /// Node `node_id` before it is deleted: its edges first (a delete takes
@@ -16746,9 +16754,14 @@ pub const GraphStore = struct {
         // restore it.
         for (edge_ids.items) |eid| {
             const edge = (try self.getEdgeHydratedChecked(eid)) orelse continue;
+            try claimEdgeDelete(edge);
             try statement_undo.append(self, try undoEdgeImage(edge));
         }
         const node = (try self.nodes.getOrHydratePtr(node_id)) orelse return;
+        // Its undo gives the node its labels back (`Claims.undoTouches`).
+        for (node.labels) |label| try undo_conflicts.claim(node.graph_name, .{ .node_label = .{ .id = node_id, .label = label } });
+        try undo_conflicts.claim(node.graph_name, .{ .tenant_row = node.tenant_id });
+        try undo_conflicts.claim(node.graph_name, .{ .delete_node = node_id });
         try statement_undo.append(self, try undoNodeImage(node));
     }
 
@@ -16758,6 +16771,8 @@ pub const GraphStore = struct {
     /// (out of memory, or `StorageReadFailed` for a read error, its name
     /// logged); it recorded out of memory whatever had happened.
     fn undoRecordFailed(err: anyerror) void {
+        // A conflict is recorded already.
+        if (err == error.TransactionConflict or err == error.TransactionTooLarge or err == error.UserTransactionsTooLarge or err == error.OpenTransactionsTooLarge) return;
         @import("eval.zig").recordLimitError(value_types.storageReadFailed(err));
     }
 
@@ -17880,6 +17895,47 @@ pub fn releaseGraphLock(handle: GraphLockHandle) void {
             releaseStoreLock();
         }
     }
+}
+
+/// The write lock a transport handler took for the program it runs
+/// (`acquireProgramWriteLockCancelable`), so that a statement can let go of
+/// it before it reads anything (`releaseRequestWriteLock`). `handle` is the
+/// handler's own variable: null while released, and when it could not be
+/// taken again.
+pub const RequestWriteLock = struct {
+    handle: *?GraphLockHandle,
+    lock_graph: []const u8,
+    session_graph: []const u8,
+    timeout_ns: u64,
+};
+
+threadlocal var t_request_write_lock: ?*RequestWriteLock = null;
+
+/// Null when the handler is done with it.
+pub fn setRequestWriteLock(lock: ?*RequestWriteLock) void {
+    t_request_write_lock = lock;
+}
+
+/// Let go of the request's write lock; true when this thread then holds no
+/// graph's lock and may wait for a Raft apply. False, with every lock kept,
+/// when it holds one that is not the request's, or changes of an open engine
+/// transaction.
+pub fn releaseRequestWriteLock() bool {
+    if (!graph_storage_adapter.threadHoldsAnyGraphOrStoreLock()) return true;
+    const lock = t_request_write_lock orelse return false;
+    const handle = lock.handle.* orelse return false;
+    if (graph_storage_adapter.hasThreadSessionTxn() or !graph_storage_adapter.threadHoldsOnlyGraphLock(handle.managed_graph) or t_store_lock_depth > 1) return false;
+    lock.handle.* = null;
+    releaseGraphLock(handle);
+    return true;
+}
+
+/// Take the lock `releaseRequestWriteLock` let go of. Nothing read before is
+/// valid any more.
+pub fn retakeRequestWriteLock() !void {
+    const lock = t_request_write_lock orelse return;
+    if (lock.handle.* != null) return;
+    lock.handle.* = try acquireProgramWriteLockCancelable(lock.lock_graph, lock.session_graph, monoNanosNow() +| lock.timeout_ns);
 }
 
 pub fn initGlobalAdapter(allocator: std.mem.Allocator, data_dir: []const u8) !*graph_storage_adapter.StorageAdapter {
@@ -19262,6 +19318,7 @@ fn getPrimaryGlobalStore(allocator: std.mem.Allocator) *GraphStore {
     // Reinitialize if data dir changed or not initialized yet
     // Clean up previous instance if it exists
     if (initialized.load(.monotonic) and globalStorePtr() != null) {
+        if (global_adapter) |adapter| adapter.joinBackgroundWorkers();
         global_store.?.deinit();
         global_store = null;
         global_store_allocator = null;
@@ -19489,6 +19546,16 @@ pub fn abandonGlobalStoreForCrashSim() void {
 /// (`getPrimaryGlobalStore`) so it is strictly per-instance.
 var g_clean_shutdown_flushed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
+/// The clean-shutdown checkpoint failed and no retry has succeeded since.
+var g_clean_shutdown_unflushed: std.atomic.Value(bool) = .init(false);
+
+// CANARY: REQ=REQ-AUDIT-LIVE-STOP-STATUS; FEATURE="Shutdown"; ASPECT=FailedFlushIsReported; STATUS=TESTED; TEST=tests/test_audit_live_stop_status.zig; OWNER=storage; UPDATED=2026-12-23
+/// Whether the stop leaves writes in the WAL only: its checkpoint failed, and
+/// so did the teardown's retry, if it has run; or a graph's close failed.
+pub fn cleanShutdownUnflushed() bool {
+    return g_clean_shutdown_unflushed.load(.acquire);
+}
+
 /// GAP-0065 FIX D: run the durability-critical portion of a clean shutdown —
 /// the FULL engine checkpoint (`adapter.checkpointAll()` → per-shard
 /// `engine.checkpoint()` flushes dirty pages + truncates the engine WAL to the
@@ -19518,6 +19585,7 @@ pub fn flushForCleanShutdown() void {
     global_store.?.saveToFileEx(false) catch |err| {
         // Do NOT set the latch: leave the (retryable) checkpoint for the deinit
         // path so a flush failure never downgrades durability.
+        g_clean_shutdown_unflushed.store(true, .release);
         log.err("GAP-0065 clean-shutdown flush failed; teardown will retry the checkpoint", &.{
             Attr.string("error", @errorName(err)),
         });
@@ -19568,13 +19636,17 @@ fn deinitGlobalStoreEx(clean: bool) void {
                 // engine is still checkpointed by `engine.close()`. Just free
                 // memory below.
             } else {
-                global_store.?.saveToFileEx(false) catch |err| {
+                if (global_store.?.saveToFileEx(false)) |_| {
+                    g_clean_shutdown_unflushed.store(false, .release);
+                } else |err| {
+                    g_clean_shutdown_unflushed.store(true, .release);
                     log.err("clean-shutdown IdMap snapshot persist failed", &.{
                         Attr.string("error", @errorName(err)),
                     });
-                };
+                }
             }
         }
+        if (global_adapter) |adapter| adapter.joinBackgroundWorkers();
         global_store.?.deinit();
         global_store = null;
         global_store_allocator = null;
@@ -19582,7 +19654,11 @@ fn deinitGlobalStoreEx(clean: bool) void {
     }
     // SONNY-6459: the latch is this store's; consume it so it cannot reach
     // another adapter teardown.
+    const failed_closes = &@import("storage/graph_storage_adapter.zig").failed_closes_total;
+    const failed_before = failed_closes.load(.acquire);
     deinitGlobalAdapterEx(clean and g_clean_shutdown_flushed.swap(false, .acq_rel));
+    // A write that came after the flush is saved by the close.
+    if (clean and failed_closes.load(.acquire) != failed_before) g_clean_shutdown_unflushed.store(true, .release);
 }
 
 // Unit tests for label index functionality

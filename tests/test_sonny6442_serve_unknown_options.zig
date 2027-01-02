@@ -44,6 +44,166 @@ test "SONNY-6442 (4) the serve parser refuses an unknown option, a positional ar
     try testing.expectError(error.MissingArgument, parse(&.{ "geode", "serve", "--peers" }));
 }
 
+// CANARY: REQ=REQ-AUDIT-2026-12-22-OPTION-NUMBERS; FEATURE="ServerCli"; ASPECT=MalformedNumberRefused; STATUS=TESTED; TEST=tests/test_sonny6442_serve_unknown_options.zig; OWNER=cli; UPDATED=2026-12-23
+/// The options that take a number: config file key, environment variable, and
+/// the smallest and largest value.
+const Number = struct {
+    flag: []const u8,
+    key: ?[]const u8 = null,
+    env: ?[:0]const u8 = null,
+    field: ?[]const u8,
+    min: u64 = 0,
+    max: u64 = max_ms,
+};
+/// In nanoseconds the largest i64.
+const max_ms: u64 = 9_223_372_036_854;
+const max_u32: u64 = std.math.maxInt(u32);
+const numbers = [_]Number{
+    .{ .flag = "--idle-timeout", .key = "idle_timeout", .field = "idle_timeout_ms", .max = max_u32 },
+    .{ .flag = "--idle-in-transaction-timeout", .key = "idle_in_transaction_timeout", .field = "grpc_idle_in_transaction_timeout_ms" },
+    .{ .flag = "--transaction-timeout", .key = "transaction_timeout", .field = "transaction_timeout_ms" },
+    .{ .flag = "--grpc-session-idle-timeout", .key = "grpc_session_idle_timeout", .field = "grpc_session_idle_timeout_ms" },
+    .{ .flag = "--grpc-max-sessions-per-principal", .key = "grpc_max_sessions_per_principal", .field = "grpc_max_sessions_per_principal", .max = max_u32 },
+    .{ .flag = "--persist-interval", .key = "persist_interval", .field = "persist_interval_ms" },
+    .{ .flag = "--max-connections", .env = "GEODE_QUIC_MAX_CONNECTIONS", .field = "max_connections", .max = max_u32 },
+    .{ .flag = "--cluster-port", .field = "cluster_port", .min = 1, .max = 65535 },
+    .{ .flag = "--auth-lockout-attempts", .env = "GEODE_AUTH_RATE_MAX_ATTEMPTS", .field = "auth_lockout_attempts", .min = 1, .max = max_u32 },
+    .{ .flag = "--auth-lockout-secs", .env = "GEODE_AUTH_RATE_LOCKOUT_SECS", .field = "auth_lockout_secs", .min = 1, .max = 86400 },
+    .{ .flag = "--auth-lockout-ip-attempts", .env = "GEODE_AUTH_RATE_IP_MAX_ATTEMPTS", .field = "auth_lockout_ip_attempts", .min = 11, .max = max_u32 },
+    // Read again by server/main.zig: no field.
+    .{ .flag = "--lsp-port", .env = "GEODE_LSP_PORT", .field = null, .max = 65535 },
+};
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+inline fn print(comptime n: u64) []const u8 {
+    return std.fmt.comptimePrint("{d}", .{n});
+}
+
+inline fn below(comptime min: u64) []const u8 {
+    return if (min == 0) "-1" else print(min - 1);
+}
+
+/// Is a server with this option (or none) refused for a number?
+fn refused(a: std.mem.Allocator, flag: ?[]const u8, value: []const u8) bool {
+    const f = flag orelse {
+        parse(&.{ "geode", "serve" }) catch |err| return isNumberError(err);
+        return false;
+    };
+    if (std.mem.eql(u8, f, "--lsp-port")) {
+        const arg = std.fmt.allocPrint(a, "{s}={s}", .{ f, value }) catch unreachable;
+        defer a.free(arg);
+        parse(&.{ "geode", "serve", arg }) catch |err| return isNumberError(err);
+    } else parse(&.{ "geode", "serve", f, value }) catch |err| return isNumberError(err);
+    return false;
+}
+
+fn isNumberError(err: anyerror) bool {
+    if (std.mem.eql(u8, @errorName(err), "InvalidServeOptionValue")) return true;
+    std.debug.panic("another error: {s}", .{@errorName(err)});
+}
+
+test "a timeout or limit that is not a number in its range is refused, from the command line, the environment and the config file, and a number is taken" {
+    const a = testing.allocator;
+    var dir = try test_scratch.ScratchDir.create("serve-numbers");
+    defer dir.remove();
+    var bad: usize = 0;
+    @setEvalBranchQuota(100_000);
+    inline for (numbers) |n| {
+        for ([_][]const u8{ "10s", "-5", "", "1.5", "99999999999999999999999", below(n.min), print(n.max + 1) }) |v| {
+            if (refused(a, n.flag, v)) continue;
+            std.debug.print("{s} '{s}' was taken\n", .{ n.flag, v });
+            bad += 1;
+        }
+        inline for (.{ n.min, n.max }) |v| {
+            if (n.field) |field| {
+                var cfg = (try cli_args.parseArgsFromSlice(a, &.{ "geode", "serve", n.flag, print(v) })).?;
+                defer cfg.deinit(a);
+                try testing.expectEqual(@as(@TypeOf(@field(cfg, field)), v), @field(cfg, field));
+            } else try testing.expect(!refused(a, n.flag, print(v)));
+        }
+        if (n.env) |env| {
+            const was = std.c.getenv(env);
+            defer _ = if (was) |w| setenv(env, w, 1) else unsetenv(env);
+            // The option wins; an empty variable counts as none.
+            for ([_][]const u8{ "10s", "-5", print(n.max + 1), print(n.max), "" }, 0..) |v, i| {
+                const z = try a.dupeZ(u8, v);
+                defer a.free(z);
+                _ = setenv(env, z, 1);
+                const got = refused(a, null, "");
+                if (got != (i < 3) or refused(a, n.flag, print(n.max))) {
+                    std.debug.print("{s}='{s}': refused is {}\n", .{ env, v, got });
+                    bad += 1;
+                }
+            }
+        }
+        if (n.key) |key| {
+            // A quoted value, and a plain number.
+            for ([_][]const u8{ "\"10s\"", "\"-5\"", "-5", "true", "\"1234\"", "1234", print(n.max + 1) }, 0..) |v, i| {
+                const path = try std.fmt.allocPrint(a, "{s}/{s}{d}.toml", .{ dir.path(), key, i });
+                defer a.free(path);
+                const text = try std.fmt.allocPrint(a, "{s} = {s}\n", .{ key, v });
+                defer a.free(text);
+                try std.Io.Dir.cwd().writeFile(fsIo(), .{ .sub_path = path, .data = text });
+                const want_refused = i < 4 or i == 6;
+                var taken = false;
+                if (cli_args.parseArgsFromSlice(a, &.{ "geode", "serve", "--config", path })) |got| {
+                    var cfg = got.?;
+                    defer cfg.deinit(a);
+                    taken = @field(cfg, n.field.?) == 1234;
+                    if (!want_refused and taken) continue;
+                } else |err| {
+                    if (!std.mem.eql(u8, @errorName(err), "InvalidServeOptionValue")) return err;
+                    if (want_refused) continue;
+                }
+                std.debug.print("config {s} = {s}: refused must be {}\n", .{ key, v, want_refused });
+                bad += 1;
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "the ceiling of failed logins per address must be above the limit per user" {
+    const ip = "--auth-lockout-ip-attempts";
+    for ([_]struct { []const []const u8, bool }{
+        .{ &.{ "geode", "serve", "--auth-lockout-attempts", "50", ip, "50" }, true },
+        .{ &.{ "geode", "serve", ip, "20", "--auth-lockout-attempts", "50" }, true },
+        .{ &.{ "geode", "serve", "--auth-lockout-attempts", "50", ip, "51" }, false },
+        .{ &.{ "geode", "serve", "--auth-lockout-attempts", "50" }, false },
+    }) |case| {
+        const argv, const want = case;
+        const got = if (parse(argv)) |_| false else |err| isNumberError(err);
+        if (got != want) std.debug.print("{s} {s}: refused is {}\n", .{ argv[3], argv[argv.len - 1], got });
+        try testing.expectEqual(want, got);
+    }
+}
+
+test "geode serve runs with every timeout and limit at the maximum" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(testing.allocator);
+    @setEvalBranchQuota(100_000);
+    inline for (numbers) |n| {
+        if (n.field != null and !std.mem.eql(u8, n.flag, "--cluster-port") and !std.mem.eql(u8, n.flag, "--auth-lockout-attempts")) try argv.appendSlice(testing.allocator, &.{ n.flag, print(n.max) });
+    }
+    const r = try runServe(argv.items);
+    defer testing.allocator.free(r.text);
+    if (!r.started) std.debug.print("exit={?d}\n{s}\n", .{ r.code, r.text });
+    try testing.expect(r.started);
+}
+
+test "geode serve with a malformed timeout exits 2 and names the option and the value" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const r = try runServe(&.{ "--transaction-timeout", "10s" });
+    defer testing.allocator.free(r.text);
+    try testing.expect(!r.started);
+    try testing.expectEqual(@as(?u8, 2), r.code);
+    try testing.expect(std.mem.indexOf(u8, r.text, "'--transaction-timeout'") != null);
+    try testing.expect(std.mem.indexOf(u8, r.text, "'10s'") != null);
+}
+
 /// Every option `geode serve --help` lists, with a value where it takes one.
 /// (SONNY-6836: listen ports are 0; only the parser sees them, and the
 /// SONNY-6332 check flags literal listen ports in a file that spawns geode.)
@@ -60,6 +220,7 @@ const documented = [_]struct { flag: []const u8, argv: []const []const u8 }{
     .{ .flag = "--log-level", .argv = &.{ "--log-level", "warn" } },
     .{ .flag = "--idle-timeout", .argv = &.{ "--idle-timeout", "1000" } },
     .{ .flag = "--idle-in-transaction-timeout", .argv = &.{ "--idle-in-transaction-timeout", "1000" } },
+    .{ .flag = "--transaction-timeout", .argv = &.{ "--transaction-timeout", "1000" } },
     .{ .flag = "--grpc-session-idle-timeout", .argv = &.{ "--grpc-session-idle-timeout", "1000" } },
     .{ .flag = "--grpc-max-sessions-per-principal", .argv = &.{ "--grpc-max-sessions-per-principal", "8" } },
     .{ .flag = "--max-connections", .argv = &.{ "--max-connections", "10" } },

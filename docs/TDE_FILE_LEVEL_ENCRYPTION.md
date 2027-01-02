@@ -152,7 +152,7 @@ When a graph is opened:
 | a graph-storage side file sealed under another key, modified, or copied from another graph | the graph is refused: `58000 SideFileAuthFailed` |
 | a sealed graph-storage side file and no `GEODE_TDE_KEY` | refused: `58000 SideFileEncrypted` |
 | a plaintext graph-storage side file in a store already sealed (manifest format_version 5) | refused: `58000 SideFileNotSealed` |
-| a geode `prop_exact.idx` / `prop_rev.idx` that is plaintext, fails authentication or is stale | not used: the index is rebuilt from the pages and saved sealed (it is derived data) |
+| a geode `prop_exact.idx` / `prop_rev.idx` that is plaintext, fails authentication, does not match its hash or is stale | not used: the index is rebuilt from the pages and saved sealed (it is derived data) |
 
 A refused graph refuses every read and write with the message above (the
 server log names the graph); the server and its other graphs keep running.

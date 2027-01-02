@@ -733,6 +733,9 @@ fn checkNamedTestStepsInAggregate(b: *std.Build) void {
 /// aggregate. Prefer registering a step through shardDep to listing it.
 const NotInAggregate = struct { name: []const u8, reason: []const u8 };
 const not_in_aggregate_steps = [_]NotInAggregate{
+    // Intentionally red reproductions (docs/KNOWN_TEST_ISSUES.md).
+    .{ .name = "test-audit-live-ordered-tree-library", .reason = "intentionally red reproduction: graph-storage's ordered tree frees keys twice when an allocation is refused; green once a fixed graph-storage is pinned. Geode's guard against it runs in the aggregate through test-audit-live-ordered-tree-refusal" },
+    .{ .name = "test-audit-live-ordered-write-sweep", .reason = "minutes long: the full sweep of refused allocations over every kind of write, one writer at a time; its worst case runs in the aggregate through test-audit-live-ordered-build" },
     // Aggregators of other named steps.
     .{ .name = "test-all", .reason = "aggregator: the aggregate test step plus test-e2e (Makefile test-all)" },
     .{ .name = "test-e2e", .reason = "aggregator: the end-to-end lane (spawned QUIC servers, fuzz targets, benchmarks; Makefile test-e2e)" },
@@ -2681,7 +2684,7 @@ pub fn build(b: *std.Build) void {
         .root_module = transport_quic_mod,
         // SONNY-1219c: "server-initiated close" adds the M-2a close-code tests.
         // Filters only — the step ROOT is untouched (that is ticket T-2).
-        .filters = &.{ "finalizeStreamSend", "tracked streams", "server-initiated close", "exportSecret" },
+        .filters = &.{ "finalizeStreamSend", "tracked streams", "server-initiated close", "exportSecret", "endpoint timer" },
     });
     transport_quic_tests.root_module.link_libc = true;
     const run_transport_quic_tests = b.addRunArtifact(transport_quic_tests);
@@ -6179,6 +6182,21 @@ pub fn build(b: *std.Build) void {
         b.step("test-sonny6466-abandoned-read-cancel", "Run SONNY-6466 regression (a real geode serve, a comma join that runs for minutes: a client that vanishes without CONNECTION_CLOSE has its read cancelled at GEODE_QUIC_STALL_CANCEL_MS (10 s here; idle within 30 s) although another connection from its address stays open and keeps answering; a client that closes while its read runs on a sibling stream, after the first stream ended, leaves the server idle within 20 s)").dependOn(&run_tests.step);
     }
 
+    // SI-1: a QUIC CANCEL reaches only its own connection and statement.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_si1_cancel_scope.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-si1-cancel-scope", "Run the SI-1 regression (a real geode serve over QUIC: a CANCEL from a connection that never logged in leaves another connection's stream working; a connection cancels its own running statement from a second stream (57014) and that stream runs the next one; a CANCEL to an idle stream fails nothing)").dependOn(&run_tests.step);
+    }
+
     // SONNY-6466 item 2: a FOR statement with a write body is atomic.
     {
         const mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6466_for_statement_atomicity.zig"), .target = target, .optimize = optimize });
@@ -6454,6 +6472,20 @@ pub fn build(b: *std.Build) void {
     // query return lists and nodes, explain the plan geode query prints,
     // {graph} is honoured, node/relationship templates read) and resource
     // URIs are parsed strictly (a real geode mcp --stdio session).
+    // (audit 2026-12-22, QR-7, QR-8 and QR-9 over the wire.)
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_txn_wire.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-txn-wire", "Run audit 2026-12-22 regressions (a real geode serve and geode mcp --stdio: BeginRequest.read_only refuses every change with 25G03 over QUIC; an empty node column is NODE over QUIC and gRPC; the MCP query tool refuses USE GRAPH, SESSION SET, START TRANSACTION, COMMIT and ROLLBACK whose effect ends with the call, and runs them with their statements in one query)").dependOn(&run_tests.step);
+    }
     {
         const mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6559_mcp_backend.zig"), .target = target, .optimize = optimize });
         mod.link_libc = true;
@@ -12215,6 +12247,104 @@ pub fn build(b: *std.Build) void {
         shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
         b.step("test-sonny6589-broken-graph-open", "Run SONNY-6589 item 6 regression (a real server opens a graph whose engine cannot be opened once per boot: one open failure logged across startup, three reads and the shutdown checkpoint, every read answered 58000, other graphs served)").dependOn(&run_tests.step);
     }
+    // LIVE-E and the silent zero (2026-12-22 audit).
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_live_damaged_store.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-live-damaged-store", "Run the LIVE-E regressions (geode storage verify fails on every graph that cannot be read, registered or not, names the graph and the file, and changes nothing; a server on such a store answers an error or the graph's whole data on QUIC and gRPC, before and after a restart, and starts no new graph)").dependOn(&run_tests.step);
+    }
+    // LIVE-G (2026-12-22 audit).
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_live_stop_status.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-live-stop-status", "Run the unclean-stop regressions (with a real server: a stop whose checkpoint fails or runs out of time prints an error, exits 74 or 75, never says the flush completed, and loses no committed write)").dependOn(&run_tests.step);
+    }
+    // STREAM-POOL-STARVE (2026-12-22 audit).
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_live_streams.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        const unit_mod = b.createModule(.{ .root_source_file = b.path("src/server/stream_workers.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        const run_unit = b.addRunArtifact(b.addTest(.{ .root_module = unit_mod }));
+        shardDep(test_step, &run_unit.step, 1, test_shard_loads, test_shard_index);
+        const step = b.step("test-audit-live-streams", "Run the stream starvation regressions (with a real server: streams past 64 are answered; an account at its limit is refused with 53300 while another logs in, pings and asks; closed streams free their places; a stop does not wait for idle ones; more writers than statement slots all end)");
+        step.dependOn(&run_tests.step);
+        step.dependOn(&run_unit.step);
+    }
+    // The store is not freed under a background index worker.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_live_stop_index_worker.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        mod.addImport("geode", root_mod);
+        const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = mod }));
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-live-stop-index-worker", "Run the stop during an index persist regression (closing the store joins the background index workers before it frees the store they use)").dependOn(&run_tests.step);
+    }
+    // The working copy of `geode storage verify` (2026-12-22 audit).
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_live_verify_copy.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        mod.addImport("geode", root_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-live-verify-copy", "Run the regressions for the copy geode storage verify works on (no key, password or audit seed file is in it, and the next verify deletes what a killed one left, and nothing else)").dependOn(&run_tests.step);
+    }
+    // Relationships left behind by the delete of a node (2026-12-22 audit).
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_live_dangling_repair.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        mod.addImport("geode", root_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-live-dangling-repair", "Run the dangling relationship repair regressions (geode storage repair --dangling-relationships writes a copy without them and a file with all their properties, changes nothing in the source, leaves __geode_security as it is, and refuses damage, open transactions, cluster members and, without its option, encrypted stores)").dependOn(&run_tests.step);
+    }
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_live_dangling_edges.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        mod.addImport("geode", root_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-live-dangling-edges", "Run the dangling relationship regressions (geode storage verify counts, per graph and type, the relationships whose start or end node was deleted without them, names them on request, and never takes a lost or unreadable page for a deleted node)").dependOn(&run_tests.step);
+    }
+    // LIVE-C and LIVE-F (2026-12-22 audit).
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_live_idle.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        spawnsBuiltGeode(tests);
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-live-idle", "Run the LIVE-C and LIVE-F regressions (with a real server: an idle QUIC client costs no CPU and is answered promptly after a pause; a vanished one is dropped at --idle-timeout)").dependOn(&run_tests.step);
+    }
     // SONNY-6606: the SONNY-6589 follow-ups. Each a real server or binary
     // except (2) and (6), which drive the GraphStore and the LSP auth state.
     inline for (.{
@@ -14032,6 +14162,55 @@ pub fn build(b: *std.Build) void {
     const sonny3348b_step = b.step("test-sonny3348-round19-undo", "Run SONNY-3348 round 19 regression (the statement undo record counts against the write budget: a DETACH DELETE of a graph whose images do not fit answers 53200 and leaves the graph; the record is leak-checked; an undo that cannot undo answers 40003; ROLLBACK continues past it and reports it; every failure path aborts the transaction; COMMIT after a failure answers 40000 on every transport; the delete image reads the checked adjacency; gRPC in process)");
     sonny3348b_step.dependOn(&run_sonny3348b_tests.step);
 
+    // Audit 2026-12-22, QR-3 round 2: undo after another session's change.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_txn_undo_conflicts.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("grpc_impl", sonny1560_shim_mod);
+        mod.addImport("logging", logging_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-txn-undo-conflicts", "Run audit 2026-12-22 QR-3 round 2 regressions (gRPC in process: ROLLBACK, a savepoint's rollback and startup recovery of a transaction another session changed the same node, relationship, property or label after, in every order: never over a committed change, never a graph out of service, always reported as success; a full disk does not make a rollback incomplete; an incomplete undo is never recorded as done and stops its own graph only; the refusal of a write behind an unrecorded rollback is RollbackNotRecorded and passes once the record is written)").dependOn(&run_tests.step);
+    }
+
+    // Audit 2026-12-22, QR-3 round 3: first writer wins.
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_txn_claims.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("grpc_impl", sonny1560_shim_mod);
+        mod.addImport("logging", logging_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-txn-claims", "Run audit 2026-12-22 QR-3 round 3 regressions (gRPC in process: a change that overlaps another open transaction's is refused with 40001, by property, label, node, relationship, UNIQUE key and constraint, until that transaction ends; the claim limit; recovery of a log written before claims, one that cannot undo everything, and one that crashes; three random sessions with savepoints, relationships, deletes, constraints and a crash at any step against a model, GEODE_TXN_MODEL_SEED repeats a run)").dependOn(&run_tests.step);
+    }
+
+    // Audit 2026-12-22, QR-3, QR-4, QR-5, QR-6, QR-8 and QR-9 (gRPC in process).
+    {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_txn_functions.zig"), .target = target, .optimize = optimize });
+        mod.link_libc = true;
+        mod.addImport("geode", root_mod);
+        mod.addImport("schema", schema_mod);
+        mod.addImport("protobuf", protobuf_mod);
+        mod.addImport("grpc_impl", sonny1560_shim_mod);
+        mod.addImport("logging", logging_mod);
+        mod.addImport("rls_types", rls_types_mod);
+        mod.addImport("transport/quic", transport_quic_mod);
+        const tests = b.addTest(.{ .root_module = mod });
+        const run_tests = b.addRunArtifact(tests);
+        shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step("test-audit-txn-functions", "Run audit 2026-12-22 regressions (gRPC in process: a ROLLBACK whose end record fails with ENOSPC in txn_undo.wal refuses writes with 40000 until it is recorded, and a restart undoes no later commit; an auto-commit statement whose undo is incomplete quarantines its graph; a read-only transaction refuses every change with 25G03; an empty node result is declared NODE; round() to tens is half away from zero; cosine() reads DOUBLE elements; jaccard() compares sets)").dependOn(&run_tests.step);
+    }
+
     const sonny2725_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny2725_merge_atomicity.zig"), .target = target, .optimize = optimize });
     sonny2725_test_mod.link_libc = true;
     sonny2725_test_mod.addImport("geode", root_mod);
@@ -14247,6 +14426,52 @@ pub fn build(b: *std.Build) void {
     shardDep(test_step, &run_sonny6433_locks_tests.step, 1, test_shard_loads, test_shard_index);
     const sonny6433_locks_step = b.step("test-sonny6433-ordered-index-locking", "Run SONNY-6433 regression (ordered-index planner gates read under the graph and shard locks; orderedScan pins its graph against DROP GRAPH; the per-thread graph-lock table tracks past 16 graphs)");
     sonny6433_locks_step.dependOn(&run_sonny6433_locks_tests.step);
+
+    // graph-storage's ordered tree frees keys twice when memory is refused;
+    // Geode's allocator for it does not let that happen. The library alone is
+    // an intentionally red reproduction until a fixed one is pinned.
+    for ([_]struct { name: []const u8, filter: []const u8, aggregate: bool, desc: []const u8 }{
+        .{ .name = "test-audit-live-ordered-tree-refusal", .filter = "guarded", .aggregate = true, .desc = "Run the ordered index out-of-memory regression (each allocation of a build is refused in turn: no key is freed twice, and the loss is bounded)" },
+        .{ .name = "test-audit-live-ordered-tree-library", .filter = "library alone", .aggregate = false, .desc = "Run the same against graph-storage's ordered index without Geode's allocator (INTENTIONALLY RED until a fixed graph-storage is pinned)" },
+    }) |t| {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_live_ordered_tree_refusal.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        mod.addImport("graph_storage", graph_storage_mod);
+        mod.addImport("ordered_index_allocator", b.createModule(.{ .root_source_file = b.path("src/storage/ordered_index_allocator.zig"), .target = target, .optimize = optimize }));
+        const tests = b.addTest(.{ .root_module = mod, .filters = &.{t.filter} });
+        const run_tests = b.addRunArtifact(tests);
+        if (t.aggregate) {
+            shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        } else if (g_test_compile_step) |c| c.dependOn(&tests.step);
+        b.step(t.name, t.desc).dependOn(&run_tests.step);
+    }
+
+    // A damaged exact property index is rebuilt, never trusted.
+    const audit_live_exact_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_live_exact_index_damage.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    audit_live_exact_mod.addImport("geode", root_mod);
+    const audit_live_exact_tests = b.addTest(.{ .root_module = audit_live_exact_mod });
+    const run_audit_live_exact_tests = b.addRunArtifact(audit_live_exact_tests);
+    shardDep(test_step, &run_audit_live_exact_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-live-exact-index-damage", "Run the damaged exact property index regression (UNIQUE, MERGE, reads and groups after a changed byte or lost blocks in prop_exact.idx or prop_rev.idx)").dependOn(&run_audit_live_exact_tests.step);
+
+    // A value-ordered index whose build or refresh failed is not served.
+    // The sweep refuses memory to every kind of write and runs for minutes.
+    for ([_]struct { name: []const u8, filters: []const []const u8, sweep: bool, desc: []const u8 }{
+        .{ .name = "test-audit-live-ordered-build", .filters = &.{}, .sweep = false, .desc = "Run the ordered-index build failure regression (ORDER BY is not served from a value-ordered index after its build, another key's build or a checkpoint's refresh failed on a damaged page or without memory, nor from a partial one an older version saved, nor while a node is created, nor from one that lost keys to a write refused memory, also after SIGKILL)" },
+        .{ .name = "test-audit-live-ordered-write-sweep", .filters = &.{"refused memory in a finished"}, .sweep = true, .desc = "Refuse each allocation of a CREATE, SET, REMOVE, DELETE and an explicit transaction, once and for the rest of the statement, on a finished ordered index, in a plain and in an encrypted store (not in the aggregate: slow; two writers at once are not covered)" },
+    }) |t| {
+        const mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_live_ordered_build.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        mod.addImport("geode", root_mod);
+        mod.addImport("graph_storage", graph_storage_mod);
+        const opts = b.addOptions();
+        opts.addOption(bool, "sweep", t.sweep);
+        mod.addOptions("ordered_build_options", opts);
+        const tests = b.addTest(.{ .root_module = mod, .filters = t.filters });
+        const run_tests = b.addRunArtifact(tests);
+        if (t.sweep) {
+            if (g_test_compile_step) |c| c.dependOn(&tests.step);
+        } else shardDep(test_step, &run_tests.step, 1, test_shard_loads, test_shard_index);
+        b.step(t.name, t.desc).dependOn(&run_tests.step);
+    }
 
     const sonny6433_fts_mod = b.createModule(.{
         .root_source_file = b.path("tests/test_sonny6433_follower_fts_rebuild.zig"),
@@ -18192,6 +18417,7 @@ pub fn build(b: *std.Build) void {
             "GAP-0895",
             "GAP-ENT-0045",
             "SONNY-6466",
+            "SI-1 ",
         },
     });
     const run_sonny_quic_stream_tests = b.addRunArtifact(sonny_quic_stream_tests);
@@ -19142,6 +19368,85 @@ pub fn build(b: *std.Build) void {
     spawnsBuiltGeode(sonny6688_tests);
     shardDep(test_step, &run_sonny6688_tests.step, 1, test_shard_loads, test_shard_index);
     b.step("test-sonny6688-fle-migrate-encrypt", "Run SONNY-6688 regression (CALL geode.fle.migrateEncrypt and geode fle migrate-encrypt against a real server encrypt a field's values stored before it was configured as encrypted: none is on disk in plaintext afterwards, the permitted role reads them and others read [REDACTED]; edges too; batched, idempotent, a run stopped after a batch is finished by running it again; only the session's tenant; bad arguments, a foreign tenant, an internal graph and an explicit transaction refused)").dependOn(&run_sonny6688_tests.step);
+    const audit_fle_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_fle_types_labels.zig"), .target = target, .optimize = optimize });
+    audit_fle_test_mod.link_libc = true; // setenv/unsetenv
+    audit_fle_test_mod.addImport("geode", root_mod);
+    audit_fle_test_mod.addImport("schema", schema_mod);
+    audit_fle_test_mod.addImport("protobuf", protobuf_mod);
+    audit_fle_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    audit_fle_test_mod.addImport("logging", logging_mod);
+    audit_fle_test_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_fle_tests = b.addTest(.{ .root_module = audit_fle_test_mod });
+    const run_audit_fle_tests = b.addRunArtifact(audit_fle_tests);
+    spawnsBuiltGeode(audit_fle_tests);
+    shardDep(test_step, &run_audit_fle_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-fle-types-labels", "Run audit GS-1/GS-2 regression (a property configured for field-level encryption is sealed at rest whatever its type and whatever the position or arrival time of the protected label, over QUIC and in process; values come back typed to the permitted role, redacted to others; migrateEncrypt converts both kinds of old plaintext)").dependOn(&run_audit_fle_tests.step);
+    const audit_fle_log_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_fle_cluster_log.zig"), .target = target, .optimize = optimize });
+    audit_fle_log_test_mod.addImport("geode", root_mod);
+    audit_fle_log_test_mod.addImport("schema", schema_mod);
+    audit_fle_log_test_mod.addImport("protobuf", protobuf_mod);
+    audit_fle_log_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    audit_fle_log_test_mod.addImport("logging", logging_mod);
+    audit_fle_log_test_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_fle_log_tests = b.addTest(.{ .root_module = audit_fle_log_test_mod });
+    const run_audit_fle_log_tests = b.addRunArtifact(audit_fle_log_tests);
+    spawnsBuiltGeode(audit_fle_log_tests);
+    shardDep(test_step, &run_audit_fle_log_tests.step, 1, test_shard_loads, test_shard_index);
+    const run_audit_fle_fence_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/distributed/fle_log_fence.zig"), .target = target, .optimize = optimize }) }));
+    shardDep(test_step, &run_audit_fle_fence_tests.step, 1, test_shard_loads, test_shard_index);
+    const audit_fle_race_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_fle_fence.zig"), .target = target, .optimize = optimize });
+    audit_fle_race_test_mod.link_libc = true;
+    audit_fle_race_test_mod.addImport("geode", root_mod);
+    audit_fle_race_test_mod.addImport("schema", schema_mod);
+    audit_fle_race_test_mod.addImport("protobuf", protobuf_mod);
+    audit_fle_race_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    audit_fle_race_test_mod.addImport("logging", logging_mod);
+    audit_fle_race_test_mod.addImport("transport/quic", transport_quic_mod);
+    const run_audit_fle_race_tests = b.addRunArtifact(b.addTest(.{ .root_module = audit_fle_race_test_mod }));
+    shardDep(test_step, &run_audit_fle_race_tests.step, 1, test_shard_loads, test_shard_index);
+    const audit_fle_log_step = b.step("test-audit-fle-cluster-log", "Run audit GD-2 regression (a real cluster's Raft log holds no plaintext of a protected field: a value set right after its node took the protected label, in one request, a transaction or separate requests, by MATCH SET and MERGE, and with two sessions racing; a label change that cannot be sealed is refused before it is proposed)");
+    audit_fle_log_step.dependOn(&run_audit_fle_log_tests.step);
+    audit_fle_log_step.dependOn(&run_audit_fle_fence_tests.step);
+    audit_fle_log_step.dependOn(&run_audit_fle_race_tests.step);
+
+    const audit_fle_annotation_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_fle_annotation.zig"), .target = target, .optimize = optimize });
+    audit_fle_annotation_test_mod.addImport("geode", root_mod);
+    audit_fle_annotation_test_mod.addImport("schema", schema_mod);
+    audit_fle_annotation_test_mod.addImport("protobuf", protobuf_mod);
+    audit_fle_annotation_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    audit_fle_annotation_test_mod.addImport("logging", logging_mod);
+    audit_fle_annotation_test_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_fle_annotation_tests = b.addTest(.{ .root_module = audit_fle_annotation_test_mod });
+    const run_audit_fle_annotation_tests = b.addRunArtifact(audit_fle_annotation_tests);
+    spawnsBuiltGeode(audit_fle_annotation_tests);
+    shardDep(test_step, &run_audit_fle_annotation_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-fle-annotation", "Run audit 2026-12-22 regression (CREATE GRAPH TYPE with a field annotation such as @encrypted is refused with 0A000 and names geode.fle.configureField, over QUIC; it answered OK and encrypted nothing)").dependOn(&run_audit_fle_annotation_tests.step);
+
+    const audit_fle_removal_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_fle_label_removal.zig"), .target = target, .optimize = optimize });
+    audit_fle_removal_test_mod.addImport("geode", root_mod);
+    audit_fle_removal_test_mod.addImport("schema", schema_mod);
+    audit_fle_removal_test_mod.addImport("protobuf", protobuf_mod);
+    audit_fle_removal_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    audit_fle_removal_test_mod.addImport("logging", logging_mod);
+    audit_fle_removal_test_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_fle_removal_tests = b.addTest(.{ .root_module = audit_fle_removal_test_mod });
+    const run_audit_fle_removal_tests = b.addRunArtifact(audit_fle_removal_tests);
+    spawnsBuiltGeode(audit_fle_removal_tests);
+    shardDep(test_step, &run_audit_fle_removal_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-fle-label-removal", "Run audit 2026-12-22 regression (removing a protected value, needs a role from the visibility list of the field, removing a label that configures one also needs decrypt_field: 42501 in every form of the statement, standalone and in cluster mode)").dependOn(&run_audit_fle_removal_tests.step);
+
+    const audit_fle_copies_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_audit_fle_copies.zig"), .target = target, .optimize = optimize });
+    audit_fle_copies_test_mod.addImport("geode", root_mod);
+    audit_fle_copies_test_mod.addImport("schema", schema_mod);
+    audit_fle_copies_test_mod.addImport("protobuf", protobuf_mod);
+    audit_fle_copies_test_mod.addImport("grpc_impl", sonny1560_shim_mod);
+    audit_fle_copies_test_mod.addImport("logging", logging_mod);
+    audit_fle_copies_test_mod.addImport("transport/quic", transport_quic_mod);
+    const audit_fle_copies_tests = b.addTest(.{ .root_module = audit_fle_copies_test_mod });
+    const run_audit_fle_copies_tests = b.addRunArtifact(audit_fle_copies_tests);
+    spawnsBuiltGeode(audit_fle_copies_tests);
+    shardDep(test_step, &run_audit_fle_copies_tests.step, 1, test_shard_loads, test_shard_index);
+    b.step("test-audit-fle-copies", "Run audit GS-1/GD-2 regression (no copy of the data holds a value of a field configured for encryption in plaintext: ordered, spatial and interval indexes, the undo log of a transaction a crash ended, backups, a restored directory, the server log, Raft snapshots; over QUIC and gRPC, with and without GEODE_TDE_KEY)").dependOn(&run_audit_fle_copies_tests.step);
 
     const sonny6341_test_mod = b.createModule(.{ .root_source_file = b.path("tests/test_sonny6341_fle_role_binding.zig"), .target = target, .optimize = optimize });
     sonny6341_test_mod.link_libc = true; // setenv/unsetenv

@@ -18,6 +18,40 @@ Before this, every backup was written unencrypted, whatever the key.
 - The key must be a 64-character hexadecimal string.
 - Example: `export GEODE_TDE_KEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f`
 
+### The Exact Property Index Is Built Once After the Upgrade
+
+`prop_exact.idx` and `prop_rev.idx` in each graph directory end in a hash since
+the audit of 2026-12-22. A file of an earlier version has none and is not
+trusted, so each graph's index is built from its data once and saved by the next
+full checkpoint or clean stop. The first start takes longer for it, the more so
+the larger the store.
+
+**Action Required:** none. Plan the time for the first start on a large store,
+and stop the server cleanly afterwards at least once before you rely on a fast
+start. Going back to an earlier version works; it builds the index once too.
+
+### Relationships of Deleted Nodes
+
+Earlier versions could delete a node and leave a relationship that led from or
+to it (dropping a user or a tenant, a replicated delete, a delete that failed). A
+query that follows one fails with 58000 `NodeNotFound`.
+
+**Action Required:**
+
+- Stop the server cleanly and run `geode storage verify --data-dir <dir>`. It
+  counts such relationships per graph and type; `--list-dangling` names them.
+- If it finds any outside `__geode_security`, run `geode storage repair
+  --dangling-relationships --data-dir <dir> --target <new dir> --confirm`. It
+  writes a checked copy without them and changes nothing in `<dir>`.
+- Read `<new dir>.removed-relationships.jsonl`, which holds what was left out.
+  It is not encrypted; for an encrypted store the command asks for
+  `--removed-file-not-encrypted`. Delete it when you no longer need it. If a
+  version with graph_storage 0.4.27 or later cleared dead space in the store (it
+  does so when a field encryption key changes), the properties of a relationship
+  whose start node was deleted can be gone or be those of a later record.
+- Start the server on the copy, and keep the old directory until you have
+  checked it. `backups/` is not copied.
+
 ### Encrypted Stores Written by graph_storage 0.4.11 or Older
 
 **Breaking Change (SONNY-6441, SONNY-6452):** with `GEODE_TDE_KEY` set,

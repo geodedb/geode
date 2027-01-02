@@ -252,7 +252,8 @@ pub fn maybeStart(
     const cluster_port: u16 = blk: {
         if (cli_cluster_port) |p| break :blk p;
         if (env.get("GEODE_CLUSTER_PORT")) |p_str| {
-            break :blk host_port.parsePort(p_str) catch return Error.InvalidClusterPort;
+            const port = host_port.parsePort(p_str) catch return Error.InvalidClusterPort;
+            break :blk if (port == 0) return Error.InvalidClusterPort else port;
         }
         break :blk DEFAULT_CLUSTER_PORT;
     };

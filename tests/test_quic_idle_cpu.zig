@@ -5,8 +5,9 @@
 // fixed geode-side (see docs/bugs/2026-06-08-idle-node-810pct-cpu-poll-and-pool-spin.md):
 //   1. QUIC poll workers (16 in release): pollLoop did poll(0)+500us-sleep
 //      regardless of connection count; each poll(0) 0xAA-fills a 256 KB recv
-//      buffer under ReleaseSafe. Fix: park `idle_poll_empty_park_ns` (250ms)
-//      when active_connection_count==0; keep the 500us floor when live.
+//      buffer under ReleaseSafe. Fix: quiet workers wait for a packet or a
+//      write, idle_poll_empty_park_ns (250ms) at most, with connections open
+//      too (test_audit_live_idle.zig).
 //   2. ~800 thread_pool wrapper workers parked at the 10ms GAP-0807 default →
 //      ~80k futex/s. Fix: raise the wrapper idle_park_after_ns to 500ms.
 //   3. 512 FirstStreamScheduler cooperative workers swept every 10ms even with

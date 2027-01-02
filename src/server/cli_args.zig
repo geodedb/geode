@@ -71,18 +71,16 @@ pub const ServerConfig = struct {
 
     // CANARY: REQ=REQ-SEC-RATE-LIMIT-008; FEATURE="AuthRateLimiting"; ASPECT=CLIConfig; STATUS=TESTED; TEST=tests/test_cli_args_cluster.zig; OWNER=security; UPDATED=2026-08-29
     // ENG-3954: operator-configurable per-source-IP brute-force lockout.
-    // null = "operator said nothing", so auth_rate_limiter.resolveConfig falls
-    // through to GEODE_AUTH_RATE_MAX_ATTEMPTS / GEODE_AUTH_RATE_LOCKOUT_SECS and
-    // then the built-in defaults (10 attempts / 60 s). A malformed value parses
-    // to null rather than aborting startup, matching --cluster-port.
+    // null = neither the option nor GEODE_AUTH_RATE_MAX_ATTEMPTS /
+    // GEODE_AUTH_RATE_LOCKOUT_SECS was given: the built-in defaults (10
+    // attempts / 60 s). A malformed value refuses the start.
     auth_lockout_attempts: ?u32 = null,
     auth_lockout_secs: ?u64 = null,
     // ENG-3954 RC-1c: coarse per-IP ceiling counted across ALL usernames, the
-    // DoS backstop that bounds a username-rotating spray. null = "operator said
-    // nothing", so auth_rate_limiter.resolveIpMaxAttempts falls through to
-    // GEODE_AUTH_RATE_IP_MAX_ATTEMPTS and then a default strictly above the
-    // per-principal threshold. A value at/under that threshold, or malformed,
-    // is rejected rather than aborting startup.
+    // DoS backstop that bounds a username-rotating spray. null = neither the
+    // option nor GEODE_AUTH_RATE_IP_MAX_ATTEMPTS was given: a default strictly
+    // above the per-principal threshold. A value at/under that threshold, or
+    // malformed, refuses the start.
     auth_lockout_ip_attempts: ?u32 = null,
 
     // GAP-0259: Configurable QUIC idle timeout (default 300s / 5 minutes)
@@ -92,12 +90,17 @@ pub const ServerConfig = struct {
     // SONNY-3032: gRPC session lifetimes (grpc_server.SessionStore; the
     // defaults are grpc_server's default_* constants). A session idle in an
     // open transaction this long is closed and its transaction rolled back
-    // (--idle-in-transaction-timeout <ms>, config `idle_in_transaction_timeout`);
+    // (--idle-in-transaction-timeout <ms>, config `idle_in_transaction_timeout`;
+    // over QUIC the transaction is rolled back and the session goes on);
     // any session idle this long is closed (--grpc-session-idle-timeout <ms>,
     // `grpc_session_idle_timeout`); one user holds at most this many sessions
     // (--grpc-max-sessions-per-principal <n>, `grpc_max_sessions_per_principal`).
     // 0 turns each off.
     grpc_idle_in_transaction_timeout_ms: u64 = 600000,
+    // How long a transaction may be open, however busy its client is
+    // (--transaction-timeout <ms>, config `transaction_timeout`), for QUIC and
+    // gRPC. 0 = no limit.
+    transaction_timeout_ms: u64 = 0,
     grpc_session_idle_timeout_ms: u64 = 1800000,
     grpc_max_sessions_per_principal: u32 = 1024,
 
@@ -212,7 +215,7 @@ pub fn loadConfigFromPath(allocator: std.mem.Allocator, path: []const u8) !confi
 
 /// Merge configuration from file into ServerConfig
 /// File values are overridden by any explicitly set CLI arguments
-pub fn mergeFileConfig(config: *ServerConfig, file_result: config_lib.Value) void {
+pub fn mergeFileConfig(config: *ServerConfig, file_result: config_lib.Value) error{InvalidServeOptionValue}!void {
     // Extract values from loaded config using the unified Value API
     if (file_result.getString("listen_quic")) |v| {
         if (config.listen_quic == null) config.listen_quic = v;
@@ -240,23 +243,74 @@ pub fn mergeFileConfig(config: *ServerConfig, file_result: config_lib.Value) voi
     if (file_result.getString("log_level")) |v| {
         if (config.log_level_arg == null) config.log_level_arg = v;
     }
-    if (file_result.getString("idle_timeout")) |v| {
-        config.idle_timeout_ms = std.fmt.parseUnsigned(u64, v, 10) catch config.idle_timeout_ms;
-    }
-    if (file_result.getString("persist_interval")) |v| {
-        config.persist_interval_ms = std.fmt.parseUnsigned(u64, v, 10) catch config.persist_interval_ms;
-    }
+    try fileNumber(u64, idle_timeout_range, file_result, "idle_timeout", &config.idle_timeout_ms);
+    try fileNumber(u64, ms_range, file_result, "persist_interval", &config.persist_interval_ms);
     // SONNY-3032: gRPC session lifetimes.
-    if (file_result.getString("idle_in_transaction_timeout")) |v| {
-        config.grpc_idle_in_transaction_timeout_ms = std.fmt.parseUnsigned(u64, v, 10) catch config.grpc_idle_in_transaction_timeout_ms;
-    }
-    if (file_result.getString("grpc_session_idle_timeout")) |v| {
-        config.grpc_session_idle_timeout_ms = std.fmt.parseUnsigned(u64, v, 10) catch config.grpc_session_idle_timeout_ms;
-    }
-    if (file_result.getString("grpc_max_sessions_per_principal")) |v| {
-        config.grpc_max_sessions_per_principal = std.fmt.parseUnsigned(u32, v, 10) catch config.grpc_max_sessions_per_principal;
-    }
+    try fileNumber(u64, ms_range, file_result, "idle_in_transaction_timeout", &config.grpc_idle_in_transaction_timeout_ms);
+    try fileNumber(u64, ms_range, file_result, "transaction_timeout", &config.transaction_timeout_ms);
+    try fileNumber(u64, ms_range, file_result, "grpc_session_idle_timeout", &config.grpc_session_idle_timeout_ms);
+    try fileNumber(u32, count_range, file_result, "grpc_max_sessions_per_principal", &config.grpc_max_sessions_per_principal);
 }
+
+// CANARY: REQ=REQ-AUDIT-2026-12-22-OPTION-NUMBERS; FEATURE="ServerCli"; ASPECT=MalformedNumberRefused; STATUS=TESTED; TEST=tests/test_sonny6442_serve_unknown_options.zig; OWNER=cli; UPDATED=2026-12-23
+/// The numbers an option takes.
+const Range = struct { min: u64 = 0, max: u64 };
+/// Milliseconds whose nanoseconds fit an i64.
+const ms_range: Range = .{ .max = std.math.maxInt(i64) / std.time.ns_per_ms };
+/// `--idle-timeout`: the QUIC library keeps it in 32 bits.
+const idle_timeout_range: Range = .{ .max = std.math.maxInt(u32) };
+const count_range: Range = .{ .max = std.math.maxInt(u32) };
+const attempts_range: Range = .{ .min = 1, .max = std.math.maxInt(u32) };
+/// As `auth_rate_limiter.max_lockout_secs`.
+const lockout_secs_range: Range = .{ .min = 1, .max = std.time.s_per_day };
+const port_range: Range = .{ .max = std.math.maxInt(u16) };
+const cluster_port_range: Range = .{ .min = 1, .max = std.math.maxInt(u16) };
+
+/// The number of `option` (or of the config file key or environment variable of
+/// that name). A malformed one (`10s`) or one out of range is refused, as an
+/// unknown option is: it used to leave the default, which for
+/// `--transaction-timeout` is never.
+fn optionNumber(comptime T: type, comptime range: Range, option: []const u8, value: []const u8) error{InvalidServeOptionValue}!T {
+    if (std.fmt.parseUnsigned(T, value, 10)) |n| {
+        if (n >= range.min and n <= range.max) return n;
+    } else |_| {}
+    std.debug.print("Error: geode serve: '{s}' takes a whole number without a unit, {d} to {d}, not '{s}' (see geode serve --help)\n", .{ option, range.min, range.max, value });
+    return error.InvalidServeOptionValue;
+}
+
+/// `optionNumber` for the config file's `key`, quoted or not; `out` stays as
+/// it is without one.
+fn fileNumber(comptime T: type, comptime range: Range, file: config_lib.Value, key: []const u8, out: *T) error{InvalidServeOptionValue}!void {
+    if (!file.has(key)) return;
+    var buf: [24]u8 = undefined;
+    const text = file.getString(key) orelse if (file.getInt(key)) |n| std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable else "(another type)";
+    out.* = try optionNumber(T, range, key, text);
+}
+
+/// `optionNumber` for an environment variable; null when unset or blank.
+fn envNumber(comptime T: type, comptime range: Range, name: [:0]const u8) error{InvalidServeOptionValue}!?T {
+    const text = std.mem.trim(u8, posixGetenv(name) orelse return null, " \t\r\n");
+    return if (text.len == 0) null else try optionNumber(T, range, name, text);
+}
+
+/// The environment variables behind number options that were not given.
+fn mergeEnvNumbers(config: *ServerConfig, lsp_port_given: bool) error{InvalidServeOptionValue}!void {
+    if (config.max_connections == 0) config.max_connections = try envNumber(usize, count_range, "GEODE_QUIC_MAX_CONNECTIONS") orelse 0;
+    if (config.auth_lockout_attempts == null) config.auth_lockout_attempts = try envNumber(u32, attempts_range, "GEODE_AUTH_RATE_MAX_ATTEMPTS");
+    if (config.auth_lockout_secs == null) config.auth_lockout_secs = try envNumber(u64, lockout_secs_range, "GEODE_AUTH_RATE_LOCKOUT_SECS");
+    if (config.auth_lockout_ip_attempts == null) config.auth_lockout_ip_attempts = try envNumber(u32, attempts_range, "GEODE_AUTH_RATE_IP_MAX_ATTEMPTS");
+    // The port itself is read by server/main.zig.
+    if (!lsp_port_given) _ = try envNumber(u16, port_range, "GEODE_LSP_PORT");
+
+    const attempts = config.auth_lockout_attempts orelse default_lockout_attempts;
+    if (config.auth_lockout_ip_attempts) |ceiling| if (ceiling <= attempts) {
+        std.debug.print("Error: geode serve: '--auth-lockout-ip-attempts' (GEODE_AUTH_RATE_IP_MAX_ATTEMPTS) must be above '--auth-lockout-attempts' (GEODE_AUTH_RATE_MAX_ATTEMPTS), {d}, not {d} (see geode serve --help)\n", .{ attempts, ceiling });
+        return error.InvalidServeOptionValue;
+    };
+}
+
+/// As `auth_rate_limiter.AuthRateLimiter.default_max_attempts`.
+const default_lockout_attempts: u32 = 10;
 
 fn setCapabilityProfile(allocator: std.mem.Allocator, config: *ServerConfig, path: []const u8) !void {
     if (path.len == 0 or path.len > 4096 or std.mem.trim(u8, path, " \t\r\n").len == 0)
@@ -293,8 +347,9 @@ pub fn printHelp() void {
     std.debug.print("  --data-dir <path>            Alias for --data_dir\n", .{});
     std.debug.print("  --order-keys expr            Allow expressions in ORDER BY\n", .{});
     std.debug.print("  --log-level <lvl>            Set log level trace|debug|info|warn|error|critical (default info)\n", .{});
-    std.debug.print("  --idle-timeout <ms>          QUIC idle timeout in milliseconds (default: 300000)\n", .{});
-    std.debug.print("  --idle-in-transaction-timeout <ms>  Close a gRPC session idle in an open transaction this long, rolling it back (default: 600000; 0 = never)\n", .{});
+    std.debug.print("  --idle-timeout <ms>          QUIC idle timeout in milliseconds (default: 300000; 0 = the default)\n", .{});
+    std.debug.print("  --idle-in-transaction-timeout <ms>  Roll back a transaction whose client is idle this long; over gRPC the session is closed too (default: 600000; 0 = never)\n", .{});
+    std.debug.print("  --transaction-timeout <ms>   Roll back a transaction open this long, however busy its client is; over gRPC the session is closed too (default: 0 = never)\n", .{});
     std.debug.print("  --grpc-session-idle-timeout <ms>    Close a gRPC session idle this long (default: 1800000; 0 = never)\n", .{});
     std.debug.print("  --grpc-max-sessions-per-principal <n>  Most gRPC sessions one user holds; past it the least recently used idle one is closed (default: 1024; 0 = no cap)\n", .{});
     std.debug.print("  --max-connections <n>        Cap concurrent QUIC connections (default: 10000)\n", .{});
@@ -345,6 +400,7 @@ const serve_value_options = [_][]const u8{
     "--cluster-port",                    "--peers",                       "--auth-lockout-attempts",
     "--auth-lockout-secs",               "--auth-lockout-ip-attempts",    "--tde-provider",
     "--config",                          "-c",                            "--require-capability-profile",
+    "--transaction-timeout",
 };
 
 /// Index of the first `geode serve` option in `args`: the one after the
@@ -511,7 +567,7 @@ pub fn parseArgsFromSlice(allocator: std.mem.Allocator, args: []const []const u8
         if (loadConfigFromPath(allocator, path)) |result| {
             var mutable_result = result;
             defer mutable_result.deinit();
-            mergeFileConfig(&config, result);
+            try mergeFileConfig(&config, result);
             try mergeFileCapabilityProfile(allocator, &config, result);
         } else |err| {
             std.debug.print("[startup] config load failed; refusing to start: {s}\n", .{@errorName(err)});
@@ -523,7 +579,7 @@ pub fn parseArgsFromSlice(allocator: std.mem.Allocator, args: []const []const u8
             if (maybe_result) |result| {
                 var mutable_result = result;
                 defer mutable_result.deinit();
-                mergeFileConfig(&config, mutable_result);
+                try mergeFileConfig(&config, mutable_result);
                 try mergeFileCapabilityProfile(allocator, &config, mutable_result);
             }
         } else |err| {
@@ -540,6 +596,7 @@ pub fn parseArgsFromSlice(allocator: std.mem.Allocator, args: []const []const u8
     // subcommand (global CLI flags such as --audit may precede it); every
     // one must be known.
     var saw_capability_profile = false;
+    var lsp_port_given = false;
     ai = serveOptionsStart(args);
     while (ai < args.len) : (ai += 1) {
         const arg = args[ai];
@@ -608,29 +665,29 @@ pub fn parseArgsFromSlice(allocator: std.mem.Allocator, args: []const []const u8
             config._allocated_log_level_arg = true;
             ai += 1;
         } else if (std.mem.eql(u8, arg, "--idle-timeout") and ai + 1 < args.len) {
-            config.idle_timeout_ms = std.fmt.parseUnsigned(u64, args[ai + 1], 10) catch 300000;
+            config.idle_timeout_ms = try optionNumber(u64, idle_timeout_range, arg, args[ai + 1]);
             ai += 1;
         } else if (std.mem.eql(u8, arg, "--idle-in-transaction-timeout") and ai + 1 < args.len) {
-            // SONNY-3032: a malformed value keeps the default.
-            config.grpc_idle_in_transaction_timeout_ms = std.fmt.parseUnsigned(u64, args[ai + 1], 10) catch config.grpc_idle_in_transaction_timeout_ms;
+            config.grpc_idle_in_transaction_timeout_ms = try optionNumber(u64, ms_range, arg, args[ai + 1]);
+            ai += 1;
+        } else if (std.mem.eql(u8, arg, "--transaction-timeout") and ai + 1 < args.len) {
+            config.transaction_timeout_ms = try optionNumber(u64, ms_range, arg, args[ai + 1]);
             ai += 1;
         } else if (std.mem.eql(u8, arg, "--grpc-session-idle-timeout") and ai + 1 < args.len) {
-            config.grpc_session_idle_timeout_ms = std.fmt.parseUnsigned(u64, args[ai + 1], 10) catch config.grpc_session_idle_timeout_ms;
+            config.grpc_session_idle_timeout_ms = try optionNumber(u64, ms_range, arg, args[ai + 1]);
             ai += 1;
         } else if (std.mem.eql(u8, arg, "--grpc-max-sessions-per-principal") and ai + 1 < args.len) {
-            config.grpc_max_sessions_per_principal = std.fmt.parseUnsigned(u32, args[ai + 1], 10) catch config.grpc_max_sessions_per_principal;
+            config.grpc_max_sessions_per_principal = try optionNumber(u32, count_range, arg, args[ai + 1]);
             ai += 1;
         } else if (std.mem.eql(u8, arg, "--max-connections") and ai + 1 < args.len) {
-            config.max_connections = std.fmt.parseUnsigned(usize, args[ai + 1], 10) catch 0;
+            config.max_connections = try optionNumber(usize, count_range, arg, args[ai + 1]);
             ai += 1;
         } else if (std.mem.eql(u8, arg, "--persist-interval") and ai + 1 < args.len) {
-            // SONNY-6523 (6): an unparsable value keeps the default (30000);
-            // it fell back to 100, a checkpoint every 100 ms.
-            config.persist_interval_ms = std.fmt.parseUnsigned(u64, args[ai + 1], 10) catch config.persist_interval_ms;
+            config.persist_interval_ms = try optionNumber(u64, ms_range, arg, args[ai + 1]);
             ai += 1;
         } else if (std.mem.eql(u8, arg, "--cluster-port") and ai + 1 < args.len) {
             // CANARY: REQ=REQ-DIST-CLI-001; FEATURE="DistributedClusterCLI"; ASPECT=ClusterPort; STATUS=TESTED; TEST=tests/test_cli_args_cluster.zig; OWNER=core; UPDATED=2026-05-25
-            config.cluster_port = std.fmt.parseUnsigned(u16, args[ai + 1], 10) catch null;
+            config.cluster_port = try optionNumber(u16, cluster_port_range, arg, args[ai + 1]);
             ai += 1;
         } else if (std.mem.eql(u8, arg, "--peers") and ai + 1 < args.len) {
             // CANARY: REQ=REQ-DIST-CLI-001; FEATURE="DistributedClusterCLI"; ASPECT=PeersList; STATUS=TESTED; TEST=tests/test_cli_args_cluster.zig; OWNER=core; UPDATED=2026-05-25
@@ -678,15 +735,15 @@ pub fn parseArgsFromSlice(allocator: std.mem.Allocator, args: []const []const u8
             config.strict_tenancy = true;
         } else if (std.mem.eql(u8, arg, "--auth-lockout-attempts") and ai + 1 < args.len) {
             // CANARY: REQ=REQ-SEC-RATE-LIMIT-008; FEATURE="AuthRateLimiting"; ASPECT=CLIFlag; STATUS=TESTED; TEST=tests/test_cli_args_cluster.zig; OWNER=security; UPDATED=2026-08-29
-            config.auth_lockout_attempts = std.fmt.parseUnsigned(u32, args[ai + 1], 10) catch null;
+            config.auth_lockout_attempts = try optionNumber(u32, attempts_range, arg, args[ai + 1]);
             ai += 1;
         } else if (std.mem.eql(u8, arg, "--auth-lockout-secs") and ai + 1 < args.len) {
             // CANARY: REQ=REQ-SEC-RATE-LIMIT-008; FEATURE="AuthRateLimiting"; ASPECT=CLIFlag; STATUS=TESTED; TEST=tests/test_cli_args_cluster.zig; OWNER=security; UPDATED=2026-08-29
-            config.auth_lockout_secs = std.fmt.parseUnsigned(u64, args[ai + 1], 10) catch null;
+            config.auth_lockout_secs = try optionNumber(u64, lockout_secs_range, arg, args[ai + 1]);
             ai += 1;
         } else if (std.mem.eql(u8, arg, "--auth-lockout-ip-attempts") and ai + 1 < args.len) {
             // CANARY: REQ=REQ-SEC-RATE-LIMIT-009; FEATURE="AuthRateLimiting"; ASPECT=CLIFlag; STATUS=TESTED; TEST=src/server/auth_rate_limiter.zig; OWNER=security; UPDATED=2026-08-31
-            config.auth_lockout_ip_attempts = std.fmt.parseUnsigned(u32, args[ai + 1], 10) catch null;
+            config.auth_lockout_ip_attempts = try optionNumber(u32, attempts_range, arg, args[ai + 1]);
             ai += 1;
         } else if (std.mem.eql(u8, arg, "--enable-fle") or std.mem.eql(u8, arg, "--enable-tde")) {
             // FLE/TDE are always available; flags accepted for compatibility
@@ -696,12 +753,18 @@ pub fn parseArgsFromSlice(allocator: std.mem.Allocator, args: []const []const u8
         } else if (std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-c")) {
             // Already processed in first pass, skip value
             if (ai + 1 < args.len) ai += 1;
-        } else if (inlineLongOptionValue(arg, "--lsp-port") != null or std.mem.eql(u8, arg, "--lsp-bind-all")) {
+        } else if (inlineLongOptionValue(arg, "--lsp-port")) |value| {
             // Read by server/main.zig (parseLspBootstrapConfig).
+            _ = try optionNumber(u16, port_range, "--lsp-port", value);
+            lsp_port_given = true;
+        } else if (std.mem.eql(u8, arg, "--lsp-bind-all")) {
+            // Likewise.
         } else {
             return refuseServeArgument(arg);
         }
     }
+
+    try mergeEnvNumbers(&config, lsp_port_given);
 
     // CANARY: REQ=REQ-GAP-0929-GEODE-PORT-ENV; FEATURE="Config"; ASPECT=PortEnvVar; STATUS=TESTED; TEST=tests/test_gap0929_geode_port.zig; OWNER=config; UPDATED=2026-07-10
     // GAP-0929: GEODE_PORT used to have zero effect — only --listen set the

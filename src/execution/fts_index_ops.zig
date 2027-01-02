@@ -19,6 +19,7 @@
 //! this file only handles DDL + one-shot backfill of pre-existing nodes.
 
 const std = @import("std");
+const fle_values = @import("../fle_values.zig");
 const graph_store = @import("../graph_store.zig");
 const tokenizer = @import("../index/fts_tokenizer.zig");
 const adapter_mod = @import("../storage/fts_storage_adapter.zig");
@@ -603,8 +604,11 @@ fn backfillExistingNodes(
             doc_terms.deinit(allocator);
         }
 
+        const labels: []const []const u8 = if (try store.nodes.getOrHydratePtr(node_id)) |n| n.labels else &.{};
         for (properties) |prop| {
             const pv = (try store.getNodePropertyOrError(node_id, prop)) orelse continue;
+            // A field another label protects is not indexed, sealed or not.
+            if (fle_values.governingLabel(labels, prop) != null) continue;
             const text = switch (pv) {
                 .String => |s| s,
                 else => continue, // only string is indexable for FTS (skip Int/Float/Bool/Null/...)
@@ -975,6 +979,8 @@ fn indexNodeDocument(
             resident = true;
             for (properties) |prop| {
                 const pv = np.properties.get(prop) orelse continue;
+                // A field another label protects is not indexed, sealed or not.
+                if (fle_values.governingLabel(np.labels, prop) != null) continue;
                 const text = switch (pv) {
                     .String => |s| s,
                     else => continue, // only string is indexable for FTS

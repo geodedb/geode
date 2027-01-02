@@ -23,10 +23,13 @@ const audit = @import("../security/audit.zig");
 const ts_mod = @import("../timeseries/timeseries.zig");
 const fulltext = @import("../index/fulltext.zig");
 const adapter_mod = @import("fts_storage_adapter.zig");
+const hydration_snapshot = @import("hydration_snapshot.zig");
 const label_dict_divergence = @import("label_dict_divergence.zig");
 const graph_restore_intent = @import("graph_restore_intent.zig");
 const txn_durable_undo = @import("../txn_durable_undo.zig");
 const statement_undo = @import("../statement_undo.zig");
+const ordered_index_allocator = @import("ordered_index_allocator.zig");
+const ordered_index_mark = @import("ordered_index_mark.zig");
 // GAP-ENT-0048 DEFECT B: the deferred exact-index rebuild polls the read
 // executor's cancel flags so a client disconnect / stall-watchdog abort frees a
 // handler wedged inside the O(graph) first-access rebuild. `read_budget` is a
@@ -319,8 +322,20 @@ const prop_rev_index_file_name = "prop_rev.idx";
 // GENRVIX2 (SONNY-2806): numbers hash by value; a GENRVIX1 file is stale.
 // GENRVIX3 (SONNY-3055): strings hash by their NFC form; a GENRVIX2 file is
 // stale.
-const prop_rev_index_magic = "GENRVIX3";
+// GENRVIX4: as GENPIDX7.
+const prop_rev_index_magic = "GENRVIX4";
 const prop_exact_index_file_name = "prop_exact.idx";
+/// The exact-index files, and what a crash while one was written leaves.
+const exact_index_file_names = [_][]const u8{
+    prop_exact_index_file_name,
+    prop_rev_index_file_name,
+    exactIndexTmpName(prop_exact_index_file_name),
+    exactIndexTmpName(prop_rev_index_file_name),
+};
+
+fn exactIndexTmpName(name: []const u8) []const u8 {
+    return if (std.mem.eql(u8, name, prop_exact_index_file_name)) prop_exact_index_file_name ++ ".tmp" else prop_rev_index_file_name ++ ".tmp";
+}
 
 // CANARY: REQ=REQ-SONNY-6590-EXACT-INDEX-SEALED; FEATURE="TDEFileLevelEncryption"; ASPECT=SealedExactIndexFiles; STATUS=TESTED; TEST=tests/test_sonny6590_tde_side_files.zig; OWNER=security; UPDATED=2026-11-15
 /// SONNY-6590: under at-rest encryption (`GraphConfig.encryption_key`) geode's
@@ -653,7 +668,7 @@ fn writeSealedExactFile(allocator: Allocator, dir: []const u8, name: []const u8,
 fn dropPlaintextExactIndexFiles(allocator: Allocator, dir: []const u8) void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var plaintext = false;
-    for ([_][]const u8{ prop_exact_index_file_name, prop_rev_index_file_name }) |name| {
+    for (exact_index_file_names) |name| {
         const path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, name }) catch return;
         defer allocator.free(path);
         const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch continue;
@@ -663,7 +678,7 @@ fn dropPlaintextExactIndexFiles(allocator: Allocator, dir: []const u8) void {
         if (!gs.side_file_crypto.isSealed(head[0..n])) plaintext = true;
     }
     if (!plaintext) return;
-    for ([_][]const u8{ prop_exact_index_file_name, prop_rev_index_file_name }) |name| {
+    for (exact_index_file_names) |name| {
         const path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, name }) catch return;
         defer allocator.free(path);
         std.Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
@@ -1361,19 +1376,13 @@ const NodePropertyExactIndex = struct {
             return;
         }
 
-        const idx_path = try self.allocator.alloc(u8, graph_dir_path.len + "/prop_exact.idx".len);
-        defer self.allocator.free(idx_path);
-        @memcpy(idx_path[0..graph_dir_path.len], graph_dir_path);
-        @memcpy(idx_path[graph_dir_path.len..], "/prop_exact.idx");
-
-        const idx_io = std.Io.Threaded.global_single_threaded.io();
-        const file = try std.Io.Dir.cwd().createFile(idx_io, idx_path, .{ .truncate = true });
-        defer file.close(idx_io);
-
-        var idx_wbuf: [8192]u8 = undefined;
-        var idx_fw = file.writerStreaming(idx_io, &idx_wbuf);
-        try self.writeForwardLocked(&idx_fw.interface, checkpoint_epoch, covered_lsn, config_hash);
-        try idx_fw.flush();
+        {
+            var out: ExactIndexFileWriter = undefined;
+            try out.open(graph_dir_path, prop_exact_index_file_name);
+            defer out.close();
+            try self.writeForwardLocked(&out.file_writer.interface, checkpoint_epoch, covered_lsn, config_hash);
+            try out.publish();
+        }
 
         // GAP-ENT-0048 crash-reconcile (Phase E1): persist the node→postings
         // REVERSE MAP alongside prop_exact.idx, stamped with the SAME (epoch,
@@ -1387,8 +1396,17 @@ const NodePropertyExactIndex = struct {
         try self.writeReverseMapLocked(graph_dir_path, checkpoint_epoch, covered_lsn);
     }
 
-    /// The `prop_exact.idx` layout. Caller holds every shard mutex.
-    fn writeForwardLocked(self: *NodePropertyExactIndex, writer: *std.Io.Writer, checkpoint_epoch: u64, covered_lsn: u64, config_hash: u64) !void {
+    /// The `prop_exact.idx` layout, with its trailer. Caller holds every shard
+    /// mutex.
+    fn writeForwardLocked(self: *NodePropertyExactIndex, out: *std.Io.Writer, checkpoint_epoch: u64, covered_lsn: u64, config_hash: u64) !void {
+        var buf: [8192]u8 = undefined;
+        var hashed = out.hashed(ExactIndexHash.init(0), &buf);
+        try self.writeForwardBodyLocked(&hashed.writer, checkpoint_epoch, covered_lsn, config_hash);
+        try hashed.writer.flush();
+        try out.writeInt(u64, hashed.hasher.final(), .little);
+    }
+
+    fn writeForwardBodyLocked(self: *NodePropertyExactIndex, writer: *std.Io.Writer, checkpoint_epoch: u64, covered_lsn: u64, config_hash: u64) !void {
         // 8-byte magic header (v3 = checkpoint-epoch + covered-lsn stamped, the
         // WAL-aware Path B contract; v4 = SONNY-2806, a number's value hash is
         // its exact value; v5 = SONNY-6354, stamped with the indexed-key
@@ -1431,29 +1449,33 @@ const NodePropertyExactIndex = struct {
     /// map — by STREAMING the inversion of the forward postings (no transient
     /// in-memory map at save time). Caller must already hold every shard mutex
     /// (invoked from `saveToFile`). Format:
-    ///   magic "GENRVIX2" | epoch u64 | covered_lsn u64 | pair_count u64
+    ///   magic `prop_rev_index_magic` | epoch u64 | covered_lsn u64 | pair_count u64
     ///   then pair_count × { node_id u64, key_len u32, encoded_key bytes }
+    ///   then the trailer (`exact_index_trailer_len`)
     /// where `encoded_key` is the forward posting key
     /// `[label_id u32][key_len u32][key][value_hash u64]`. The value is
     /// represented by its 64-bit hash only, so the file size is bounded by the
     /// number of (node,label,key) postings and the KEY length — independent of
     /// the property VALUE length (the E1 "bounded size" contract).
     fn writeReverseMapLocked(self: *NodePropertyExactIndex, graph_dir_path: []const u8, checkpoint_epoch: u64, covered_lsn: u64) !void {
-        const rev_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ graph_dir_path, prop_rev_index_file_name });
-        defer self.allocator.free(rev_path);
-
-        const rev_io = std.Io.Threaded.global_single_threaded.io();
-        const file = try std.Io.Dir.cwd().createFile(rev_io, rev_path, .{ .truncate = true });
-        defer file.close(rev_io);
-
-        var rev_wbuf: [8192]u8 = undefined;
-        var rev_fw = file.writerStreaming(rev_io, &rev_wbuf);
-        try self.writeReverseLocked(&rev_fw.interface, checkpoint_epoch, covered_lsn);
-        try rev_fw.flush();
+        var out: ExactIndexFileWriter = undefined;
+        try out.open(graph_dir_path, prop_rev_index_file_name);
+        defer out.close();
+        try self.writeReverseLocked(&out.file_writer.interface, checkpoint_epoch, covered_lsn);
+        try out.publish();
     }
 
-    /// The `prop_rev.idx` layout. Caller holds every shard mutex.
-    fn writeReverseLocked(self: *NodePropertyExactIndex, writer: *std.Io.Writer, checkpoint_epoch: u64, covered_lsn: u64) !void {
+    /// The `prop_rev.idx` layout, with its trailer. Caller holds every shard
+    /// mutex.
+    fn writeReverseLocked(self: *NodePropertyExactIndex, out: *std.Io.Writer, checkpoint_epoch: u64, covered_lsn: u64) !void {
+        var buf: [8192]u8 = undefined;
+        var hashed = out.hashed(ExactIndexHash.init(0), &buf);
+        try self.writeReverseBodyLocked(&hashed.writer, checkpoint_epoch, covered_lsn);
+        try hashed.writer.flush();
+        try out.writeInt(u64, hashed.hasher.final(), .little);
+    }
+
+    fn writeReverseBodyLocked(self: *NodePropertyExactIndex, writer: *std.Io.Writer, checkpoint_epoch: u64, covered_lsn: u64) !void {
         try writer.writeAll(revIndexMagicForWrite());
         try writer.writeInt(u64, checkpoint_epoch, .little);
         try writer.writeInt(u64, covered_lsn, .little);
@@ -1557,6 +1579,7 @@ const NodePropertyExactIndex = struct {
                         std.crypto.secureZero(u8, plain);
                         self.allocator.free(plain);
                     }
+                    if (!exactIndexBytesWhole(plain)) return .stale;
                     var fixed: std.Io.Reader = .fixed(plain);
                     return self.loadLocked(&fixed, expected_epoch, expected_covered_lsn, expected_config);
                 },
@@ -1574,6 +1597,7 @@ const NodePropertyExactIndex = struct {
         // a present-but-unusable snapshot → `.stale` (drives the proactive rebuild).
         const file = std.Io.Dir.cwd().openFile(gsa_io, idx_path, .{}) catch return .absent;
         defer file.close(gsa_io);
+        if (!exactIndexFileWhole(file)) return .stale;
 
         var reader_buffer: [4096]u8 = undefined;
         var file_reader = file.reader(gsa_io, &reader_buffer);
@@ -1583,11 +1607,8 @@ const NodePropertyExactIndex = struct {
     /// Parse the `prop_exact.idx` layout from `reader`. Caller holds every
     /// shard mutex.
     fn loadLocked(self: *NodePropertyExactIndex, reader: *std.Io.Reader, expected_epoch: u64, expected_covered_lsn: u64, expected_config: u64) ExactIndexLoadOutcome {
-        // Validate magic header — only the v5 (epoch + covered-lsn + key
-        // configuration stamped, numbers hashed by value) format loads; a
-        // GENPIDX4 (no key configuration), GENPIDX3 (numbers hashed by their
-        // bytes), GENPIDX2 (counter-stamped) or GENPIDX1 (unstamped) file is a
-        // present-but-stale snapshot -> rebuild.
+        // Only the current edition loads (`exact_index_magic`); an earlier file
+        // is a present-but-stale snapshot -> rebuild.
         var magic: [8]u8 = undefined;
         reader.readSliceAll(&magic) catch return .stale;
         if (!std.mem.eql(u8, &magic, exact_index_magic)) return .stale;
@@ -1658,7 +1679,80 @@ const ExactIndexLoadOutcome = enum { loaded, stale, absent };
 /// GENPIDX6 (SONNY-3055): a string's value hash is that of its NFC form; a
 /// GENPIDX5 file hashed raw bytes, so a stored 'e' + U+0301 was missed by a
 /// seek for 'é', and is stale (rebuilt on open).
-const exact_index_magic = "GENPIDX6";
+/// GENPIDX7 (audit, with GENRVIX4): the file ends in a hash of the rest; one
+/// without it is rebuilt once.
+const exact_index_magic = "GENPIDX7";
+
+// CANARY: REQ=REQ-AUDIT-LIVE-EXACT-INDEX-DAMAGE; FEATURE="ExactPropertyIndex"; ASPECT=DamagedFileRebuilt; STATUS=TESTED; TEST=tests/test_audit_live_exact_index_damage.zig; OWNER=storage; UPDATED=2026-12-24
+/// Both exact-index files end in the XxHash64 of every byte before it. A
+/// value the index lacks lets MERGE and the UNIQUE check write a second node,
+/// and lost blocks read as empty entries, so nothing of a file is believed
+/// before its hash is.
+const ExactIndexHash = std.hash.XxHash64;
+const exact_index_trailer_len = @sizeOf(u64);
+
+fn exactIndexBytesWhole(bytes: []const u8) bool {
+    if (bytes.len < exact_index_trailer_len) return false;
+    const body = bytes[0 .. bytes.len - exact_index_trailer_len];
+    return ExactIndexHash.hash(0, body) == std.mem.readInt(u64, bytes[body.len..][0..exact_index_trailer_len], .little);
+}
+
+fn exactIndexFileWhole(file: std.Io.File) bool {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const size = (file.stat(io) catch return false).size;
+    if (size < exact_index_trailer_len) return false;
+    const body = size - exact_index_trailer_len;
+    var hash = ExactIndexHash.init(0);
+    var buf: [64 * 1024]u8 = undefined;
+    var at: u64 = 0;
+    while (at < body) {
+        const want: usize = @intCast(@min(buf.len, body - at));
+        if ((file.readPositionalAll(io, buf[0..want], at) catch return false) != want) return false;
+        hash.update(buf[0..want]);
+        at += want;
+    }
+    var trailer: [exact_index_trailer_len]u8 = undefined;
+    if ((file.readPositionalAll(io, &trailer, body) catch return false) != trailer.len) return false;
+    return hash.final() == std.mem.readInt(u64, &trailer, .little);
+}
+
+/// A plaintext exact-index file on its way: a temporary file that replaces the
+/// old one once it is whole and synced. Must not move after `open`.
+const ExactIndexFileWriter = struct {
+    dir: std.Io.Dir,
+    file: std.Io.File,
+    name: []const u8,
+    tmp: []const u8,
+    buf: [8192]u8,
+    file_writer: std.Io.File.Writer,
+    published: bool,
+
+    fn open(self: *ExactIndexFileWriter, dir_path: []const u8, name: []const u8) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.name = name;
+        self.tmp = exactIndexTmpName(name);
+        self.published = false;
+        self.dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+        errdefer self.dir.close(io);
+        self.file = try self.dir.createFile(io, self.tmp, .{ .truncate = true });
+        self.file_writer = self.file.writerStreaming(io, &self.buf);
+    }
+
+    fn publish(self: *ExactIndexFileWriter) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        try self.file_writer.flush();
+        try self.file.sync(io);
+        try self.dir.rename(self.tmp, self.dir, self.name, io);
+        self.published = true;
+    }
+
+    fn close(self: *ExactIndexFileWriter) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.file.close(io);
+        if (!self.published) self.dir.deleteFile(io, self.tmp) catch |err| log.warn("could not delete {s}: {s}", .{ self.tmp, @errorName(err) });
+        self.dir.close(io);
+    }
+};
 
 /// SONNY-3055 test-only: write the earlier key derivation (strings hashed by
 /// their raw bytes) and format editions (GENPIDX5, GENRVIX2), as a binary
@@ -1782,6 +1876,7 @@ const NodePropertyReverseMap = struct {
                     std.crypto.secureZero(u8, plain);
                     self.allocator.free(plain);
                 }
+                if (!exactIndexBytesWhole(plain)) return .stale;
                 var fixed: std.Io.Reader = .fixed(plain);
                 return self.parse(&fixed, expected_epoch, expected_covered_lsn);
             },
@@ -1793,6 +1888,7 @@ const NodePropertyReverseMap = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         const file = std.Io.Dir.cwd().openFile(io, rev_path, .{}) catch return .absent;
         defer file.close(io);
+        if (!exactIndexFileWhole(file)) return .stale;
 
         var rbuf: [4096]u8 = undefined;
         var fr = file.reader(io, &rbuf);
@@ -2484,7 +2580,12 @@ pub const SecurityWriteHold = struct {
 /// engine. The graph's hydration found its store damaged (REQ-GQL-028); a
 /// write would build on it, and its WAL records would be replayed onto it.
 /// Called by every adapter write entry point once it has the graph.
-fn refuseQuarantinedWrite(mg: *const ManagedGraph) graph_store.GraphQuarantineError!void {
+///
+/// Also refused (40000): a write while a finished rollback is missing from
+/// the durable undo log (`txn_durable_undo.ensureSealed`). The rollback's own
+/// compensating writes are let through.
+fn refuseQuarantinedWrite(mg: *const ManagedGraph) (graph_store.GraphQuarantineError || error{RollbackNotRecorded})!void {
+    if (!statement_undo.undoing()) try txn_durable_undo.ensureSealed();
     const q: Quarantine = @enumFromInt(mg.quarantine.load(.acquire));
     // SONNY-6529: a graph quarantined after a failed commit still takes the
     // compensating writes of the rollback that follows it (the undo log's
@@ -2492,7 +2593,7 @@ fn refuseQuarantinedWrite(mg: *const ManagedGraph) graph_store.GraphQuarantineEr
     // sound (the failed transaction was undone there), and the rollback
     // undoes the transaction's earlier, committed requests, which would
     // otherwise stay durable.
-    if (q == .commit_failed and statement_undo.suspended()) return;
+    if (q == .commit_failed and statement_undo.undoing()) return;
     if (q.toError()) |err| return err;
 }
 
@@ -2513,6 +2614,9 @@ pub const ManagedGraph = struct {
     /// SONNY-6527: the receiver of the engine's label-dictionary findings
     /// (`GraphConfig.label_dict_report`); freed after the engine is closed.
     label_report: ?*label_dict_divergence.ReportCtx = null,
+    /// One for each shard: the allocator of its ordered trees. Freed after
+    /// the engine.
+    ordered_guards: []ordered_index_allocator.Guard = &.{},
     /// SONNY-6528 (1): held by a Raft apply for each replicated write to this
     /// graph (`beginReplicatedApply`) and by a checkpoint of it right after
     /// it takes `rwlock` EXCLUSIVE (`checkpointOneGraph`). The apply cannot
@@ -2568,6 +2672,11 @@ pub const ManagedGraph = struct {
     /// added them (`exactIndexCurrent`). Written under
     /// `exact_index_build_mutex`.
     exact_lean_gen: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Raised under the shard's (or the graph's EXCLUSIVE) lock before every
+    /// rebuild of this graph's ordered trees; see `orderedRebuilds`. Drawn
+    /// from one process counter, so a graph dropped and made again, or
+    /// reopened, never repeats a number.
+    ordered_rebuilds: std.atomic.Value(u64) = .init(0),
     /// GAP-0064 FIX A: `true` while a RACE-FREE background reopen rebuild
     /// (`spawnExactIndexRebuildOnReopen` → `exactIndexRebuildOnReopenWorker`)
     /// owns this graph's exact-index build. Set at a successful reopen spawn
@@ -2720,6 +2829,11 @@ pub const ManagedGraph = struct {
     /// and exclusive acquirers themselves NEVER consult the backoff, so two
     /// exclusives never wedge each other — they just race `tryLock` normally.
     exclusive_waiting: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Set by `requestScrub`: the next FULL checkpoint scrubs the dead space.
+    scrub_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Audit SR-2: set by a scrub that found the resident merge index may
+    /// still name a superseded value: this run writes no snapshot of it.
+    keeps_scrubbed_keys: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     /// SONNY-6783: bumped when the per-graph lock is let go while an exclusive
     /// acquirer waits (`wakeExclusiveWaiter`). The contended slow path of
@@ -3133,14 +3247,26 @@ pub const ManagedGraph = struct {
             allocator.destroy(al);
             self.audit_logger = null;
         }
-        // error-policy: A — best-effort close during teardown; WAL recovery
-        // handles anything a failed close left behind.
+        // error-policy: A — WAL recovery handles anything a failed close left
+        // behind; it is counted, so that a stop does not call itself clean.
         if (crash) {
             self.engine.deinit(); // no checkpoint → committed WAL tail survives
         } else {
-            self.engine.close() catch {};
+            // After a close that succeeded every saved ordered index is whole.
+            var mark = ordered_index_mark.Pending.of(allocator, self.engine) catch null;
+            defer if (mark) |*m| m.deinit();
+            if (self.engine.close()) |_| {
+                if (mark) |*m| writeOrderedMark(m, self.name);
+            } else |err| if (!self.isDropped()) {
+                _ = failed_closes_total.fetchAdd(1, .monotonic);
+                slog.err("a graph could not be closed cleanly; the next start recovers it from the write-ahead log", &.{
+                    SAttr.string("graph", self.name),
+                    SAttr.string("error", @errorName(err)),
+                });
+            }
         }
         if (self.label_report) |r| allocator.destroy(r); // SONNY-6527: after the engine
+        allocator.free(self.ordered_guards);
         self.exact_node_property_index.deinit();
         allocator.free(self.merge_tuple_locks);
         self.label_dict.deinit();
@@ -3156,6 +3282,21 @@ pub const ManagedGraph = struct {
 /// propose paths intern an entry's names before the lock
 /// (`internNamesForReplicatedApply`, SONNY-6633 item 4).
 pub var replicated_apply_label_assignments_total: std.atomic.Value(u64) = .init(0);
+
+/// Graphs whose close at a teardown failed, dropped ones left out.
+pub var failed_closes_total: std.atomic.Value(u64) = .init(0);
+
+var g_ordered_rebuilds: std.atomic.Value(u64) = .init(0);
+fn nextOrderedRebuild() u64 {
+    return g_ordered_rebuilds.fetchAdd(1, .monotonic) + 1;
+}
+
+fn writeOrderedMark(mark: *const ordered_index_mark.Pending, graph: []const u8) void {
+    mark.write() catch |err| slog.warn("the saved ordered indexes could not be marked whole; they are rebuilt after the next start", &.{
+        SAttr.string("graph", graph),
+        SAttr.string("error", @errorName(err)),
+    });
+}
 
 fn resolvePersistedLabelId(mg: *ManagedGraph, label: []const u8) !gs.LabelId {
     if (mg.label_dict.getId(label)) |id| return id;
@@ -3989,7 +4130,7 @@ fn ensureExactNodePropertyIndexBuilt(adapter: *StorageAdapter, mg: *ManagedGraph
 /// No such index can be made now (SONNY-6335), but one made before its field
 /// was encrypted holds ciphertext (a seek never matched: a read returned no
 /// rows) or values from before. Any type, as MERGE's refusal does (a value
-/// is encrypted under its node's first label, which the pattern may not
+/// is encrypted under a label of its node the pattern may not
 /// name); true when the catalog cannot be read.
 fn refuseIndexOverEncryptedField(property_key: []const u8) error{IndexOverEncryptedField}!void {
     if (fle_integration.fieldEncryptedInAnyType(property_key)) return error.IndexOverEncryptedField;
@@ -4917,6 +5058,17 @@ pub fn threadHoldsAnyGraphLock() bool {
     return t_held_graph_locks_overflow.items.len > 0;
 }
 
+/// Does this thread hold no graph's `rwlock` but that of `mg` (null: none),
+/// once?
+pub fn threadHoldsOnlyGraphLock(mg: ?*const ManagedGraph) bool {
+    var own: usize = 0;
+    for (t_held_graph_locks) |held| if (held) |h| {
+        if (h != mg) return false;
+        own += 1;
+    };
+    return own <= 1 and t_held_graph_locks_overflow.items.len == 0;
+}
+
 // CANARY: REQ=REQ-SONNY-6541-DROP-APPLY-NO-DEADLOCK; FEATURE="DistributedCluster"; ASPECT=HolderYieldsToReplicatedDrop; STATUS=TESTED; TEST=tests/test_sonny6541_drop_apply_deadlock.zig; OWNER=distributed; UPDATED=2026-11-14
 /// SONNY-6541 (1): does this thread hold the `rwlock` of a graph a Raft
 /// `drop_graph` apply waits for (`ManagedGraph.replicated_drop_waiters`)?
@@ -5387,6 +5539,22 @@ pub const StorageAdapter = struct {
         return self;
     }
 
+    // CANARY: REQ=REQ-AUDIT-LIVE-STOP-INDEX-WORKER; FEATURE="Shutdown"; ASPECT=WorkersJoinedBeforeStoreFreed; STATUS=TESTED; TEST=tests/test_audit_live_stop_index_worker.zig; OWNER=storage; UPDATED=2026-12-23
+    /// Cancels the background index builds, refuses new workers and joins the
+    /// running ones. Their checkpoint uses the global GraphStore, so its
+    /// teardown calls this before it frees the store. May be called again.
+    pub fn joinBackgroundWorkers(self: *StorageAdapter) void {
+        const io_h4 = std.Io.Threaded.global_single_threaded.io();
+        self.exact_build_shutdown_cancel.store(true, .release);
+        self.exact_persist_mutex.lockUncancelable(io_h4);
+        self.exact_persist_shutdown = true;
+        var persist_threads = self.exact_persist_threads;
+        self.exact_persist_threads = .empty;
+        self.exact_persist_mutex.unlock(io_h4);
+        for (persist_threads.items) |t| t.join();
+        persist_threads.deinit(self.allocator);
+    }
+
     /// Shut down all engines, release every allocation.
     pub fn deinit(self: *StorageAdapter) void {
         // H4 persist-on-build + GAP-0064 reopen rebuild: join in-flight background
@@ -5401,17 +5569,7 @@ pub const StorageAdapter = struct {
         // join for the full ~14-min build. Set `exact_build_shutdown_cancel` FIRST
         // so the in-flight rebuild aborts at its next 256-node poll → the join is
         // bounded (the persist-after-build workers remain bounded graph checkpoints).
-        {
-            const io_h4 = std.Io.Threaded.global_single_threaded.io();
-            self.exact_build_shutdown_cancel.store(true, .release);
-            self.exact_persist_mutex.lockUncancelable(io_h4);
-            self.exact_persist_shutdown = true;
-            var persist_threads = self.exact_persist_threads;
-            self.exact_persist_threads = .empty;
-            self.exact_persist_mutex.unlock(io_h4);
-            for (persist_threads.items) |t| t.join();
-            persist_threads.deinit(self.allocator);
-        }
+        self.joinBackgroundWorkers();
         // GAP-0064 FIX C: workers are joined; free any leftover in-flight keys.
         self.freeOrderedBuildInflight();
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -5807,6 +5965,13 @@ pub const StorageAdapter = struct {
             try self.dropped_graph_names.put(self.allocator, owned, {});
         }
         if (pos != data.len) return error.InvalidData;
+    }
+
+    /// The graph `name`, if it is open.
+    pub fn openedGraph(self: *StorageAdapter, name: []const u8) ?*ManagedGraph {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        return self.engines.get(name);
     }
 
     /// Open an existing graph by name and UUID. Uses `GraphEngine.open()` to
@@ -6743,6 +6908,7 @@ pub const StorageAdapter = struct {
         _ = mg.rwlock_shared_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
         _ = mg.rwlock_shared_acquired_total.fetchAdd(1, .monotonic);
         defer mg.rwlock.unlockShared(io);
+        try refuseQuarantinedWrite(mg); // a ROLLBACK may have held the lock
         // SONNY-6472 (2): a DROP GRAPH that ran between the lookup above and
         // this lock left `mg` dropped (its files deleted): GraphNotFound, as
         // the bulk MERGE helpers answer (SONNY-3121), not a write into it.
@@ -7068,6 +7234,8 @@ pub const StorageAdapter = struct {
         _ = mg.rwlock_shared_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
         _ = mg.rwlock_shared_acquired_total.fetchAdd(1, .monotonic);
         defer mg.rwlock.unlockShared(io);
+        try refuseQuarantinedWrite(mg); // a ROLLBACK may have held the lock
+        try graph_store.refuseIfClaimed(graph_name);
         const _hold_start = monoNanosNow();
         defer {
             const _hold_ns = monoNanosNow() -| _hold_start;
@@ -7228,6 +7396,8 @@ pub const StorageAdapter = struct {
         _ = mg.rwlock_shared_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
         _ = mg.rwlock_shared_acquired_total.fetchAdd(1, .monotonic);
         defer mg.rwlock.unlockShared(io);
+        try refuseQuarantinedWrite(mg); // a ROLLBACK may have held the lock
+        try graph_store.refuseIfClaimed(graph_name);
         // SONNY-3121: a DROP GRAPH that ran while this op waited for the lock.
         if (mg.isDropped()) return error.GraphNotFound;
         const _hold_start = monoNanosNow();
@@ -7418,6 +7588,8 @@ pub const StorageAdapter = struct {
         _ = mg.rwlock_shared_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
         _ = mg.rwlock_shared_acquired_total.fetchAdd(1, .monotonic);
         defer mg.rwlock.unlockShared(io);
+        try refuseQuarantinedWrite(mg); // a ROLLBACK may have held the lock
+        try graph_store.refuseIfClaimed(graph_name);
         const _hold_start = monoNanosNow();
         defer {
             const _hold_ns = monoNanosNow() -| _hold_start;
@@ -7634,6 +7806,8 @@ pub const StorageAdapter = struct {
         _ = mg.rwlock_shared_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
         _ = mg.rwlock_shared_acquired_total.fetchAdd(1, .monotonic);
         defer mg.rwlock.unlockShared(io);
+        try refuseQuarantinedWrite(mg); // a ROLLBACK may have held the lock
+        try graph_store.refuseIfClaimed(graph_name);
         try graph_store.refuseIfUniqueFenced(graph_name); // SONNY-2846: under the graph lock (see `uniqueFenced`)
         try graph_store.refuseIfFleConfigured(); // SONNY-6327: before any engine write
         const _hold_start = monoNanosNow();
@@ -7815,6 +7989,8 @@ pub const StorageAdapter = struct {
         _ = mg.rwlock_shared_wait_ns_total.fetchAdd(monoNanosNow() -| _t_start, .monotonic);
         _ = mg.rwlock_shared_acquired_total.fetchAdd(1, .monotonic);
         defer mg.rwlock.unlockShared(io);
+        try refuseQuarantinedWrite(mg); // a ROLLBACK may have held the lock
+        try graph_store.refuseIfClaimed(graph_name);
         // SONNY-3121: a DROP GRAPH that ran while this op waited for the lock.
         if (mg.isDropped()) return error.GraphNotFound;
         try graph_store.refuseIfUniqueFenced(graph_name); // SONNY-2846: under the graph lock (see `uniqueFenced`)
@@ -7960,6 +8136,7 @@ pub const StorageAdapter = struct {
         txn_id_opt: ?u64,
     ) !u64 {
         try graph_store.refuseIfFleConfigured(); // SONNY-6327: before any engine write
+        try graph_store.refuseIfClaimed(graph_name);
         _ = txn_id_opt; // thread-local statement-txn slots are source of truth.
 
         const store = graph_store.getGlobalStore(graph_store.global_allocator());
@@ -8182,6 +8359,7 @@ pub const StorageAdapter = struct {
         txn_id_opt: ?u64,
     ) !u64 {
         try graph_store.refuseIfFleConfigured(); // SONNY-6327: before any engine write
+        try graph_store.refuseIfClaimed(graph_name);
         _ = txn_id_opt; // thread-local statement-txn slots are source of truth.
 
         const store = graph_store.getGlobalStore(graph_store.global_allocator());
@@ -8399,6 +8577,7 @@ pub const StorageAdapter = struct {
     ) !MergeResult {
         try graph_store.refuseIfUniqueFenced(graph_name); // SONNY-2846: under the graph lock (see `uniqueFenced`)
         try graph_store.refuseIfFleConfigured(); // SONNY-6327: before any engine write
+        try graph_store.refuseIfClaimed(graph_name);
         _ = txn_id_opt; // reserved for future extensions; thread-local is source of truth.
 
         // GAP-0046 / GAP-0900 Layer-3 (Fix 2): in lean-index mode the merge key
@@ -8720,6 +8899,22 @@ pub const StorageAdapter = struct {
         const mg = try self.pinExistingGraph(graph_name);
         defer self.unpinGraph(mg);
         return getNodeLabelsPinned(mg, node_id, allocator);
+    }
+
+    // CANARY: REQ=REQ-AUDIT-LIVE-LOST-NODE-PAGE; FEATURE="StorageIntegrity"; ASPECT=ZeroedPageIsNotAbsence; STATUS=TESTED; TEST=tests/test_audit_live_damaged_store.zig; OWNER=storage; UPDATED=2026-12-23
+    /// Whether the page of `node_id` holds nothing but zeros. The engine never
+    /// empties a written page (a delete flags the record), but the pager
+    /// accepts one as never written, so a node on it reads as absent.
+    pub fn nodePageLostPinned(mg: *ManagedGraph, node_id: u64) !bool {
+        const shard = mg.shardEngineForNode(node_id);
+        const nstore = &shard.node_store;
+        const page_id = node_id / nstore.nodes_per_page;
+        if (!nstore.free_space.isAllocated(page_id)) return false;
+        const frame = try nstore.buffer_pool.pin(.nodes, page_id);
+        defer nstore.buffer_pool.unpin(nstore.buffer_pool.frameIndex(frame), false);
+        if (!std.mem.allEqual(u8, frame.dataSlice(), 0)) return false;
+        log.warn("mapped node is on a page of zeros (lost page): shard slot {d}, page {d}", .{ node_id, page_id });
+        return true;
     }
 
     /// Caller retains the graph until the returned data has been copied.
@@ -9763,8 +9958,35 @@ pub const StorageAdapter = struct {
             defer mg.rwlock.unlockShared(io);
             mg.shard_locks[i].lockUncancelable(io);
             defer mg.shard_locks[i].unlock(io);
-            try shard.createOrderedIndex(label_id, key);
+            mg.ordered_rebuilds.store(nextOrderedRebuild(), .release);
+            const was_registered = shard.hasOrderedIndex(label_id, key);
+            shard.createOrderedIndex(label_id, key) catch |err| {
+                mg.ordered_guards[i].settle();
+                forgetFailedOrderedBuild(shard, label_id, key, was_registered);
+                return err;
+            };
         }
+    }
+
+    // CANARY: REQ=REQ-AUDIT-LIVE-ORDERED-BUILD-FAILED; FEATURE="OrderedIndex"; ASPECT=FailedBuildNotServed; STATUS=TESTED; TEST=tests/test_audit_live_ordered_build.zig; OWNER=storage; UPDATED=2026-12-23
+    /// A build empties every ordered tree of the shard before it reads the
+    /// nodes, so one that failed leaves part of each. The engine still calls
+    /// them fresh, and ORDER BY answered NULL for each node they lack. The pair
+    /// this build registered is taken out again (left in, it would fail every
+    /// full checkpoint); the others are stale until a rebuild succeeds. The
+    /// caller holds the shard's lock EXCLUSIVE.
+    fn forgetFailedOrderedBuild(shard: anytype, label_id: gs.LabelId, key: []const u8, was_registered: bool) void {
+        const index = &shard.ordered_property_index;
+        if (!was_registered) {
+            for (index.entries.items, 0..) |*e, i| {
+                if (e.label_id != label_id or !std.mem.eql(u8, e.property_key, key)) continue;
+                e.tree.deinit();
+                index.allocator.free(e.property_key);
+                _ = index.entries.orderedRemove(i);
+                break;
+            }
+        }
+        shard.ordered_index_stale = true;
     }
 
     /// H3-P2: return node ids for `(label,key)` in global value order (`dir`),
@@ -9930,6 +10152,16 @@ pub const StorageAdapter = struct {
         key: []const u8,
     ) bool {
         return self.orderedIndexGate(graph_name, label, key, .fresh);
+    }
+
+    /// The number of the last rebuild of the graph's ordered trees. Every
+    /// write to a label or property marks the trees stale and only a rebuild
+    /// clears that, so trees that are fresh before and after a read, with the
+    /// same number, did not change in between. Null when the graph is unknown.
+    pub fn orderedRebuilds(self: *StorageAdapter, graph_name: []const u8, label: []const u8) ?u64 {
+        const ctx = (self.pinLabelScanContext(graph_name, label) catch return null) orelse return null;
+        defer self.unpinGraph(ctx.mg);
+        return ctx.mg.ordered_rebuilds.load(.acquire);
     }
 
     const OrderedIndexGate = enum { registered, eligible, fresh };
@@ -11898,6 +12130,7 @@ pub const StorageAdapter = struct {
         // graph); an explicit checkpoint reported success. A LIGHT pass only
         // counts it (SONNY-6523 (6)): the persistence tick carries on.
         var any_engine_failed = false;
+        var registry_failed = false;
         for (graphs_buf[0..graph_count]) |mg| {
             // Bounded rwlock deadline for the periodic LIGHT checkpoint;
             // unbounded (null) for the durability-critical FULL checkpoint.
@@ -11971,6 +12204,7 @@ pub const StorageAdapter = struct {
                 self.upsertRegistryEntryLocked(c.mg.name, c.mg.uuid, c.node_count, c.edge_count);
             }
             self.saveRegistryLocked() catch |err| {
+                registry_failed = true;
                 log.warn("failed to persist graph registry: {}", .{err});
             };
         }
@@ -11991,7 +12225,7 @@ pub const StorageAdapter = struct {
             self.pending_bulk_ops.store(0, .release);
         }
         self.last_checkpoint_mono_ns.store(monoNanosNow(), .release);
-        if (!light and any_engine_failed) return error.CheckpointFailed;
+        if (!light and (any_engine_failed or registry_failed)) return error.CheckpointFailed;
     }
 
     /// SONNY-1574: what a FULL checkpoint's exact-index persist decision
@@ -12205,8 +12439,23 @@ pub const StorageAdapter = struct {
         // SONNY-6692: dead space overwritten first, so the checkpoint below
         // writes the cleared pages and truncates the WAL that held the old
         // images.
+        const scrub_due = !light and mg.scrub_requested.load(.acquire);
+        var scrubbed = false;
         if (extras.scrub) |out| {
-            if (mg.engine.scrubDeadSpace()) |r| out.report = r else |err| out.err = err;
+            if (mg.engine.scrubDeadSpace()) |r| {
+                out.report = r;
+                scrubbed = true;
+            } else |err| out.err = err;
+        } else if (scrub_due) {
+            if (mg.engine.scrubDeadSpace()) |_| {
+                scrubbed = true;
+            } else |err| {
+                // The request stands: the next full checkpoint tries again.
+                slog.warn("dead space not scrubbed after a label protected stored values", &.{
+                    SAttr.string("graph", mg.name),
+                    SAttr.string("error", @errorName(err)),
+                });
+            }
         }
         if (light) {
             mg.engine.checkpointLight() catch |err| {
@@ -12216,13 +12465,42 @@ pub const StorageAdapter = struct {
                 engine_ok = false;
             };
         } else {
+            mg.ordered_rebuilds.store(nextOrderedRebuild(), .release);
+            // Without this a shard that has no other change keeps its index
+            // as it is, on disk too.
+            for (mg.engine.shards) |shard| {
+                if (shard.ordered_index_stale and shard.ordered_property_index.count() > 0) shard.ordered_index_dirty = true;
+            }
             mg.engine.checkpoint() catch |err| {
                 // CANARY: REQ=REQ-SONNY-6646-FULL-CHECKPOINT-FAILURE-LOG; FEATURE="CrashRecovery"; ASPECT=FullCheckpointFailureLogLimit; STATUS=TESTED; TEST=tests/test_sonny6646_full_checkpoint_failure_log.zig; OWNER=storage; UPDATED=2026-11-15
                 // SONNY-6646 (7): counted and limited as the light one is
                 // (a WARN on every failing call before).
                 self.noteCheckpointFailure(mg.name, err, .full);
                 engine_ok = false;
+                // It may have failed while it rebuilt the ordered trees
+                // (`forgetFailedOrderedBuild`): not served until one succeeds.
+                for (mg.engine.shards) |shard| shard.ordered_index_stale = true;
+                for (mg.ordered_guards) |*guard| guard.settle();
             };
+        }
+        if (scrubbed and !light and engine_ok) {
+            if (self.removeValueSnapshots(mg)) {
+                mg.scrub_requested.store(false, .release);
+            } else |err| {
+                slog.err("a hydration snapshot holding property values could not be removed after a scrub", &.{
+                    SAttr.string("graph", mg.name),
+                    SAttr.string("error", @errorName(err)),
+                });
+                if (extras.scrub) |out| out.err = err;
+            }
+        }
+        if (!light and engine_ok) {
+            if (ordered_index_mark.Pending.of(self.allocator, mg.engine) catch null) |pending| {
+                var m = pending;
+                defer m.deinit();
+                m.onlyWritten(mg.engine);
+                writeOrderedMark(&m, mg.name);
+            }
         }
         // Persist the exact property index alongside the engine checkpoint.
         // This is a FULL O(graph) re-serialize, so the light (periodic) path
@@ -12756,6 +13034,40 @@ pub const StorageAdapter = struct {
         }
         if (scrub.err) |err| return err;
         return scrub.report;
+    }
+
+    /// Audit GS-2: a stored plaintext of `graph_name` was replaced by its FLE
+    /// envelope outside a migration: its next FULL checkpoint (an explicit
+    /// one, or a clean shutdown) overwrites the dead space holding it. Not
+    /// remembered across a crash (`CALL geode.storage.scrub()` does the same).
+    pub fn requestScrub(self: *StorageAdapter, graph_name: []const u8) void {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        const mg = self.requireExistingGraphLocked(graph_name) catch return;
+        mg.scrub_requested.store(true, .release);
+    }
+
+    /// Audit SR-2: remove `mg`'s hydration snapshot of property values. The
+    /// caller holds the graph EXCLUSIVE, so no value changes meanwhile.
+    fn removeValueSnapshots(self: *StorageAdapter, mg: *ManagedGraph) !void {
+        const sio = std.Io.Threaded.global_single_threaded.io();
+        const dir_path = try graphDirPath(self.allocator, self.data_dir, mg.uuid);
+        defer self.allocator.free(dir_path);
+        hydration_snapshot.merge_file_mutex.lockUncancelable(sio);
+        defer hydration_snapshot.merge_file_mutex.unlock(sio);
+        if (graph_store.getCurrentGlobalStore()) |store| {
+            if (store.mayKeepSupersededMergeKeys(mg.name)) mg.keeps_scrubbed_keys.store(true, .release);
+        }
+        try hydration_snapshot.removeMergeFiles(dir_path);
+    }
+
+    /// `ManagedGraph.keeps_scrubbed_keys` of `graph_name`.
+    pub fn graphKeepsScrubbedKeys(self: *StorageAdapter, graph_name: []const u8) bool {
+        const sio = std.Io.Threaded.global_single_threaded.io();
+        self.mutex.lockUncancelable(sio);
+        defer self.mutex.unlock(sio);
+        const mg = self.requireExistingGraphLocked(graph_name) catch return true;
+        return mg.keeps_scrubbed_keys.load(.acquire);
     }
 
     pub fn checkpointGraph(self: *StorageAdapter, graph_name: []const u8) !void {
@@ -13333,7 +13645,7 @@ pub const StorageAdapter = struct {
     /// holds, with the property-key names in it (in plaintext without a key).
     fn invalidateExactPropertyIndexFile(allocator: Allocator, graph_dir_path: []const u8) void {
         const inv_io = std.Io.Threaded.global_single_threaded.io();
-        for ([_][]const u8{ prop_exact_index_file_name, prop_rev_index_file_name }) |name| {
+        for (exact_index_file_names) |name| {
             const idx_path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ graph_dir_path, name }) catch return;
             defer allocator.free(idx_path);
             std.Io.Dir.cwd().deleteFile(inv_io, idx_path) catch |err| switch (err) {
@@ -13548,12 +13860,14 @@ pub const StorageAdapter = struct {
             .label_dict = LabelStringDict.initView(&engine.shards[0].label_dict),
             .exact_node_property_index = NodePropertyExactIndex.initForGraph(self.allocator, cfg.encryption_key, graph_uuid),
             .merge_tuple_locks = merge_tuple_locks,
+            .ordered_rebuilds = .init(nextOrderedRebuild()),
             .name = owned_name,
             .uuid = graph_uuid,
             .audit_logger = if (is_security_graph) try initAuditForGraph(self.allocator, self.data_dir, graph_uuid) else null,
             .ts_store = try initTimeseriesForGraph(self.allocator, self.data_dir, graph_uuid),
             .label_report = label_report,
         };
+        mg.ordered_guards = try ordered_index_allocator.install(self.allocator, engine);
 
         // Initialise per-graph FTS (fresh index for new graphs).
         if (initFtsForGraph(self.allocator, self.data_dir, graph_uuid, false)) |fts_result| {
@@ -13657,6 +13971,12 @@ pub const StorageAdapter = struct {
         // the engine's first derived-index access.
         try reconcileRecoveredNodeCounts(engine, name);
 
+        const distrusted = ordered_index_mark.distrustUnmarked(engine);
+        if (distrusted != 0) slog.info("saved ordered indexes that an older version wrote, or that were not finished, are not used until they are rebuilt (next full checkpoint or clean stop)", &.{
+            SAttr.string("graph", name),
+            SAttr.uint("shards", distrusted),
+        });
+
         const mg = try self.allocator.create(ManagedGraph);
         errdefer self.allocator.destroy(mg);
 
@@ -13671,12 +13991,14 @@ pub const StorageAdapter = struct {
             .label_dict = LabelStringDict.initView(&engine.shards[0].label_dict),
             .exact_node_property_index = NodePropertyExactIndex.initForGraph(self.allocator, cfg.encryption_key, graph_uuid),
             .merge_tuple_locks = merge_tuple_locks,
+            .ordered_rebuilds = .init(nextOrderedRebuild()),
             .name = owned_name,
             .uuid = graph_uuid,
             .audit_logger = if (is_security_graph) try initAuditForGraph(self.allocator, self.data_dir, graph_uuid) else null,
             .ts_store = try initTimeseriesForGraph(self.allocator, self.data_dir, graph_uuid),
             .label_report = label_report,
         };
+        mg.ordered_guards = try ordered_index_allocator.install(self.allocator, engine);
 
         // gap 0026: after a crash restart, advance the security graph's
         // manifest counters past the WAL-replayed state (see

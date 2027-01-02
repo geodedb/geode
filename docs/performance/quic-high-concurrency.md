@@ -404,6 +404,45 @@ first-response timeouts, `graph_isolation=ok`, `restart_recovery=ok`, and no
 gate failures. This is not the enterprise objective pass; it is the regression
 smoke proving the restart/recovery and graph-isolation gates work.
 
+## Streams, Threads and Statements
+
+With multiplexing on, each open stream has a thread of its own, started when the
+stream is opened. The thread stays about 10 s after its stream closed, to serve a
+next one (at most 64 wait like this), and all of them end at once when the server
+stops.
+
+| Limit | Value |
+|---|---|
+| Open streams in all | `GEODE_QUIC_MAX_GLOBAL_STREAM_THREADS` (1024) |
+| Open streams of one account, over all its connections | half of that |
+| Open streams of one connection | 65: its first and 64 more |
+| Statements running at once | `GEODE_QUIC_STREAM_WORKERS` (64) |
+| Statements of one account running at once | seven eighths of that (56) |
+
+- A stream past a limit, or one for which the system gives no thread (a container's
+  process or memory limit), gets SQLSTATE 53300 for its first request and is
+  closed. Nothing ran, so the request can be tried again. A HELLO is answered with
+  `success = false` and a message that begins with `53300`, as its answer has no
+  field for the code. The error's name comes next, or first in other answers:
+  `TooManyConnectionStreams`, `TooManyAccountStreams`, `TooManyServerStreams` or
+  `NoStreamThread`.
+- A statement past a limit waits up to 30 s for its turn and then gets 53300
+  `TooManyRunningStatements`. PING, COMMIT, ROLLBACK and CANCEL never wait and are
+  never refused, also not a transaction's COMMIT or ROLLBACK as query text, if it
+  is the request's only statement.
+- A statement of an open transaction does not wait, as others can be waiting for
+  that transaction. With no turn free it runs beside the 64, and so does a
+  statement whose client is slow to read its result. Each of these two groups has
+  the same limits (64, and 56 for one account) and takes no turn from others. A
+  transaction's statement past them gets 53300 at once; the transaction stays
+  open.
+- The statements on the first streams of the first 256 connections
+  (`GEODE_QUIC_DETACHED_FIRST_STREAM_THREADS`) do not count, as before.
+- So at most 3 x 64 = 192 counted statements run at once, 168 of them for one
+  account, and 448 with those 256.
+- With multiplexing off, the cooperative scheduler serves the connections and none
+  of this applies.
+
 ## Core Knobs
 
 - `GEODE_QUIC_POLL_WORKERS`: server endpoint poll workers. Keep the harness
@@ -419,7 +458,12 @@ smoke proving the restart/recovery and graph-isolation gates work.
   builds and remains clamped at `512`.
 - `GEODE_QUIC_CONNECTION_ADMISSION_THREADS`: defaults to `4096` in optimized
   builds so high-fanout HELLO admission does not collapse under rapid setup.
-- `GEODE_QUIC_STREAM_QUEUE_CAPACITY`: defaults to `8192`.
+- `GEODE_QUIC_STREAM_QUEUE_CAPACITY`: defaults to `8192`. Only refused streams
+  wait in this queue, for a moment each.
+- `GEODE_QUIC_MAX_GLOBAL_STREAM_THREADS`: defaults to `1024`. How many streams
+  may be open in all while multiplexing is on.
+- `GEODE_QUIC_STREAM_WORKERS`: defaults to `64`, clamped to `2`-`64`. How many
+  statements of further streams run at once.
 - `GEODE_QUIC_STALL_CANCEL_MS` (SONNY-6466): the per-connection stall
   watchdog's threshold, default `60000`, clamped to `1000`-`3600000`, checked
   every 5 s. When no stream of a connection has read a message for this long,

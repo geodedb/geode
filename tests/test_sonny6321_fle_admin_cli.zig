@@ -291,6 +291,15 @@ test "SONNY-6321 (3): geode fle grant-plaintext writes the server's catalog in G
         if (!ok) r.dump("fle show-policy");
         try testing.expect(ok);
     }
+    // Audit 2026-12-22, third review 3: an unknown label names the call that
+    // configures a field, not an annotation that does nothing.
+    {
+        const r = try runGeode(&.{ geode_binary, "fle", "show-policy", "Sonny6321None" }, f.path(), f.path());
+        defer r.deinit();
+        const ok = r.output("CALL geode.fle.configureField(") and !r.output("annotation");
+        if (!ok) r.dump("fle show-policy of an unknown label");
+        try testing.expect(ok);
+    }
     // A field that does not exist: refused, nothing granted.
     {
         const r = try runGeode(&.{ geode_binary, "fle", "grant-plaintext", "Sonny6321C", "missing", "auditor" }, f.path(), f.path());

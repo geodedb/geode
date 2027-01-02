@@ -129,6 +129,9 @@ pub const GrpcConfig = struct {
     // `idle_in_transaction_timeout`, `grpc_session_idle_timeout` and
     // `grpc_max_sessions_per_principal`). 0 turns each off.
     idle_in_transaction_timeout_ms: u64 = default_idle_in_transaction_timeout_ms,
+    /// `--transaction-timeout`: how long a transaction may be open, however
+    /// busy its client is. 0 (the default): no limit.
+    transaction_timeout_ms: u64 = 0,
     session_idle_timeout_ms: u64 = default_session_idle_timeout_ms,
     max_sessions_per_principal: u32 = default_max_sessions_per_principal,
 };
@@ -392,6 +395,35 @@ pub const SessionStore = struct {
     reaper_stop: std.atomic.Value(bool) = .init(false),
     /// SONNY-3032: sessions the reaper closed, for tests and diagnostics.
     reaped_total: std.atomic.Value(u64) = .init(0),
+    /// The last sessions a timeout closed (under `rwlock`), so that a later
+    /// request with such an id is told why.
+    timed_out: [1024]TimedOut = @splat(.{}),
+    timed_out_next: usize = 0,
+
+    const Timeout = enum { none, idle_in_transaction, transaction, session_idle };
+    const TimedOut = struct { id_hash: u64 = 0, why: Timeout = .none };
+
+    fn noteTimedOutLocked(self: *SessionStore, session_id: []const u8, why: Timeout) void {
+        self.timed_out[self.timed_out_next % self.timed_out.len] = .{ .id_hash = std.hash.Wyhash.hash(0, session_id), .why = why };
+        self.timed_out_next +%= 1;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-2026-12-22-TIMEOUT-NAMED; FEATURE="GrpcSessionLifetime"; ASPECT=ClosedSessionReason; STATUS=TESTED; TEST=tests/test_sonny3032_grpc_session_expiry.zig; OWNER=transport; UPDATED=2026-12-23
+    /// What a request with an id of no session is told (28000).
+    pub fn unknownSession(self: *SessionStore, session_id: []const u8) []const u8 {
+        const id_hash = std.hash.Wyhash.hash(0, session_id);
+        self.rwlock.lockSharedUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.rwlock.unlockShared(std.Io.Threaded.global_single_threaded.io());
+        const why = for (self.timed_out) |t| {
+            if (t.why != .none and t.id_hash == id_hash) break t.why;
+        } else .none;
+        return switch (why) {
+            .none => "Unknown session",
+            .idle_in_transaction => "The session was closed and its transaction rolled back: it was idle in the transaction past --idle-in-transaction-timeout",
+            .transaction => "The session was closed and its transaction rolled back: the transaction was open past --transaction-timeout",
+            .session_idle => "The session was closed: it was idle past --grpc-session-idle-timeout",
+        };
+    }
 
     pub fn init(allocator: std.mem.Allocator, config: GrpcConfig) SessionStore {
         execution.initEvaluator();
@@ -707,13 +739,39 @@ pub const SessionStore = struct {
     }
 
     /// SONNY-3032: the session's entry, held for a request until `release`:
-    /// the reaper does not close a held session.
+    /// the reaper does not close a held session. Null too for one whose
+    /// transaction is past its time: it is closed first, before a COMMIT too.
     pub fn acquire(self: *SessionStore, session_id: []const u8) ?*SessionEntry {
+        if (self.config.transaction_timeout_ms > 0) self.closeIfPastLimit(session_id);
+        return self.acquireRunning(session_id);
+    }
+
+    /// `acquire` for the pages an Execute streams: its statement still runs.
+    fn acquireRunning(self: *SessionStore, session_id: []const u8) ?*SessionEntry {
         self.rwlock.lockSharedUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.rwlock.unlockShared(std.Io.Threaded.global_single_threaded.io());
         const entry = self.sessions.get(session_id) orelse return null;
         _ = entry.refs.fetchAdd(1, .acq_rel);
         return entry;
+    }
+
+    fn closeIfPastLimit(self: *SessionStore, session_id: []const u8) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const kv = blk: {
+            self.rwlock.lockUncancelable(io);
+            defer self.rwlock.unlock(io);
+            const e = self.sessions.get(session_id) orelse return;
+            // Another request runs in it.
+            if (e.refs.load(.acquire) != 0) return;
+            if (!e.state.txnPastLimit(self.config.transaction_timeout_ms)) return;
+            const kv = self.sessions.fetchRemove(session_id).?;
+            self.noteTimedOutLocked(kv.key, .transaction);
+            self.untrackLocked(kv.value.principal, kv.key);
+            break :blk kv;
+        };
+        log.info("closing a gRPC session whose transaction is open too long", &.{Attr.uint("open_ms", kv.value.state.txnAgeMs())});
+        self.destroyEntry(kv.key, kv.value);
+        _ = self.reaped_total.fetchAdd(1, .monotonic);
     }
 
     /// SONNY-3032: the request is done with the session; it has been idle
@@ -727,7 +785,9 @@ pub const SessionStore = struct {
     /// SONNY-3032: one pass of the reaper at `now_ms` (the monotonic clock of
     /// `monoMillis`): close every session no request holds that has been
     /// idle in an open transaction for `idle_in_transaction_timeout_ms`, or
-    /// idle for `session_idle_timeout_ms` (0 turns either off). The sessions
+    /// idle for `session_idle_timeout_ms`, or whose transaction has been open
+    /// for `transaction_timeout_ms`, whatever its client has yet to pull
+    /// (0 turns each off). The sessions
     /// leave the map under its lock, where no request can take them, and are
     /// torn down after it. Returns how many it closed.
     pub fn reap(self: *SessionStore, now_ms: i64) usize {
@@ -735,7 +795,9 @@ pub const SessionStore = struct {
         const idle_ms: i64 = @intCast(@min(self.config.session_idle_timeout_ms, std.math.maxInt(i64)));
         // SONNY-3252: the sessions the cap closed first.
         if (self.pending_teardown_count.load(.acquire) > 0) self.drainTeardown();
-        if (txn_ms == 0 and idle_ms == 0) return 0;
+        self.endRevokedTransactions();
+        const total_ms = self.config.transaction_timeout_ms;
+        if (txn_ms == 0 and idle_ms == 0 and total_ms == 0) return 0;
         var sfa = std.heap.stackFallback(16 * @sizeOf(std.StringHashMap(*SessionEntry).KV), std.heap.smp_allocator);
         const la = sfa.get();
         var closed: std.ArrayList(std.StringHashMap(*SessionEntry).KV) = .empty;
@@ -743,7 +805,7 @@ pub const SessionStore = struct {
         {
             self.rwlock.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
             defer self.rwlock.unlock(std.Io.Threaded.global_single_threaded.io());
-            var ids: std.ArrayList([]const u8) = .empty;
+            var ids: std.ArrayList(struct { []const u8, Timeout }) = .empty;
             defer ids.deinit(la);
             var it = self.sessions.iterator();
             while (it.next()) |kv| {
@@ -753,16 +815,18 @@ pub const SessionStore = struct {
                 if (e.refs.load(.acquire) != 0) continue;
                 const idle = now_ms - e.last_active_ms.load(.acquire);
                 const in_txn = e.state.in_txn or e.state.session_engine_txn.open;
-                const expired = (in_txn and txn_ms > 0 and idle >= txn_ms) or (idle_ms > 0 and idle >= idle_ms);
-                if (expired) ids.append(la, kv.key_ptr.*) catch break;
+                const why: Timeout = if (in_txn and txn_ms > 0 and idle >= txn_ms) .idle_in_transaction else if (e.state.txnPastLimit(total_ms)) .transaction else if (idle_ms > 0 and idle >= idle_ms) .session_idle else continue;
+                ids.append(la, .{ kv.key_ptr.*, why }) catch break;
             }
-            for (ids.items) |id| {
+            for (ids.items) |expired| {
+                const id, const why = expired;
                 const kv = self.sessions.fetchRemove(id) orelse continue;
                 closed.append(la, kv) catch {
                     // No room to list it: put it back for the next pass.
                     self.sessions.putAssumeCapacity(kv.key, kv.value);
                     break;
                 };
+                self.noteTimedOutLocked(kv.key, why);
                 // SONNY-3252: out of its principal's list.
                 self.untrackLocked(kv.value.principal, kv.key);
             }
@@ -779,25 +843,59 @@ pub const SessionStore = struct {
         return closed.items.len;
     }
 
+    /// An open transaction whose user was dropped or changed since is rolled
+    /// back now, not at the session's next request: it makes other sessions'
+    /// writes fail.
+    fn endRevokedTransactions(self: *SessionStore) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const epoch = user_mgmt.authInvalidationEpoch();
+        var held: std.ArrayList(*SessionEntry) = .empty;
+        defer held.deinit(self.allocator);
+        {
+            self.rwlock.lockUncancelable(io);
+            defer self.rwlock.unlock(io);
+            var it = self.sessions.valueIterator();
+            while (it.next()) |e| {
+                // A request that holds it validates it itself.
+                if (e.*.refs.load(.acquire) != 0 or !e.*.state.in_txn or e.*.state.authenticated_auth_validation_epoch == epoch) continue;
+                held.append(self.allocator, e.*) catch break; // the next pass
+                _ = e.*.refs.fetchAdd(1, .acq_rel);
+            }
+        }
+        for (held.items) |e| {
+            {
+                e.mutex.lockUncancelable(io);
+                defer e.mutex.unlock(io);
+                _ = validateSessionAuth(self.allocator, e.state) catch |err|
+                    log.warn("could not check the user of an idle transaction", &.{Attr.string("error", @errorName(err))});
+            }
+            // Not `release`: the session was idle all along.
+            _ = e.refs.fetchSub(1, .acq_rel);
+        }
+    }
+
     /// SONNY-3032: how often the reaper runs: a quarter of the shorter
     /// timeout, between 25 ms and 30 s.
     fn reaperIntervalMs(self: *const SessionStore) u64 {
         var shortest: u64 = std.math.maxInt(u64);
         if (self.config.idle_in_transaction_timeout_ms > 0) shortest = @min(shortest, self.config.idle_in_transaction_timeout_ms);
         if (self.config.session_idle_timeout_ms > 0) shortest = @min(shortest, self.config.session_idle_timeout_ms);
+        if (self.config.transaction_timeout_ms > 0) shortest = @min(shortest, self.config.transaction_timeout_ms);
         if (shortest == std.math.maxInt(u64)) return 30 * std.time.ms_per_s;
         return std.math.clamp(shortest / 4, 25, 30 * std.time.ms_per_s);
     }
 
     fn reaperMain(self: *SessionStore) void {
         const interval = self.reaperIntervalMs();
+        var auth_epoch = user_mgmt.authInvalidationEpoch();
         while (!self.reaper_stop.load(.acquire)) {
             var waited: u64 = 0;
-            while (waited < interval and !self.reaper_stop.load(.acquire) and self.pending_teardown_count.load(.acquire) == 0) : (waited += 25) {
+            while (waited < interval and user_mgmt.authInvalidationEpoch() == auth_epoch and !self.reaper_stop.load(.acquire) and self.pending_teardown_count.load(.acquire) == 0) : (waited += 25) {
                 const req = std.os.linux.timespec{ .sec = 0, .nsec = 25 * std.time.ns_per_ms };
                 std.Io.Threaded.global_single_threaded.io().sleep(.fromNanoseconds(@as(i96, req.sec) * std.time.ns_per_s + req.nsec), .awake) catch {};
             }
             if (self.reaper_stop.load(.acquire)) break;
+            auth_epoch = user_mgmt.authInvalidationEpoch();
             // A pass counts as a handler for the shutdown drain
             // (`waitForGrpcInflightZero`): the teardown touches the store.
             _ = g_grpc_inflight.fetchAdd(1, .acq_rel);
@@ -812,7 +910,7 @@ pub const SessionStore = struct {
     pub fn startReaper(self: *SessionStore) !void {
         if (self.reaper != null) return;
         // SONNY-3252: the cap's teardowns run on the reaper as well.
-        if (self.config.idle_in_transaction_timeout_ms == 0 and self.config.session_idle_timeout_ms == 0 and self.config.max_sessions_per_principal == 0) return;
+        if (self.config.idle_in_transaction_timeout_ms == 0 and self.config.session_idle_timeout_ms == 0 and self.config.transaction_timeout_ms == 0 and self.config.max_sessions_per_principal == 0) return;
         self.reaper_stop.store(false, .release);
         self.reaper = try std.Thread.spawn(.{}, reaperMain, .{self});
     }
@@ -1127,6 +1225,7 @@ fn noteTxnStatement(state: *server_state.ServerState, stmt: *const gql_ast.State
             if (st.body == null and !state.in_txn) {
                 state.clearTxnGraph();
                 state.in_txn = true;
+                state.txn_read_only = st.read_only;
             }
         },
         .Commit, .Rollback => state.endTransaction(),
@@ -1767,6 +1866,15 @@ fn releaseClaimedResult(entry: *SessionEntry, claimed_epoch: u64) void {
     entry.result_epoch +%= 1;
 }
 
+/// The last message of a stream whose result ended before its last page.
+fn pushError(sink: PageSink, allocator: std.mem.Allocator, code: []const u8, message: []const u8) void {
+    var resp = buildErrorResponse(allocator, code, message, &.{}, &.{}) catch return;
+    defer resp.deinit(allocator);
+    const bytes = encodeMessage(allocator, resp) catch return;
+    defer allocator.free(bytes);
+    sink.write(bytes) catch |err| log.err("gRPC streaming: write failed mid-stream", &.{Attr.string("error", @errorName(err))});
+}
+
 /// SONNY-1560: drain `entry`'s active result set to `sink`, one page at a time.
 ///
 /// Locking contract — the whole point of this function:
@@ -1805,7 +1913,13 @@ pub fn pushResultPages(
             return .superseded;
         }
         if (entry.state.active_result_values == null and entry.state.active_node_scan_stream == null) {
+            const aborted = entry.state.txn_aborted;
             entry.mutex.unlock(io);
+            // A timeout ended the transaction between two pages.
+            if (aborted) {
+                const info = proto_util.mapError(error.TransactionAborted);
+                pushError(sink, allocator, info.code, info.message);
+            }
             return .no_result;
         }
 
@@ -1998,8 +2112,10 @@ fn handleExecuteStreaming(request_bytes: []const u8, trans: *GrpcTransport, allo
             trans.endStream() catch {};
             return;
         };
-        const entry = store.acquire(req.session_id) orelse {
+        var sink_ctx = TransportSink{ .trans = trans };
+        const entry = store.acquireRunning(req.session_id) orelse {
             throttleInvalidSessionProbe();
+            pushError(sink_ctx.sink(), allocator, "28000", store.unknownSession(req.session_id));
             trans.endStream() catch {};
             return;
         };
@@ -2011,7 +2127,6 @@ fn handleExecuteStreaming(request_bytes: []const u8, trans: *GrpcTransport, allo
         // claim re-validated inside `pushResultPages`, not by a whole-loop lock,
         // so a stalled or abandoned stream can no longer block the next Execute
         // on this session for the library's 30 s flow-credit timeout.
-        var sink_ctx = TransportSink{ .trans = trans };
         switch (pushResultPages(entry, claimed_epoch, sink_ctx.sink(), allocator)) {
             .complete => {},
             // The stream is already terminated: either by our own classified
@@ -3003,7 +3118,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
 
     const entry = store.acquire(req.session_id) orelse {
         throttleInvalidSessionProbe();
-        var resp = try buildErrorResponse(allocator, "28000", "Unknown session", &.{}, &.{});
+        var resp = try buildErrorResponse(allocator, "28000", store.unknownSession(req.session_id), &.{}, &.{});
         defer resp.deinit(allocator);
         return encodeMessage(allocator, resp);
     };
@@ -3013,6 +3128,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
     entry.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer entry.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     const state = entry.state;
+    // `acquire` leaves a session that another request held then.
+    if (state.txnPastLimit(store.config.transaction_timeout_ms)) state.abortExpiredTransaction();
     // SONNY-2799, SONNY-2823: the session's undo-log and engine transactions
     // are this thread's for the request, whichever worker thread serves it.
     const txn_scope = state.enterSessionTxn();
@@ -3061,6 +3178,11 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             // the QUIC handler).
             if (req.read_only) {
                 var resp = try buildErrorResponse(allocator, "42501", "Read-only request: data modification rejected", &.{}, &.{});
+                defer resp.deinit(allocator);
+                return encodeMessage(allocator, resp);
+            }
+            if (state.txn_read_only) {
+                var resp = try buildErrorResponse(allocator, query_traits.read_only_txn_code, query_traits.read_only_txn_message, &.{}, &.{});
                 defer resp.deinit(allocator);
                 return encodeMessage(allocator, resp);
             }
@@ -3418,6 +3540,13 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                 return encodeMessage(allocator, resp);
             }
 
+            // CANARY: REQ=REQ-AUDIT-QR8-READ-ONLY-TXN; FEATURE="TransactionManagement"; ASPECT=GrpcReadOnlyTransactionGate; STATUS=TESTED; TEST=tests/test_audit_txn_functions.zig; OWNER=engine; UPDATED=2026-12-22
+            if (query_traits.changesStateInReadOnlyTxn(&parse_result.program, state.txn_read_only)) {
+                var resp = try buildErrorResponse(allocator, query_traits.read_only_txn_code, query_traits.read_only_txn_message, &.{}, &.{});
+                defer resp.deinit(allocator);
+                return encodeMessage(allocator, resp);
+            }
+
             // GAP-0526: Enforce write-permission check before mutation execution.
             // ReadOnly and User roles lack Write permission and must be denied.
             // CANARY: REQ=REQ-GPS-PDP-005; FEATURE="GPS Decision Engine"; ASPECT=GrpcEnforcement; STATUS=TESTED; TEST=tests/test_gps_decide.zig; OWNER=security; UPDATED=2026-05-20
@@ -3542,8 +3671,17 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             var read_session: ?graph_store.QueryReadSession = null;
             var point_read_view: ?graph_store.PointReadView = null;
             var prev_active_read_store: ?*graph_store.GraphStore = null;
+            // A statement may let go of the lock before it reads (audit GD-2).
+            var request_lock: graph_store.RequestWriteLock = .{
+                .handle = &graph_lock_handle,
+                .lock_graph = lock_graph,
+                .session_graph = query_graph_name,
+                .timeout_ns = std.math.maxInt(u64),
+            };
+            defer graph_store.setRequestWriteLock(null);
             if (needs_store_lock) {
                 if (write_locked) {
+                    graph_store.setRequestWriteLock(&request_lock);
                     // Mutations: exclusive writer lock held across execute to
                     // prevent HashMap rehash races (GAP-0001, CWE-362/CWE-416).
                     // SONNY-2749: the graph the program writes; no deadline.
@@ -4078,7 +4216,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     }
 
                     const status = try proto_util.buildStatus(allocator, "00000", exec_result.flags.items);
-                    const schema_def = try proto_util.buildSchemaDefinition(allocator, &exec_result);
+                    var schema_def = try proto_util.buildSchemaDefinition(allocator, &exec_result);
+                    try node_scan_stream.declareEmptyNodeColumn(allocator, &schema_def, &exec_result, analysis.target);
                     var schema_resp = schema.ExecutionResponse{
                         .status = status,
                         .payload = .{ .schema = schema_def },
@@ -4148,7 +4287,7 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
 
     const entry = store.acquire(req.session_id) orelse {
         throttleInvalidSessionProbe();
-        var resp = try buildErrorResponse(allocator, "28000", "Unknown session", &.{}, &.{});
+        var resp = try buildErrorResponse(allocator, "28000", store.unknownSession(req.session_id), &.{}, &.{});
         defer resp.deinit(allocator);
         const pull_resp = schema.PullResponse{ .response = resp };
         return encodeMessage(allocator, pull_resp);
@@ -4159,6 +4298,7 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
     entry.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer entry.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     const state = entry.state;
+    if (state.txnPastLimit(store.config.transaction_timeout_ms)) state.abortExpiredTransaction();
     // SONNY-2799, SONNY-2823: the session's undo-log and engine transactions
     // are this thread's for the request, whichever worker thread serves it.
     const txn_scope = state.enterSessionTxn();
@@ -4184,6 +4324,17 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
         },
     }
 
+    // `acquire` leaves a session that another request held then. An ended
+    // transaction's rows would now show what it undid.
+    if (state.txn_aborted) {
+        state.resetResult();
+        const info = proto_util.mapError(error.TransactionAborted);
+        var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+        defer resp.deinit(allocator);
+        const pull_resp = schema.PullResponse{ .response = resp };
+        return encodeMessage(allocator, pull_resp);
+    }
+
     // Arena allocator for pull page serialization (Issue #446)
     var pull_arena = std.heap.ArenaAllocator.init(allocator);
     defer pull_arena.deinit();
@@ -4193,7 +4344,6 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
         // SONNY-3251 (round 15, F6): a limit a page's WHERE ran into ends
         // the stream with its SQLSTATE.
         var page_result = active_stream.buildNextPage(allocator, req.page_size) catch |err| {
-            if (!geode.eval.isResourceLimitError(err)) return err;
             state.resetResult();
             // SONNY-3348 (round 19, m2): a later page's failure fails the
             // transaction the statement ran in, as its first page's would.
@@ -4305,6 +4455,7 @@ pub fn handleBegin(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u
 
     state.clearTxnGraph();
     state.in_txn = true;
+    state.txn_read_only = req.read_only;
     state.session_snapshot_ts = state.global_commit_ts;
     // SONNY-2799: the transaction's id is its undo-log transaction's, which
     // the session keeps across requests (`leaveSessionTxn`).
@@ -4340,7 +4491,7 @@ pub fn handleCommit(request_bytes: []const u8, allocator: std.mem.Allocator) ![]
     };
     const entry = store.acquire(req.session_id) orelse {
         throttleInvalidSessionProbe();
-        const resp = schema.CommitResponse{ .success = false };
+        const resp = schema.CommitResponse{ .success = false, .@"error" = .{ .code = "28000", .message = store.unknownSession(req.session_id) } };
         return encodeMessage(allocator, resp);
     };
     // SONNY-3032: held for the request; the reaper closes only an unheld session.
@@ -4349,6 +4500,8 @@ pub fn handleCommit(request_bytes: []const u8, allocator: std.mem.Allocator) ![]
     entry.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer entry.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     const state = entry.state;
+    // `acquire` leaves a session that another request held then.
+    if (state.txnPastLimit(store.config.transaction_timeout_ms)) state.abortExpiredTransaction();
     // SONNY-2799, SONNY-2823: the session's undo-log and engine transactions
     // are this thread's for the request, whichever worker thread serves it.
     const txn_scope = state.enterSessionTxn();
@@ -4515,6 +4668,8 @@ fn handleSavepoint(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u
     entry.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer entry.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     const state = entry.state;
+    // `acquire` leaves a session that another request held then.
+    if (state.txnPastLimit(sess_store.config.transaction_timeout_ms)) state.abortExpiredTransaction();
     // SONNY-2799, SONNY-2823: the session's undo-log and engine transactions
     // are this thread's for the request, whichever worker thread serves it.
     const txn_scope = state.enterSessionTxn();

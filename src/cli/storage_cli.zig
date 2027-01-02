@@ -54,8 +54,9 @@ fn printStorageUsage() void {
         "Usage: geode storage <subcommand> [args...]\n" ++
         "\n" ++
         "Subcommands:\n" ++
-        "  verify              Open the data directory and run GraphStore persistence checks\n" ++
-        "  repair              Repair a store (--tde-page-tail: pages written by graph_storage <= 0.4.11)\n" ++
+        "  verify              Check that every graph can be read; changes nothing\n" ++
+        "  repair              Repair a store (--dangling-relationships: relationships of deleted nodes;\n" ++
+        "                      --tde-page-tail: pages written by graph_storage <= 0.4.11)\n" ++
         "\n" ++
         "Examples:\n" ++
         "  geode storage verify --data-dir /var/lib/geode\n" ++
@@ -64,27 +65,44 @@ fn printStorageUsage() void {
 }
 
 const verify_usage =
-    "Usage: geode storage verify [--data-dir <dir>] [--check <name>]\n" ++
-    "Checks: graph_store, tde-page-tail\n" ++
-    "  tde-page-tail reads the store files without opening the store and\n" ++
+    "Usage: geode storage verify [--data-dir <dir>] [--check <name>] [--work-dir <dir>] [--list-dangling]\n" ++
+    "Checks that a server can open every graph in the data directory, those the\n" ++
+    "registry does not name and __geode_security included, and that every record\n" ++
+    "and page can be read. Names each graph and file that fails, and then exits 1.\n" ++
+    "The data directory is not changed: verify works on a copy, which it makes\n" ++
+    "beside it, or in --work-dir, and deletes. It needs as much free space as the\n" ++
+    "store is large, except on a file system that can share blocks between files.\n" ++
+    "The copy holds no key or password files. A verify that was killed leaves its\n" ++
+    "copy (<data dir>.verify-<16 hex digits>); the next one in the same place\n" ++
+    "deletes it.\n" ++
+    "It also counts, per graph and type, the relationships whose start or end node\n" ++
+    "was deleted without them, as older versions could do; queries that follow one\n" ++
+    "fail. --list-dangling prints the id of each and of its nodes.\n" ++
+    "--check graph_store prints the result as JSON.\n" ++
+    "--check tde-page-tail reads the store files without opening the store and\n" ++
     "  reports, as JSON, the pages still in the page-encryption envelope of\n" ++
     "  graph_storage <= 0.4.11 (AES-GCM tag over the last 16 page bytes) and\n" ++
     "  the records they lost. Needs GEODE_TDE_KEY to list the records. Exit 1\n" ++
     "  while any record is damaged (see geode storage repair --tde-page-tail).\n" ++
     "The data directory is the one `geode serve` opens: --data-dir, else\n" ++
-    "GEODE_DATA_DIR, else the per-user default (created if missing, as the\n" ++
-    "server does). A directory that cannot be opened is an error (exit 1).\n" ++
-    "Stop the server first: verify takes the data directory's lock.\n";
+    "GEODE_DATA_DIR, else the per-user default. Stop the server first.\n";
 
 fn cmdStorageVerify(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !void {
     var check_filter: ?[]const u8 = null;
     var data_dir_flag: ?[]const u8 = null;
+    var work_dir: ?[]const u8 = null;
+    var list_dangling = false;
 
     var i = start_idx;
     while (i < argv.len) : (i += 1) {
         if (std.mem.eql(u8, argv[i], "--check") and i + 1 < argv.len) {
             check_filter = argv[i + 1];
             i += 1;
+        } else if (std.mem.eql(u8, argv[i], "--work-dir") and i + 1 < argv.len) {
+            work_dir = argv[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, argv[i], "--list-dangling")) {
+            list_dangling = true;
         } else if (std.mem.eql(u8, argv[i], "--data-dir") and i + 1 < argv.len) {
             data_dir_flag = argv[i + 1];
             i += 1;
@@ -108,14 +126,18 @@ fn cmdStorageVerify(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usi
     };
     defer allocator.free(data_dir);
     std.debug.print("Verifying the data directory {s}\n", .{data_dir});
-    // As `geode serve` does (GAP-0909): create it, so the lock file can be.
-    std.Io.Dir.cwd().createDirPath(std.Io.Threaded.global_single_threaded.io(), data_dir) catch |err| {
+    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), data_dir, .{}) catch |err| {
+        // A server starts an empty store there (SONNY-6422); verify makes none.
+        if (err == error.FileNotFound and canBeCreated(data_dir) and check_filter != null and std.mem.eql(u8, check_filter.?, "graph_store")) {
+            std.debug.print("Warning: {s} does not exist, so there is no graph to verify.\n", .{data_dir});
+            writeStdout("{\"graph_store_ok\":true,\"node_count\":0,\"exists\":false}\n");
+            std.process.exit(@intFromEnum(ExitCode.success));
+        }
         std.debug.print("Error: cannot open the data directory {s} ({s}); nothing was verified.\n", .{ data_dir, @errorName(err) });
         std.process.exit(@intFromEnum(ExitCode.general_error));
     };
 
-    // The checkpoint writes the store: never beside a running server.
-    var lock = data_dir_lock.DataDirLock.acquireWithTimeout(allocator, data_dir, data_dir_lock.timeoutFromEnv()) catch |err| {
+    var lock = data_dir_lock.DataDirLock.acquireReadOnly(allocator, data_dir, data_dir_lock.timeoutFromEnv()) catch |err| {
         if (err == error.DataDirLocked) {
             const holder = data_dir_lock.readHolderPid(allocator, data_dir) orelse -1;
             std.debug.print("Error: data directory is locked by pid {d} ({s}); stop the server and retry. Nothing was verified.\n", .{ holder, data_dir });
@@ -124,72 +146,54 @@ fn cmdStorageVerify(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usi
         }
         std.process.exit(@intFromEnum(ExitCode.general_error));
     };
-    defer lock.release();
-
-    // SONNY-6452: reads the store files only. Opening the store first could
-    // move a damaged page to the new envelope before it is reported.
-    if (check_filter) |check| {
-        if (std.mem.eql(u8, check, "tde-page-tail")) {
-            const ok = runTdePageTailCheck(allocator, data_dir);
-            lock.release();
-            std.process.exit(if (ok) @intFromEnum(ExitCode.success) else @intFromEnum(ExitCode.general_error));
-        }
-    }
-
-    const store = graph_store.initGlobalStore(allocator, data_dir) catch |err| {
-        std.debug.print("Error: cannot open the data directory {s} ({s}); nothing was verified.\n", .{ data_dir, @errorName(err) });
-        std.process.exit(@intFromEnum(ExitCode.general_error));
-    };
-    defer graph_store.deinitGlobalStore();
-
-    // If specific check requested, run only that and output JSON (compatibility with sanity tool)
-    if (check_filter) |check| {
-        runCheck(store, check, true) catch std.process.exit(@intFromEnum(ExitCode.general_error));
-        return;
-    }
-
-    // Otherwise run all checks in verbose mode
-    std.debug.print("Running GraphStore persistence verification of {s}...\n", .{data_dir});
-    std.debug.print("[*] Checking GraphStore snapshot... ", .{});
-    var failed = false;
-    runCheck(store, "graph_store", false) catch |err| {
-        std.debug.print("FAIL ({any})\n", .{err});
-        failed = true;
-    };
-    std.debug.print("\nVerification complete.\n", .{});
-    if (failed) {
-        graph_store.deinitGlobalStore();
-        lock.release();
-        std.process.exit(@intFromEnum(ExitCode.general_error));
-    }
+    const ok = verifyStore(allocator, data_dir, check_filter, work_dir, list_dangling);
+    if (lock) |*l| l.release();
+    std.process.exit(if (ok) @intFromEnum(ExitCode.success) else @intFromEnum(ExitCode.general_error));
 }
 
-fn runCheck(store: *graph_store.GraphStore, check_name: []const u8, json_output: bool) !void {
-    const stdout = getStdOut() catch return error.StdioUnavailable;
-
-    if (std.mem.eql(u8, check_name, "graph_store")) {
-        const node_count = store.getNodeCount();
-        // Checkpoint via adapter (no more graph_store.dat)
-        store.saveToFile() catch |err| {
-            if (json_output) {
-                try printTo(stdout, "{{\"graph_store_ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
-            } else {
-                std.debug.print("FAIL ({any})\n", .{err});
-            }
-            return err;
+/// Whether the first directory above `path` that exists is one.
+fn canBeCreated(path: []const u8) bool {
+    var above = std.fs.path.dirname(path);
+    while (above) |dir| : (above = std.fs.path.dirname(dir)) {
+        const stat = std.Io.Dir.cwd().statFile(std.Io.Threaded.global_single_threaded.io(), dir, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return false,
         };
-        if (json_output) {
-            try printTo(stdout, "{{\"graph_store_ok\":true,\"node_count\":{}}}\n", .{@as(u64, @intCast(node_count))});
-        } else {
-            std.debug.print("PASS ({d} nodes)\n", .{node_count});
-        }
-        return;
+        return stat.kind == .directory;
     }
+    return true;
+}
 
-    if (json_output) {
-        try printTo(stdout, "{{\"{s}_ok\":false,\"error\":\"UnknownCheck\"}}\n", .{check_name});
+/// The check `check` as JSON on stdout, or (null) the graphs as text.
+fn verifyStore(allocator: std.mem.Allocator, data_dir: []const u8, check: ?[]const u8, work_dir: ?[]const u8, list_dangling: bool) bool {
+    // SONNY-6452: reads the store files only.
+    if (check) |name| {
+        if (std.mem.eql(u8, name, "tde-page-tail")) return runTdePageTailCheck(allocator, data_dir);
+        if (!std.mem.eql(u8, name, "graph_store")) {
+            const stdout = getStdOut() catch return false;
+            printTo(stdout, "{{\"{s}_ok\":false,\"error\":\"UnknownCheck\"}}\n", .{name}) catch {};
+            return false;
+        }
     }
-    return error.UnknownCheck;
+    var report = geode.store_verify.verify(allocator, data_dir, .{ .work_parent = work_dir }) catch |err| {
+        if (check != null) if (getStdOut()) |stdout| {
+            printTo(stdout, "{{\"graph_store_ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)}) catch {};
+        } else |_| {};
+        std.debug.print("Error: cannot verify the data directory {s} ({s}); nothing was verified.\n", .{ data_dir, @errorName(err) });
+        return false;
+    };
+    defer report.deinit();
+    report.list_dangling = list_dangling;
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    if (check != null) {
+        report.writeJson(&aw.writer) catch return false;
+    } else {
+        report.writeText(&aw.writer) catch return false;
+        aw.writer.print("{s}\n", .{if (report.ok()) "PASS" else "FAIL"}) catch return false;
+    }
+    writeStdout(aw.written());
+    return report.ok();
 }
 
 const tde_page_tail = geode.tde_page_tail;
@@ -230,8 +234,32 @@ fn runTdePageTailCheck(allocator: std.mem.Allocator, data_dir: []const u8) bool 
 }
 
 const repair_usage =
-    "Usage: geode storage repair --tde-page-tail --i-have-a-backup [--data-dir <dir>]\n" ++
-    "Repairs a page-encrypted store written by graph_storage <= 0.4.11, whose\n" ++
+    "Usage: geode storage repair --dangling-relationships --target <new dir> --confirm\n" ++
+    "         [--removed-file-not-encrypted] [--data-dir <dir>]\n" ++
+    "       geode storage repair --tde-page-tail --i-have-a-backup [--data-dir <dir>]\n" ++
+    "\n" ++
+    "--dangling-relationships: for a store in which geode storage verify finds\n" ++
+    "relationships that lead from or to deleted nodes. Writes a copy without them\n" ++
+    "to --target, a new or empty directory. The data directory is not changed;\n" ++
+    "keep it until you have checked the copy.\n" ++
+    "  - The relationships are written, with all their properties, to the new file\n" ++
+    "    <target>.removed-relationships.jsonl, which only its owner can read.\n" ++
+    "  - That file is not encrypted. For an encrypted store the repair is refused\n" ++
+    "    without --removed-file-not-encrypted. Fields under field-level encryption\n" ++
+    "    stay encrypted in it.\n" ++
+    "  - A relationship is left out only if the record of a node it names says that\n" ++
+    "    the node was deleted. A node or property that cannot be read, or a node\n" ++
+    "    without a record, is damage: then nothing is written.\n" ++
+    "  - __geode_security and directories the registry does not name are copied as\n" ++
+    "    they are.\n" ++
+    "  - The copy is then checked as geode storage verify does, UNIQUE constraints\n" ++
+    "    included. --target exists only if that passed.\n" ++
+    "Stop the server cleanly first; a store with open transactions and that of a\n" ++
+    "cluster member are refused. Needs free space beside --target for two copies of\n" ++
+    "the store, except on a file system that can share blocks. backups/ is not\n" ++
+    "copied. --confirm says that you want a store without these relationships.\n" ++
+    "\n" ++
+    "--tde-page-tail repairs, in place, a page-encrypted store written by graph_storage <= 0.4.11, whose\n" ++
     "pager wrote the AES-GCM tag over the last 16 bytes of every page:\n" ++
     "  - node records in the last slot of a page get their label count back\n" ++
     "    (from the node's label block) and their creation stamp; whether such a\n" ++
@@ -250,12 +278,25 @@ fn cmdStorageRepair(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usi
     var data_dir_flag: ?[]const u8 = null;
     var page_tail = false;
     var acknowledged = false;
+    var dangling = false;
+    var confirmed = false;
+    var not_encrypted = false;
+    var target: ?[]const u8 = null;
     var i = start_idx;
     while (i < argv.len) : (i += 1) {
         if (std.mem.eql(u8, argv[i], "--tde-page-tail")) {
             page_tail = true;
         } else if (std.mem.eql(u8, argv[i], "--i-have-a-backup")) {
             acknowledged = true;
+        } else if (std.mem.eql(u8, argv[i], "--dangling-relationships")) {
+            dangling = true;
+        } else if (std.mem.eql(u8, argv[i], "--confirm")) {
+            confirmed = true;
+        } else if (std.mem.eql(u8, argv[i], "--removed-file-not-encrypted")) {
+            not_encrypted = true;
+        } else if (std.mem.eql(u8, argv[i], "--target") and i + 1 < argv.len) {
+            target = argv[i + 1];
+            i += 1;
         } else if (std.mem.eql(u8, argv[i], "--data-dir") and i + 1 < argv.len) {
             data_dir_flag = argv[i + 1];
             i += 1;
@@ -267,8 +308,19 @@ fn cmdStorageRepair(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usi
             std.process.exit(@intFromEnum(ExitCode.usage_error));
         }
     }
-    if (!page_tail) {
-        std.debug.print("Error: name the repair to run (--tde-page-tail); nothing was changed.\n{s}", .{repair_usage});
+    if (page_tail == dangling) {
+        std.debug.print("Error: name one repair to run (--dangling-relationships or --tde-page-tail); nothing was changed.\n{s}", .{repair_usage});
+        std.process.exit(@intFromEnum(ExitCode.usage_error));
+    }
+    if (dangling) {
+        if (target == null or !confirmed) {
+            std.debug.print("Error: --dangling-relationships needs --target <new dir> and --confirm. Nothing was written.\n", .{});
+            std.process.exit(@intFromEnum(ExitCode.usage_error));
+        }
+        return repairDangling(allocator, data_dir_flag, target.?, not_encrypted);
+    }
+    if (target != null or confirmed or not_encrypted) {
+        std.debug.print("Error: --target, --confirm and --removed-file-not-encrypted belong to --dangling-relationships; nothing was changed.\n", .{});
         std.process.exit(@intFromEnum(ExitCode.usage_error));
     }
     if (!acknowledged) {
@@ -297,6 +349,64 @@ fn cmdStorageRepair(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usi
     const ok = runTdePageTailRepair(allocator, data_dir, key);
     lock.release();
     std.process.exit(if (ok) @intFromEnum(ExitCode.success) else @intFromEnum(ExitCode.general_error));
+}
+
+/// `--dangling-relationships`: a copy in `target`.
+fn repairDangling(allocator: std.mem.Allocator, data_dir_flag: ?[]const u8, target: []const u8, clear_text: bool) !void {
+    const failure = @intFromEnum(ExitCode.general_error);
+    const data_dir = cli_auth.resolveCliDataDir(allocator, data_dir_flag) catch |err| {
+        std.debug.print("Error: cannot resolve the data directory ({s}); nothing was written.\n", .{@errorName(err)});
+        std.process.exit(failure);
+    };
+    defer allocator.free(data_dir);
+    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), data_dir, .{}) catch |err| {
+        std.debug.print("Error: cannot open the data directory {s} ({s}); nothing was written.\n", .{ data_dir, @errorName(err) });
+        std.process.exit(failure);
+    };
+    const key = loadTdeKeyOrExit(allocator, "nothing was written.");
+    var lock = data_dir_lock.DataDirLock.acquireReadOnly(allocator, data_dir, data_dir_lock.timeoutFromEnv()) catch |err| {
+        if (err == error.DataDirLocked) {
+            const holder = data_dir_lock.readHolderPid(allocator, data_dir) orelse -1;
+            std.debug.print("Error: data directory is locked by pid {d} ({s}); stop the server and retry. Nothing was written.\n", .{ holder, data_dir });
+        } else {
+            std.debug.print("Error: cannot lock the data directory {s} ({s}); nothing was written.\n", .{ data_dir, @errorName(err) });
+        }
+        std.process.exit(failure);
+    };
+    var outcome = geode.dangling_repair.repair(allocator, data_dir, target, .{ .key = key, .clear_text = clear_text }) catch |err| {
+        const why = switch (err) {
+            error.ClearTextNotAllowed => "the store is encrypted, and the file with the removed relationships would not be; --removed-file-not-encrypted allows that",
+            error.ClusterMember => "it is the store of a cluster member",
+            error.OpenTransactions => "it has open transactions; start the server on it and stop it cleanly first",
+            error.RemovedFileExists => "<target>.removed-relationships.jsonl exists, and it is not overwritten",
+            error.NodeRecordMissing => "a relationship leads to a node without a record, which is damage and no deleted node (geode storage verify names what is damaged)",
+            error.TargetNotEmpty => "--target exists and is not an empty directory",
+            error.TargetInsideStore => "--target and the data directory must not contain each other",
+            error.TargetParentMissing => "the directory --target is to be made in does not exist",
+            error.SourceUnreadable => "the file system cannot read the files named above",
+            error.NoSpaceLeft => "not enough free space beside --target",
+            else => @errorName(err),
+        };
+        std.debug.print("Error: nothing was written: {s}. The data directory {s} was not changed.\n", .{ why, data_dir });
+        std.process.exit(failure);
+    };
+    if (lock) |*l| l.release();
+    defer outcome.deinit();
+    if (outcome.left_in_security > 0) std.debug.print("{d} relationships of __geode_security should be checked; that graph is copied as it is (geode storage verify names them).\n", .{outcome.left_in_security});
+    if (outcome.written) {
+        std.debug.print("The copy is in {s}, without {d} relationships that led from or to deleted nodes, and every record of it was read. Start the server on it, and keep {s} until you have checked it.\nThe removed relationships are in {s}\n", .{ target, outcome.removed, data_dir, outcome.file });
+        std.process.exit(@intFromEnum(ExitCode.success));
+    }
+    if (outcome.check) |*check| {
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        defer aw.deinit();
+        try check.writeText(&aw.writer);
+        std.debug.print("Error: the store has other damage too:\n{s}", .{aw.written()});
+    } else {
+        std.debug.print("Error: no relationship of this store that this repair may remove leads from or to a deleted node.\n", .{});
+    }
+    std.debug.print("Nothing was written. The data directory {s} was not changed.\n", .{data_dir});
+    std.process.exit(failure);
 }
 
 /// Scan (before opening anything), repair, scan again; print
@@ -353,5 +463,17 @@ fn runTdePageTailRepair(allocator: std.mem.Allocator, data_dir: []const u8, key:
     w.writeAll("}\n") catch return false;
     writeStdout(aw.written());
     if (!after.ok()) std.debug.print("Some damage is not repairable (see \"after\").\n", .{});
+    // LIVE-E: a store with a graph that cannot be read is not repaired.
+    var report = geode.store_verify.verify(allocator, data_dir, .{}) catch |err| {
+        std.debug.print("Error: the store could not be verified after the repair ({s}); run geode storage verify.\n", .{@errorName(err)});
+        return false;
+    };
+    defer report.deinit();
+    if (!report.ok()) {
+        aw.clearRetainingCapacity();
+        report.writeText(w) catch return false;
+        std.debug.print("Error: this repair does not mend all of the store:\n{s}", .{aw.written()});
+        return false;
+    }
     return after.ok();
 }

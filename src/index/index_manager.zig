@@ -47,6 +47,7 @@ const domain_trie = @import("domain_trie.zig");
 const vector_index = @import("vector_index.zig");
 const spatial_index = @import("spatial_index.zig");
 const graph_store = @import("../graph_store.zig");
+const fle_values = @import("../fle_values.zig");
 const eval_extended = @import("../eval_extended.zig");
 const property_codec = @import("../property_value_codec.zig");
 const vector_types = @import("../types/vector.zig");
@@ -784,7 +785,8 @@ pub const IndexManager = struct {
 
     /// Range scan on property index using B-tree range query
     /// Returns all node IDs where the indexed value is between start_key and end_key
-    /// CANARY: REQ=REQ-GQL-INDEX-RANGE-001; FEATURE="B-Tree Range Scan"; ASPECT=QUERY; STATUS=TESTED; TEST=tests/index_operations_test.sh; OWNER=storage; UPDATED=2026-01-15
+    /// No query path calls this, so no script exercises it.
+    /// CANARY: REQ=REQ-GQL-INDEX-RANGE-001; FEATURE="B-Tree Range Scan"; ASPECT=QUERY; STATUS=IMPL; OWNER=storage; UPDATED=2026-12-22
     pub fn rangeScan(
         self: *IndexManager,
         index_name: []const u8,
@@ -2795,6 +2797,7 @@ pub const IndexManager = struct {
                 if (index_graph.len > 0 and !std.mem.eql(u8, node.graph_name, index_graph)) continue; // SONNY-6703
                 if (!nodeHasLabel(node.labels, label)) continue;
                 const prop = node.properties.get(property) orelse continue;
+                if (fle_values.governingLabel(node.labels, property) != null) continue; // another label protects it
                 try self.snapshotVectorRow(allocator, prop, node.id, &dimension, &ids, &flat);
             }
 
@@ -2805,6 +2808,7 @@ pub const IndexManager = struct {
                 if (index_graph.len > 0 and !std.mem.eql(u8, edge.graph_name, index_graph)) continue; // SONNY-6703
                 if (!std.mem.eql(u8, edge.label, label)) continue;
                 const prop = edge.properties.get(property) orelse continue;
+                if (fle_values.governingLabel(&.{edge.label}, property) != null) continue;
                 try self.snapshotVectorRow(allocator, prop, edge.id, &dimension, &ids, &flat);
             }
         }
@@ -2879,10 +2883,12 @@ pub const IndexManager = struct {
             const prop = blk: {
                 if (try store.getNodePtrHydratedChecked(entity_id)) |node| {
                     if (index_graph.len > 0 and !std.mem.eql(u8, node.graph_name, index_graph)) break :blk null;
+                    if (fle_values.governingLabel(node.labels, property) != null) break :blk null;
                     break :blk node.properties.get(property);
                 }
                 if (try store.getEdgePtrHydratedChecked(entity_id)) |edge| {
                     if (index_graph.len > 0 and !std.mem.eql(u8, edge.graph_name, index_graph)) break :blk null;
+                    if (fle_values.governingLabel(&.{edge.label}, property) != null) break :blk null;
                     break :blk edge.properties.get(property);
                 }
                 break :blk null;
@@ -3060,6 +3066,7 @@ pub const IndexManager = struct {
             if (meta.graph.len > 0 and !std.mem.eql(u8, node.graph_name, meta.graph)) continue; // SONNY-6703
             if (!nodeHasLabel(node.labels, meta.label)) continue;
             const prop = node.properties.get(meta.property) orelse continue;
+            if (fle_values.governingLabel(node.labels, meta.property) != null) continue; // another label protects it
             if (try self.insertAdvancedPropertyValue(meta, node.id, prop)) indexed += 1;
         }
 
@@ -3074,6 +3081,7 @@ pub const IndexManager = struct {
             if (meta.graph.len > 0 and !std.mem.eql(u8, edge.graph_name, meta.graph)) continue; // SONNY-6703
             if (!std.mem.eql(u8, edge.label, meta.label)) continue;
             const prop = edge.properties.get(meta.property) orelse continue;
+            if (fle_values.governingLabel(&.{edge.label}, meta.property) != null) continue;
             if (try self.insertAdvancedPropertyValue(meta, edge.id, prop)) indexed += 1;
         }
         return indexed;

@@ -1,7 +1,8 @@
 //! Scratch directories for tests (SONNY-2413).
 //!
 //! Every scratch dir a test process makes through this file lives under ONE
-//! per-process root, `/tmp/geode-test-<pid>-<random>`. The root is created
+//! per-process root, `/tmp/geode-test-<pid>-<random>`, or in the directory
+//! that TMPDIR names, where /tmp is too small. The root is created
 //! exclusively (never reused, nothing pre-existing is ever deleted) and is
 //! removed when the process exits, however it exits: a reaper process
 //! (`/bin/sh`) blocks reading a pipe whose only write end this process holds,
@@ -16,13 +17,15 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const temp_root = "/tmp";
+const default_temp_root = "/tmp";
+/// Tests put paths below the scratch root into fixed buffers.
+const max_temp_root = 180;
 pub const root_prefix = "geode-test-";
 
 const RootState = enum(u8) { uninit, busy, ready, failed };
 
 var root_state = std.atomic.Value(RootState).init(.uninit);
-var root_buf: [128]u8 = undefined;
+var root_buf: [256]u8 = undefined;
 var root_len: usize = 0;
 var reaper_threaded: std.Io.Threaded = undefined;
 var reaper_child: ?std.process.Child = null;
@@ -72,14 +75,29 @@ pub fn startReaper(io: std.Io, dir: []const u8) !std.process.Child {
     });
 }
 
+/// The directory the scratch root is made in: TMPDIR when it is set, else /tmp.
+/// An empty or relative one is an error, not /tmp: whoever set it does not want
+/// the stores there, and a spawned server can have another working directory.
+pub fn tempRoot() ![]const u8 {
+    if (comptime builtin.os.tag == .windows or !builtin.is_test) return default_temp_root;
+    const dir = std.testing.environ.getPosix("TMPDIR") orelse return default_temp_root;
+    if (!std.fs.path.isAbsolute(dir) or dir.len > max_temp_root) {
+        std.debug.print("test_scratch: TMPDIR is \"{s}\"; it must be the absolute path of a directory, at most {d} bytes long, or not be set\n", .{ dir, max_temp_root });
+        return error.BadTmpDir;
+    }
+    return std.mem.trimEnd(u8, dir, "/");
+}
+
 fn initRoot() !void {
+    const parent = try tempRoot();
     const pid = getPid();
     var attempt: u32 = 0;
     while (true) : (attempt += 1) {
-        const p = try std.fmt.bufPrint(&root_buf, temp_root ++ "/" ++ root_prefix ++ "{d}-{x:0>16}", .{ pid, randomU64() });
-        std.Io.Dir.cwd().createDir(fsIo(), p, .default_dir) catch |err| switch (err) {
-            error.PathAlreadyExists => if (attempt < 8) continue else return err,
-            else => return err,
+        const p = try std.fmt.bufPrint(&root_buf, "{s}/" ++ root_prefix ++ "{d}-{x:0>16}", .{ parent, pid, randomU64() });
+        std.Io.Dir.cwd().createDir(fsIo(), p, .default_dir) catch |err| {
+            if (err == error.PathAlreadyExists and attempt < 8) continue;
+            std.debug.print("test_scratch: cannot create a directory in {s} (TMPDIR, else " ++ default_temp_root ++ "): {t}\n", .{ parent, err });
+            return err;
         };
         root_len = p.len;
         break;
@@ -102,7 +120,7 @@ pub fn processRoot() ![]const u8 {
             .busy => std.atomic.spinLoopHint(),
             .uninit => if (root_state.cmpxchgStrong(.uninit, .busy, .acq_rel, .acquire) == null) {
                 initRoot() catch |err| {
-                    std.debug.print("test_scratch: cannot create a scratch root under " ++ temp_root ++ ": {t}\n", .{err});
+                    std.debug.print("test_scratch: no scratch root: {t}\n", .{err});
                     root_state.store(.failed, .release);
                     return err;
                 };
@@ -118,7 +136,7 @@ pub fn liveCount() u32 {
 }
 
 pub const ScratchDir = struct {
-    buf: [192]u8 = undefined,
+    buf: [320]u8 = undefined,
     len: usize = 0,
     removed: bool = false,
 

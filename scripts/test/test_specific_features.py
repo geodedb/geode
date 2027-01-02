@@ -6,17 +6,16 @@ import os
 import subprocess
 import sys
 
-ADMIN_USER = os.getenv("GEODE_ADMIN_USERNAME", "geode")
-ADMIN_PASS = os.getenv("GEODE_DEFAULT_PASSWORD", "Geode Test Admin Passphrase")
+# Queries go to a server of this script's own, through `gq`.
+if "TS_PORT" not in os.environ:
+    _wrapper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib", "with_throwaway_server.sh")
+    os.chdir(os.path.join(os.path.dirname(_wrapper), "..", ".."))
+    os.execvp("bash", ["bash", _wrapper, sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
 
 
-def run_query(query, user=ADMIN_USER, password=ADMIN_PASS, server="127.0.0.1:3141"):
-    """Run a query and return stdout."""
-    cmd = ["./zig-out/bin/geode", "query", "--server", server, "--insecure", "--format", "json", "-"]
-    if user is not None:
-        cmd.extend(["--user", user, "--password", password or ""])
-
-    result = subprocess.run(cmd, input=query, capture_output=True, text=True, timeout=10)
+def run_query(query):
+    """Run a query on this script's server and return stdout."""
+    result = subprocess.run(["gq", "-", "--format", "json"], input=query, capture_output=True, text=True, timeout=10)
     return result.returncode, result.stdout, result.stderr
 
 
@@ -121,43 +120,19 @@ def test_auth_system():
     """Test authentication system."""
     print("Testing authentication system...")
 
-    # Start server with auth enabled (default)
-    server = subprocess.Popen(
-        [
-            "./zig-out/bin/geode",
-            "serve",
-            "--listen",
-            "127.0.0.1:9999",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-
-    import time
-
-    time.sleep(2)  # Wait for server to start
-
-    try:
-        # Test 1: Unauthenticated query should fail
-        print("  Testing unauthenticated access...")
-        code, stdout, stderr = run_query("RETURN 1", user=None, password=None, server="127.0.0.1:9999")
-        combined = stdout + stderr
-        if "Authentication required" in combined or code != 0:
-            print("  ✓ Unauthenticated access blocked")
-        else:
-            print("  ✗ Unauthenticated access not blocked as expected")
-            return False
-
-        code, stdout, stderr = run_query("RETURN 1", user=ADMIN_USER, password=ADMIN_PASS, server="127.0.0.1:9999")
-        if code == 0 and '"status_class":"00000"' in stdout:
-            print("  ✓ Authenticated access allowed")
-            return True
-        print("  ✗ Authenticated access failed")
+    cmd = ["./zig-out/bin/geode", "query", "--server", f"127.0.0.1:{os.environ['TS_PORT']}", "--insecure", "RETURN 1"]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    if "Authentication required" not in result.stdout + result.stderr and result.returncode == 0:
+        print("  ✗ Unauthenticated access not blocked as expected")
         return False
+    print("  ✓ Unauthenticated access blocked")
 
-    finally:
-        server.terminate()
-        server.wait()
+    code, stdout, _ = run_query("RETURN 1 AS one")
+    if code == 0 and '"rows":[{"one":1}]' in stdout:
+        print("  ✓ Authenticated access allowed")
+        return True
+    print("  ✗ Authenticated access failed")
+    return False
 
 
 def test_tde_validation():

@@ -674,6 +674,7 @@ pub const UseGraphStatement = struct {
 // Transaction control statements
 pub const StartTransactionStatement = struct {
     body: ?[]Statement = null, // Optional body for START TRANSACTION { statements }
+    read_only: bool = false, // START TRANSACTION READ ONLY
 };
 
 // Index operation statements

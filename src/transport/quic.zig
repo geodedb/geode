@@ -167,6 +167,36 @@ pub const PollSync = struct {
     active_io_count: u32 = 0,
     poll_generation: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
+    /// Work for the poll workers since the start: what a quiet one parks on.
+    work_generation: std.atomic.Value(u32) = .init(0),
+    /// Workers that poll at the active cadence, neither parked nor waiting on
+    /// the socket.
+    active_pollers: std.atomic.Value(u32) = .init(0),
+    pollers: std.atomic.Value(u32) = .init(0),
+    /// When there last was a packet or a write.
+    busy_ns: std.atomic.Value(u64) = .init(0),
+    /// One quiet worker waits on the socket for all.
+    socket_watched: std.atomic.Value(bool) = .init(false),
+
+    /// Something other than a packet needs the poll workers: a write can leave
+    /// paced packets and a loss timer to the endpoint. No worker can miss it:
+    /// one that was still active here compares the generation before it parks.
+    pub fn stir(self: *PollSync) void {
+        self.busy_ns.store(monoNsRaw(), .monotonic);
+        _ = self.work_generation.fetchAdd(1, .seq_cst);
+        if (self.active_pollers.load(.seq_cst) == 0) self.wakePoller();
+    }
+
+    /// Call up one parked worker beside those that are active.
+    fn stirOne(self: *PollSync) void {
+        _ = self.work_generation.fetchAdd(1, .seq_cst);
+        self.wakePoller();
+    }
+
+    fn wakePoller(self: *PollSync) void {
+        std.Io.Threaded.global_single_threaded.io().futexWake(u32, &self.work_generation.raw, 1);
+    }
+
     // CANARY: REQ=REQ-QUIC-HC-036; FEATURE="QUIC High-Concurrency Requests"; ASPECT=BoundedPollWakeFanout; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-06-10
     // Waking every stream reader after every packet-bearing poll cycle creates
     // a thundering herd under 100s of connections. A bounded futex wake lets
@@ -193,6 +223,7 @@ pub const PollSync = struct {
         if (self.active_io_count > 0) self.active_io_count -= 1;
         // signal() is safe: only the poll thread waits on drain_cv.
         if (self.active_io_count == 0) self.drain_cv.signal(std.Io.Threaded.global_single_threaded.io());
+        self.stir();
     }
 
     /// Called by the main thread before poll(). Blocks until all I/O finishes.
@@ -265,22 +296,14 @@ pub const DEFAULT_PORT: u16 = 3141;
 // per-connection locks and starving endpoint polling under high fan-out.
 pub const server_handler_wait_for_poll_ns: u64 = 100 * std.time.ns_per_ms;
 
-// 2026-06-08 idle-CPU fix: poll-loop park duration when there are ZERO live
-// connections. The fast 500us active floor (below, in pollLoop) exists for
-// low-latency packet processing on LIVE connections; with no connections at all
-// nothing arrives on the poll path — new-connection Initials are serviced by the
-// accept loop on its own cadence — so the poll workers can park far longer. This
-// is the fix for the idle node burning ~810% CPU: 16 release poll workers each
-// spin pollOnce(0)+500us, and each pollOnce(0) is NOT cheap — under ReleaseSafe
-// (what prod ships) endpoint.pollWithStats stack-declares a 64×4096 = 256 KB
-// recv batch buffer `= undefined`, which the safety machinery 0xAA-fills on
-// EVERY call. So idle poll cost is dominated by that per-call fill, not the
-// syscall. 250ms => ~4 wakeups/s/worker: 16 × 4 × (256 KB fill) is negligible.
-// New-connection latency is unaffected: the accept loop (its own ~50ms cadence)
-// drains the first handshake packet and bumps active_connection_count, after
-// which the poll workers resume the 500us floor within <=250ms. See
-// tests/test_quic_idle_cpu.zig and the downstream quic-lib issue filed for the
-// 256 KB per-poll fill (which also taxes ACTIVE polling).
+// LIVE-C (2026-12-22 audit): what a poll worker does when nothing arrives. It
+// polls every 500us until the whole endpoint has been quiet for `quiet_after_ns`;
+// then one worker waits in poll(2) on the socket and the others park until a
+// packet, a write (`PollSync.stir`) or a timer needs them. Letting each park on
+// its own, under load too, made 16 writing clients a quarter slower. With 16 workers polling as long
+// as any connection was open, an idle server used 0.6 of a core.
+const quiet_after_ns: u64 = 100 * std.time.ns_per_ms;
+/// The longest a quiet worker waits: how late it can see the shutdown flag.
 pub const idle_poll_empty_park_ns: u64 = 250 * std.time.ns_per_ms;
 
 // CANARY: REQ=REQ-QUIC-HC-075; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ServerWriteWouldBlockRetry; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-06-10
@@ -402,6 +425,11 @@ pub const client_writer_max_blocked_ns: u64 = 60 * std.time.ns_per_s;
 // changing the QUIC library's RFC-friendly default.
 const high_concurrency_initial_cwnd_packets: u16 = 64;
 
+/// Told once per write that has waited `write_wait_told_ns` for its client, on
+/// the writing thread. Set once, before the first connection.
+pub var on_write_wait: ?*const fn () void = null;
+const write_wait_told_ns: u64 = 5 * std.time.ns_per_ms;
+
 fn waitForServerWriterProgress(stream: *QuicStream, blocked_retries: usize, observed_credit_generation: u32) void {
     // CANARY: REQ=REQ-QUIC-HC-087; FEATURE="QUIC High-Concurrency Requests"; ASPECT=PerConnectionTxCreditWake; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-06-10
     // Congestion-window zero returns clear only when this connection receives
@@ -492,12 +520,6 @@ pub const QuicTransport = struct {
     connections: std.ArrayList(*QuicConnection),
     // GAP-0202: Mutex for thread-safe connection list access in async mode
     connections_mutex: std.Io.Mutex = std.Io.Mutex.init,
-    /// 2026-06-08 idle-CPU fix: lock-free mirror of `connections.items.len`,
-    /// updated under `connections_mutex` at every add/remove site. Read by the
-    /// poll workers (`pollLoop`) to choose the idle park duration WITHOUT taking
-    /// `connections_mutex` on the hot path. A momentarily stale value is
-    /// harmless — worst case the poll cadence adjusts one cycle late.
-    active_connection_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     /// Gap 0039: set by `requestShutdown()`. Once true, `accept()` /
     /// `tryAccept()` refuse to admit new connections — a peer whose
     /// handshake completes after the shutdown signal is never wrapped or
@@ -1007,6 +1029,14 @@ pub const QuicTransport = struct {
         // waitForPoll timeout (see server_handler_wait_for_poll_ns)
         // means at least one handler missed this cycle's broadcast.
         const overrun_threshold_ns: u64 = server_handler_wait_for_poll_ns;
+        const sync = &self.poll_sync;
+        _ = sync.pollers.fetchAdd(1, .seq_cst);
+        _ = sync.active_pollers.fetchAdd(1, .seq_cst);
+        defer {
+            _ = sync.active_pollers.fetchSub(1, .seq_cst);
+            _ = sync.pollers.fetchSub(1, .seq_cst);
+        }
+        sync.busy_ns.store(monoNsRaw(), .monotonic);
         while (!shutdown.load(.acquire)) {
             // Non-blocking poll — process any pending UDP datagrams without
             // blocking on the socket. QUIC-HC-003: when a cycle drains packets,
@@ -1014,28 +1044,73 @@ pub const QuicTransport = struct {
             // 500us to avoid idle wake storms.
             // drainPendingDestroy is handled by the main accept loop thread only
             // (it acquires ep.mu which would contend with poll's internal locking).
-            const start_ns = monoNsRaw();
-            const stats = self.pollOnce(0) catch api.PollStats{}; // Best-effort cleanup
-            const cycle_ns = monoNsRaw() -% start_ns;
-            self.observePollCycle(stats, cycle_ns, overrun_threshold_ns);
-            if (stats.packets_processed == 0) {
-                // 2026-06-08 idle-CPU fix: when this cycle drained nothing, park.
-                // With ZERO live connections nothing will arrive on the poll path
-                // (new-connection Initials are serviced by the accept loop on its
-                // own cadence), so park long (idle_poll_empty_park_ns) instead of
-                // 500us — otherwise the 16 release poll workers each spin
-                // pollOnce(0)+500us = ~56% of a core = ~810% on an idle node.
-                // With >=1 live connection keep the 500us low-latency floor so
-                // active connections (even low-QPS ones) are never delayed.
-                const park_ns: u64 = if (self.active_connection_count.load(.monotonic) == 0)
-                    idle_poll_empty_park_ns
-                else
-                    500 * std.time.ns_per_us;
-                compat_sleepNs(park_ns);
+            const work = sync.work_generation.load(.seq_cst);
+            if (self.pollCycle(0, overrun_threshold_ns)) continue;
+            if (monoNsRaw() -| sync.busy_ns.load(.monotonic) < quiet_after_ns or self.endpointHasWork()) {
+                compat_sleepNs(500 * std.time.ns_per_us);
+                continue;
+            }
+
+            _ = sync.active_pollers.fetchSub(1, .seq_cst);
+            defer _ = sync.active_pollers.fetchAdd(1, .seq_cst);
+            if (sync.work_generation.load(.seq_cst) == work) {
+                if (!sync.socket_watched.swap(true, .seq_cst)) {
+                    defer sync.socket_watched.store(false, .seq_cst);
+                    _ = self.pollCycle(self.watchWaitMs(sync.pollers.load(.seq_cst) < 2), overrun_threshold_ns);
+                } else {
+                    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromNanoseconds(self.untilNextTimerNs(idle_poll_empty_park_ns)), .clock = .awake } };
+                    std.Io.Threaded.global_single_threaded.io().futexWaitTimeout(u32, &sync.work_generation.raw, work, timeout) catch {};
+                }
             }
         }
         // Final poll to flush any remaining packets on shutdown
         self.poll(0) catch {}; // Best-effort cleanup
+    }
+
+    /// One poll that waits `wait_ms` for a packet at most; whether there was any.
+    /// Packets call up one more parked worker each time, so that a burst soon
+    /// has all of them.
+    fn pollCycle(self: *QuicTransport, wait_ms: u32, overrun_threshold_ns: u64) bool {
+        const start_ns = monoNsRaw();
+        var stats = self.pollOnce(wait_ms) catch api.PollStats{}; // Best-effort cleanup
+        var cycle_ns = monoNsRaw() -% start_ns;
+        if (wait_ms > 0) {
+            // The wait is no work and must not count as a slow cycle.
+            cycle_ns -|= stats.transport_poll_ns;
+            stats.transport_poll_ns = 0;
+        }
+        self.observePollCycle(stats, cycle_ns, overrun_threshold_ns);
+        if (stats.packets_processed == 0) return false;
+        const sync = &self.poll_sync;
+        sync.busy_ns.store(monoNsRaw(), .monotonic);
+        if (sync.active_pollers.load(.monotonic) < sync.pollers.load(.monotonic)) sync.stirOne();
+        return true;
+    }
+
+    /// Work the endpoint retries on every poll, with no timer for it.
+    fn endpointHasWork(self: *QuicTransport) bool {
+        const ep = self.endpoint orelse return false;
+        return ep.pending_hs_send_count.load(.acquire) > 0 or ep.pto_dirty_count.load(.acquire) > 0;
+    }
+
+    /// How long the worker that watches the socket may wait. Alone it must also
+    /// see to what writers leave it.
+    fn watchWaitMs(self: *QuicTransport, alone: bool) u32 {
+        const limit_ms: u32 = if (alone) 5 else idle_poll_empty_park_ns / std.time.ns_per_ms;
+        return @intCast(self.untilNextTimerNs(@as(u64, limit_ms) * std.time.ns_per_ms) / std.time.ns_per_ms);
+    }
+
+    /// Nanoseconds to the endpoint's next timer, `limit_ns` at most. The QUIC
+    /// library sets its timers by the real-time clock.
+    fn untilNextTimerNs(self: *QuicTransport, limit_ns: u64) u64 {
+        const ep = self.endpoint orelse return limit_ns;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        ep.timer_mu.lockUncancelable(io);
+        defer ep.timer_mu.unlock(io);
+        if (ep.timers.items.len == 0) return limit_ns;
+        const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
+        const left_ms = @max(ep.timers.items[0].deadline_ms - now_ms, 1);
+        return @min(limit_ns, @as(u64, @intCast(left_ms)) * std.time.ns_per_ms);
     }
 
     /// Update the poll-cycle observability counters from a single iteration.
@@ -1122,8 +1197,6 @@ pub const QuicTransport = struct {
             self.connections_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
             defer self.connections_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
             try self.connections.append(self.allocator, wrapper);
-            // 2026-06-08 idle-CPU fix: keep the lock-free count mirror current.
-            self.active_connection_count.store(self.connections.items.len, .monotonic);
             @import("otel_metrics").recordTransportConnectionOpened(.quic);
             return wrapper;
         }
@@ -1285,8 +1358,6 @@ pub const QuicTransport = struct {
                 self.allocator.destroy(wrapper);
                 return null;
             };
-            // 2026-06-08 idle-CPU fix: keep the lock-free count mirror current.
-            self.active_connection_count.store(self.connections.items.len, .monotonic);
             return wrapper;
         }
         return null;
@@ -1328,9 +1399,6 @@ pub const QuicTransport = struct {
             }
             idx += 1;
         }
-        // 2026-06-08 idle-CPU fix: keep the lock-free count mirror current so the
-        // poll workers back off to the idle cadence once the last connection goes.
-        self.active_connection_count.store(self.connections.items.len, .monotonic);
         self.connections_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
 
         // PERF-D / #816 follow-up: signal the admission control waiter that a
@@ -1367,6 +1435,7 @@ pub const QuicTransport = struct {
             conn.tracked_stream_count.store(0, .release);
         }
         api.closeConnection(conn.inner, app_error_code) catch {}; // Best-effort cleanup
+        self.poll_sync.stir();
 
         // Queue the inner connection for deferred destruction on the main thread.
         // drainPendingDestroy() will use api.destroy() to properly remove it
@@ -1714,7 +1783,16 @@ pub const QuicConnection = struct {
         if (self.quic_connection) |qc| {
             api.closeConnection(qc, app_error_code) catch {}; // Best-effort close signal.
         }
-        if (self.poll_sync) |ps| ps.notifyPoll();
+        if (self.poll_sync) |ps| {
+            ps.notifyPoll();
+            ps.stir();
+        }
+    }
+
+    /// Changes with every packet from the client that asks for an
+    /// acknowledgement, a keep-alive included.
+    pub fn packetMark(self: *const QuicConnection) u64 {
+        return @atomicLoad(u64, &self.inner.last_ack_eliciting_rx_app_ns, .monotonic);
     }
 
     // CANARY: REQ=REQ-QUIC-HC-037; FEATURE="QUIC High-Concurrency Requests"; ASPECT=PerConnectionRxWake; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-06-10
@@ -1841,6 +1919,7 @@ pub const QuicStream = struct {
         // (per-connection mutex protects stream state). No PollSync needed.
         const written = try self.connection.writeStream(self.stream_id, data, false);
         if (written > 0) {
+            if (self.poll_sync) |ps| ps.stir();
             @import("otel_metrics").recordTransportBytes(.transmit, written);
         }
         return written;
@@ -1853,7 +1932,12 @@ pub const QuicStream = struct {
         var blocked_retries: usize = 0;
         var blocked_start_ns: u64 = 0;
         const max_blocked_retries: usize = 1_000_000; // safety cap; wall-clock deadline is authoritative
+        var told = false;
         while (written < data.len) {
+            if (!told and blocked_start_ns != 0 and on_write_wait != null and monoNsRaw() -| blocked_start_ns > write_wait_told_ns) {
+                told = true;
+                on_write_wait.?();
+            }
             if (self.shutdown_requested) |shutdown| {
                 if (shutdown.load(.acquire)) {
                     _ = quic_response_metrics.stream_write_errors_total.fetchAdd(1, .monotonic);
@@ -1889,6 +1973,7 @@ pub const QuicStream = struct {
                 continue;
             }
             written += n;
+            if (self.poll_sync) |ps| ps.stir();
             blocked_retries = 0;
             blocked_start_ns = 0;
         }
@@ -1903,6 +1988,8 @@ pub const QuicStream = struct {
         // (per-connection mutex protects stream reassembly buffers).
         const n_read = try self.connection.readStream(self.stream_id, buffer);
         if (n_read > 0) {
+            // Reading can leave the peer new credit to be sent.
+            if (self.poll_sync) |ps| ps.stir();
             @import("otel_metrics").recordTransportBytes(.receive, n_read);
         }
         return n_read;
@@ -2879,6 +2966,32 @@ test "PollSync: waitForPoll times out without signal" {
     const elapsed_ns: u64 = @intCast(std.time.nanoTimestamp() - start);
     try std.testing.expect(elapsed_ns >= 8 * std.time.ns_per_ms);
     try std.testing.expect(elapsed_ns < 100 * std.time.ns_per_ms);
+}
+
+// A slow machine shortens these waits; only a pause of a minute could fail it.
+test "endpoint timer: the waits of quiet poll workers end with it" {
+    var alloc = std.testing.allocator;
+    const ep = try api.endpointInit(&alloc, "127.0.0.1:0", &.{ .alpn = &.{"geode/1.0"} });
+    var transport = try QuicTransport.init(alloc, .{});
+    defer {
+        transport.endpoint = null;
+        transport.deinit();
+        api.endpointDeinit(ep);
+    }
+    transport.endpoint = ep;
+
+    const limit_ns = 3600 * std.time.ns_per_s;
+    try std.testing.expectEqual(limit_ns, transport.untilNextTimerNs(limit_ns));
+    try std.testing.expectEqual(@as(u32, 250), transport.watchWaitMs(false));
+    _ = try ep.scheduleTimer(60_000);
+    const left_ns = transport.untilNextTimerNs(limit_ns);
+    try std.testing.expect(left_ns <= 60 * std.time.ns_per_s);
+    // Not the 1 ms of a timer that is due.
+    try std.testing.expect(left_ns > std.time.ns_per_ms);
+    _ = try ep.scheduleTimer(20);
+    try std.testing.expect(transport.untilNextTimerNs(idle_poll_empty_park_ns) <= 20 * std.time.ns_per_ms);
+    try std.testing.expect(transport.watchWaitMs(false) <= 20);
+    try std.testing.expect(transport.watchWaitMs(true) <= 5);
 }
 
 test "PollSync: waitForPoll wakes on poll generation advance" {

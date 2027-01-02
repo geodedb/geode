@@ -20,7 +20,7 @@
 //
 // A persisted exact index or merge snapshot written by an earlier binary
 // keyed a non-NFC string by its raw bytes; their format editions are bumped
-// (prop_exact.idx GENPIDX6, prop_rev.idx GENRVIX3, HYDRATION_SNAP_VERSION 6),
+// (prop_exact.idx GENPIDX6, now 7; prop_rev.idx GENRVIX3, now 4; HYDRATION_SNAP_VERSION 6),
 // so such a file is stale and rebuilt on open. The last test writes those
 // files with the earlier key derivation (a test-only switch in the adapter
 // and the store) and checks that a reopened store answers from the rebuilt

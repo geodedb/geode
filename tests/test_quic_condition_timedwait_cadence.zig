@@ -3025,10 +3025,10 @@ test "quic first stream is detached from connection admission worker" {
     try testing.expect(std.mem.indexOf(u8, content, "const FirstStreamOwnerContext = struct") != null);
     try testing.expect(std.mem.indexOf(u8, content, "fn handleFirstStreamOwner") != null);
     try testing.expect(std.mem.indexOf(u8, content, "runStreamQueryLoopWithReader") != null);
-    try testing.expect(std.mem.indexOf(u8, content, "g_stream_throttle.acquire(10 * std.time.ns_per_ms)") != null);
-    try testing.expect(std.mem.indexOf(u8, content, "first_thread.detach()") != null);
+    try testing.expect(std.mem.indexOf(u8, content, "StreamPlace.take(gpa, &first_ctx.conn_state, 10 * std.time.ns_per_ms)") != null);
+    try testing.expect(std.mem.indexOf(u8, content, "stream_threads.start(.{ .context = @ptrCast(first_ctx), .run = handleFirstStreamOwner })") != null);
     try testing.expect(std.mem.indexOf(u8, content, "stream_throttle_acquired") != null);
-    try testing.expect(std.mem.indexOf(u8, content, "falling back to shared stream pool") != null);
+    try testing.expect(std.mem.indexOf(u8, content, "refuseFirst(stream_pool, first_ctx, error.NoStreamThread)") != null);
     try testing.expect(std.mem.indexOf(u8, content, "line_reader_handed_off = true") != null);
     try testing.expect(std.mem.indexOf(u8, content, "stream_handed_off = true") != null);
     try testing.expect(std.mem.indexOf(u8, content, "destroy_conn = false") != null);

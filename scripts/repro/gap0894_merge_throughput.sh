@@ -30,8 +30,10 @@
 set -euo pipefail
 
 BIN="${GEODE_BIN:-./zig-out/bin/geode}"
-PORT="${GEODE_PORT:-3197}"
-PW="${GEODE_ADMIN_PASSWORD:-Gap Merge Throughput Probe Passphrase}"
+# A random port and password: nothing here can write to another server.
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/throwaway_server.sh"
+PORT="$(free_port)"
+PW="$(random_passphrase)"
 N="${N:-80}"
 DATA="$(mktemp -d)"
 LOG="$(mktemp)"

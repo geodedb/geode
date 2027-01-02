@@ -138,7 +138,7 @@ pub const ServerHandle = struct {
     addr: []const u8 = "",
     /// SONNY-6919: the file the server's stdout and stderr go to (empty
     /// when they are inherited, under GEODE_TEST_INHERIT_SERVER_STDERR).
-    log_path_buf: [256]u8 = undefined,
+    log_path_buf: [320]u8 = undefined,
     log_path_len: usize = 0,
 
     pub fn logPath(self: *const ServerHandle) []const u8 {
@@ -515,7 +515,7 @@ pub fn spawnServer(
     // removed when the test process exits (it used to be `/tmp/geode-test-<pid>`,
     // which nothing ever removed).
     if (map.get("GEODE_DATA_DIR") == null and !hasFlag(args, "--data-dir")) {
-        var dir_buf: [192]u8 = undefined;
+        var dir_buf: [256]u8 = undefined;
         const test_data_dir = try std.fmt.bufPrint(&dir_buf, "{s}/data", .{try test_scratch.processRoot()});
         try std.Io.Dir.cwd().createDirPath(io, test_data_dir);
         try map.put("GEODE_DATA_DIR", test_data_dir);
@@ -537,7 +537,7 @@ pub fn spawnServer(
     // SONNY-6919: otherwise the output goes to a file in the scratch root
     // (removed with it), not a pipe, so a server that logs heavily never
     // blocks on a reader, and a test that gives up on it can print the end.
-    var log_path_buf: [256]u8 = undefined;
+    var log_path_buf: [320]u8 = undefined;
     var log_path: []const u8 = "";
     var log_file: ?std.Io.File = null;
     defer if (log_file) |f| f.close(io);

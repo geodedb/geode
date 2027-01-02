@@ -283,6 +283,8 @@ pub const passesEdgeRLSFilter = match_operations.passesEdgeRLSFilter;
 pub const activeRlsPoliciesConfigured = match_operations.activeRlsPoliciesConfigured;
 // H3-P3: planner ordered-scan fast-path hit counter (test path signal).
 pub const getOrderedScanFastPathHits = match_operations.getOrderedScanFastPathHits;
+pub const setOrderedScanHookForTest = match_operations.setOrderedScanHookForTest;
+pub const OrderedScanStage = match_operations.OrderedScanStage;
 pub const resetOrderedScanFastPathHits = match_operations.resetOrderedScanFastPathHits;
 // SONNY-6499: the top-K heap's hit counter, and the full ORDER BY's order of
 // two values (the reference the fast paths are tested against).
@@ -647,10 +649,6 @@ pub fn cleanupCatalogInstance() void {
         graph_store.resetUniqueFences(); // SONNY-2846: derived from the catalog
     }
 }
-
-// Re-export FLE hooks for backward compatibility (made public for CRUD module)
-pub const encryptPropertyIfNeeded = fle_hooks_mod.encryptPropertyIfNeeded;
-pub const encryptEdgePropertyIfNeeded = fle_hooks_mod.encryptEdgePropertyIfNeeded;
 
 // CANARY: REQ=REQ-M10-CONSTANTS-001; FEATURE="CodeQuality"; ASPECT=MAGIC_NUMBERS; STATUS=EXEMPT; OWNER=core; UPDATED=2025-10-17
 // Execution limits and validation thresholds
@@ -2188,6 +2186,10 @@ fn executeStatementInScratch(allocator: std.mem.Allocator, stmt: ast.Statement, 
     // SONNY-3348 (round 19): on a cluster leader, its replicated writes
     // are held and proposed as one entry once it succeeded, or dropped.
     beginStatementScope(owns_in_predicate_scope);
+    if (owns_in_predicate_scope) statement_proposals.prepareFleWrite(&stmt) catch |err| {
+        _ = eval.exitInPredicateScope(true);
+        return endStatementFailed(true, err);
+    };
     var result = executeStatementWithContextInner(allocator, stmt, context) catch |err| {
         _ = eval.exitInPredicateScope(owns_in_predicate_scope);
         _ = eval.takeDeferredLimitError(owns_in_predicate_scope);
@@ -2241,7 +2243,7 @@ pub var session_txn_replay_joined_total: std.atomic.Value(u64) = .init(0);
 /// The errors a failed statement's scope can answer instead of its own.
 /// SONNY-6658: or the auto-commit statement's undo could not be put on disk,
 /// or its engine transaction did not commit (its changes are undone).
-pub const StatementScopeError = error{ WriteQueryBudgetExceeded, StatementUndoIncomplete, StatementUndoNotDurable, StatementCommitFailed };
+pub const StatementScopeError = error{ WriteQueryBudgetExceeded, StatementUndoIncomplete, StatementUndoNotDurable, StatementCommitFailed, RollbackNotRecorded };
 
 // CANARY: REQ=REQ-SONNY-3348-LIMIT-ATOMICITY; FEATURE="Execution"; ASPECT=StatementScopeFailed; STATUS=TESTED; TEST=tests/test_sonny3348_statement_undo.zig; OWNER=execution; UPDATED=2026-09-29
 /// SONNY-3348: the statement that opened the scope `owns` failed with
@@ -2268,10 +2270,12 @@ pub fn endStatementFailed(owns: bool, err: anytype) (@TypeOf(err) || StatementSc
     if (owns and statement_undo.pendingCount() > 0 and txn_undo_log.threadInTxn() and storage_adapter.hasThreadSessionTxn())
         _ = session_txn_replay_joined_total.fetchAdd(1, .monotonic);
     const over_budget = owns and statement_undo.budgetExceeded();
-    const durable_id = if (owns) statement_undo.takeDurableId() else 0; // SONNY-6658
+    const graphs: txn_durable_undo.Graphs = if (owns) statement_undo.changedGraphs() else .{};
     const undone = statement_undo.finishFailed(owns);
+    const durable_id = if (owns) statement_undo.takeDurableId() else 0; // SONNY-6658
+    if (owns and !undone) txn_durable_undo.keepThreadTxnForRestart(graphs, error.StatementUndoIncomplete);
     if (owns) storage_adapter.settleFailedStatementTxn();
-    if (owns) endFailedAutoCommitStatement(durable_id, undone);
+    if (owns) endFailedAutoCommitStatement(durable_id, undone, graphs);
     flushFulltextRebuilds(owns, null); // SONNY-6368
     if (!undone) return error.StatementUndoIncomplete;
     if (over_budget) return error.WriteQueryBudgetExceeded;
@@ -2316,7 +2320,8 @@ pub fn endStatementSucceeded(owns: bool, catalog: *catalog_mod.Catalog) (stateme
 /// changes on that shard); then a COMMITTED record seals it, its commit
 /// point. An error fails the statement, which undoes its changes
 /// (`endStatementFailed`). No-op in an explicit transaction.
-fn commitAutoCommitStatement() (statement_undo.DurableError || error{StatementCommitFailed})!void {
+fn commitAutoCommitStatement() (statement_undo.DurableError || error{ StatementCommitFailed, RollbackNotRecorded })!void {
+    if (statement_undo.pendingCount() > 0 and !txn_undo_log.threadInTxn()) try txn_durable_undo.ensureSealed();
     try statement_undo.flushBeforeStatementCommit(storage_adapter.autoStatementSpansShards());
     storage_adapter.commitAutoStatementTxn() catch |err| {
         log.warn("an auto-commit statement's engine transaction did not commit", &.{Attr.string("error", @errorName(err))});
@@ -2335,16 +2340,18 @@ fn commitAutoCommitStatement() (statement_undo.DurableError || error{StatementCo
 /// undo replayed: its engine transaction, which the replay's compensations
 /// joined, commits; then, when it went durable (`durable_id`) and every
 /// change was undone, a ROLLED_BACK record says a restart has nothing to
-/// undo. Otherwise the restart undoes it again (each entry checks what is
-/// there).
-fn endFailedAutoCommitStatement(durable_id: u64, undone: bool) void {
+/// undo. When a change could not be undone, the restart undoes the statement
+/// again, so its graphs are quarantined until then: a later commit would be
+/// undone with it.
+fn endFailedAutoCommitStatement(durable_id: u64, undone: bool, graphs: txn_durable_undo.Graphs) void {
     const committed = if (storage_adapter.commitAutoStatementTxn()) |_| true else |err| blk: {
         log.warn("a failed auto-commit statement's engine transaction did not commit after its undo", &.{Attr.string("error", @errorName(err))});
         break :blk false;
     };
-    if (durable_id == 0 or !undone or !committed) return;
+    if (durable_id == 0 or !committed) return;
+    if (!undone) return txn_durable_undo.keepForRestart(durable_id, graphs, error.StatementUndoIncomplete);
     txn_durable_undo.markStatementEnded(durable_id, .rolled_back) catch |err| {
-        log.err("could not record a failed auto-commit statement's rollback; the next start undoes it again", &.{Attr.string("error", @errorName(err))});
+        log.err("could not record a failed auto-commit statement's rollback; writes are refused until it is recorded", &.{Attr.string("error", @errorName(err))});
     };
 }
 
@@ -3112,18 +3119,19 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             }
             try graph_store.addUniqueFence(constraint_graph);
             fenced = true;
+            try unique_constraints.refuseWhileUndoTouches(constraint_graph, cc.label, cc.properties);
             if (catalog_mod.enforcesExistence(probe_row)) {
                 const missing = try unique_constraints.countNodesMissing(graph_store.getGlobalStore(allocator), constraint_graph, cc.label, cc.properties);
                 if (missing > 0) {
                     unique_constraints.setMissingMessage(cc.name, cc.label, cc.properties, missing);
-                    return error.NotNullConstraintViolation;
+                    return unique_constraints.violationOrConflict(constraint_graph, error.NotNullConstraintViolation);
                 }
             }
             if (catalog_mod.enforcesUnique(probe_row)) {
                 const groups = try unique_constraints.countDuplicateGroups(graph_store.getGlobalStore(allocator), constraint_graph, cc.label, cc.properties);
                 if (groups > 0) {
                     unique_constraints.setDuplicatesMessage(cc.name, cc.label, cc.properties, groups);
-                    return error.UniqueConstraintViolation;
+                    return unique_constraints.violationOrConflict(constraint_graph, error.UniqueConstraintViolation);
                 }
             }
 
@@ -3548,8 +3556,10 @@ fn executeStatementWithContextInner(allocator: std.mem.Allocator, stmt: ast.Stat
             };
         },
         .CreateGraphType => |cgt| {
-            // CREATE GRAPH TYPE implementation
-            _ = cgt;
+            // CANARY: REQ=REQ-AUDIT-FLE-ANNOTATION-REFUSED; FEATURE="FieldLevelEncryption"; ASPECT=GraphTypeAnnotation; STATUS=TESTED; TEST=tests/test_audit_fle_annotation.zig; OWNER=security; UPDATED=2026-12-22
+            // Audit 2026-12-22: a graph type is parsed, not stored, so
+            // `ssn text @encrypted` answered OK and encrypted nothing.
+            for (cgt.fields) |f| if (f.annotations.len > 0) return error.FieldAnnotationNotSupported;
             return ExecutionResult{
                 .columns = try allocator.alloc([]const u8, 0),
                 .rows = try allocator.alloc([]Value, 0),

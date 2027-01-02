@@ -65,6 +65,12 @@ threadlocal var t_stream_cancel: ?*const std.atomic.Value(bool) = null;
 /// never tears down healthy sibling streams.
 threadlocal var t_watchdog_cancel: ?*const std.atomic.Value(bool) = null;
 
+/// The statement a QUIC stream is serving. A client CANCEL moves `running` to
+/// `cancelled` and nothing else, so it cannot reach a later statement.
+pub const StatementState = enum(u8) { idle, running, cancelled };
+pub const StatementCancel = std.atomic.Value(StatementState);
+threadlocal var t_statement_cancel: ?*const StatementCancel = null;
+
 /// Resolve the configured budget in BYTES. Env parsed once and cached.
 pub fn budgetBytes() u64 {
     const override = g_test_override_bytes.load(.acquire);
@@ -100,8 +106,17 @@ pub fn streamCancelSource() ?*const std.atomic.Value(bool) {
     return t_stream_cancel;
 }
 
+/// Install the CURRENT thread's client CANCEL source (null to clear).
+pub fn setStatementCancelSource(state: ?*const StatementCancel) void {
+    t_statement_cancel = state;
+}
+
+pub fn statementCancelSource() ?*const StatementCancel {
+    return t_statement_cancel;
+}
+
 /// SONNY-1841: expose the CURRENT thread's watchdog cancel flag (the per-reader
-/// `cancel_requested` the QUIC CANCEL / stall watchdog sets) so the WRITE-path
+/// `cancel_requested` the stall watchdog sets) so the WRITE-path
 /// budget scope can capture the SAME cancel sources the read scope does — a
 /// write-carrying mutation must observe cancellation and release the per-graph
 /// write lock, not run to its deadline. Null on threads with no transport.
@@ -127,6 +142,8 @@ pub const Scope = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     /// Per-reader (watchdog abort) cancel flag captured at install time.
     watchdog_cancel: ?*const std.atomic.Value(bool) = null,
+    /// Client CANCEL of this statement, captured at install time.
+    statement_cancel: ?*const StatementCancel = null,
     prev: ?*Scope = null,
 
     pub fn init() Scope {
@@ -134,6 +151,7 @@ pub const Scope = struct {
             .budget_bytes = budgetBytes(),
             .cancel = t_stream_cancel,
             .watchdog_cancel = t_watchdog_cancel,
+            .statement_cancel = t_statement_cancel,
         };
     }
 };
@@ -211,6 +229,9 @@ pub fn cancelled() bool {
     if (s.watchdog_cancel) |flag| {
         if (flag.load(.acquire)) return true;
     }
+    if (s.statement_cancel) |state| {
+        if (state.load(.acquire) == .cancelled) return true;
+    }
     return false;
 }
 
@@ -226,6 +247,9 @@ pub fn check() CheckError!void {
     }
     if (s.watchdog_cancel) |flag| {
         if (flag.load(.acquire)) return error.ReadQueryCancelled;
+    }
+    if (s.statement_cancel) |state| {
+        if (state.load(.acquire) == .cancelled) return error.ReadQueryCancelled;
     }
 }
 
@@ -244,6 +268,7 @@ pub fn check() CheckError!void {
 pub const CancelFlags = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     watchdog: ?*const std.atomic.Value(bool) = null,
+    statement: ?*const StatementCancel = null,
 
     /// True once either captured cancel source has been set (cross-thread safe).
     pub fn tripped(self: CancelFlags) bool {
@@ -252,6 +277,9 @@ pub const CancelFlags = struct {
         }
         if (self.watchdog) |flag| {
             if (flag.load(.acquire)) return true;
+        }
+        if (self.statement) |state| {
+            if (state.load(.acquire) == .cancelled) return true;
         }
         return false;
     }
@@ -278,7 +306,7 @@ pub const CancelFlags = struct {
 /// Both null when no read scope is installed on the calling thread.
 pub fn activeCancelFlags() CancelFlags {
     const s = t_active orelse return .{};
-    return .{ .cancel = s.cancel, .watchdog = s.watchdog_cancel };
+    return .{ .cancel = s.cancel, .watchdog = s.watchdog_cancel, .statement = s.statement_cancel };
 }
 
 /// Pass-through observer allocator. Forwards every call to `inner` unchanged

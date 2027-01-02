@@ -1953,9 +1953,11 @@ pub const Parser = struct {
                 if (self.cur.kind == .TRANSACTION) {
                     self.advance();
                     // Parse optional transaction characteristics: READ ONLY | READ WRITE
+                    var read_only = false;
                     if (self.cur.kind == .READ) {
                         self.advance();
                         if (self.cur.kind == .ONLY) {
+                            read_only = true;
                             self.advance();
                         } else if (self.cur.kind == .WRITE) {
                             self.advance();
@@ -1984,7 +1986,7 @@ pub const Parser = struct {
                         body = try statements.toOwnedSlice(self.arena.allocator());
                     }
 
-                    break :blk2 .{ .StartTransaction = .{ .body = body } };
+                    break :blk2 .{ .StartTransaction = .{ .body = body, .read_only = read_only } };
                 }
                 return error.UnexpectedToken;
             },

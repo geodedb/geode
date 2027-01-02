@@ -32,6 +32,19 @@ entry (or none).
   re-resolve the match. Create the node first, then `MATCH ... CREATE` the
   relationship.
 * A property value the property store cannot hold (a map, a node, a path).
+* A `CREATE`, or a `MERGE` that creates, setting a field-level encrypted
+  property (0A000 `EncryptedFieldNotReplicable`, audit GD-2): the Raft log
+  would hold its plaintext, and the envelope is bound to an id the record only
+  gets when the entry commits. Create the node without the property and set it
+  with `MATCH ... SET`, which replicates the envelope. A relationship property
+  has no such form: set it before enabling cluster mode.
+* With a field-level encrypted field configured: a `SET` or `MERGE` on a node
+  whose labels or protected values another entry changed after the leader read
+  them, or while the leader's store is more than 5 s behind its log
+  (`ClusterFleStateNotCurrent`). Retry it. The leader waits for its store
+  before the statement reads, with the graph's lock released, so the wait
+  delays neither other writers nor a Raft snapshot; a statement that writes no
+  protected property and no label that has one does not wait.
 * More than 32 nodes or 32 relationships in one entry, or an entry over the
   batch byte cap.
 * `MERGE` / `SET` / `DELETE` whose match a statement's own held earlier write

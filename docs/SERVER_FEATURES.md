@@ -197,6 +197,35 @@ or empty directory. Copy backup files to object storage with your own tool
 
 ---
 
+### 1.5 Stopping the Server
+
+`SIGTERM` or `SIGINT` stops the server cleanly: it accepts no new connection,
+gives open ones time to finish, writes every changed page to the data files and
+empties the write-ahead log. Check both the exit code and the output:
+
+| Exit code | Output | Meaning |
+|---|---|---|
+| 0 | `[shutdown] data flush complete` | Clean stop |
+| 74 | `[shutdown] ERROR: the data flush failed` | The data files could not be written (disk full, no write permission). The log line `clean-shutdown flush failed`, `failed to persist graph registry` or `a graph could not be closed cleanly` names the cause |
+| 75 | `[shutdown] ERROR: durability flush exceeded` | The flush did not end within `GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS` |
+| 70 | `ACCEPTOR WEDGE` | The server ended itself because it took no more packets; nothing was flushed |
+| 137 | none | Killed from outside (`SIGKILL`), for example at the end of a grace period |
+
+After 70, 74, 75 or 137 the next start recovers from the write-ahead log. With
+the default `GEODE_WAL_SYNC=each_commit` committed writes are in that log. Remove
+the cause of a 74 first, and never delete the log. Before 2026-12-23 a stop could
+exit 0 after a failed or unfinished flush.
+
+**Grace period.** `docker stop` kills after 10 seconds and Kubernetes after 30
+unless told otherwise. Allow the drain (`GEODE_SHUTDOWN_DRAIN_TIMEOUT_MS`, default
+30000) plus the flush, which grows with the graphs and with what changed since
+the last checkpoint. The figure in `data flush complete (<n>ms, ...)` shows what
+your store needs. Five minutes is a starting point, not a limit that was measured:
+
+- Docker: `docker stop -t 300 <container>`
+- Compose: `stop_grace_period: 5m`
+- Kubernetes: `terminationGracePeriodSeconds: 300`
+
 ## 2. Transaction Management
 
 **Status (2026-11-11, SONNY-6298):** the server has no selectable isolation
@@ -801,6 +830,9 @@ pub const Config = struct {
 - Bidirectional streams for request-response
 - Unidirectional streams for push notifications
 - Stream prioritization
+- Idle streams do not take the place of others: one account may hold at most half
+  of all streams, and a stream past a limit is answered with 53300, to be tried
+  again ([limits](performance/quic-high-concurrency.md#streams-threads-and-statements))
 
 **Flow Control**:
 
@@ -1152,6 +1184,11 @@ membership is the static `--peers` list. See
 - Random read (pages): 10-50k IOPS
 - Sequential scan: 500-2000 MB/s
 
+**Shutdown** (see [Stopping the Server](#15-stopping-the-server)):
+
+- `GEODE_SHUTDOWN_DRAIN_TIMEOUT_MS` (default 30000): how long a stop waits for open connections
+- `GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS` (default 1800000, at least 5000): how long the flush may take before the server exits with 75
+
 **Network**:
 
 - QUIC overhead: <5% of bandwidth
@@ -1289,8 +1326,12 @@ idle_timeout = "300000"  # milliseconds
 ```
 
 Also read: `listen_grpc`, `persist_interval`, `idle_in_transaction_timeout`,
+`transaction_timeout` (milliseconds a transaction may be open in all, QUIC and
+gRPC; `"0"`, the default, is no limit),
 `grpc_session_idle_timeout`, `grpc_max_sessions_per_principal` and
-`require_capability_profile`. There are no `[server]`, `[storage]`, `[wal]`,
+`require_capability_profile`. Numbers may be quoted or not. A timeout or limit
+that is not a whole number (`"10s"`) stops the start with exit 2, as it does on
+the command line. There are no `[server]`, `[storage]`, `[wal]`,
 `[cdc]` or `[security]` sections (corrected 2026-11-12, SONNY-6435).
 
 ---

@@ -249,6 +249,7 @@ pub const statement_undo = @import("statement_undo.zig");
 pub const update_counts = @import("update_counts.zig");
 /// SONNY-2979: the durable transaction undo log (`txn_undo.wal`).
 pub const txn_durable_undo = @import("txn_durable_undo.zig");
+pub const undo_conflicts = @import("undo_conflicts.zig");
 
 // Machine Learning and Analytics
 pub const ml = struct {
@@ -306,6 +307,7 @@ pub const bulk_ingest = @import("execution/bulk_ingest.zig");
 // the 'geode' module (avoids putting the file in two modules at once — see
 // Zig-0.16 "file exists in modules" error).
 pub const property_value_codec = @import("property_value_codec.zig");
+pub const value_equality = @import("execution/value_equality.zig");
 // Re-export heap for test_integration and other modules
 pub const heap = @import("storage/heap.zig");
 // Re-export catalog for tests
@@ -314,6 +316,9 @@ pub const catalog = @import("schema/catalog.zig");
 pub const tde_file_encryption = @import("storage/tde_file_encryption.zig");
 // SONNY-6452: detect/repair stores written in the pre-0.4.12 TDE page envelope.
 pub const tde_page_tail = @import("storage/tde_page_tail.zig");
+pub const dangling_edges = @import("storage/dangling_edges.zig");
+pub const dangling_repair = @import("storage/dangling_repair.zig");
+pub const store_verify = @import("storage/store_verify.zig");
 
 // Benchmark modules (variance envelopes)
 pub const benchmarks = struct {

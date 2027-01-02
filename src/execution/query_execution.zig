@@ -1563,7 +1563,8 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
     var read_scope = read_budget.Scope.init();
     const read_scope_active = !write_carrying and !read_budget.inWriteWindow() and
         (read_scope.budget_bytes != read_budget.unlimited or
-            read_scope.cancel != null or read_scope.watchdog_cancel != null);
+            read_scope.cancel != null or read_scope.watchdog_cancel != null or
+            read_scope.statement_cancel != null);
     if (read_scope_active) read_budget.beginScope(&read_scope);
     defer if (read_scope_active) read_budget.endScope(&read_scope);
 
@@ -1695,7 +1696,8 @@ pub fn executeQueryWithContext(allocator: std.mem.Allocator, q_in: ast.Query, co
         // when the budget is finite; a cancel-only scope runs on the caller's
         // allocator (no MeteredAllocator wrapper, so no repoint is needed).
         const scope_active = meter or
-            budget_scope.cancel != null or budget_scope.watchdog_cancel != null;
+            budget_scope.cancel != null or budget_scope.watchdog_cancel != null or
+            budget_scope.statement_cancel != null;
         if (scope_active) {
             write_budget.beginScope(&budget_scope);
             defer write_budget.endScope(&budget_scope);

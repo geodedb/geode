@@ -247,6 +247,31 @@ pub const DataDirLock = struct {
         return self;
     }
 
+    /// LIVE-E: as `acquireWithTimeout`, for a caller that must not change the
+    /// directory: only a lockfile that is there is locked, and the holder pid
+    /// is not recorded. Null when there is none, so that nothing is excluded.
+    pub fn acquireReadOnly(allocator: std.mem.Allocator, data_dir: []const u8, budget_ms: u64) Error!?DataDirLock {
+        const io = ioHandle();
+        const path = std.fs.path.join(allocator, &.{ data_dir, lock_filename }) catch
+            return error.OutOfMemory;
+        errdefer allocator.free(path);
+        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                allocator.free(path);
+                return null;
+            },
+            else => return error.DataDirLockUnavailable,
+        };
+        errdefer file.close(io);
+        const deadline = nowMillis() +| budget_ms;
+        while (!(file.tryLock(io, .exclusive) catch return error.DataDirLockUnavailable)) {
+            const now = nowMillis();
+            if (now >= deadline) return error.DataDirLocked;
+            sleepMillis(@min(retry_step_ms, deadline - now));
+        }
+        return .{ .allocator = allocator, .path = path, .file = file, .locked = true };
+    }
+
     /// Bounded handoff retry: re-attempts `acquire` until `budget_ms` elapses.
     /// `budget_ms == 0` means "refuse immediately" (no retry). Always
     /// terminates — the underlying acquire never blocks.
