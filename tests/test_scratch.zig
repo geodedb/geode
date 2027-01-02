@@ -118,7 +118,7 @@ pub fn liveCount() u32 {
 }
 
 pub const ScratchDir = struct {
-    buf: [192]u8 = undefined,
+    buf: [320]u8 = undefined,
     len: usize = 0,
     removed: bool = false,
 
@@ -130,6 +130,25 @@ pub const ScratchDir = struct {
         const p = try std.fmt.bufPrint(&self.buf, "{s}/{s}-{d}", .{ root, tag, serial });
         try std.Io.Dir.cwd().createDir(fsIo(), p, .default_dir);
         self.len = p.len;
+        _ = live_scratch.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    /// For a store of many megabytes: /tmp may be a tmpfs, where it takes
+    /// memory and an fsync costs nothing. Under `<working directory>/test-scratch`,
+    /// with a reaper of its own.
+    pub fn createOnDisk(tag: []const u8) !ScratchDir {
+        // For `reaper_threaded`.
+        _ = try processRoot();
+        var self: ScratchDir = .{};
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd = cwd_buf[0..try std.Io.Dir.cwd().realPathFile(fsIo(), ".", &cwd_buf)];
+        const p = try std.fmt.bufPrint(&self.buf, "{s}/test-scratch/" ++ root_prefix ++ "{d}-{x:0>16}-{s}", .{ cwd, getPid(), randomU64(), tag });
+        try std.Io.Dir.cwd().createDirPath(fsIo(), std.fs.path.dirname(p).?);
+        try std.Io.Dir.cwd().createDir(fsIo(), p, .default_dir);
+        self.len = p.len;
+        // Its pipe stays open until this process ends.
+        _ = startReaper(reaper_threaded.io(), p) catch |err| std.debug.print("test_scratch: no reaper for {s}: {t}\n", .{ p, err });
         _ = live_scratch.fetchAdd(1, .monotonic);
         return self;
     }

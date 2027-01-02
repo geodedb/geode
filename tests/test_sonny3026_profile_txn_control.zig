@@ -4,7 +4,7 @@
 // `PROFILE <statement>` parses for any statement, and the handlers' PROFILE
 // arm runs the inner one. Nothing looked inside the PROFILE:
 // `query_traits.transactionControl` saw no transaction control, and the
-// handlers' `updateTxnStateFromProgram` recorded none. So (review probes
+// handlers' `noteProgram` recorded none. So (review probes
 // R9R11-P1, P2 and Q):
 // - PROFILE ROLLBACK ran as a read: the undo ran on the live store without
 //   the transaction graph's write lock (while another thread held that

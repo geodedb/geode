@@ -19,7 +19,8 @@
 
 const std = @import("std");
 const policy_catalog = @import("../security/policy_catalog.zig");
-const auth_ddl_lock = @import("../security/auth_ddl_lock.zig");
+const request_check = @import("../security/request_check.zig");
+const StorageAdapter = @import("../storage/graph_storage_adapter.zig").StorageAdapter;
 const logging = @import("logging");
 const log = logging.scoped("execution");
 const Attr = logging.Attr;
@@ -32,8 +33,9 @@ const PolicyCatalog = policy_catalog.PolicyCatalog;
 pub fn create(pol_cat: *PolicyCatalog, spec: policy_catalog.PolicySpec) !void {
     // SONNY-6329: the lookup, the catalog change, the write-through and the
     // undo are one step against every other auth / policy change.
-    const ddl_guard = auth_ddl_lock.acquire();
+    const ddl_guard = try request_check.beginSecurityChange();
     defer ddl_guard.release();
+    try StorageAdapter.refuseBusySecurityGraph();
     try pol_cat.addPolicyStrict(spec);
     const hooks = policy_catalog.getWriteThroughHooks() orelse return;
     hooks.persist(hooks.ctx, spec) catch |err| {
@@ -41,7 +43,9 @@ pub fn create(pol_cat: *PolicyCatalog, spec: policy_catalog.PolicySpec) !void {
             Attr.string("name", spec.name),
             Attr.string("error", @errorName(err)),
         });
-        pol_cat.removePolicy(spec.name) catch {};
+        // error-policy: B — the primary error is returned; the policy is then
+        // enforced until a restart, and stored nowhere.
+        pol_cat.removePolicy(spec.name) catch |undo| log.err("a policy that could not be stored could not be taken out either", &.{ Attr.string("name", spec.name), Attr.string("error", @errorName(undo)) });
         return err;
     };
 }
@@ -56,8 +60,9 @@ pub const DropOutcome = enum { removed, not_found };
 pub fn drop(pol_cat: *PolicyCatalog, name: []const u8, if_exists: bool) !DropOutcome {
     // SONNY-6329: the lookup, the catalog change, the write-through and the
     // undo are one step against every other auth / policy change.
-    const ddl_guard = auth_ddl_lock.acquire();
+    const ddl_guard = try request_check.beginSecurityChange();
     defer ddl_guard.release();
+    try StorageAdapter.refuseBusySecurityGraph();
     // SONNY-2756: a locked lookup; the policy is not held past it.
     if (!pol_cat.contains(name)) {
         if (if_exists) return .not_found;
@@ -87,8 +92,9 @@ pub fn drop(pol_cat: *PolicyCatalog, name: []const u8, if_exists: bool) !DropOut
 pub fn alter(pol_cat: *PolicyCatalog, name: []const u8, set_enabled: ?bool, rename_to: ?[]const u8) !void {
     // SONNY-6329: the lookup, the catalog change, the write-through and the
     // undo are one step against every other auth / policy change.
-    const ddl_guard = auth_ddl_lock.acquire();
+    const ddl_guard = try request_check.beginSecurityChange();
     defer ddl_guard.release();
+    try StorageAdapter.refuseBusySecurityGraph();
     // SONNY-2756: the flag is copied under the catalog's lock; a pointer to
     // the policy was kept past it before.
     const old_enabled = pol_cat.enabledOf(name) orelse return error.PolicyNotFound;

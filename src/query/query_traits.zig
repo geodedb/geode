@@ -295,6 +295,12 @@ pub fn endsTransactionLast(program: *const ast.Program) bool {
     return ends;
 }
 
+/// Does the program hold a COMMIT?
+pub fn commits(program: *const ast.Program) bool {
+    for (program.statements) |stmt| if (stmt == .Commit) return true;
+    return false;
+}
+
 /// SONNY-3026: a PROFILE runs the statement it wraps, and an EXPLAIN names
 /// one; both are looked inside. `PROFILE ROLLBACK` counted as no transaction
 /// control at all, so it ran under a read lock and the handler kept the
@@ -524,6 +530,36 @@ pub fn changesStoredState(program: *const ast.Program) bool {
     return programActions(program).changesState();
 }
 
+// CANARY: REQ=REQ-AUDIT-QR8-READ-ONLY-TXN; FEATURE="TransactionManagement"; ASPECT=ReadOnlyTransactionClassifier; STATUS=TESTED; TEST=tests/test_audit_txn_functions.zig; OWNER=engine; UPDATED=2026-12-22
+/// Does `program` change stored state (`changesStoredState`) inside a
+/// read-only transaction: the session's open one (`in_read_only_txn`), or one
+/// it starts itself (START TRANSACTION READ ONLY)? Followed in program order;
+/// a COMMIT or ROLLBACK ends the transaction and its access mode.
+pub fn changesStateInReadOnlyTxn(program: *const ast.Program, in_read_only_txn: bool) bool {
+    var read_only = in_read_only_txn;
+    for (program.statements, 0..) |*stmt, i| {
+        const one = ast.Program{ .statements = program.statements[i .. i + 1] };
+        switch (stmt.*) {
+            .StartTransaction => |st| {
+                if (st.body == null) {
+                    read_only = read_only or st.read_only;
+                } else if ((read_only or st.read_only) and changesStoredState(&one)) return true;
+            },
+            .Commit, .Rollback => read_only = false,
+            else => if (read_only and changesStoredState(&one)) return true,
+        }
+    }
+    return false;
+}
+
+/// What the handlers answer to a change inside a read-only transaction:
+/// GQLSTATUS 25G03, invalid transaction state, read-only GQL-transaction. (A
+/// read-only request, `ExecuteRequest.read_only`, answers 42501.) The code is
+/// from secondary sources: ISO/IEC 39075 is not in docs/kb/gql/, so it is to
+/// be confirmed against its clause 23 (status codes).
+pub const read_only_txn_code = "25G03";
+pub const read_only_txn_message = "Read-only transaction: the change was refused (invalid transaction state, read-only GQL-transaction)";
+
 /// Check if a single statement is a mutation (DML write, DDL, or a Query
 /// containing inline CREATE/SET/REMOVE/DELETE clauses).
 ///
@@ -539,6 +575,79 @@ pub fn changesStoredState(program: *const ast.Program) bool {
 /// WHERE were skipped: round-3 review C2).
 pub fn isMutatingStatement(stmt: *const ast.Statement) bool {
     return write_walk.statementWrites(stmt, .{});
+}
+
+// CANARY: REQ=REQ-AUDIT-I-4-RESULT-RECHECK; FEATURE="GraphRBACEnforcement"; ASPECT=ProgramChange; STATUS=TESTED; TEST=tests/test_audit_access_running.zig; OWNER=security; UPDATED=2026-12-22
+/// What a program that ran left behind, for the answer to a user who lost
+/// access while it ran.
+pub const ProgramChange = enum {
+    /// Nothing, or only changes its open transaction can still undo.
+    none,
+    /// A change of graph data or schema is stored.
+    stored,
+    /// It only changed users, grants, policies, tenants or graphs. That may
+    /// be what ended the user's access: its answer is still sent.
+    access,
+};
+
+/// `in_txn`: a transaction was open before the program; `txn_changed`: it
+/// had changed something.
+pub fn programChange(program: *const ast.Program, in_txn: bool, txn_changed: bool) ProgramChange {
+    var stored = false;
+    var access = false;
+    var other = false;
+    var txn = in_txn;
+    var pending = txn_changed;
+    for (program.statements) |*stmt| switch (stmt.*) {
+        .StartTransaction => |st| if (st.body == null) {
+            txn = true;
+        } else {
+            other = true;
+            if (isMutatingStatement(stmt)) stored = true;
+        },
+        .Commit => {
+            if (pending) stored = true;
+            txn = false;
+            pending = false;
+        },
+        .Rollback => {
+            txn = false;
+            pending = false;
+        },
+        .UseGraph, .SessionSet, .SessionReset, .SessionClose => {},
+        else => {
+            if (changesAccess(stmt)) access = true else other = true;
+            if (isMutatingStatement(stmt)) if (txn) {
+                pending = true;
+            } else {
+                stored = true;
+            };
+        },
+    };
+    if (access and !other) return .access;
+    return if (stored) .stored else .none;
+}
+
+fn changesAccess(stmt: *const ast.Statement) bool {
+    return switch (stmt.*) {
+        .CreateUser, .AlterUser, .DropUser, .CreateRole, .DropRole, .Grant, .Revoke, .CreatePolicy, .DropPolicy, .AlterPolicy, .CreateGraph, .DropGraph => true,
+        .Call => |*c| switch (c.*) {
+            .Procedure => |proc| blk: {
+                if (procedure_access.classifyCallProcedure(proc) != .mutating) break :blk false;
+                for ([_][]const u8{ "geode.auth", "geode.tenant", "geode.rls" }) |namespace| {
+                    if (procedure_access.isInNamespace(proc, namespace)) break :blk true;
+                }
+                break :blk false;
+            },
+            .Subquery => false,
+        },
+        else => false,
+    };
+}
+
+/// Every change `stmt` makes, as GPS actions.
+pub fn statementActions(stmt: *const ast.Statement) write_walk.Actions {
+    return write_walk.statementActions(stmt, .{});
 }
 
 pub fn isMutatingCallStatement(call_stmt: *const ast.CallStatement) bool {

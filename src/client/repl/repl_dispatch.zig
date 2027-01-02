@@ -1474,6 +1474,16 @@ pub const ClientSession = struct {
         return error.WouldBlock;
     }
 
+    /// Keep why the server refused (`last_txn_error`).
+    fn noteTxnError(self: *ClientSession, what: []const u8, why: ?proto_schema.Error) void {
+        if (self.last_txn_error) |e| self.allocator.free(e);
+        // error-policy: A — only the text is lost; the caller returns the failure.
+        self.last_txn_error = (if (why) |e|
+            std.fmt.allocPrint(self.allocator, "{s}: {s} {s}", .{ what, e.code, e.message })
+        else
+            self.allocator.dupe(u8, what)) catch null;
+    }
+
     pub fn begin(self: *ClientSession) !void {
         if (!self.connected or self.connection == null) return error.NotConnected;
 
@@ -1508,7 +1518,13 @@ pub const ClientSession = struct {
             const packet = decodeServerPacket(arena.allocator(), response) catch return error.InvalidResponse;
             const msg_union = packet.quic orelse return error.InvalidResponse;
             switch (msg_union) {
-                .begin => return,
+                .begin => |resp| {
+                    if (resp.tx_id.len != 0) return;
+                    // 25001: a BEGIN that was interrupted had reached the server.
+                    if (resp.@"error") |e| if (std.mem.eql(u8, e.code, "25001")) return;
+                    self.noteTxnError("No transaction was begun", resp.@"error");
+                    return error.TransactionError;
+                },
                 else => return error.TransactionError,
             }
         }
@@ -1555,7 +1571,7 @@ pub const ClientSession = struct {
         switch (msg_union) {
             .commit => |resp| {
                 if (!resp.success) {
-                    self.last_txn_error = self.allocator.dupe(u8, "Commit failed") catch null;
+                    self.noteTxnError("Commit failed", resp.@"error");
                     return error.TransactionError;
                 }
             },
@@ -2452,7 +2468,11 @@ pub fn handleMetaCommand(state: anytype, input: []const u8) !void {
         state.in_txn = true;
         try stdout.writeStreamingAll(replIo(), "Transaction started\r\n");
     } else if (std.mem.eql(u8, cmd, "commit")) {
-        try state.session.commit();
+        state.session.commit() catch |err| {
+            // Refused, the transaction was rolled back.
+            if (err == error.TransactionError) state.in_txn = false;
+            return err;
+        };
         state.in_txn = false;
         try stdout.writeStreamingAll(replIo(), "Transaction committed\r\n");
     } else if (std.mem.eql(u8, cmd, "rollback")) {
@@ -2627,7 +2647,8 @@ pub fn executeGql(state: anytype, gql: []const u8) !void {
                     return err;
                 };
             } else {
-                return error.WouldBlock;
+                // Not WouldBlock: `executeGql` says nothing about that one.
+                return error.Timeout;
             };
             defer allocator.free(response);
 

@@ -152,6 +152,9 @@ pub const User = struct {
     active: bool,
     password_reset_required: bool = false,
     auth_version: u64 = 1,
+    /// AZ-01: which account this is; two accounts made one after the other
+    /// under one name differ. 0: not known (yet).
+    user_id: u64 = 0,
     /// SONNY-6369: a superuser (the stored `is_superuser` flag) always
     /// resolves to `.Admin` (`role_resolver`), so `assignRole` refuses any
     /// other role for it. Set by the persistent resolver.
@@ -201,6 +204,20 @@ pub const AuthResult = struct {
     role: Role,
     password_reset_required: bool,
     auth_version: u64,
+    /// AZ-01: the account logged in to (0: not known).
+    user_id: u64 = 0,
+    /// The auth invalidation epoch read before the credentials were: a
+    /// change made meanwhile has moved it, so the session is checked again.
+    auth_epoch: u64 = 0,
+};
+
+// CANARY: REQ=REQ-AUDIT-AZ-01-SESSION-ACCOUNT; FEATURE="SessionAuthEpoch"; ASPECT=SessionBoundToAccount; STATUS=TESTED; TEST=tests/test_audit_access.zig; OWNER=security; UPDATED=2026-12-22
+/// AZ-01: what a session is checked against. auth_version alone repeats: it
+/// starts at 1 for every account, so an admin's session became valid again
+/// when its name was dropped and made again with the same number of changes.
+pub const AccountIdentity = struct {
+    user_id: u64,
+    auth_version: u64,
 };
 
 pub const PersistentUserResolver = struct {
@@ -209,6 +226,9 @@ pub const PersistentUserResolver = struct {
     has_users_fn: *const fn (ctx: ?*anyopaque) anyerror!bool,
     list_fn: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator) anyerror![]User = null,
     auth_version_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8) anyerror!?u64 = null,
+    /// AZ-01: preferred over `auth_version_fn`, which does not say whose
+    /// version it is.
+    identity_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8) anyerror!?AccountIdentity = null,
 };
 
 // CANARY: REQ=REQ-AUTH-GRANT-PERSIST-002; FEATURE="GQL Auth DDL Persistence"; ASPECT=WriteThrough; STATUS=TESTED; TEST=tests/test_auth_persistence.zig; OWNER=security; UPDATED=2026-05-12
@@ -222,6 +242,9 @@ pub const PersistentUserWriter = struct {
     ctx: ?*anyopaque = null,
     create_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8, email: []const u8, password_hash: []const u8, role: Role) anyerror!void = null,
     delete_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8) anyerror!void = null,
+    /// Used instead of `delete_fn` when set: also says what became of the
+    /// policies that named the user (null: none did), in `allocator`.
+    delete_noted_fn: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, username: []const u8) anyerror!?[]u8 = null,
     update_password_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8, new_password_hash: []const u8) anyerror!void = null,
     /// SONNY-6369: replace a stored legacy hash with the Argon2id hash of the
     /// same password (no auth version bump: the password is unchanged); an
@@ -229,6 +252,9 @@ pub const PersistentUserWriter = struct {
     rehash_password_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8, old_hash: []const u8, new_hash: []const u8) anyerror!void = null,
     set_role_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8, role: Role) anyerror!void = null,
     set_active_fn: ?*const fn (ctx: ?*anyopaque, username: []const u8, active: bool) anyerror!void = null,
+    /// Refuses a change while another writer has the security graph
+    /// (`auth_ddl_lock.refuseBusy`: null refuses every change, but in tests).
+    refuse_busy_fn: ?*const fn () anyerror!void = null,
 };
 
 const CachedUserNode = struct {
@@ -285,6 +311,7 @@ const UserCache = struct {
             existing.user.active = user.active;
             existing.user.password_reset_required = user.password_reset_required;
             existing.user.auth_version = user.auth_version;
+            existing.user.user_id = user.user_id;
             existing.user.is_superuser = user.is_superuser;
             return existing;
         }
@@ -368,6 +395,7 @@ const AuthSnapshot = struct {
     password_reset_required: bool,
     active: bool,
     auth_version: u64,
+    user_id: u64,
 };
 
 const AuthFlightKey = [32]u8;
@@ -505,6 +533,78 @@ pub fn hasUnsavedRestriction(username: []const u8) bool {
     return hasUnsavedLocked(username);
 }
 
+// CANARY: REQ=REQ-AUDIT-FORWARDED-IDENTITY; FEATURE="EnvelopeTrustGate"; ASPECT=StandingHere; STATUS=TESTED; TEST=tests/test_audit_forwarded_limits.zig; OWNER=security; UPDATED=2026-12-24
+/// The names dropped since the start, each with the number of its last drop;
+/// 0 while the first is under way, or if it failed; it moves again when the
+/// name is created. Guarded by
+/// `user_store_mutex`; one entry per name an Admin dropped.
+var dropped_users: std.StringHashMapUnmanaged(u64) = .empty;
+var drops: u64 = 0;
+
+/// Before `username` is deleted: without room to record it the deletion fails.
+/// The number moves when the user is gone, as one who could not be deleted
+/// keeps their account.
+fn reserveDropped(username: []const u8) !void {
+    const gpa = std.heap.c_allocator;
+    user_store_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    defer user_store_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+    const place = try dropped_users.getOrPut(gpa, username);
+    if (!place.found_existing) {
+        place.key_ptr.* = gpa.dupe(u8, username) catch |err| {
+            dropped_users.removeByPtr(place.key_ptr);
+            return err;
+        };
+        place.value_ptr.* = 0;
+    }
+}
+
+fn noteDroppedLocked(username: []const u8) void {
+    drops += 1;
+    if (dropped_users.getPtr(username)) |number| number.* = drops;
+}
+
+fn deinitDroppedLocked() void {
+    var names = dropped_users.keyIterator();
+    while (names.next()) |name| std.heap.c_allocator.free(name.*);
+    dropped_users.deinit(std.heap.c_allocator);
+    dropped_users = .empty;
+}
+
+/// What a login of a user would meet here, their password aside.
+pub const Standing = union(enum) {
+    /// No such user, nor one dropped since the start: nothing of a dropped
+    /// user is stored.
+    unknown,
+    /// Disabled, dropped, or locked out by a change that could not be saved.
+    refused: u64,
+    account: u64,
+
+    /// Which account of the name it is, for as long as the process: the number
+    /// changes when the user is dropped. One first made here is still whom a
+    /// peer spoke of before, and both are 0.
+    pub fn number(self: Standing) u64 {
+        return switch (self) {
+            .unknown => 0,
+            .refused, .account => |n| n,
+        };
+    }
+};
+
+/// Ask again when `authInvalidationEpoch` moved.
+pub fn standing(username: []const u8) !Standing {
+    const exists = try refreshCachedUserIfStale(username);
+    user_store_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    defer user_store_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+    const drop = dropped_users.get(username);
+    const number = drop orelse 0;
+    if (hasUnsavedLocked(username)) return .{ .refused = number };
+    if (!exists) return if (drop == null) .unknown else .{ .refused = number };
+    const store = if (user_store) |*st| st else return error.AuthUnavailable;
+    // Evicted or dropped since it was looked up.
+    const cached = store.entries.get(username) orelse return error.AuthUnavailable;
+    return if (cached.user.active) .{ .account = number } else .{ .refused = number };
+}
+
 fn deinitUnsavedLocked() void {
     const map = &(unsaved_restrictions orelse return);
     var it = map.keyIterator();
@@ -608,6 +708,7 @@ pub fn deinitUserStore() void {
     persistent_resolver = null;
     persistent_writer = null;
     deinitUnsavedLocked();
+    deinitDroppedLocked();
     publishPasswordPersistenceOwnership();
     auth_invalidation_epoch.store(1, .release);
     auth_flight_lane.store(0, .release);
@@ -964,7 +1065,7 @@ fn createUserUnchecked(allocator: std.mem.Allocator, username: []const u8, passw
     const change = try beginUserChange(allocator, username, .must_be_absent) orelse return error.UserAlreadyExists;
 
     // Hash password (Argon2id, outside the user store's mutex)
-    var user = try newUser(change.store_allocator, username, try hashPassword(change.store_allocator, password), email, role, password_reset_required);
+    var user = try newUser(change.store_allocator, username, try hashPassword(change.store_allocator, password), email, role, password_reset_required, change.writer != null);
     errdefer user.deinit(change.store_allocator);
 
     if (change.writer) |w| {
@@ -998,7 +1099,7 @@ pub fn createUserWithHash(allocator: std.mem.Allocator, username: []const u8, pa
     // Skip if user already exists
     const change = try beginUserChange(allocator, username, .must_be_absent) orelse return;
 
-    var user = try newUser(change.store_allocator, username, try change.store_allocator.dupe(u8, password_hash), email, role, password_reset_required);
+    var user = try newUser(change.store_allocator, username, try change.store_allocator.dupe(u8, password_hash), email, role, password_reset_required, change.writer != null);
     errdefer user.deinit(change.store_allocator);
 
     if (change.writer) |w| {
@@ -1052,8 +1153,12 @@ fn beginUserChange(allocator: std.mem.Allocator, username: []const u8, presence:
     return .{ .store_allocator = user_store.?.allocator, .writer = persistent_writer };
 }
 
+/// Ids of the accounts that live in this process only (no persistent writer),
+/// apart from the stored ones, which count up from 1.
+var next_memory_user_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(1 << 63);
+
 /// A new `User` owning `password_hash` (allocated with `store_allocator`).
-fn newUser(store_allocator: std.mem.Allocator, username: []const u8, password_hash: []const u8, email: []const u8, role: Role, password_reset_required: bool) !User {
+fn newUser(store_allocator: std.mem.Allocator, username: []const u8, password_hash: []const u8, email: []const u8, role: Role, password_reset_required: bool, stored: bool) !User {
     errdefer store_allocator.free(password_hash);
     const owned_username = try store_allocator.dupe(u8, username);
     errdefer store_allocator.free(owned_username);
@@ -1067,6 +1172,8 @@ fn newUser(store_allocator: std.mem.Allocator, username: []const u8, password_ha
         .active = true,
         .password_reset_required = password_reset_required,
         .auth_version = 1,
+        // A stored user's id is its record's: loaded at its first login.
+        .user_id = if (stored) 0 else next_memory_user_id.fetchAdd(1, .monotonic),
     };
 }
 
@@ -1087,6 +1194,9 @@ fn cacheNewUser(allocator: std.mem.Allocator, change: UserChange, username: []co
             owned.deinit(change.store_allocator);
         };
     }
+    // Another account than one of the name whose deletion was stored and
+    // reported as failed.
+    noteDroppedLocked(username);
     bumpAuthInvalidationEpoch();
     clearUnsavedLocked(username, all_unsaved);
 }
@@ -1118,7 +1228,8 @@ fn cacheNewUser(allocator: std.mem.Allocator, change: UserChange, username: []co
 /// CANARY: REQ=REQ-SEC-AUTH-UNAVAILABLE-001; FEATURE="AuthOutcomeClassification"; ASPECT=Authenticate; STATUS=TESTED; TEST=tests/test_auth_unavailable_classification.zig; OWNER=security; UPDATED=2026-08-28
 // CANARY: REQ=REQ-SONNY-6598-AUTH-VERIFY-ERRORS; FEATURE="AuthOutcomeClassification"; ASPECT=AuthenticateVerifyErrors; STATUS=TESTED; TEST=tests/test_sonny6598_verify_outcomes.zig; OWNER=security; UPDATED=2026-11-15
 pub fn authenticate(username: []const u8, password: []const u8) !AuthResult {
-    return authenticateChecked(username, password) catch |err| {
+    const epoch = authInvalidationEpoch();
+    var result = authenticateChecked(username, password) catch |err| {
         if (err == error.Unauthenticated) return err;
         log.err("authentication could not be completed: a server-side error, not counted as a failed login", &.{
             Attr.string("user", username),
@@ -1127,6 +1238,8 @@ pub fn authenticate(username: []const u8, password: []const u8) !AuthResult {
         if (err == error.InvalidHashFormat) return error.AuthCredentialInvalid;
         return error.AuthUnavailable;
     };
+    result.auth_epoch = epoch;
+    return result;
 }
 
 /// Credential-checking core of `authenticate`. Any error other than
@@ -1183,6 +1296,7 @@ fn authenticateChecked(username: []const u8, password: []const u8) !AuthResult {
                 .role = user_data.role,
                 .password_reset_required = user_data.password_reset_required,
                 .auth_version = user_data.auth_version,
+                .user_id = user_data.user_id,
             };
             finishAuthFlight(flight_key, flight, .{ .ok = true, .result = result });
             published = true;
@@ -1294,6 +1408,12 @@ pub fn getUserSummary(allocator: std.mem.Allocator, username: []const u8) !?User
 
 /// GAP-0270: Delete a user from the in-memory store
 pub fn deleteUser(username: []const u8) !void {
+    if (try deleteUserNoted(std.heap.c_allocator, username)) |note| std.heap.c_allocator.free(note);
+}
+
+/// `deleteUser`; returns what became of the policies that named the user, in
+/// `allocator` (null: none did).
+pub fn deleteUserNoted(allocator: std.mem.Allocator, username: []const u8) !?[]u8 {
     // SONNY-3038: a stored user need not be cached (users are loaded at
     // their first login after a start, and evicted). An uncached user
     // answered Unauthenticated, which DROP USER reported as deleted, and the
@@ -1303,15 +1423,18 @@ pub fn deleteUser(username: []const u8) !void {
     defer ddl_guard.release();
     if (!try ensureUserCached(username)) return error.Unauthenticated;
     const change = try beginUserChange(std.heap.c_allocator, username, .must_be_present) orelse return error.Unauthenticated;
+    try reserveDropped(username);
 
+    var note: ?[]u8 = null;
     if (change.writer) |w| {
-        if (w.delete_fn) |f| {
+        if (w.delete_fn != null or w.delete_noted_fn != null) {
             // CANARY: REQ=REQ-SONNY-3038-AUTH-WRITE-THROUGH; FEATURE="GQL Auth DDL Persistence"; ASPECT=DropUserFailClosed; STATUS=TESTED; TEST=tests/test_sonny3038_auth_rls_low_findings.zig; OWNER=security; UPDATED=2026-11-11
             // SONNY-3038: a delete that could not be saved fails, and the
             // user stays stored; it is locked out now (fail closed). It was
             // logged and reported deleted, and the next lookup reloaded the
             // stored user, so it could still log in.
-            f(w.ctx, username) catch |err| {
+            const saved: anyerror!?[]u8 = if (w.delete_noted_fn) |f| f(w.ctx, allocator, username) else if (w.delete_fn.?(w.ctx, username)) |_| null else |err| err;
+            note = saved catch |err| {
                 log.warn("persistent user writer failed; the user was not deleted and is locked out until a change to it is saved or the restart", &.{ Attr.string("op", "delete_fn"), Attr.string("error", @errorName(err)) });
                 recordUnsaved(username, .deleted);
                 return error.UserNotPersisted;
@@ -1322,9 +1445,11 @@ pub fn deleteUser(username: []const u8) !void {
     defer user_store_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     if (user_store) |*store| _ = store.remove(username);
     clearUnsavedLocked(username, all_unsaved);
+    noteDroppedLocked(username);
     bumpAuthInvalidationEpoch();
     // SONNY-6341: a dropped user acts under no FLE role (leaf lock).
     @import("fle_role_grants.zig").forgetUser(username);
+    return note;
 }
 
 /// `recordUnsavedLocked`, taking `user_store_mutex` (SONNY-6352: a failed
@@ -1346,7 +1471,8 @@ pub fn hasUsers() bool {
     };
 
     if (resolver) |r| {
-        return r.has_users_fn(r.ctx) catch false;
+        // error-policy: fail closed — a store that cannot be read may hold users
+        return r.has_users_fn(r.ctx) catch true;
     }
     return false;
 }
@@ -1370,6 +1496,7 @@ pub fn updateUserPassword(allocator: std.mem.Allocator, username: []const u8, ne
         break :blk .{ user_store.?.allocator, try std.heap.c_allocator.dupe(u8, user_ptr.user.password_hash), persistent_writer };
     };
     defer std.heap.c_allocator.free(current_hash);
+    try auth_ddl_lock.refuseBusy(if (writer) |w| w.refuse_busy_fn else null);
 
     // Reject if new password matches current password
     if (try verifyPassword(new_password, current_hash)) {
@@ -1629,7 +1756,7 @@ fn resolvePersistentUser(allocator: std.mem.Allocator, username: []const u8) !?U
     return null;
 }
 
-fn resolvePersistentAuthVersion(username: []const u8) !?u64 {
+fn resolvePersistentIdentity(username: []const u8) !?AccountIdentity {
     const resolver = blk: {
         user_store_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer user_store_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -1637,17 +1764,23 @@ fn resolvePersistentAuthVersion(username: []const u8) !?u64 {
     };
 
     if (resolver) |r| {
+        if (r.identity_fn) |lookup| return lookup(r.ctx, username);
         if (r.auth_version_fn) |lookup| {
-            return lookup(r.ctx, username);
+            const version = try lookup(r.ctx, username) orelse return null;
+            return .{ .user_id = 0, .auth_version = version };
         }
     }
     return null;
 }
 
+fn sameAccount(id_a: u64, id_b: u64) bool {
+    return id_a == 0 or id_b == 0 or id_a == id_b;
+}
+
 fn persistentAuthVersionResolverEnabled() bool {
     user_store_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer user_store_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-    if (persistent_resolver) |r| return r.auth_version_fn != null;
+    if (persistent_resolver) |r| return r.identity_fn != null or r.auth_version_fn != null;
     return false;
 }
 
@@ -1720,19 +1853,20 @@ fn ensureUserCached(username: []const u8) !bool {
 fn refreshCachedUserIfStaleOwner(username: []const u8) !bool {
     if (!try ensureUserCached(username)) return false;
 
-    const persistent_version = try resolvePersistentAuthVersion(username);
-    if (persistent_version == null) return true;
+    const stored = try resolvePersistentIdentity(username) orelse return true;
 
-    var cached_version: ?u64 = null;
+    var cached: ?AccountIdentity = null;
     user_store_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     if (user_store) |*store| {
         if (store.get(username)) |node| {
-            cached_version = node.user.auth_version;
+            cached = .{ .user_id = node.user.user_id, .auth_version = node.user.auth_version };
         }
     }
     user_store_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
 
-    if (cached_version == null or cached_version.? == persistent_version.?) return true;
+    const have = cached orelse return true;
+    // A user cached when it was created has no id yet (0): loaded here.
+    if (have.auth_version == stored.auth_version and (stored.user_id == 0 or have.user_id == stored.user_id)) return true;
 
     invalidateCachedUser(username);
     return ensureUserCached(username);
@@ -1754,8 +1888,8 @@ fn refreshCachedUserIfStale(username: []const u8) !bool {
 }
 
 pub fn currentAuthVersion(username: []const u8) !?u64 {
-    if (try resolvePersistentAuthVersion(username)) |version| {
-        return version;
+    if (try resolvePersistentIdentity(username)) |stored| {
+        return stored.auth_version;
     }
     if (!try ensureUserCached(username)) return null;
 
@@ -1773,15 +1907,18 @@ pub fn isSessionAuthCurrent(username: []const u8, session_auth_version: u64) !bo
     return current_version == session_auth_version;
 }
 
-fn cachedAuthVersion(username: []const u8) ?u64 {
+fn cachedIdentity(username: []const u8) ?AccountIdentity {
     user_store_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer user_store_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     if (user_store == null) return null;
     const cached = user_store.?.entries.get(username) orelse return null;
-    return cached.user.auth_version;
+    return .{ .user_id = cached.user.user_id, .auth_version = cached.user.auth_version };
 }
 
-pub fn isSessionAuthCurrentCached(username: []const u8, session_auth_version: u64, observed_epoch: *u64) !bool {
+/// Is a session of account `session_user_id` (0: not known) at
+/// `session_auth_version` still current for `username`? Reads nothing but
+/// the epoch while no auth change was made.
+pub fn isSessionAuthCurrentCached(username: []const u8, session_user_id: u64, session_auth_version: u64, observed_epoch: *u64) !bool {
     if (session_auth_version == 0) return true;
 
     const current_epoch = authInvalidationEpoch();
@@ -1794,26 +1931,29 @@ pub fn isSessionAuthCurrentCached(username: []const u8, session_auth_version: u6
     // Local user-management mutations update the in-memory auth_version before
     // their persistent write-through completes, so check the cache first and
     // fail closed for this user's stale sessions without contending on storage.
-    if (cachedAuthVersion(username)) |cached_version| {
-        if (cached_version != session_auth_version) return false;
+    if (cachedIdentity(username)) |cached| {
+        if (cached.auth_version != session_auth_version or !sameAccount(cached.user_id, session_user_id)) return false;
     }
 
-    if (try resolvePersistentAuthVersion(username)) |persistent_version| {
-        if (persistent_version != session_auth_version) return false;
-        observed_epoch.* = authInvalidationEpoch();
+    // The epoch this check answers for is the one read before it.
+    if (try resolvePersistentIdentity(username)) |stored| {
+        if (stored.auth_version != session_auth_version) return false;
+        // A session that cannot say whose it is, is not the stored user's.
+        if (stored.user_id != 0 and stored.user_id != session_user_id) return false;
+        observed_epoch.* = current_epoch;
         return true;
     }
 
-    if (!try ensureUserCached(username)) return false;
-    const cached_version = cachedAuthVersion(username) orelse return false;
-    if (cached_version != session_auth_version) return false;
+    // CANARY: REQ=REQ-AUDIT-M-6-MISSING-STORED-USER; FEATURE="SessionManagement"; ASPECT=FailClosed; STATUS=TESTED; TEST=tests/test_audit_access_review_unit.zig; OWNER=security; UPDATED=2026-12-22
+    // M-6: users are stored and this one is not: the cache does not speak
+    // for it. (It did, with the epoch left stale, which skipped the tenant
+    // check as well.)
+    if (persistentAuthVersionResolverEnabled()) return false;
 
-    // If a persistent auth-version resolver exists but could not return a
-    // version, preserve the pre-existing cache fallback for this request while
-    // leaving observed_epoch stale so a later request retries the graph check.
-    if (!persistentAuthVersionResolverEnabled()) {
-        observed_epoch.* = authInvalidationEpoch();
-    }
+    if (!try ensureUserCached(username)) return false;
+    const cached = cachedIdentity(username) orelse return false;
+    if (cached.auth_version != session_auth_version or !sameAccount(cached.user_id, session_user_id)) return false;
+    observed_epoch.* = current_epoch;
     return true;
 }
 
@@ -1831,6 +1971,7 @@ fn getAuthSnapshot(username: []const u8) !?AuthSnapshot {
         // SONNY-3038: an unsaved security-reducing change locks the user out.
         .active = cached.user.active and !hasUnsavedLocked(username),
         .auth_version = cached.user.auth_version,
+        .user_id = cached.user.user_id,
     };
 }
 
@@ -2193,12 +2334,12 @@ test "isSessionAuthCurrentCached_skips_persistent_lookup_until_epoch_changes" {
     var observed_epoch = authInvalidationEpoch();
     const baseline_version_lookups = state.auth_version_calls;
 
-    try testing.expect(try isSessionAuthCurrentCached("alice", auth.auth_version, &observed_epoch));
-    try testing.expect(try isSessionAuthCurrentCached("alice", auth.auth_version, &observed_epoch));
+    try testing.expect(try isSessionAuthCurrentCached("alice", auth.user_id, auth.auth_version, &observed_epoch));
+    try testing.expect(try isSessionAuthCurrentCached("alice", auth.user_id, auth.auth_version, &observed_epoch));
     try testing.expectEqual(baseline_version_lookups, state.auth_version_calls);
 
     notePersistentAuthMutation();
-    try testing.expect(try isSessionAuthCurrentCached("alice", auth.auth_version, &observed_epoch));
+    try testing.expect(try isSessionAuthCurrentCached("alice", auth.user_id, auth.auth_version, &observed_epoch));
     try testing.expect(state.auth_version_calls > baseline_version_lookups);
 }
 
@@ -2229,7 +2370,7 @@ test "isSessionAuthCurrentCached_rejects_local_auth_version_bump_without_graph_l
     const baseline_version_lookups = state.auth_version_calls;
 
     try assignRole(testing.allocator, "alice", .Admin);
-    try testing.expect(!(try isSessionAuthCurrentCached("alice", auth.auth_version, &observed_epoch)));
+    try testing.expect(!(try isSessionAuthCurrentCached("alice", auth.user_id, auth.auth_version, &observed_epoch)));
     try testing.expectEqual(baseline_version_lookups, state.auth_version_calls);
 }
 

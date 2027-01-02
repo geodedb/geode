@@ -130,7 +130,10 @@ const Fixture = struct {
     state: *server_state.ServerState,
     entry: *grpc.SessionEntry,
 
+    /// Without authentication: the session has no user, and a page is refused
+    /// to a session that lost its user.
     fn init(gpa: std.mem.Allocator, row_count: usize) !Fixture {
+        geode.user_management.setAuthEnabled(false);
         const state = try gpa.create(server_state.ServerState);
         state.* = .{ .allocator = gpa };
         state.active_result_values = try makeResult(gpa, row_count);
@@ -146,6 +149,7 @@ const Fixture = struct {
         self.state.resetResult();
         self.gpa.destroy(self.state);
         self.gpa.destroy(self.entry);
+        geode.user_management.setAuthEnabled(true);
     }
 
     /// True when the session's cursor has been released.
@@ -524,4 +528,75 @@ test "SONNY-1560: a write-time FlowControlTimeout writes no trailer because the 
     // The session is still released deterministically.
     try std.testing.expect(fx.released());
     try std.testing.expect(fx.entry.result_epoch != claimed);
+}
+
+// ── a session with a user: the checks each page asks first ──────────────────
+
+const um = geode.user_management;
+
+/// A user store that holds one account, or none.
+const Account = struct {
+    var present: bool = true;
+
+    fn lookup(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?um.User {
+        return null;
+    }
+    fn hasUsers(_: ?*anyopaque) anyerror!bool {
+        return true;
+    }
+    fn identity(_: ?*anyopaque, _: []const u8) anyerror!?um.AccountIdentity {
+        return if (present) .{ .user_id = 7, .auth_version = 1 } else null;
+    }
+};
+
+/// `Fixture` with authentication on and an administrator logged in.
+fn logIn(fx: *Fixture) !void {
+    um.setAuthEnabled(true);
+    um.setPersistentUserResolver(.{ .lookup_fn = &Account.lookup, .has_users_fn = &Account.hasUsers, .identity_fn = &Account.identity });
+    fx.state.authenticated_user = try fx.gpa.dupe(u8, "sonny1560_admin");
+    fx.state.authenticated_role = @intFromEnum(um.Role.Admin);
+    fx.state.authenticated_account_id = 7;
+    fx.state.authenticated_auth_version = 1;
+}
+
+fn logOut(fx: *Fixture) void {
+    um.setPersistentUserResolver(null);
+    if (fx.state.authenticated_user) |u| fx.gpa.free(u);
+    fx.state.authenticated_user = null;
+}
+
+test "SONNY-1560: an authenticated session's result drains to the last row" {
+    silenceEngineLogs();
+    const gpa = std.testing.allocator;
+    const total_rows: usize = page_rows * 5 + 7;
+    var fx = try Fixture.init(gpa, total_rows);
+    defer fx.deinit();
+    Account.present = true;
+    try logIn(&fx);
+    defer logOut(&fx);
+
+    var stub = StubSink{ .gpa = gpa };
+    defer stub.deinit();
+    try std.testing.expectEqual(grpc.PushOutcome.complete, grpc.pushResultPages(fx.entry, fx.entry.result_epoch, stub.sink(), gpa));
+    try std.testing.expectEqual(total_rows, try stub.totalRows(gpa));
+    try std.testing.expect(try stub.lastPageFinal(gpa));
+    try std.testing.expect(fx.released());
+}
+
+test "SONNY-1560: a session whose account is gone gets no page and its result is released" {
+    silenceEngineLogs();
+    const gpa = std.testing.allocator;
+    var fx = try Fixture.init(gpa, page_rows * 5);
+    defer fx.deinit();
+    Account.present = false;
+    defer Account.present = true;
+    try logIn(&fx);
+    defer logOut(&fx);
+
+    var stub = StubSink{ .gpa = gpa };
+    defer stub.deinit();
+    _ = grpc.pushResultPages(fx.entry, fx.entry.result_epoch, stub.sink(), gpa);
+    try std.testing.expectEqual(@as(usize, 1), stub.pages.items.len);
+    try std.testing.expectError(error.NotADataPage, stub.totalRows(gpa));
+    try std.testing.expect(fx.released());
 }

@@ -71,6 +71,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const ast = @import("../gql/ast.zig");
+const name_set = @import("../gql/name_set.zig");
 // SONNY-3181: the thread-stack guard the parser and the evaluator take.
 const stack_guard = @import("../stack_guard.zig");
 
@@ -1106,6 +1107,65 @@ pub fn exprEql(a_root: ast.Expr, b_root: ast.Expr) bool {
                 b = y.source;
             },
             .InSubquery, .NotInSubquery, .PatternComp, .Exists, .ShortestPath, .PatternCount => return false,
+        }
+    }
+}
+
+/// Equal for two expressions `exprEql` calls the same. It covers the first
+/// parts of a long expression only, so different ones may share it.
+pub fn exprHash(root: ast.Expr) u64 {
+    var h = std.hash.Wyhash.init(0);
+    var parts_left: usize = 256;
+    hashExpr(&h, &root, &parts_left);
+    return h.final();
+}
+
+fn hashExpr(h: *std.hash.Wyhash, root: *const ast.Expr, parts_left: *usize) void {
+    var e = root;
+    while (parts_left.* > 0) {
+        parts_left.* -= 1;
+        if (propertyOf(e.*)) |p| {
+            h.update(p.object);
+            h.update(".");
+            return h.update(p.property);
+        }
+        h.update(&.{@intFromEnum(std.meta.activeTag(e.*))});
+        switch (e.*) {
+            .Ident => |x| return h.update(x.orig),
+            .String, .Param => |x| return h.update(x),
+            .Int => |x| return h.update(std.mem.asBytes(&x)),
+            .Member => |x| {
+                h.update(x.field);
+                e = x.target;
+            },
+            .Call => |x| {
+                for (x.args) |arg| hashExpr(h, arg, parts_left);
+                e = x.callee;
+                // A function name compares without case.
+                if (e.* == .Ident) return h.update(std.mem.asBytes(&(name_set.IgnoreCase{}).hash(e.Ident.orig)));
+            },
+            .List, .ArrayLit => |xs| {
+                for (xs) |x| hashExpr(h, x, parts_left);
+                return;
+            },
+            .Map => |fields| {
+                for (fields) |field| {
+                    h.update(field.key);
+                    hashExpr(h, field.value, parts_left);
+                }
+                return;
+            },
+            .Unary => |x| e = x.expr,
+            .Binary => |x| {
+                hashExpr(h, x.right, parts_left);
+                e = x.left;
+            },
+            .Index => |x| {
+                hashExpr(h, x.index, parts_left);
+                e = x.target;
+            },
+            // The rest by its kind alone.
+            else => return,
         }
     }
 }

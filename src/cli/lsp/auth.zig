@@ -56,11 +56,19 @@ pub const Verifier = struct {
     /// `.password`, the credentials a QUIC HELLO carries. Null: a verifier
     /// that takes no password (every such `initialize` is refused).
     verifyCredentialsFn: ?*const fn (ctx: *anyopaque, username: []const u8, password: []const u8) Outcome = null,
+    /// AZ-01: is the login of this session still good (the user not dropped,
+    /// re-created, disabled, or given another password or role), and may it
+    /// keep `tenant` (AZ-03)? Asked before each message of a bound session.
+    /// An error: it could not be checked.
+    /// Null: a login lasts as long as the connection.
+    sessionCurrentFn: ?*const fn (ctx: *anyopaque, tenant: ?[]const u8) anyerror!bool = null,
 
     pub const Outcome = union(enum) {
         ok: struct {
             username: []const u8,
             role: ?[]const u8 = null,
+            /// The account logged in to (0: not known).
+            account_id: u64 = 0,
             // When set, `username`/`role` are owned allocations the consumer
             // (AuthState.verify) frees with this allocator after copying them.
             // Stub verifiers leave it null (borrowed literals).
@@ -82,11 +90,14 @@ pub const AuthError = error{
     OutOfMemory,
     /// SONNY-6600: the token could not be checked (a server-side error).
     AuthUnavailable,
+    /// GAP-0818: the user may not bind the tenant it named.
+    TenantRefused,
 };
 
 pub const AuthState = struct {
     token: []const u8,
     user: []const u8 = "",
+    account_id: u64 = 0,
     role: user_management.Role = .ReadOnly,
     graph: ?[]const u8 = null,
     tenant_id: ?[]const u8 = null,
@@ -264,6 +275,7 @@ pub const AuthState = struct {
                     if (ok.role) |r| fa.free(r);
                 };
                 self.user = try allocator.dupe(u8, ok.username);
+                self.account_id = ok.account_id;
                 // SONNY-6589 (3): a role this build does not assign
                 // ("none": a user with no stored role, which `fromString`
                 // refuses on purpose) is no role, not the `.ReadOnly`

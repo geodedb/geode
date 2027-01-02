@@ -66,7 +66,7 @@ const Server = struct {
         const cmd = try std.fmt.allocPrint(allocator, "exec '{s}' serve --listen {s} --listen-grpc {s} --data-dir '{s}' --persist-interval 300 2>>'{s}'", .{ geode_test_bin.geode_exe, quic_addr, grpc_addr, data_dir, log_path });
         defer allocator.free(cmd);
         const plain = util.TestEnv.grpcPlaintext();
-        const env: []const []const u8 = if (tde) &.{ plain[0], plain[1], "GEODE_TDE_KEY=" ++ tde_key_hex } else plain;
+        const env: []const []const u8 = if (tde) &.{ plain[0], plain[1], "GEODE_TDE_KEY=" ++ tde_key_hex, "GEODE_TDE_ALLOW_PLAINTEXT_FULLTEXT=1" } else plain;
         var handle = try util.spawnServer(allocator, &.{ "/bin/sh", "-c", cmd, "--data-dir" }, env);
         errdefer handle.deinit();
         try util.waitForServerReady(allocator, quic_addr, 30000);

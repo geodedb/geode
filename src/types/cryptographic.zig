@@ -90,7 +90,6 @@ pub const Signature = struct {
 
         // Validate signature length
         if (sig_bytes.len != alg.expectedSignatureSize()) {
-            allocator.free(sig_bytes);
             return error.InvalidSignatureLength;
         }
 
@@ -105,7 +104,6 @@ pub const Signature = struct {
             };
 
             if (pk_bytes.len != alg.expectedPublicKeySize()) {
-                allocator.free(pk_bytes);
                 return error.InvalidPublicKeyLength;
             }
             pubkey_bytes = pk_bytes;

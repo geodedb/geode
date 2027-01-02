@@ -55,10 +55,19 @@ fn getEnvVarOwned(allocator: std.mem.Allocator, name: []const u8) error{ Environ
 }
 
 const geode = @import("geode");
+const request_check = geode.security.request_check;
 // SONNY-6636: the archive code lives in the geode module (the storage
 // adapter and the Raft layer use it; this file is its own module).
 pub const graph_archive = geode.graph_archive;
+const backup_capture = @import("backup_capture.zig");
+pub const Capture = backup_capture.Capture;
+const backup_output = @import("backup_output.zig");
+const backup_input = @import("backup_input.zig");
+const backup_damage = @import("backup_damage.zig");
+pub const memory_limit = @import("memory_limit.zig");
+pub const PageCheck = @import("backup_pages.zig").Check;
 const graph_store = geode.graph_store;
+pub const registry = @import("backup_registry.zig");
 
 // CANARY: REQ=REQ-LIB-MIGRATION-SLOG-003; FEATURE="Structured Logging"; ASPECT=Storage; STATUS=EXEMPT; OWNER=storage; UPDATED=2026-01-24
 const logging = @import("logging");
@@ -114,6 +123,11 @@ pub const BackupConfig = struct {
     /// pages are encrypted under GEODE_TDE_KEY must not be backed up in
     /// plaintext. `init` refuses a missing or unusable key when it is set.
     encryption: bool = false,
+
+    /// Back up a store with damaged graphs too, as they are. Otherwise such a
+    /// backup fails (error.BackupStoreDamaged): it would be taken for a good
+    /// one, and the older ones deleted.
+    allow_damaged: bool = false,
 
     // SONNY-6355: `retention_days` was removed; nothing applied it after
     // the dead runRetention went (SONNY-6323).
@@ -252,11 +266,10 @@ pub const KeyMaterial = struct {
     }
 };
 
-/// The excluded files present at the top level of a (validated) archive.
-pub fn archiveKeyMaterial(archive: []const u8) !KeyMaterial {
+/// The excluded files present at the top level of a backup.
+pub fn archiveKeyMaterial(entries: []const backup_input.Entry) KeyMaterial {
     var km: KeyMaterial = .{};
-    var it = try ArchiveIterator.init(archive);
-    while (try it.next()) |entry| {
+    for (entries) |entry| {
         if (std.mem.eql(u8, entry.name, hmac_key_file_name)) km.hmac_key = true;
         if (std.mem.eql(u8, entry.name, "server.key")) km.tls_key = true;
         if (std.mem.eql(u8, entry.name, "server.crt")) km.tls_cert = true;
@@ -318,6 +331,8 @@ pub fn makePrivateTempDir(allocator: std.mem.Allocator, parent: []const u8, tag:
     }
 }
 
+pub const damaged_note = "this backup was made with --allow-damaged: some files of the store were damaged then and are in it as they were";
+
 /// Backup header with payload length for GraphStore snapshots.
 pub const BackupHeader = extern struct {
     magic: u32,
@@ -326,7 +341,11 @@ pub const BackupHeader = extern struct {
     timestamp: i64,
     compression: CompressionType,
     encrypted: bool = false,
-    _padding: [2]u8 = .{0} ** 2,
+    // CANARY: REQ=REQ-AUDIT-BACKUP-DAMAGE-FLAG; FEATURE="Backup Restore"; ASPECT=DamageRecordedInHeader; STATUS=TESTED; TEST=tests/test_audit_backup_limits.zig; OWNER=storage; UPDATED=2026-12-24
+    /// Not 0: damaged files were backed up as they were (`allow_damaged`).
+    /// Always 0 in backups of older versions, which do not look at it either.
+    damaged: u8 = 0,
+    _padding: u8 = 0,
     payload_len: u64 = 0,
     checksum: u64 = 0,
 };
@@ -339,6 +358,12 @@ pub const BackupManager = struct {
     metadata_log: std.ArrayList(BackupMetadata),
     store: *graph_store.GraphStore,
     enc_key: [32]u8,
+    /// The graphs that cannot be read, as the last backup copied them.
+    damage: ?backup_damage.Report = null,
+
+    pub fn damaged(self: *const BackupManager) []const DamagedGraph {
+        return if (self.damage) |*d| d.graphs.items else &.{};
+    }
 
     /// Initialize backup manager with directory and configuration
     pub fn init(
@@ -379,6 +404,7 @@ pub const BackupManager = struct {
     /// Clean up backup manager resources
     pub fn deinit(self: *BackupManager) void {
         cb.secureZero(&self.enc_key);
+        if (self.damage) |*d| d.deinit();
         self.metadata_log.deinit(self.allocator);
         self.allocator.free(self.backup_dir);
     }
@@ -386,16 +412,27 @@ pub const BackupManager = struct {
     /// Create a full backup in this manager's backup directory
     /// (`full_<id>.backup`), register it in metadata.json and return its
     /// metadata.
+    ///
+    /// For a request: asked before it is made (the caller waited for the store)
+    /// and again before it is registered; a refusal leaves no file.
     pub fn createFullBackup(self: *BackupManager) !BackupMetadata {
-        const backup_id = generateBackupId();
-        const backup_path = try std.fmt.allocPrint(self.allocator, "{s}/full_{x}.backup", .{ self.backup_dir, backup_id });
-        defer self.allocator.free(backup_path);
-        // SONNY-6355: synced, like writeFullBackupFile's.
-        const metadata = try self.writeFullBackup(backup_path, backup_id, .{ .sync = true });
-
-        try self.metadata_log.append(self.allocator, metadata);
-        try self.writeMetadata();
+        request_check.testPause("backup-locked");
+        try request_check.again();
+        var own = try registry.reserve(self.allocator, self.backup_dir);
+        defer own.deinit();
+        const metadata = try self.writeFullBackup(own.path, own.id);
+        request_check.testPause("backup-written");
+        request_check.again() catch |err| {
+            try own.drop();
+            return err;
+        };
+        try own.list(metadata);
         return metadata;
+    }
+
+    /// Delete a registered backup whose request lost its access.
+    pub fn discard(self: *BackupManager, backup_id: u64) !void {
+        return registry.discard(self.allocator, self.backup_dir, backup_id);
     }
 
     // CANARY: REQ=REQ-SONNY-6323-LOCAL-BACKUP-ONCE; FEATURE="Local Directory Backup"; ASPECT=WrittenOnceAtOutput; STATUS=TESTED; TEST=tests/test_sonny6323_local_backup_written_once.zig; OWNER=storage; UPDATED=2026-11-12
@@ -408,88 +445,117 @@ pub const BackupManager = struct {
     /// synced, and renamed onto `path`, so `path` never holds a partial
     /// backup.
     pub fn writeFullBackupFile(self: *BackupManager, path: []const u8) !BackupMetadata {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const dir = std.fs.path.dirname(path) orelse ".";
-        var rnd: [8]u8 = undefined;
-        compat_fillRandom(&rnd);
-        const tmp = try std.fmt.allocPrint(self.allocator, "{s}/.{s}.tmp-{x}", .{ dir, std.fs.path.basename(path), std.mem.readInt(u64, &rnd, .little) });
-        defer self.allocator.free(tmp);
-
-        const metadata = try self.writeFullBackup(tmp, generateBackupId(), .{ .exclusive = true, .sync = true });
-        errdefer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
-        try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, io);
-        return metadata;
+        return self.writeFullBackup(path, try registry.randomId());
     }
 
-    const WriteBackupOptions = struct {
-        /// Never open an existing file.
-        exclusive: bool = false,
-        /// Sync the file before returning.
-        sync: bool = false,
-    };
+    // CANARY: REQ=REQ-AUDIT-BACKUP-MEMORY; FEATURE="Backup Restore"; ASPECT=MemoryIndependentOfStoreSize; STATUS=TESTED; TEST=tests/test_audit_backup_capture.zig; OWNER=storage; UPDATED=2026-12-23
+    /// The data directory goes into an unnamed copy beside `path`, that is
+    /// compressed and encrypted block by block into the temporary file, and
+    /// that is synced and renamed onto `path`: memory does not depend on the
+    /// store's size, and a failure leaves nothing. What a killed process left
+    /// is removed by the next backup there (`removeLeftovers`).
+    fn writeFullBackup(self: *BackupManager, path: []const u8, backup_id: u64) !BackupMetadata {
+        return self.writeFullBackupInner(path, backup_id) catch |err| switch (err) {
+            error.NoSpaceLeft, error.DiskQuota => {
+                log.err("backup failed: the backup directory has no space left", &.{Attr.string("path", path)});
+                return error.BackupNoSpace;
+            },
+            else => return err,
+        };
+    }
 
-    /// Archive the data directory and write it (header + payload) to a new
-    /// file at `path`, created only once the archive is built; a failure
-    /// leaves no file there.
-    fn writeFullBackup(self: *BackupManager, path: []const u8, backup_id: u64, opts: WriteBackupOptions) !BackupMetadata {
+    fn writeFullBackupInner(self: *BackupManager, path: []const u8, backup_id: u64) !BackupMetadata {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const cwd = std.Io.Dir.cwd();
         const timestamp = compat_milliTimestamp();
+        const compression = self.config.compression;
+        if (compression != .none and compression != .gzip) {
+            // GAP-0880: never a file that is labelled as what it is not.
+            log.err("requested compression codec has no encoder", &.{
+                Attr.string("requested", @tagName(compression)),
+                Attr.string("supported", "none, gzip"),
+            });
+            return error.UnsupportedCompression;
+        }
 
-        // Persist via adapter checkpoint (no-op for file-based — adapter owns storage).
-        try self.store.saveToFile();
-
-        // Read the current per-graph storage layout (`graph_registry.dat` plus
-        // the recursive `graphs/<uuid>/...` tree).
+        // CANARY: REQ=REQ-AUDIT-BACKUP-NO-CHECKPOINT; FEATURE="Backup Restore"; ASPECT=NoCheckpoint; STATUS=TESTED; TEST=tests/test_audit_backup_limits.zig; OWNER=storage; UPDATED=2026-12-24
+        // No checkpoint: it takes every graph's lock exclusively, for as long
+        // as writing the graph takes. The logs are a part of the copy, and what
+        // they hold is applied when the restored store starts, as after a crash.
         const data_dir = try backupSourceDataDir(self.allocator);
         defer self.allocator.free(data_dir);
+        const dir = std.fs.path.dirname(path) orelse ".";
+        removeLeftovers(self.allocator, dir);
 
-        const payload = try readPerGraphStoragePayload(self.allocator, data_dir);
-        defer self.allocator.free(payload);
+        var capture = try Capture.init(self.allocator, data_dir, dir, isExcludedFromBackup);
+        defer capture.deinit();
+        try requireSpace(dir, try capture.dataBytes(), compression == .none);
+        const adapter = graph_store.getGlobalAdapter();
+        var check: ?PageCheck = if (adapter) |ad| try .init(self.allocator, ad.config) else null;
+        defer if (check) |*c| c.deinit();
+        if (check) |*c| capture.page_check = c;
+        try captureDataDir(self.allocator, data_dir, &capture);
 
-        const compress_result = try compressData(payload, self.config.compression, self.allocator);
-        const compressed = compress_result.data;
-        defer self.allocator.free(compressed);
-        // GAP-0862: persist the compression actually applied, not the requested
-        // type — otherwise restore tries to decompress raw bytes and fails.
-        const effective_compression = compress_result.effective;
-
-        const final_payload = if (self.config.encryption)
-            try encryptData(compressed, self.enc_key, self.allocator)
-        else
-            try self.allocator.dupe(u8, compressed);
-        defer self.allocator.free(final_payload);
-
-        const checksum = computeChecksum(final_payload);
-
-        const io_bf = std.Io.Threaded.global_single_threaded.io();
-        const file = try std.Io.Dir.cwd().createFile(io_bf, path, .{ .exclusive = opts.exclusive, .permissions = backup_file_perms });
-        var written = false;
+        var rnd: [8]u8 = undefined;
+        compat_fillRandom(&rnd);
+        const tmp = try std.fmt.allocPrint(self.allocator, "{s}/.{s}" ++ leftover_infix ++ "{x}", .{ dir, std.fs.path.basename(path), std.mem.readInt(u64, &rnd, .little) });
+        defer self.allocator.free(tmp);
+        // Locked: not a leftover while this runs.
+        const file = try cwd.createFile(io, tmp, .{ .read = true, .exclusive = true, .lock = .exclusive, .permissions = backup_file_perms });
+        var renamed = false;
         // error-policy: A — best-effort removal of our own partial file.
-        defer if (!written) std.Io.Dir.cwd().deleteFile(io_bf, path) catch {};
-        defer file.close(io_bf);
+        defer if (!renamed) cwd.deleteFile(io, tmp) catch {};
+        defer file.close(io);
+
+        if (self.damage) |*d| d.deinit();
+        self.damage = .init(self.allocator);
+        const damage = &self.damage.?;
+        if (adapter) |ad| try closedFilesDamage(self.allocator, ad, &capture, damage, tmp);
+
+        var out = try backup_output.Output.init(self.allocator, file, @sizeOf(BackupHeader), if (self.config.encryption) self.enc_key else null);
+        defer out.deinit();
+        writeArchive(self.allocator, &capture, &out.interface, compression, if (check) |*c| c else null) catch |err|
+            return if (err == error.WriteFailed) out.failure orelse err else err;
+        const payload = try out.finish();
+
+        if (check) |*c| try pagesDamage(self.allocator, adapter.?, c, damage);
         const header = BackupHeader{
             .magic = BACKUP_MAGIC,
             .version = BACKUP_VERSION,
             .backup_type = .full,
             .timestamp = timestamp,
-            .compression = effective_compression,
+            .compression = compression,
             .encrypted = self.config.encryption,
-            .payload_len = final_payload.len,
-            .checksum = checksum,
+            .damaged = @intFromBool(damage.graphs.items.len > 0),
+            .payload_len = payload.payload_len,
+            .checksum = payload.checksum,
         };
-        const header_bytes = @as([*]const u8, @ptrCast(&header))[0..@sizeOf(BackupHeader)];
-        try file.writePositionalAll(io_bf, header_bytes, 0);
-        try file.writePositionalAll(io_bf, final_payload, header_bytes.len);
-        if (opts.sync) try file.sync(io_bf);
-        written = true;
+        try file.writePositionalAll(io, std.mem.asBytes(&header), 0);
+        // SONNY-6355
+        try file.sync(io);
+
+        for (damage.graphs.items) |g| for (g.files.items) |f| log.err("backup: a file of a graph is damaged", &.{
+            Attr.string("graph", g.name),
+            Attr.string("file", f.path),
+            Attr.string("reason", f.what),
+        });
+        if (damage.graphs.items.len > 0 and !self.config.allow_damaged) return error.BackupStoreDamaged;
+
+        try cwd.rename(tmp, cwd, path, io);
+        renamed = true;
+        syncDir(dir) catch |err| {
+            log.err("the directory of a backup cannot be synced", &.{ Attr.string("dir", dir), Attr.string("error", @errorName(err)) });
+            return error.BackupDirSyncFailed;
+        };
 
         return BackupMetadata{
             .backup_id = backup_id,
             .timestamp = timestamp,
             .backup_type = .full,
-            .size_bytes = @as(u64, @intCast(@sizeOf(BackupHeader) + final_payload.len)),
-            .compression = effective_compression,
+            .size_bytes = @sizeOf(BackupHeader) + payload.payload_len,
+            .compression = compression,
             .encrypted = self.config.encryption,
-            .checksum = checksum,
+            .checksum = payload.checksum,
         };
     }
 
@@ -518,24 +584,24 @@ pub const BackupManager = struct {
             if (expected != header.checksum) return error.BackupChecksumMismatch;
         }
 
-        // Merge with any registry already on disk before appending, so the
-        // persisted metadata log never loses prior entries.
-        if (self.metadata_log.items.len == 0) {
-            _ = try self.loadMetadata();
-        }
+        try request_check.again();
 
-        const backup_id = generateBackupId();
-        const backup_path = try std.fmt.allocPrint(self.allocator, "{s}/full_{x}.backup", .{ self.backup_dir, backup_id });
-        defer self.allocator.free(backup_path);
+        var own = try registry.reserve(self.allocator, self.backup_dir);
+        defer own.deinit();
 
         const io_ub = std.Io.Threaded.global_single_threaded.io();
-        const file = try std.Io.Dir.cwd().createFile(io_ub, backup_path, .{ .permissions = backup_file_perms });
+        const file = try std.Io.Dir.cwd().openFile(io_ub, own.path, .{ .mode = .write_only });
         defer file.close(io_ub);
         try file.writeStreamingAll(io_ub, file_bytes);
         try file.sync(io_ub);
+        request_check.testPause("upload-written");
+        request_check.again() catch |err| {
+            try own.drop();
+            return err;
+        };
 
         const metadata = BackupMetadata{
-            .backup_id = backup_id,
+            .backup_id = own.id,
             .timestamp = header.timestamp,
             .backup_type = header.backup_type,
             .size_bytes = file_bytes.len,
@@ -543,8 +609,7 @@ pub const BackupManager = struct {
             .encrypted = header.encrypted,
             .checksum = header.checksum,
         };
-        try self.metadata_log.append(self.allocator, metadata);
-        try self.writeMetadata();
+        try own.list(metadata);
         return metadata;
     }
 
@@ -558,103 +623,353 @@ pub const BackupManager = struct {
     /// there (whose shutdown checkpoint wrote the old in-memory state back
     /// over the restore). A running store is never restored over.
     pub fn restoreInto(self: *BackupManager, target_dir: []const u8, target_time: i64, opts: RestoreOptions) !SideRestore {
-        const path = try selectPointInTimeBackup(self.allocator, self.backup_dir, target_time);
-        defer self.allocator.free(path);
         var o = opts;
         if (o.enc_key == null and self.config.encryption) o.enc_key = self.enc_key;
-        return restoreBackupInto(self.allocator, path, target_dir, o);
+        var passed_over: PassedOver = .empty;
+        defer passed_over.deinit(self.allocator);
+        return restoreNewest(self.allocator, &.{self.backup_dir}, target_time, .{ .at = target_dir }, o, &passed_over);
     }
 
     /// Load metadata log from disk.
     pub fn loadMetadata(self: *BackupManager) ![]BackupMetadata {
-        const path = try self.metadataPath();
-        defer self.allocator.free(path);
-
-        const io_ml = std.Io.Threaded.global_single_threaded.io();
-        const file = std.Io.Dir.cwd().openFile(io_ml, path, .{ .mode = .read_only }) catch |err| switch (err) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var dir = try std.Io.Dir.cwd().openDir(io, self.backup_dir, .{});
+        defer dir.close(io);
+        const parsed = registry.read(self.allocator, dir) catch |err| switch (err) {
             error.FileNotFound => return self.metadata_log.items,
             else => return err,
         };
-        defer file.close(io_ml);
-
-        const stat_ml = try file.stat(io_ml);
-        const size_ml: usize = @intCast(@min(stat_ml.size, 2 * 1024 * 1024));
-        const data = try self.allocator.alloc(u8, size_ml);
-        defer self.allocator.free(data);
-        _ = try file.readPositionalAll(io_ml, data, 0);
-
-        const parsed = try std.json.parseFromSlice([]BackupMetadata, self.allocator, data, .{});
         defer parsed.deinit();
-
-        self.metadata_log.deinit(self.allocator);
-        self.metadata_log = .empty;
-        for (parsed.value) |entry| {
-            try self.metadata_log.append(self.allocator, entry);
-        }
+        self.metadata_log.clearRetainingCapacity();
+        try self.metadata_log.appendSlice(self.allocator, parsed.value);
         return self.metadata_log.items;
-    }
-
-    fn writeMetadata(self: *BackupManager) !void {
-        const path = try self.metadataPath();
-        defer self.allocator.free(path);
-        const io_wm = std.Io.Threaded.global_single_threaded.io();
-        const file = try std.Io.Dir.cwd().createFile(io_wm, path, .{ .permissions = backup_file_perms });
-        defer file.close(io_wm);
-        const json_str = try std.json.Stringify.valueAlloc(self.allocator, self.metadata_log.items, .{});
-        defer self.allocator.free(json_str);
-        try file.writeStreamingAll(io_wm, json_str);
-        try file.sync(io_wm);
-    }
-
-    fn metadataPath(self: *BackupManager) ![]u8 {
-        return try std.fmt.allocPrint(self.allocator, "{s}/metadata.json", .{self.backup_dir});
     }
 };
 
-fn generateBackupId() u64 {
-    var rng = std.Random.DefaultPrng.init(@bitCast(compat_milliTimestamp()));
-    return rng.random().int(u64);
+/// The remote `geode backup create` names its own, which nothing locks, `.tmp-`.
+const leftover_infix = ".partial-";
+/// A directory beside the temporary file of this name, gone before that is.
+const leftover_dir_suffix = ".d";
+
+/// Removes the temporary files of backups to `dir` whose process was killed:
+/// each holds a lock on its own for as long as it runs. Best effort.
+pub fn removeLeftovers(allocator: std.mem.Allocator, dir: []const u8) void {
+    sweepLeftovers(allocator, dir) catch |err| log.warn("cannot look for the temporary files of killed backups", &.{
+        Attr.string("dir", dir),
+        Attr.string("error", @errorName(err)),
+    });
 }
 
-/// Read all per-graph storage files (`graph_registry.dat` plus the full
-/// recursive `graphs/<uuid>/...` tree) into a simple archive payload:
-///   magic "GEODBAK1" (8 bytes) | version u32 | file_count u32 |
-///   (name_len u32 | name [name_len]u8 | data_len u64 | data [data_len]u8)*
-// CANARY: REQ=REQ-BACKUP-PER-GRAPH-001; FEATURE="PerGraphBackup"; ASPECT=Storage; STATUS=TESTED; OWNER=storage; UPDATED=2026-03-16
-fn readPerGraphStoragePayload(allocator: std.mem.Allocator, data_dir: []const u8) ![]u8 {
-    var archive = try graph_archive.Builder.init(allocator);
-    errdefer archive.deinit(allocator);
+fn sweepLeftovers(allocator: std.mem.Allocator, path: []const u8) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| return if (err == error.FileNotFound) {} else err;
+    defer dir.close(io);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+    var dirs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (dirs.items) |n| allocator.free(n);
+        dirs.deinit(allocator);
+    }
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        const list = switch (e.kind) {
+            .file => &names,
+            .directory => if (std.mem.endsWith(u8, e.name, leftover_dir_suffix)) &dirs else continue,
+            else => continue,
+        };
+        const reserved = e.kind == .file and isBackupName(e.name);
+        if (!reserved and !isLeftoverName(if (e.kind == .file) e.name else e.name[0 .. e.name.len - leftover_dir_suffix.len])) continue;
+        try list.ensureUnusedCapacity(allocator, 1);
+        list.appendAssumeCapacity(try allocator.dupe(u8, e.name));
+    }
+    for (names.items) |name| {
+        const file = dir.openFile(io, name, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+            error.WouldBlock, error.FileNotFound => continue,
+            else => return err,
+        };
+        defer file.close(io);
+        // Made this second: its maker may not have locked it yet.
+        const st = try file.stat(io);
+        const age = std.Io.Clock.real.now(io).nanoseconds - st.ctime.nanoseconds;
+        if (age >= 0 and age < std.time.ns_per_s) continue;
+        // A name reserved by a backup that was killed, or still runs and then
+        // writes over it (`backup_registry.reserve`).
+        if (isBackupName(name) and (st.size > 0 or age < std.time.ns_per_day)) continue;
+        try dir.deleteFile(io, name);
+        log.info("removed the temporary file of a killed backup", &.{Attr.string("file", name)});
+    }
+    for (dirs.items) |name| {
+        // A running backup has the file.
+        if (dir.access(io, name[0 .. name.len - leftover_dir_suffix.len], .{})) |_| continue else |err| if (err != error.FileNotFound) return err;
+        try dir.deleteTree(io, name);
+    }
+}
 
-    // Archive every top-level entry under data_dir: `graph_registry.dat` plus
-    // each per-graph storage directory (`{data_dir}/<graph_uuid>/...`, the
-    // canonical sharded-engine layout — see graph_storage_adapter.zig). The
-    // legacy code archived a `{data_dir}/graphs/` subtree that DOES NOT EXIST
-    // at the data_dir level (the real per-graph dirs are direct children of
-    // data_dir), so backups captured only the registry and never any graph
-    // data — making every restore produce an empty store (GAP-0862).
-    const io_rp = std.Io.Threaded.global_single_threaded.io();
-    var root = std.Io.Dir.cwd().openDir(io_rp, data_dir, .{ .iterate = true }) catch |err| {
-        if (err == error.FileNotFound) return archive.finish(allocator);
+fn isBackupName(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "full_") and std.mem.endsWith(u8, name, ".backup");
+}
+
+/// `.<name>.partial-<hex>`
+fn isLeftoverName(name: []const u8) bool {
+    if (name.len == 0 or name[0] != '.') return false;
+    const at = std.mem.lastIndexOf(u8, name, leftover_infix) orelse return false;
+    const tail = name[at + leftover_infix.len ..];
+    if (tail.len == 0 or tail.len > 16) return false;
+    for (tail) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+
+/// Room in `dir` for the copy of `data` bytes, and, uncompressed, for the
+/// backup too. A compressed one's size is not known before.
+fn requireSpace(dir: []const u8, data: u64, uncompressed: bool) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var d = try std.Io.Dir.cwd().openDir(io, dir, .{});
+    defer d.close(io);
+    const free = backup_output.freeSpace(d) orelse return;
+    const needed = if (uncompressed) data *| 2 else data;
+    if (needed <= free) return;
+    log.err("backup refused: not enough free space in the backup directory", &.{
+        Attr.string("dir", dir),
+        Attr.uint("needed_bytes", needed),
+        Attr.uint("free_bytes", free),
+    });
+    return error.BackupNoSpace;
+}
+
+fn writeArchive(allocator: std.mem.Allocator, capture: *Capture, w: *std.Io.Writer, compression: CompressionType, check: ?*PageCheck) !void {
+    if (compression == .none) return capture.writeTo(w, check);
+    // CANARY: REQ=REQ-BACKUP-COMPRESS-001; FEATURE="BackupGzipCompression"; ASPECT=Storage; STATUS=TESTED; TEST=tests/test_gap0880_backup_upload.zig; OWNER=storage; UPDATED=2026-12-23
+    const window = try allocator.alloc(u8, std.compress.flate.max_window_len);
+    defer allocator.free(window);
+    const compress = try allocator.create(std.compress.flate.Compress);
+    defer allocator.destroy(compress);
+    compress.* = try .init(w, window, .gzip, .default);
+    try capture.writeTo(&compress.writer, check);
+    try compress.finish();
+}
+
+pub const DamagedGraph = backup_damage.Graph;
+
+/// The files not made of pages of every graph in `capture`, each taken out of
+/// it into a directory beside the backup's temporary file `tmp`.
+fn closedFilesDamage(allocator: std.mem.Allocator, adapter: *geode.graph_storage_adapter.StorageAdapter, capture: *Capture, damage: *backup_damage.Report, tmp: []const u8) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const work = try std.fmt.allocPrint(allocator, "{s}" ++ leftover_dir_suffix, .{tmp});
+    defer allocator.free(work);
+    const perms: std.Io.File.Permissions = if (comptime builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
+    try std.Io.Dir.cwd().createDir(io, work, perms);
+    // error-policy: A — best-effort removal of our own directory.
+    defer std.Io.Dir.cwd().deleteTree(io, work) catch {};
+    const names = try adapter.registeredGraphNames(allocator);
+    defer {
+        for (names) |n| allocator.free(n);
+        allocator.free(names);
+    }
+    for (names) |name| {
+        const uuid = adapter.registeredGraphUuid(name) orelse continue;
+        if (!try hasFiles(allocator, capture, uuid)) continue;
+        try damage.addClosed(allocator, capture, adapter, name, uuid, work);
+    }
+}
+
+/// Dropped since the copy was made, or made since, if not.
+fn hasFiles(allocator: std.mem.Allocator, capture: *const Capture, uuid: [16]u8) !bool {
+    const dir = try std.fmt.allocPrint(allocator, "{s}/", .{&std.fmt.bytesToHex(uuid, .lower)});
+    defer allocator.free(dir);
+    for (capture.copies.keys()) |name| if (std.mem.startsWith(u8, name, dir)) return true;
+    return false;
+}
+
+fn pagesDamage(allocator: std.mem.Allocator, adapter: *geode.graph_storage_adapter.StorageAdapter, check: *const PageCheck, damage: *backup_damage.Report) !void {
+    const names = try adapter.registeredGraphNames(allocator);
+    defer {
+        for (names) |n| allocator.free(n);
+        allocator.free(names);
+    }
+    for (names) |name| try damage.addPages(name, adapter.registeredGraphUuid(name) orelse continue, check);
+}
+
+pub const max_hold_env = "GEODE_BACKUP_MAX_HOLD_MS";
+
+/// How long a backup may hold writers off while it copies what changed last.
+fn maxHoldNs() !u64 {
+    const raw = std.c.getenv(max_hold_env) orelse return 5 * std.time.ns_per_s;
+    // error-policy: A — not a number: refused below, as 0 is.
+    const ms = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 0;
+    if (ms > 0) return ms *| std.time.ns_per_ms;
+    log.err("backup refused: the longest pause for writes is not a positive number of milliseconds", &.{Attr.string("variable", max_hold_env)});
+    return error.InvalidBackupMaxHold;
+}
+
+/// Copy the data directory as it is
+/// at one moment, a running server's too: files are copied while it works, then
+/// every writer is held off (`geode.store_hold`) while the ones that changed
+/// meanwhile are copied again (`backup_capture`).
+// CANARY: REQ=REQ-BACKUP-PER-GRAPH-001; FEATURE="PerGraphBackup"; ASPECT=Storage; STATUS=TESTED; OWNER=storage; UPDATED=2026-12-22
+pub fn captureDataDir(allocator: std.mem.Allocator, data_dir: []const u8, capture: *Capture) !void {
+    if (graph_store.getGlobalAdapter()) |adapter| {
+        const max_hold = try maxHoldNs();
+        capture.key = adapter.config.encryption_key;
+        var stall: geode.store_hold.Stall = .{};
+        const logs = try allocator.create(geode.retired_logs.Collector);
+        defer allocator.destroy(logs);
+        logs.* = .{};
+        logs.start();
+        defer logs.stop();
+        capture.logs = logs;
+        defer capture.logs = null;
+        for (0..max_captures) |again| {
+            if (captureOnce(allocator, data_dir, capture, adapter, max_hold, &stall)) break else |err| {
+                if (err != error.BackupShardNotCovered) return err;
+                // Its files were written by something else than a checkpoint, or
+                // its checkpoints came faster than their logs were read.
+                if (again + 1 == max_captures) {
+                    log.err("backup failed: a store file was changed again and again while it was copied, and not all of its changes are known; try again when less is written", &.{Attr.string("file", capture.not_covered orelse "")});
+                    return error.BackupStoreBusy;
+                }
+                capture.writers_held = false;
+            }
+        }
+        log.info("backup: the data directory is copied", &.{
+            Attr.uint("writes_held_ms", stall.total_ns / std.time.ns_per_ms),
+            Attr.uint("longest_hold_ms", stall.longest_ns / std.time.ns_per_ms),
+            Attr.uint("holds", stall.holds),
+            Attr.uint("held_bytes_read", capture.held_bytes),
+        });
+    } else try capture.settle();
+}
+
+const max_captures = 5;
+
+fn captureOnce(allocator: std.mem.Allocator, data_dir: []const u8, capture: *Capture, adapter: *geode.graph_storage_adapter.StorageAdapter, max_hold: u64, stall: *geode.store_hold.Stall) !void {
+    const StoreHold = geode.store_hold.StoreHold;
+    var left: u64 = std.math.maxInt(u64);
+    var held: ?StoreHold = null;
+    defer if (held) |*h| h.release();
+    for (0..backup_capture.max_passes_before_hold + 1) |i| {
+        // No write is in progress while everything is held.
+        held = StoreHold.acquireCounted(allocator, adapter, stall) catch |err| return storeBusy(err);
+        try capture.mark();
+        const pending = capture.pendingBytes();
+        // Writes that come faster than they are copied: more passes do not help.
+        const enough: u64 = if (pending >= left) backup_capture.large_change else backup_capture.small_change;
+        if (i == backup_capture.max_passes_before_hold or (i > 0 and pending <= enough)) break;
+        left = pending;
+        held.?.release();
+        held = null;
+        _ = try capture.pass();
+    }
+    const hold = &held.?;
+    capture.hold_ends = hold.since_ns.? +| max_hold;
+    try capture.noteOpen(adapter);
+    capture.settle() catch |err| {
+        if (err == error.BackupHoldTooLong) log.err("backup failed: too much changed while it copied the data directory; writes were held off up to the limit and go on", &.{
+            Attr.uint("limit_ms", max_hold / std.time.ns_per_ms),
+            Attr.uint("held_bytes_read", capture.held_bytes),
+            Attr.string("limit_set_by", max_hold_env),
+        });
         return err;
     };
-    defer root.close(io_rp);
-
-    var root_iter = root.iterate();
-    while (try root_iter.next(io_rp)) |entry| {
-        // SONNY-6299: no key material, lock, or backups (prior backup
-        // artifacts and the server's backup directory).
-        if (isExcludedFromBackup(entry.name, entry.kind)) continue;
-
-        const full_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ data_dir, entry.name });
-        defer allocator.free(full_path);
-
-        switch (entry.kind) {
-            .file => try archive.appendFile(allocator, full_path, entry.name),
-            .directory => _ = try archive.appendTree(allocator, full_path, entry.name),
-            else => {},
-        }
+    // No CREATE or DROP GRAPH is running now, so this is the store's state.
+    try requireGraphsAgree(allocator, data_dir, adapter, null);
+    if (!hold.intact()) {
+        log.err("backup refused: this cluster member ran out of memory while it held committed writes back; try again", &.{});
+        return error.BackupStoreBusy;
     }
-    return archive.finish(allocator);
+}
+
+fn storeBusy(err: anyerror) anyerror {
+    if (err == error.BackupStoreBusy) log.err("backup refused: statements kept the store busy for the whole wait; try again when the longest of them has ended", &.{});
+    return err;
+}
+
+// CANARY: REQ=REQ-AUDIT-RESTORE-GRAPHS-AGREE; FEATURE="Backup Restore"; ASPECT=RegistryCatalogDirectories; STATUS=TESTED; TEST=tests/test_audit_backup_consistency.zig; OWNER=storage; UPDATED=2026-12-22
+/// The schema catalog in `dir` lists no graph that the graph registry
+/// (`adapter`'s, open on `dir`) does not have, and every graph in the registry
+/// has a directory of its own. Otherwise error.GraphsDisagree, with the graph
+/// in the log: statements on it would fail. A directory no registry entry
+/// names is not an error (a graph dropped or half made).
+///
+/// The registry's id is the one that finds a graph's files. A catalog that has
+/// another one is only warned about: a cluster member that installed a Raft
+/// snapshot has the leader's ids in its registry and may have its own in the
+/// catalog, and serves the graph. The id of such a graph is added to `older` when the store
+/// is not such a member's. An id the registry gives another graph is refused:
+/// one of the two names is wrong.
+fn requireGraphsAgree(allocator: std.mem.Allocator, dir: []const u8, adapter: *geode.graph_storage_adapter.StorageAdapter, older: ?*std.ArrayList([16]u8)) !void {
+    const Catalog = geode.catalog.Catalog;
+    const listed = try Catalog.readListedGraphs(allocator, dir);
+    defer Catalog.freeListedGraphs(allocator, listed);
+    const names = try adapter.registeredGraphNames(allocator);
+    defer {
+        for (names) |n| allocator.free(n);
+        allocator.free(names);
+    }
+    for (listed) |g| {
+        const uuid = adapter.registeredGraphUuid(g.name) orelse {
+            // Made by its first use.
+            if (std.mem.eql(u8, g.name, graph_store.DEFAULT_GRAPH_NAME)) continue;
+            return graphsDisagree(g.name, "the schema catalog lists it and the graph registry does not", remove_leftovers);
+        };
+        if (std.mem.eql(u8, &uuid, &g.uuid)) continue;
+        for (names) |name| {
+            const other = adapter.registeredGraphUuid(name) orelse continue;
+            if (std.mem.eql(u8, &other, &g.uuid)) return graphsDisagree(g.name, "the schema catalog has it under the id the graph registry gives another graph", restore_an_older_backup);
+        }
+        log.warn("the schema catalog and the graph registry have different ids for a graph; the registry's is the one used", &.{Attr.string("graph", g.name)});
+        if (older) |o| if (!try installedSnapshot(allocator, dir)) try o.append(allocator, uuid);
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    for (names, 0..) |name, i| {
+        const uuid = adapter.registeredGraphUuid(name) orelse continue;
+        for (names[0..i]) |before| {
+            const other = adapter.registeredGraphUuid(before) orelse continue;
+            if (std.mem.eql(u8, &other, &uuid)) return graphsDisagree(name, "the graph registry lists it and another graph under one id", restore_an_older_backup);
+        }
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, std.fmt.bytesToHex(uuid, .lower) });
+        defer allocator.free(path);
+        std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return graphsDisagree(name, "the graph registry lists it and its directory is missing", remove_leftovers),
+            else => return err,
+        };
+    }
+}
+
+/// Whether the store in `dir` was a cluster member that installed a Raft
+/// snapshot, or took one.
+fn installedSnapshot(allocator: std.mem.Allocator, dir: []const u8) !bool {
+    const path = try std.fs.path.join(allocator, &.{ dir, raft_index_file_name });
+    defer allocator.free(path);
+    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), path, .{}) catch |err| return if (err == error.FileNotFound) false else err;
+    return true;
+}
+
+const raft_index_file_name = "raft_store.index";
+
+/// So that a rename in it survives a power loss.
+fn syncDir(path: []const u8) !void {
+    if (comptime builtin.os.tag != .linux) return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // An O_PATH descriptor, without `.iterate`, cannot be synced.
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    if (std.os.linux.errno(std.os.linux.fsync(dir.handle)) != .SUCCESS) return error.SyncFailed;
+}
+
+const remove_leftovers = "it has no data left: DROP GRAPH, on the store it was backed up from, removes the rest of it";
+const restore_an_older_backup = "drop nothing: restore a backup from before the graphs were mixed up";
+
+fn graphsDisagree(name: []const u8, what: []const u8, todo: []const u8) error{GraphsDisagree} {
+    log.err("the graphs of the data directory do not agree", &.{
+        Attr.string("graph", name),
+        Attr.string("reason", what),
+        Attr.string("what_to_do", todo),
+    });
+    return error.GraphsDisagree;
 }
 
 /// A backup file read from disk and verified: its header, and the GEODBAK1
@@ -726,92 +1041,116 @@ pub fn readBackupHeader(path: []const u8) !BackupFileHeader {
     return readBackupHeaderAt(std.Io.Dir.cwd(), path, true);
 }
 
-/// Read and verify the backup file at `path`: header magic, version and
+/// A backup file whose content was read once and is sound; what it holds is
+/// read from the file again when it is written out (`backup_input`).
+pub const OpenedBackup = struct {
+    header: BackupHeader,
+    content: backup_input.Backup,
+
+    pub fn deinit(self: *OpenedBackup) void {
+        self.content.deinit();
+        self.* = undefined;
+    }
+
+    pub fn stats(self: *const OpenedBackup) ArchiveStats {
+        return self.content.stats;
+    }
+};
+
+/// Open and verify the backup file at `path`: header magic, version and
 /// type, payload length, CRC32, decryption, decompression, and the archive
 /// structure and entry names. Nothing is written. `enc_key` decrypts an
 /// encrypted payload; when null, the key comes from GEODE_TDE_KEY (never
 /// logged). The one decode path for the server restore and `geode restore`.
-// CANARY: REQ=REQ-BACKUP-RESTORE-002; FEATURE="Backup Restore"; ASPECT=SharedBackupDecode; STATUS=TESTED; TEST=tests/test_sonny6280_cli_restore_writes_data.zig; OWNER=storage; UPDATED=2026-11-11
-pub fn readBackupFile(allocator: std.mem.Allocator, path: []const u8, enc_key: ?[32]u8) !DecodedBackup {
+///
+/// It may unpack to what the file system of `target_dir` has room for twice
+/// (the restore and the copy that is checked), or to
+/// GEODE_BACKUP_MAX_UNPACKED_BYTES if that is less. The memory it takes does
+/// not depend on it.
+// CANARY: REQ=REQ-BACKUP-RESTORE-002; FEATURE="Backup Restore"; ASPECT=SharedBackupDecode; STATUS=TESTED; TEST=tests/test_audit_backup_limits.zig; OWNER=storage; UPDATED=2026-12-23
+pub fn openBackupFile(allocator: std.mem.Allocator, path: []const u8, enc_key: ?[32]u8, target_dir: []const u8) !OpenedBackup {
+    return openWithin(allocator, path, enc_key, .{
+        .unpacked = try maxUnpackedBytes() orelse std.math.maxInt(u64),
+        .room = if (roomFor(target_dir)) |room| room / 2 else null,
+        .memory = memory_limit.available() / 2,
+    });
+}
+
+/// Bytes free where `target_dir` is to be; null if that is not known.
+fn roomFor(target_dir: []const u8) ?u64 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const parent = std.fs.path.dirname(std.mem.trimEnd(u8, target_dir, "/")) orelse ".";
+    // Its absence is `stageRestore`'s to report.
+    var dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch return null;
+    defer dir.close(io);
+    return backup_output.freeSpace(dir);
+}
+
+fn openWithin(allocator: std.mem.Allocator, path: []const u8, enc_key: ?[32]u8, limits: backup_input.Limits) !OpenedBackup {
     const io = std.Io.Threaded.global_single_threaded.io();
     const file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch |err| switch (err) {
         error.FileNotFound => return error.BackupFileNotFound,
         else => return err,
     };
-    defer file.close(io);
-
-    var header_buf: [@sizeOf(BackupHeader)]u8 = undefined;
-    const hdr_n = try file.readPositionalAll(io, &header_buf, 0);
-    if (hdr_n != header_buf.len) return error.InvalidBackupFile;
-    const header = try decodeBackupHeader(&header_buf);
-
-    const file_len = (try file.stat(io)).size;
-    if (header.payload_len > file_len -| header_buf.len) return error.InvalidBackupFile;
-    const payload_len: usize = @intCast(header.payload_len);
-    const payload = try allocator.alloc(u8, payload_len);
-    defer allocator.free(payload);
-    const pl_n = try file.readPositionalAll(io, payload, header_buf.len);
-    if (pl_n != payload_len) return error.InvalidBackupFile;
-
-    if (header.checksum != computeChecksum(payload)) return error.BackupChecksumMismatch;
-
-    var decrypted: []u8 = payload;
-    var decrypted_owned = false;
-    if (header.encrypted) {
-        const key = enc_key orelse blk: {
+    const header, const payload = payload: {
+        errdefer file.close(io);
+        var header_buf: [@sizeOf(BackupHeader)]u8 = undefined;
+        if (try file.readPositionalAll(io, &header_buf, 0) != header_buf.len) return error.InvalidBackupFile;
+        const header = try decodeBackupHeader(&header_buf);
+        if (header.payload_len > (try file.stat(io)).size -| header_buf.len) return error.InvalidBackupFile;
+        const compression: backup_input.Compression = switch (header.compression) {
+            .none => .none,
+            .gzip => .gzip,
+            // Read only: no encoder for it exists in this toolchain, but a
+            // backup that honestly records it is restored.
+            .zstd => .zstd,
+            .lz4 => return error.UnsupportedCompression,
+        };
+        const key: ?[32]u8 = if (!header.encrypted) null else enc_key orelse key: {
             const raw = getEnvVarOwned(allocator, "GEODE_TDE_KEY") catch return error.MissingEncryptionKey;
             defer allocator.free(raw);
-            break :blk try parseHexKey(raw);
+            break :key try parseHexKey(raw);
         };
-        decrypted = try decryptData(payload, key, allocator);
-        decrypted_owned = true;
-    }
-    defer if (decrypted_owned) allocator.free(decrypted);
-
-    const archive = try decompressData(decrypted, header.compression, allocator);
-    errdefer allocator.free(archive);
-    if (archive.len < 8 or !std.mem.eql(u8, archive[0..8], "GEODBAK1")) return error.UnsupportedBackupFormat;
-    const stats = try validateArchive(allocator, archive);
-
-    return .{ .header = header, .archive = archive, .stats = stats };
-}
-
-const ArchiveIterator = graph_archive.ArchiveIterator;
-
-/// Check a whole archive before anything is written: well-formed, no
-/// trailing bytes, every entry name safe and unique
-/// (`graph_archive.validateArchive`).
-fn validateArchive(allocator: std.mem.Allocator, payload: []const u8) !ArchiveStats {
-    return graph_archive.validateArchive(allocator, payload) catch |err| {
-        if (err == error.UnsafeArchiveEntryName) log.err("backup archive entry name is not a safe relative path; restore refused", &.{});
+        break :payload .{ header, backup_input.Payload{
+            .file = file,
+            .start = header_buf.len,
+            .len = header.payload_len,
+            .checksum = header.checksum,
+            .key = key,
+            .compression = compression,
+        } };
+    };
+    const content = backup_input.Backup.open(allocator, payload, limits) catch |err| {
+        switch (err) {
+            error.BackupUnpackedTooLarge => log.err("the backup unpacks to more than it records, or than is allowed; it is refused", &.{
+                Attr.uint("limit_bytes", limits.unpacked),
+                Attr.string("raise_with", max_unpacked_env),
+            }),
+            error.RestoreNoSpace => log.err("the backup unpacks to more than there is room for: a restore needs its size twice, once for the copy that is checked", &.{
+                Attr.uint("room_bytes", limits.room orelse 0),
+            }),
+            error.UnsafeArchiveEntryName => log.err("backup archive entry name is not a safe relative path; restore refused", &.{}),
+            else => {},
+        }
         return err;
     };
+    return .{ .header = header, .content = content };
 }
 
-/// Write a per-graph archive payload into `dir`, recreating
-/// `graph_registry.dat` and every per-graph directory
-/// (`graph_archive.writeTree`). The whole archive is validated first (names
-/// cannot escape `dir`). Files are created 0600 — the archive keeps no
-/// modes, and one written before SONNY-6299 holds key material (server.key,
-/// .geode_hmac_key). A `.geode.lock` entry (such an archive's) is never
-/// written: it is the source process's lock, not data.
-///
-/// With `durable`, everything written is on disk before this returns.
-/// SONNY-6300: each file used to be fsynced as it was written (about 700
-/// fsyncs for a tiny two-graph store, over 10 s on a loaded disk). On Linux
-/// every file and directory is synced once after all are written, on several
-/// threads (SONNY-6956; `graph_archive.writeTree`); elsewhere each file as it
-/// is written. Returns the number of sync calls made.
-// CANARY: REQ=REQ-BACKUP-PER-GRAPH-002; FEATURE="PerGraphRestore"; ASPECT=Storage; STATUS=TESTED; TEST=tests/test_sonny6280_cli_restore_writes_data.zig; OWNER=storage; UPDATED=2026-11-12
-fn writeArchiveTree(allocator: std.mem.Allocator, dir: []const u8, payload: []const u8, durable: bool) !u32 {
-    _ = try validateArchive(allocator, payload);
-    return graph_archive.writeTree(allocator, dir, payload, "", durable);
-}
-
-/// Re-read every file the archive names under `dir` and compare it byte for
-/// byte with the archive.
-fn verifyRestoredArchive(allocator: std.mem.Allocator, dir: []const u8, payload: []const u8) !ArchiveStats {
-    return graph_archive.verifyTree(allocator, dir, payload, "");
+/// `openBackupFile`, and the whole unpacked archive in memory: at most half of
+/// what this process may use, or GEODE_BACKUP_MAX_UNPACKED_BYTES. For a small
+/// backup that is looked into; a restore does not need it.
+pub fn readBackupFile(allocator: std.mem.Allocator, path: []const u8, enc_key: ?[32]u8) !DecodedBackup {
+    const memory = memory_limit.available() / 2;
+    var opened = try openWithin(allocator, path, enc_key, .{
+        .unpacked = try maxUnpackedBytes() orelse memory,
+        .memory = memory,
+    });
+    defer opened.deinit();
+    const archive = try allocator.alloc(u8, std.math.cast(usize, opened.content.unpacked) orelse return error.OutOfMemory);
+    errdefer allocator.free(archive);
+    try opened.content.readAll(archive);
+    return .{ .header = opened.header, .archive = archive, .stats = opened.stats() };
 }
 
 /// A restore written into a private staging directory next to the target,
@@ -859,12 +1198,12 @@ pub const StagedRestore = struct {
     }
 };
 
-/// Write `archive` (from `readBackupFile`) into a fresh mode-0700 staging
+/// Write `backup` into a fresh mode-0700 staging
 /// directory beside `target_dir` and verify it. `target_dir` must not exist
 /// or be an empty directory (error.RestoreTargetNotEmpty otherwise); its
 /// parent must exist. Never merges into or overwrites an existing store.
 // CANARY: REQ=REQ-BACKUP-RESTORE-002; FEATURE="Backup Restore"; ASPECT=StagedRestoreIntoEmptyTarget; STATUS=TESTED; TEST=tests/test_sonny6280_cli_restore_writes_data.zig; OWNER=storage; UPDATED=2026-11-11
-pub fn stageRestore(allocator: std.mem.Allocator, archive: []const u8, target_dir: []const u8) !StagedRestore {
+pub fn stageRestore(allocator: std.mem.Allocator, backup: *const OpenedBackup, target_dir: []const u8) !StagedRestore {
     const io = std.Io.Threaded.global_single_threaded.io();
     const target = std.mem.trimEnd(u8, target_dir, "/");
     if (target.len == 0) return error.InvalidRestoreTarget;
@@ -892,10 +1231,14 @@ pub fn stageRestore(allocator: std.mem.Allocator, archive: []const u8, target_di
     // error-policy: A — best-effort removal of our own staging dir on failure.
     errdefer std.Io.Dir.cwd().deleteTree(io, staging) catch {};
 
-    const syncs = try writeArchiveTree(allocator, staging, archive, true);
-    const stats = try verifyRestoredArchive(allocator, staging, archive);
+    // SONNY-6300, SONNY-6956: on disk before this returns, every file and
+    // directory synced once after all are written. Files are created 0600: the
+    // archive keeps no modes, and one written before SONNY-6299 holds key
+    // material.
+    const syncs = try backup.content.extract(staging, true);
+    try backup.content.verify(staging);
 
-    return .{ .allocator = allocator, .staging_dir = staging, .target_dir = target_owned, .stats = stats, .syncs = syncs };
+    return .{ .allocator = allocator, .staging_dir = staging, .target_dir = target_owned, .stats = backup.stats(), .syncs = syncs };
 }
 
 // CANARY: REQ=REQ-SONNY-6348-READONLY-RESTORE-CHECKS; FEATURE="Backup Restore"; ASPECT=ChecksOnThrowawayCopy; STATUS=TESTED; TEST=tests/test_sonny6348_readonly_restore_checks_registry.zig; OWNER=storage; UPDATED=2026-11-12
@@ -921,9 +1264,9 @@ pub const ProbeCopy = struct {
     }
 };
 
-/// Write `archive` into a new mode-0700 directory `<target_dir>.probe-<random>`
+/// Write `backup` into a new mode-0700 directory `<target_dir>.probe-<random>`
 /// beside the restore target (`ProbeCopy`).
-pub fn writeProbeCopy(allocator: std.mem.Allocator, archive: []const u8, target_dir: []const u8) !ProbeCopy {
+pub fn writeProbeCopy(allocator: std.mem.Allocator, backup: *const OpenedBackup, target_dir: []const u8) !ProbeCopy {
     const io = std.Io.Threaded.global_single_threaded.io();
     const target = std.mem.trimEnd(u8, target_dir, "/");
     var rnd: [8]u8 = undefined;
@@ -934,7 +1277,7 @@ pub fn writeProbeCopy(allocator: std.mem.Allocator, archive: []const u8, target_
     try std.Io.Dir.cwd().createDir(io, dir, dir_perms);
     // error-policy: A — best-effort removal of our own throwaway copy on failure.
     errdefer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
-    _ = try writeArchiveTree(allocator, dir, archive, false);
+    _ = try backup.content.extract(dir, false);
     return .{ .allocator = allocator, .dir = dir };
 }
 
@@ -943,6 +1286,28 @@ pub const RestoredGraph = struct {
     name: []u8,
     nodes: u64,
     edges: u64,
+    /// Its pages that cannot be read: what they held is lost.
+    damaged_pages: u64 = 0,
+    /// Why the storage engine refuses to open it; the counts are then 0.
+    refused: ?anyerror = null,
+    /// The schema catalog knows another graph of this name, so it is from
+    /// before this one was made.
+    older_catalog: bool = false,
+
+    pub fn isDamaged(self: RestoredGraph) bool {
+        return self.damaged_pages > 0 or self.refused != null;
+    }
+
+    /// `graph 'g': 3 nodes, 2 edges`, or that it is damaged and how.
+    pub fn format(self: RestoredGraph, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.refused) |err|
+            try w.print("graph '{s}' is damaged and cannot be opened ({t})", .{ self.name, err })
+        else if (self.damaged_pages > 0)
+            try w.print("graph '{s}' is damaged: {d} of its pages cannot be read ({d} nodes, {d} edges)", .{ self.name, self.damaged_pages, self.nodes, self.edges })
+        else
+            try w.print("graph '{s}': {d} nodes, {d} edges", .{ self.name, self.nodes, self.edges });
+        if (self.older_catalog) try w.writeAll(" (WARNING: the backup's schema catalog is older than this graph and knows another one of its name: check its indexes and constraints)");
+    }
 };
 
 pub fn freeRestoredGraphs(allocator: std.mem.Allocator, graphs: []RestoredGraph) void {
@@ -952,84 +1317,210 @@ pub fn freeRestoredGraphs(allocator: std.mem.Allocator, graphs: []RestoredGraph)
 
 /// Open the restored store in `dir` as a server would (its own storage
 /// adapter, never the process-global one, so a running server can call it)
-/// and count every graph's nodes and edges from its storage engine. Fails
-/// if any graph in the restored registry cannot be opened. Shared by
-/// `geode restore` and the server restore (SONNY-6280, SONNY-6288).
-// CANARY: REQ=REQ-BACKUP-RESTORE-003; FEATURE="Backup Restore"; ASPECT=OpenAndCountRestoredStore; STATUS=TESTED; TEST=tests/test_sonny6288_server_restore_target.zig; OWNER=storage; UPDATED=2026-11-11
+/// and count every graph's nodes and edges from its storage engine, then check
+/// the pages it left (`backup_pages`; after the open, so that a page a crash
+/// tore is repaired). A damaged graph is reported, not refused: the others are
+/// whole. Only `__geode_security` must be sound. Shared by `geode restore` and
+/// the server restore (SONNY-6280, SONNY-6288).
+// CANARY: REQ=REQ-BACKUP-RESTORE-003; FEATURE="Backup Restore"; ASPECT=OpenAndCountRestoredStore; STATUS=TESTED; TEST=tests/test_sonny6288_server_restore_target.zig; OWNER=storage; UPDATED=2026-12-23
 pub fn countRestoredStore(allocator: std.mem.Allocator, dir: []const u8) ![]RestoredGraph {
-    const adapter = try graph_store.openDetachedAdapter(allocator, dir);
-    defer adapter.deinit();
-
-    const names = try adapter.listGraphNames(allocator);
-    defer {
-        for (names) |n| allocator.free(n);
-        allocator.free(names);
-    }
-
     var out: std.ArrayList(RestoredGraph) = .empty;
     errdefer {
         for (out.items) |g| allocator.free(g.name);
         out.deinit(allocator);
     }
-    for (names) |name| {
-        const nodes = try adapter.nodeCount(name);
-        const edges = try adapter.edgeCount(name);
-        const name_owned = try allocator.dupe(u8, name);
-        errdefer allocator.free(name_owned);
-        try out.append(allocator, .{ .name = name_owned, .nodes = nodes, .edges = edges });
+    var uuids: std.ArrayList(?[16]u8) = .empty;
+    defer uuids.deinit(allocator);
+    var check = blk: {
+        const adapter = try graph_store.openDetachedAdapter(allocator, dir);
+        defer adapter.deinit();
+        try countGraphs(allocator, dir, adapter, &out, &uuids);
+        break :blk try PageCheck.init(allocator, adapter.config);
+    };
+    defer check.deinit();
+    try check.directory(dir);
+    for (out.items, uuids.items) |*g, uuid| {
+        if (uuid) |id| g.damaged_pages = check.pagesOf(id);
+        if (!g.isDamaged()) continue;
+        log.err("restored graph is damaged", &.{
+            Attr.string("graph", g.name),
+            Attr.uint("pages", g.damaged_pages),
+            Attr.string("error", if (g.refused) |err| @errorName(err) else ""),
+        });
+        // Users, grants and policies: nothing may be missing from them.
+        if (std.mem.eql(u8, g.name, graph_store.SECURITY_GRAPH_NAME)) return error.RestoredSecurityGraphDamaged;
     }
     return out.toOwnedSlice(allocator);
+}
+
+fn countGraphs(allocator: std.mem.Allocator, dir: []const u8, adapter: *geode.graph_storage_adapter.StorageAdapter, out: *std.ArrayList(RestoredGraph), uuids: *std.ArrayList(?[16]u8)) !void {
+    var older: std.ArrayList([16]u8) = .empty;
+    defer older.deinit(allocator);
+    requireGraphsAgree(allocator, dir, adapter, &older) catch |err| return if (err == error.GraphsDisagree) error.RestoredGraphsDisagree else err;
+    const names = try adapter.listGraphNames(allocator);
+    defer {
+        for (names) |n| allocator.free(n);
+        allocator.free(names);
+    }
+    try out.ensureUnusedCapacity(allocator, names.len);
+    try uuids.ensureUnusedCapacity(allocator, names.len);
+    for (names) |name| {
+        var g: RestoredGraph = .{ .name = try allocator.dupe(u8, name), .nodes = 0, .edges = 0 };
+        errdefer allocator.free(g.name);
+        if (adapter.nodeCount(name)) |nodes| {
+            g.nodes = nodes;
+            g.edges = try adapter.edgeCount(name);
+        } else |err| switch (err) {
+            // Of this machine, not of the graph.
+            error.OutOfMemory, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.ThreadQuotaExceeded, error.NoSpaceLeft, error.DiskQuota => return err,
+            else => g.refused = err,
+        }
+        if (adapter.registeredGraphUuid(name)) |uuid| for (older.items) |id| if (std.mem.eql(u8, &id, &uuid)) {
+            g.older_catalog = true;
+        };
+        out.appendAssumeCapacity(g);
+        uuids.appendAssumeCapacity(adapter.registeredGraphUuid(name));
+    }
 }
 
 /// The newest full backup in `backup_dir/metadata.json` taken at or before
 /// `target_time` (epoch ms). Reads only. Caller owns the returned path.
 // CANARY: REQ=REQ-PITR-GS-001; FEATURE="Point-in-Time Recovery"; ASPECT=SnapshotSelection; STATUS=TESTED; TEST=tests/test_sonny6280_cli_restore_writes_data.zig; OWNER=backup; UPDATED=2026-11-11
 pub fn selectPointInTimeBackup(allocator: std.mem.Allocator, backup_dir: []const u8, target_time: i64) ![]u8 {
-    return selectPointInTimeBackupIn(allocator, &.{backup_dir}, target_time);
+    var passed_over: PassedOver = .empty;
+    defer passed_over.deinit(allocator);
+    return selectPointInTimeBackupIn(allocator, &.{backup_dir}, target_time, &passed_over);
 }
 
 /// `selectPointInTimeBackup` across several backup directories (a server's
 /// own and the pre-SONNY-6299 ./server_backups): the newest full backup at
 /// or before `target_time` in any of them. A directory without
 /// metadata.json is skipped; with none at all, error.BackupMetadataNotFound.
-pub fn selectPointInTimeBackupIn(allocator: std.mem.Allocator, backup_dirs: []const []const u8, target_time: i64) ![]u8 {
-    var chosen: ?BackupMetadata = null;
-    var chosen_dir: []const u8 = "";
+/// Newer entries whose file is gone are passed over and named.
+pub fn selectPointInTimeBackupIn(allocator: std.mem.Allocator, backup_dirs: []const []const u8, target_time: i64, passed_over: *PassedOver) ![]u8 {
+    const paths = try pointInTimeBackupsIn(allocator, backup_dirs, target_time);
+    defer freePaths(allocator, paths);
+    for (paths) |path| {
+        std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), path, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                try passOver(allocator, passed_over, path, error.BackupFileNotFound);
+                continue;
+            },
+            else => return err,
+        };
+        return allocator.dupe(u8, path);
+    }
+    return error.BackupNotFound;
+}
+
+/// The listed backups newer than the one restored, each with why it was not
+/// taken, as text for the answer.
+pub const PassedOver = std.ArrayList(u8);
+
+fn passOver(allocator: std.mem.Allocator, into: *PassedOver, path: []const u8, why: anyerror) !void {
+    const reason = if (why == error.BackupFileNotFound) "its file is missing" else "this server's key does not open it, or it was changed or damaged";
+    log.warn("a restore passed over a newer backup", &.{
+        Attr.string("backup", path),
+        Attr.string("reason", reason),
+        Attr.string("error", @errorName(why)),
+    });
+    try into.print(allocator, "{s}{s} ({s})", .{ if (into.items.len == 0) "" else ", ", std.fs.path.basename(path), reason });
+}
+
+fn freePaths(allocator: std.mem.Allocator, paths: []const []u8) void {
+    for (paths) |p| allocator.free(p);
+    allocator.free(paths);
+}
+
+/// What `selectPointInTimeBackupIn` chooses from, newest first and never empty.
+/// Another program, or another server that shares the directory, may have
+/// deleted the file of an entry.
+fn pointInTimeBackupsIn(allocator: std.mem.Allocator, backup_dirs: []const []const u8, target_time: i64) ![][]u8 {
+    const Found = struct {
+        entry: BackupMetadata,
+        dir: []const u8,
+
+        fn newer(_: void, x: @This(), y: @This()) bool {
+            return x.entry.timestamp > y.entry.timestamp;
+        }
+    };
+    var found: std.ArrayList(Found) = .empty;
+    defer found.deinit(allocator);
     var any_metadata = false;
     for (backup_dirs) |backup_dir| {
-        const metadata_path = try std.fmt.allocPrint(allocator, "{s}/metadata.json", .{backup_dir});
-        defer allocator.free(metadata_path);
-
         const io_pt = std.Io.Threaded.global_single_threaded.io();
-        const file = std.Io.Dir.cwd().openFile(io_pt, metadata_path, .{ .mode = .read_only }) catch |err| switch (err) {
+        var dir = std.Io.Dir.cwd().openDir(io_pt, backup_dir, .{}) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
-        defer file.close(io_pt);
-        any_metadata = true;
-
-        const file_len = try file.length(io_pt);
-        if (file_len > 2 * 1024 * 1024) return error.OutOfMemory;
-        const data = try allocator.alloc(u8, @intCast(file_len));
-        defer allocator.free(data);
-        _ = try file.readPositionalAll(io_pt, data, 0);
-
-        const parsed = try std.json.parseFromSlice([]BackupMetadata, allocator, data, .{});
+        defer dir.close(io_pt);
+        const parsed = registry.read(allocator, dir) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
         defer parsed.deinit();
+        any_metadata = true;
 
         for (parsed.value) |entry| {
             if (entry.backup_type != .full) continue;
             if (entry.timestamp > target_time) continue;
-            if (chosen == null or entry.timestamp > chosen.?.timestamp) {
-                chosen = entry;
-                chosen_dir = backup_dir;
-            }
+            try found.append(allocator, .{ .entry = entry, .dir = backup_dir });
         }
     }
     if (!any_metadata) return error.BackupMetadataNotFound;
+    if (found.items.len == 0) return error.BackupNotFound;
+    std.mem.sort(Found, found.items, {}, Found.newer);
 
-    const selected = chosen orelse return error.BackupNotFound;
-    return std.fmt.allocPrint(allocator, "{s}/full_{x}.backup", .{ chosen_dir, selected.backup_id });
+    var paths: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (paths.items) |p| allocator.free(p);
+        paths.deinit(allocator);
+    }
+    try paths.ensureTotalCapacity(allocator, found.items.len);
+    for (found.items) |f| {
+        var name: [32]u8 = undefined;
+        paths.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s}/{s}", .{ f.dir, registry.fileName(&name, f.entry.backup_id) }));
+    }
+    return paths.toOwnedSlice(allocator);
+}
+
+/// Where a restore goes: `at`, or a new directory beside a data directory,
+/// named after the backup and the time.
+pub const RestorePlace = union(enum) { at: []const u8, beside: []const u8 };
+
+// CANARY: REQ=REQ-AUDIT-BACKUP-OPENABLE; FEATURE="Backup Restore"; ASPECT=NewestThisServerOpens; STATUS=TESTED; TEST=tests/test_audit_access_backup.zig; OWNER=storage; UPDATED=2026-12-23
+/// `restoreBackupInto` of the newest backup taken at or before `target_time`
+/// that is there and that `opts` can open. One whose file is missing, or that
+/// is sealed or encrypted under another key (another server's in a shared
+/// directory), is passed over; `passed_over` names each, also when the restore
+/// fails. A backup whose sealed or encrypted part was changed looks the same.
+/// Any other failure ends the restore. When none can be opened, the first
+/// one's error.
+pub fn restoreNewest(allocator: std.mem.Allocator, backup_dirs: []const []const u8, target_time: i64, place: RestorePlace, opts: RestoreOptions, passed_over: *PassedOver) !SideRestore {
+    const paths = try pointInTimeBackupsIn(allocator, backup_dirs, target_time);
+    defer freePaths(allocator, paths);
+    var first: ?anyerror = null;
+    for (paths) |path| {
+        try request_check.again();
+        const name = std.fs.path.basename(path);
+        const target = switch (place) {
+            .at => |dir| try allocator.dupe(u8, dir),
+            .beside => |live| try std.fmt.allocPrint(allocator, "{s}.restored-{s}-{d}", .{ live, name["full_".len .. name.len - ".backup".len], compat_milliTimestamp() }),
+        };
+        defer allocator.free(target);
+        if (place == .beside) {
+            if (std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), target, .{})) |_| return error.RestoreTargetNotEmpty else |_| {}
+        }
+        return restoreBackupInto(allocator, path, target, opts) catch |err| switch (err) {
+            error.BackupFileNotFound, error.AuthChainVerificationFailed, error.DecryptionFailed, error.MissingEncryptionKey => {
+                if (first == null and err != error.BackupFileNotFound) first = err;
+                try passOver(allocator, passed_over, path, err);
+                continue;
+            },
+            else => return err,
+        };
+    }
+    return first orelse error.BackupNotFound;
 }
 
 /// A restore written into a new (or empty) directory and verified
@@ -1045,6 +1536,8 @@ pub const SideRestore = struct {
     graphs: []RestoredGraph,
     /// Key material the archive held (an archive from before SONNY-6299).
     key_material: KeyMaterial = .{},
+    /// The backup says that it was made of damaged files.
+    of_damaged: bool = false,
     /// `RestoreOptions.hmac_key_from`'s `.geode_hmac_key` was copied in.
     copied_hmac_key: bool = false,
 
@@ -1126,7 +1619,7 @@ fn hasAuthRecords(graphs: []const RestoredGraph) bool {
 // CANARY: REQ=REQ-BACKUP-RESTORE-003; FEATURE="Backup Restore"; ASPECT=StagedVerifiedRestore; STATUS=TESTED; TEST=tests/test_sonny6300_staged_restore_paths.zig; OWNER=storage; UPDATED=2026-11-12
 /// Restore the backup file `backup_path` into `target_dir`, which must not
 /// exist or be empty. Same sequence as `geode restore` (SONNY-6280): decode
-/// and verify the backup (`readBackupFile`), write it into a mode-0700
+/// and verify the backup (`openBackupFile`), write it into a mode-0700
 /// staging directory beside the target, synced, and compare it byte for byte
 /// with the archive (`stageRestore`); open a throwaway copy of it as a store
 /// and count every graph (`writeProbeCopy`, `countRestoredStore`), verify its
@@ -1135,15 +1628,15 @@ fn hasAuthRecords(graphs: []const RestoredGraph) bool {
 /// files plus the copied HMAC key file (SONNY-6348). Any failure leaves
 /// neither the target nor the staging or check copies behind.
 pub fn restoreBackupInto(allocator: std.mem.Allocator, backup_path: []const u8, target_dir: []const u8, opts: RestoreOptions) !SideRestore {
-    var decoded = try readBackupFile(allocator, backup_path, opts.enc_key);
-    defer decoded.deinit(allocator);
-    const key_material = try archiveKeyMaterial(decoded.archive);
+    var opened = try openBackupFile(allocator, backup_path, opts.enc_key, target_dir);
+    defer opened.deinit();
+    const key_material = archiveKeyMaterial(opened.content.entries);
 
-    RestoreObserver.report(opts.observer, .{ .phase = .extracting, .total_files = decoded.stats.files });
-    var staged = try stageRestore(allocator, decoded.archive, target_dir);
+    RestoreObserver.report(opts.observer, .{ .phase = .extracting, .total_files = opened.stats().files });
+    var staged = try stageRestore(allocator, &opened, target_dir);
     RestoreObserver.report(opts.observer, .{ .phase = .verifying_store, .completed_files = staged.stats.files, .total_files = staged.stats.files });
     defer staged.deinit();
-    var probe = try writeProbeCopy(allocator, decoded.archive, staged.target_dir);
+    var probe = try writeProbeCopy(allocator, &opened, staged.target_dir);
     defer probe.deinit();
 
     // SONNY-6299: backups no longer hold `.geode_hmac_key`. A server
@@ -1183,6 +1676,8 @@ pub fn restoreBackupInto(allocator: std.mem.Allocator, backup_path: []const u8, 
     errdefer allocator.free(path_owned);
 
     RestoreObserver.report(opts.observer, .{ .phase = .syncing, .completed_files = staged.stats.files, .total_files = staged.stats.files });
+    request_check.testPause("restore-staged");
+    try request_check.again(); // the staged copy goes with `staged`
     try staged.commit();
     RestoreObserver.report(opts.observer, .{ .phase = .completed, .completed_files = staged.stats.files, .total_files = staged.stats.files });
 
@@ -1193,158 +1688,36 @@ pub fn restoreBackupInto(allocator: std.mem.Allocator, backup_path: []const u8, 
         .stats = staged.stats,
         .graphs = graphs,
         .key_material = key_material,
+        .of_damaged = opened.header.damaged != 0,
         .copied_hmac_key = copied_hmac_key,
     };
 }
 
 // CANARY: REQ=REQ-BACKUP-RESTORE-003; FEATURE="Backup Restore"; ASPECT=ServerRestoreBesideDataDir; STATUS=TESTED; TEST=tests/test_sonny6288_server_restore_target.zig; OWNER=storage; UPDATED=2026-11-12
 /// Restore the newest backup in `backup_dirs` taken at or before
-/// `target_time` into a NEW directory beside `live_data_dir`, named
+/// `target_time` that this server can open (`restoreNewest`) into a NEW directory beside `live_data_dir`, named
 /// `<live_data_dir>.restored-<backup id>-<ms>` (SONNY-6288), through
 /// `restoreBackupInto` with the live directory's HMAC key file and
 /// `verify_auth`. The live data directory is never written: a running server
 /// cannot swap its store under open engines, so the caller tells the
 /// operator to restart on the result. A backup sealed under another key
 /// fails (error.AuthChainVerificationFailed) and leaves nothing behind.
-pub fn restoreBesideDataDir(allocator: std.mem.Allocator, backup_dirs: []const []const u8, live_data_dir: []const u8, target_time: i64, verify_auth: StagedAuthVerifier) !SideRestore {
+pub fn restoreBesideDataDir(allocator: std.mem.Allocator, backup_dirs: []const []const u8, live_data_dir: []const u8, target_time: i64, verify_auth: StagedAuthVerifier, passed_over: *PassedOver) !SideRestore {
     const live = std.mem.trimEnd(u8, live_data_dir, "/");
     const base = std.fs.path.basename(live);
     if (live.len == 0 or base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) {
         return error.InvalidRestoreTarget;
     }
-
-    const backup_path = try selectPointInTimeBackupIn(allocator, backup_dirs, target_time);
-    defer allocator.free(backup_path);
-
-    const backup_name = std.fs.path.basename(backup_path);
-    const id_hex = if (std.mem.startsWith(u8, backup_name, "full_") and std.mem.endsWith(u8, backup_name, ".backup"))
-        backup_name["full_".len .. backup_name.len - ".backup".len]
-    else
-        "backup";
-    const target = try std.fmt.allocPrint(allocator, "{s}.restored-{s}-{d}", .{ live, id_hex, compat_milliTimestamp() });
-    defer allocator.free(target);
-    if (std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), target, .{})) |_| {
-        return error.RestoreTargetNotEmpty;
-    } else |_| {}
-
-    return restoreBackupInto(allocator, backup_path, target, .{ .hmac_key_from = live, .verify_auth = verify_auth });
+    return restoreNewest(allocator, backup_dirs, target_time, .{ .beside = live }, .{ .hmac_key_from = live, .verify_auth = verify_auth }, passed_over);
 }
 
-/// Result of compressData: the compressed payload plus the compression type
-/// that was ACTUALLY applied to it. The caller MUST persist `effective` into
-/// the backup header, never the requested type. Recording the requested type
-/// while storing raw bytes was GAP-0862: it produced backups that could not
-/// be restored (decompress saw raw bytes -> error.BadMagic).
-///
-/// GAP-0880: `.gzip` now has a real encoder (stdlib DEFLATE,
-/// `std.compress.flate.Compress` with the gzip container). `.zstd`/`.lz4`
-/// have no encoder in this toolchain and are rejected with
-/// `error.UnsupportedCompression` instead of silently falling back — a
-/// caller that asked for zstd must never receive a raw artifact labeled
-/// as anything it didn't get.
-const CompressResult = struct {
-    data: []u8,
-    effective: CompressionType,
-};
+pub const max_unpacked_env = "GEODE_BACKUP_MAX_UNPACKED_BYTES";
 
-// CANARY: REQ=REQ-BACKUP-COMPRESS-001; FEATURE="BackupGzipCompression"; ASPECT=Storage; STATUS=TESTED; TEST=tests/test_gap0880_backup_upload.zig; OWNER=storage; UPDATED=2026-06-10
-fn compressData(data: []const u8, compression: CompressionType, allocator: std.mem.Allocator) !CompressResult {
-    switch (compression) {
-        .none => return .{ .data = try allocator.dupe(u8, data), .effective = .none },
-        .gzip => {
-            var out: std.Io.Writer.Allocating = try .initCapacity(allocator, 4096);
-            defer out.deinit();
-
-            const window = try allocator.alloc(u8, std.compress.flate.max_window_len);
-            defer allocator.free(window);
-
-            var compress: std.compress.flate.Compress = try .init(&out.writer, window, .gzip, .default);
-            try compress.writer.writeAll(data);
-            try compress.finish();
-
-            return .{ .data = try out.toOwnedSlice(), .effective = .gzip };
-        },
-        .zstd, .lz4 => {
-            log.err("requested compression codec has no encoder", &.{
-                Attr.string("requested", @tagName(compression)),
-                Attr.string("supported", "none, gzip"),
-            });
-            return error.UnsupportedCompression;
-        },
-    }
-}
-
-fn decompressData(data: []const u8, compression: CompressionType, allocator: std.mem.Allocator) ![]u8 {
-    switch (compression) {
-        .none => return allocator.dupe(u8, data),
-        .gzip => {
-            var out: std.Io.Writer.Allocating = .init(allocator);
-            defer out.deinit();
-            var in: std.Io.Reader = .fixed(data);
-            var flate_stream: std.compress.flate.Decompress = .init(&in, .gzip, &.{});
-            _ = flate_stream.reader.streamRemaining(&out.writer) catch |err| return err;
-            return try out.toOwnedSlice();
-        },
-        .zstd => {
-            // Decompress-only support: no zstd encoder exists in this
-            // toolchain, but restore must still read any artifact whose
-            // header honestly records `.zstd`.
-            var out: std.Io.Writer.Allocating = .init(allocator);
-            defer out.deinit();
-            var in: std.Io.Reader = .fixed(data);
-            var zstd_stream: std.compress.zstd.Decompress = .init(&in, &.{}, .{});
-            _ = zstd_stream.reader.streamRemaining(&out.writer) catch |err| return err;
-            return try out.toOwnedSlice();
-        },
-        .lz4 => return error.UnsupportedCompression,
-    }
-}
-
-fn encryptData(data: []const u8, key: [32]u8, allocator: std.mem.Allocator) ![]u8 {
-    const NonceSize = 12;
-    const TagSize = 16;
-
-    var nonce: [NonceSize]u8 = undefined;
-    try cb.Csprng.bytes(&nonce);
-
-    var tag: [TagSize]u8 = undefined;
-    const ciphertext = try allocator.alloc(u8, data.len);
-    errdefer allocator.free(ciphertext);
-
-    try cb.Aead.seal(.aes_256_gcm, &key, &nonce, "", data, ciphertext, &tag);
-
-    const result = try allocator.alloc(u8, NonceSize + TagSize + data.len);
-    @memcpy(result[0..NonceSize], &nonce);
-    @memcpy(result[NonceSize .. NonceSize + TagSize], &tag);
-    @memcpy(result[NonceSize + TagSize ..], ciphertext);
-
-    allocator.free(ciphertext);
-    return result;
-}
-
-fn decryptData(data: []const u8, key: [32]u8, allocator: std.mem.Allocator) ![]u8 {
-    const NonceSize = 12;
-    const TagSize = 16;
-    const Overhead = NonceSize + TagSize;
-
-    if (data.len < Overhead) return error.InvalidEncryptedData;
-
-    var nonce: [NonceSize]u8 = undefined;
-    @memcpy(&nonce, data[0..NonceSize]);
-
-    var tag: [TagSize]u8 = undefined;
-    @memcpy(&tag, data[NonceSize .. NonceSize + TagSize]);
-
-    const ciphertext = data[Overhead..];
-
-    const plaintext = try allocator.alloc(u8, ciphertext.len);
-    errdefer allocator.free(plaintext);
-
-    // The errdefer above frees `plaintext`; freeing it here too was a double
-    // free that crashed every restore with the wrong key (SONNY-6280).
-    cb.Aead.open(.aes_256_gcm, &key, &nonce, "", ciphertext, &tag, plaintext) catch return error.DecryptionFailed;
-
-    return plaintext;
+/// ST-7: the most a backup may unpack to, as the operator says; null when
+/// nothing is said.
+fn maxUnpackedBytes() !?u64 {
+    const raw = std.c.getenv(max_unpacked_env) orelse return null;
+    return std.fmt.parseInt(u64, std.mem.span(raw), 10) catch error.InvalidBackupMaxUnpackedBytes;
 }
 
 fn computeChecksum(data: []const u8) u64 {

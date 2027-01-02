@@ -226,6 +226,8 @@ test "SONNY-6377 item 4: policy_count and list_deny_policies with no filter engi
 // 5. user_attribute_store.setAttribute under allocation failure
 // ---------------------------------------------------------------------------
 
+const StoredAttribute = struct { key: []const u8, value: []const u8 };
+
 test "SONNY-6377 item 5: setAttribute leaves no half-built entry and keeps the old value when an allocation fails" {
     attr_store.resetForTesting(testing.allocator);
     // The old value of an existing attribute.
@@ -244,13 +246,13 @@ test "SONNY-6377 item 5: setAttribute leaves no half-built entry and keeps the o
         if (new_result) |_| {} else |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             failures += 1;
-            if (attr_store.get(name)) |attrs| {
-                // Only a fully built, empty entry may remain.
-                if (attrs.count() != 0) {
-                    std.debug.print("fail_index {d}: a failed setAttribute left an entry whose attribute map is undefined (count {d})\n", .{ fail_index, attrs.count() });
-                    attr_store.setAllocatorForTesting(testing.allocator);
-                    return error.HalfBuiltEntry;
-                }
+            // Only a fully built, empty entry may remain.
+            const left = try attr_store.snapshotEntries(testing.allocator, name, StoredAttribute);
+            defer testing.allocator.free(left);
+            if (left.len != 0) {
+                std.debug.print("fail_index {d}: a failed setAttribute left an entry whose attribute map is undefined (count {d})\n", .{ fail_index, left.len });
+                attr_store.setAllocatorForTesting(testing.allocator);
+                return error.HalfBuiltEntry;
             }
         }
         const probe = try testing.allocator.dupe(u8, name);
@@ -258,8 +260,9 @@ test "SONNY-6377 item 5: setAttribute leaves no half-built entry and keeps the o
         @memset(name, '#');
         testing.allocator.free(name);
         if (new_result) |_| {
-            const attrs = attr_store.get(probe) orelse return error.SetAttributeLost;
-            try testing.expectEqualStrings("eng", attrs.get("dept").?);
+            const v = try attr_store.copyValue(testing.allocator, probe, "dept") orelse return error.SetAttributeLost;
+            defer testing.allocator.free(v);
+            try testing.expectEqualStrings("eng", v);
         } else |_| {}
 
         // Replacing an existing attribute: a failure keeps the old value.
@@ -270,12 +273,12 @@ test "SONNY-6377 item 5: setAttribute leaves no half-built entry and keeps the o
             try attr_store.setAttribute(testing.allocator, "keep6377", "dept", "eng");
         } else |err| {
             try testing.expectEqual(error.OutOfMemory, err);
-            const attrs = attr_store.get("keep6377") orelse return error.UserEntryLost;
-            const v = attrs.get("dept") orelse {
+            const v = try attr_store.copyValue(testing.allocator, "keep6377", "dept") orelse {
                 std.debug.print("fail_index {d}: a failed replacement removed the old value\n", .{fail_index});
                 attr_store.setAllocatorForTesting(testing.allocator);
                 return error.OldValueLost;
             };
+            defer testing.allocator.free(v);
             try testing.expectEqualStrings("eng", v);
         }
     }

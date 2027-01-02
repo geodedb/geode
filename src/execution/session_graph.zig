@@ -57,9 +57,17 @@ pub fn refuseReserved(graph: []const u8) error{ReservedGraphName}!void {
 /// on it, whether or not anything has been stored in it yet.
 pub fn exists(catalog: *catalog_mod.Catalog, graph: []const u8) bool {
     if (std.mem.eql(u8, graph, graph_store.DEFAULT_GRAPH_NAME)) return true;
-    if (catalog.hasGraph(graph)) return true;
+    if (catalog.hasGraph(graph)) return !lost(catalog, graph);
     const store = graph_store.getCurrentGlobalStore() orelse return false;
     return store.graphExists(graph);
+}
+
+/// The catalog lists `graph` and the store on disk has no such graph (a
+/// damaged or badly restored data directory). It read as an empty graph.
+fn lost(catalog: *catalog_mod.Catalog, graph: []const u8) bool {
+    if (graph_store.getGlobalAdapter() == null or !catalog.hasGraph(graph)) return false;
+    const store = graph_store.getCurrentGlobalStore() orelse return false;
+    return !store.graphExists(graph);
 }
 
 // CANARY: REQ=REQ-SONNY-2775-SESSION-GRAPH-GATE; FEATURE="GraphRBACEnforcement"; ASPECT=MayBind; STATUS=TESTED; TEST=tests/test_sonny2775_session_graph_gate.zig; OWNER=security; UPDATED=2026-09-26
@@ -85,6 +93,7 @@ pub fn mayBind(principal: ?*const principal_mod.Principal, graph: []const u8) bo
 }
 
 // CANARY: REQ=REQ-SEC-DEFAULT-ROLE-FAIL-CLOSED; FEATURE="FailClosedDefaultRole"; ASPECT=ProgramGraphGate; STATUS=TESTED; TEST=tests/test_default_role_fail_closed.zig; OWNER=security; UPDATED=2026-10-11
+// CANARY: REQ=REQ-AUDIT-I-2-BOUND-GRAPH-RECHECK; FEATURE="GraphRBACEnforcement"; ASPECT=StatementOnBoundGraph; STATUS=TESTED; TEST=tests/test_audit_access_review.zig; OWNER=security; UPDATED=2026-12-22
 // CANARY: REQ=REQ-SEC-PER-GRAPH-GRANTS; FEATURE="PerGraphGrants"; ASPECT=ProgramReadGate; STATUS=TESTED; TEST=tests/test_per_graph_grants.zig; OWNER=security; UPDATED=2026-10-11
 /// The QUIC and gRPC handlers' read gate. May `principal` run a program
 /// whose statements touch the data of the graphs `programReadGraphList`
@@ -105,6 +114,11 @@ pub fn mayBind(principal: ?*const principal_mod.Principal, graph: []const u8) bo
 /// `bind_graph` decides; the security DDL) passes. A data change passes
 /// this gate too, on the graph it changes: it reads that graph. Writes are
 /// gated separately, by `gps.changePermittedOn`.
+///
+/// On `start_graph` the principal must also still be allowed to bind it
+/// (`mayBind`): a session kept its graph, for reads and writes, after the
+/// grant it was bound under was revoked. Both answers are cached until a
+/// grant or policy changes.
 pub fn programReadPermitted(
     allocator: std.mem.Allocator,
     principal: *const principal_mod.Principal,
@@ -118,6 +132,47 @@ pub fn programReadPermitted(
     defer allocator.free(graphs);
     for (graphs) |g| {
         if (!gps.graphReadPermitted(allocator, principal, g)) return false;
+        if (std.mem.eql(u8, g, start_graph) and !mayBind(principal, g)) return false;
+    }
+    return true;
+}
+
+// CANARY: REQ=REQ-AUDIT-I-4-RESULT-RECHECK; FEATURE="GraphRBACEnforcement"; ASPECT=ResultGraphs; STATUS=TESTED; TEST=tests/test_audit_access_review.zig; OWNER=security; UPDATED=2026-12-22
+/// I-4: the graphs the result of `program` reads (`programReadPermitted`'s
+/// list; none for a program that reads no store), copied for the result's
+/// life. `freeResultGraphs` frees them.
+pub fn resultGraphs(
+    allocator: std.mem.Allocator,
+    program: *const ast.Program,
+    analysis: *const query_traits.ProgramAnalysis,
+    start_graph: []const u8,
+    home_graph: []const u8,
+) ![]const []const u8 {
+    if (analysis.kind == .rows and analysis.is_store_free and query_traits.restOfProgramIsNoop(analysis, start_graph)) return &.{};
+    const names = try query_traits.programReadGraphList(allocator, program, start_graph, home_graph);
+    defer allocator.free(names);
+    const copies = try allocator.alloc([]const u8, names.len);
+    var n: usize = 0;
+    errdefer {
+        for (copies[0..n]) |c| allocator.free(c);
+        allocator.free(copies);
+    }
+    for (names) |name| {
+        copies[n] = try allocator.dupe(u8, name);
+        n += 1;
+    }
+    return copies;
+}
+
+pub fn freeResultGraphs(allocator: std.mem.Allocator, graphs: []const []const u8) void {
+    for (graphs) |g| allocator.free(g);
+    allocator.free(graphs);
+}
+
+/// I-4: may `principal` still read every one of a result's graphs?
+pub fn resultPermitted(allocator: std.mem.Allocator, principal: *const principal_mod.Principal, graphs: []const []const u8) bool {
+    for (graphs) |g| {
+        if (!gps.graphReadPermitted(allocator, principal, g) or !mayBind(principal, g)) return false;
     }
     return true;
 }
@@ -242,6 +297,8 @@ pub fn requireWritable(principal: ?*const principal_mod.Principal, catalog: *cat
     if (!exists(catalog, graph)) return error.GraphNotFound;
 }
 
+pub const lost_graph_message = "The schema catalog lists this graph and the store does not have it: restore it from a backup, or remove it with DROP GRAPH";
+
 /// SONNY-2824: what a HELLO does with the graph a connection names.
 pub const HelloGraph = enum {
     /// Refused: an internal graph, or one the principal may not bind. The
@@ -254,6 +311,9 @@ pub const HelloGraph = enum {
     create,
     /// It does not exist, and the principal may not create it.
     missing,
+    /// The catalog lists it and the store does not have it: refused, not
+    /// created again empty.
+    lost,
 };
 
 // CANARY: REQ=REQ-SONNY-2824-HELLO-GRAPH-GATE; FEATURE="GraphRBACEnforcement"; ASPECT=HelloGate; STATUS=TESTED; TEST=tests/test_sonny2824_hello_graph_gate.zig; OWNER=security; UPDATED=2026-09-27
@@ -269,6 +329,7 @@ pub fn helloGraph(principal: ?*const principal_mod.Principal, catalog: *catalog_
     refuseInternal(graph) catch return .refused;
     if (!mayBind(principal, graph)) return .refused;
     if (exists(catalog, graph)) return .bind;
+    if (lost(catalog, graph)) return .lost;
     if (!maySchema(principal, graph)) return .missing;
     return .create;
 }
@@ -288,6 +349,7 @@ pub fn set(session: *execution.SessionState, graph: ?[]const u8) std.mem.Allocat
     const copy: ?[]const u8 = if (graph) |g| try session.allocator.dupe(u8, g) else null;
     if (session.graph) |old| session.allocator.free(old);
     session.graph = copy;
+    session.graph_chosen = true;
 }
 
 // CANARY: REQ=REQ-SONNY-3350-ROUND16-MINORS; FEATURE="GraphRBACEnforcement"; ASPECT=AuthorizeSnapshotRead; STATUS=TESTED; TEST=tests/test_sonny3350_round16_minors.zig; OWNER=security; UPDATED=2026-09-28

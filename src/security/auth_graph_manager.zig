@@ -66,8 +66,12 @@ fn getEnvVarOwned(allocator: std.mem.Allocator, name: []const u8) error{ Environ
 
 const Allocator = std.mem.Allocator;
 const geode = @import("geode");
+const policy_expression = geode.security.policy_expression;
 const graph_store = geode.graph_store;
 const audit_mod = geode.security.audit;
+const security_unit = geode.security.security_unit;
+pub const record_copies = @import("record_copies.zig");
+pub const reseal_plan = @import("reseal_plan.zig");
 const auth_hmac = @import("auth_lib").hmac;
 const geode_auth = @import("geode_auth");
 const user_storage = @import("user_storage");
@@ -93,17 +97,21 @@ const Attr = logging.Attr;
 const SECURITY_GRAPH_NAME = graph_store.SECURITY_GRAPH_NAME;
 const HAS_ROLE_EDGE = "HAS_ROLE";
 
-// gap0900-read-write-deadlock: upper bound on how long the periodic HMAC
-// verify loop will spend trying to acquire the GLOBAL store EXCLUSIVE lock
-// before it gives up and retries on the next interval. The acquire uses
-// `acquireStoreWriteLockCancelable` (spins on tryLock, never registers a
-// pending writer), so exceeding this bound means the store is continuously
-// busy under shared load (heavy bulk ingest + checkpoint); skipping this
-// round keeps the loop from ever becoming a blocking writer that could wedge
-// the server. 2 s is generous for the brief windows the store lock is free
-// between shared acquires, yet bounded enough that a stuck verify is visible
-// in logs promptly.
-const VERIFY_LOCK_ACQUIRE_BOUND_NS: u64 = 2 * std.time.ns_per_s;
+pub const VerifyRound = enum(u8) { none, passed, mismatch, not_run };
+
+/// How long a reader of the stored security records waits for the security graph:
+/// longer than a checkpoint of this small graph takes on a busy disk.
+pub const SECURITY_READ_WAIT_NS: u64 = 10 * std.time.ns_per_s;
+/// A test shortens it.
+pub var security_read_wait_ns: u64 = SECURITY_READ_WAIT_NS;
+
+/// Test seam: gets each text of a stored record while the chain code still
+/// borrows it from the node cache. Null in production.
+pub var record_text_read_hook: ?*const fn (text: []const u8) void = null;
+
+fn textRead(text: []const u8) void {
+    if (record_text_read_hook) |hook| hook(text);
+}
 const geode_hkdf_config = auth_hmac.HkdfConfig{
     .salt = "geode-auth-hmac-v1",
     .info = "auth-chain-integrity",
@@ -207,6 +215,16 @@ pub const AuthGraphManager = struct {
     /// verifyChain then fails with AuthChainTampered even though no real
     /// tamper occurred.
     seal_mutex: std.Io.Mutex = std.Io.Mutex.init,
+    /// GAP-0959: how the last `runVerifyRound` ended.
+    last_verify_round: std.atomic.Value(VerifyRound) = .init(.none),
+    /// `noteAudit`'s, of the open change. Under `auth_ddl_lock`.
+    audit_entries: std.ArrayList(AuditEntry) = .empty,
+    /// The last chain check found records stored twice alike; `beginChange`
+    /// takes the second ones away. Under `auth_ddl_lock`.
+    identical_copies: bool = false,
+    /// `allRecords` collects here what the checks read.
+    seen: ?*std.ArrayList(SeenRecord) = null,
+    seen_allocator: Allocator = undefined,
 
     const Self = @This();
 
@@ -223,17 +241,25 @@ pub const AuthGraphManager = struct {
     pub fn init(allocator: Allocator, store: *graph_store.GraphStore) !Self {
         var storage = try UserStorageBackend.init(allocator, store);
 
-        // Scan existing users to find max ID
-        var max_id: u64 = 0;
+        errdefer storage.deinit();
+
+        // CANARY: REQ=REQ-AUDIT-I-3-USER-RECORDS; FEATURE="AuthDDLPersistence"; ASPECT=UserIdsUsedOnce; STATUS=TESTED; TEST=tests/test_audit_access_review_unit.zig; OWNER=security; UPDATED=2026-12-22
+        // I-3: past every id ever given out: the stored users', the highest
+        // one the chain root keeps, and those that records left by an
+        // earlier version still name. A new user got a dropped user's id,
+        // and its grants, after a restart.
         var it = storage.userIterator();
-        while (it.next()) |record| {
-            if (record.id > max_id) max_id = record.id;
-        }
+        while (it.next()) |record| storage.last_user_id = @max(storage.last_user_id, record.id);
+        const recorded = try storage.recordedUserIds(allocator, false);
+        defer allocator.free(recorded);
+        for (recorded) |id| if (id < std.math.maxInt(i64)) {
+            storage.last_user_id = @max(storage.last_user_id, id);
+        };
 
         return Self{
             .allocator = allocator,
             .storage = storage,
-            .next_user_id = max_id + 1,
+            .next_user_id = storage.last_user_id + 1,
             .shutdown = std.atomic.Value(bool).init(false),
             .verify_pool = null,
         };
@@ -301,7 +327,10 @@ pub const AuthGraphManager = struct {
         while (!self.shutdown.load(.acquire)) {
             // Sleep in small increments so we can check shutdown flag
             var elapsed: u64 = 0;
-            const target_ns = @as(u64, self.verify_interval_minutes) * 60 * std.time.ns_per_s;
+            const target_ns = if (geode.security.request_check.testMs("auth-check-every")) |ms|
+                @as(u64, ms) * std.time.ns_per_ms
+            else
+                @as(u64, self.verify_interval_minutes) * 60 * std.time.ns_per_s;
             while (elapsed < target_ns and !self.shutdown.load(.acquire)) {
                 {
                     const req = std.os.linux.timespec{ .sec = 1, .nsec = 0 };
@@ -314,75 +343,80 @@ pub const AuthGraphManager = struct {
         }
     }
 
-    /// Run one periodic-verification round: acquire the global store lock,
-    /// verify the HMAC chain, release.  Factored out of `periodicVerifyLoop`
-    /// so the deadlock regression test can drive a single round deterministically
-    /// (the loop's real cadence is in MINUTES).  Returns nothing — failures are
-    /// logged, matching the loop's fire-and-continue contract.
+    /// Run one periodic-verification round and record how it ended
+    /// (`last_verify_round`). Factored out of `periodicVerifyLoop` so tests can
+    /// drive a single round (the loop's real cadence is in MINUTES). Failures
+    /// are logged, matching the loop's fire-and-continue contract.
     ///
-    /// Acquire the EXCLUSIVE write lock before reading graph data.
+    /// GAP-0959: no other statement can make a round fail to run. It took the
+    /// store lock EXCLUSIVE within 2 s or skipped the round, and every read
+    /// held that lock shared, so a client that kept reads overlapping switched
+    /// the tamper detection off. What it reads is the security graph and the
+    /// record maps, so it excludes what changes those: the auth and policy DDL
+    /// (`auth_ddl_lock`), a seal under way (`seal_mutex`) and each write to the
+    /// graph (`holdSecurityGraphForWrite` takes it EXCLUSIVE), by holding the
+    /// graph's lock SHARED, which readers do not keep from it. The store lock is
+    /// held shared, against a restore. Of the structures all graphs share, the
+    /// label index is looked up under its own mutex, and a node is copied out
+    /// of the node cache under the cache's (`getNodePropertyOrError`); an
+    /// evicted node is freed only under its own graph's EXCLUSIVE lock.
     ///
-    /// verifyChain reads label_index (via getNodesByLabel) and node properties
-    /// (via getNodeProperty).  QUIC query handlers hold the SHARED lock
-    /// (lockShared) while executing MERGE statements that call addNodeLabel →
-    /// label_index.getOrPut(), which may rehash and free the old backing array.
-    /// Using acquireStoreLock() (shared) was insufficient: multiple shared-lock
-    /// holders run concurrently, so the verify thread and a query handler could
-    /// still race on label_index.  The exclusive write lock excludes all
-    /// shared-lock holders for the duration of the scan, which fully serialises
-    /// the verify read against any concurrent MERGE writes — preserving the
-    /// tamper detection guarantee.
+    /// gap0900-read-write-deadlock: it never waits for the store lock
+    /// EXCLUSIVE; as a pending writer it wedged ingest and checkpoint.
     ///
-    /// gap0900-read-write-deadlock: we MUST NOT use the blocking
-    /// `acquireStoreWriteLock()` here.  That primitive registers a pending writer
-    /// (Io.RwLock adds the `writer` count BEFORE parking), and
-    /// `lockSharedUncancelable` then refuses every NEW shared acquire until the
-    /// writer wins (writer-fair).  Under a heavy bulk ingest, an ingest worker
-    /// holding a PER-GRAPH shared lock can be blocked here trying to take the
-    /// global store lock SHARED, which prevents it releasing the per-graph lock,
-    /// which prevents the persistence-loop checkpoint (holding the global store
-    /// lock SHARED) from taking the per-graph EXCLUSIVE lock, which keeps the
-    /// global store lock SHARED held forever — so this exclusive acquire never
-    /// completes.  Classic three-actor lock-ordering deadlock that wedges the
-    /// whole server.
-    ///
-    /// `acquireStoreWriteLockCancelable` instead spins on `tryLock`, which only
-    /// succeeds when the lock is fully free and NEVER registers a pending writer.
-    /// A failed attempt leaves the lock state untouched, so concurrent shared
-    /// acquires (ingest + checkpoint) keep flowing and the cycle can never form.
-    /// If we can't grab the exclusive lock within the bound, we skip this verify
-    /// round and retry next interval (logged, never silent) rather than becoming
-    /// a blocking writer.
+    /// A login changes its user's record before it seals the chain, under no
+    /// lock that spans both. A mismatch is therefore checked again before it is
+    /// reported; tampering is still there then.
     // CANARY: REQ=REQ-SONNY-6352-AUTH-READERS-LOCKED; FEATURE="GQL Auth DDL Persistence"; ASPECT=VerifyRoundHoldsAuthDdlLock; STATUS=TESTED; TEST=tests/test_sonny6352_auth_verify_locking.zig; OWNER=security; UPDATED=2026-11-12
     /// SONNY-6352: `verifyChain` reads the role, policy and permission caches
     /// and `graph_grant_nodes`, which the auth DDL changes under
-    /// `auth_ddl_lock` (SONNY-6329). The round holds that lock too, taken
-    /// BEFORE the store lock (the lock order: `auth_ddl_lock` is never taken
-    /// while holding a graph lock). Without it a round racing a GRANT, REVOKE
+    /// `auth_ddl_lock` (SONNY-6329). The round holds that lock too. A
+    /// request may take it while it holds its graph's lock, so a holder never
+    /// waits for a graph's or the store's lock: this one tries for a bounded
+    /// time and gives up, as above. Without it a round racing a GRANT, REVOKE
     /// or role / policy change read the maps mid-change: a rehash under the
     /// iteration, or a count that did not match the records it then read.
     pub fn runVerifyRound(self: *Self) void {
         const ddl_guard = geode.security.auth_ddl_lock.acquire();
         defer ddl_guard.release();
-        const deadline_ns = graph_store.monoNanosNowPub() + VERIFY_LOCK_ACQUIRE_BOUND_NS;
-        graph_store.acquireStoreWriteLockCancelable(deadline_ns) catch |lock_err| {
-            log.warn("Periodic HMAC verification skipped this round: could not acquire exclusive store lock within bound (retrying next interval)", &.{
-                Attr.string("error", @errorName(lock_err)),
-            });
-            return;
-        };
-        const verify_result = self.verifyChain(&self.hmac_key);
-        graph_store.releaseStoreWriteLock();
-        verify_result catch |err| {
-            // SONNY-6598: only a mismatch is a tampering signal.
-            if (isChainTamperVerdict(err)) {
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            self.verifyChainLocked() catch |err| {
+                if (!isChainTamperVerdict(err)) {
+                    self.last_verify_round.store(.not_run, .release);
+                    log.err("Periodic HMAC chain verification could not run this round (not a tampering verdict; retrying next interval)", &.{Attr.string("error", @errorName(err))});
+                    return;
+                }
+                if (tries < 3) {
+                    std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(100), .awake) catch {};
+                    continue;
+                }
+                // SONNY-6598: only a mismatch is a tampering signal.
+                self.last_verify_round.store(.mismatch, .release);
                 log.err("PERIODIC HMAC CHECK FAILED - POSSIBLE TAMPERING", &.{Attr.string("error", @errorName(err))});
-            } else {
-                log.err("Periodic HMAC chain verification could not run this round (not a tampering verdict; retrying next interval)", &.{Attr.string("error", @errorName(err))});
-            }
-            return;
-        };
+                return;
+            };
+            break;
+        }
+        self.last_verify_round.store(.passed, .release);
         log.debug("Periodic HMAC chain verification passed", &.{});
+    }
+
+    fn verifyChainLocked(self: *Self) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        // A sealing thread holds the store lock already, so the store lock is
+        // only tried for while `seal_mutex` is held: a restore waiting for it
+        // EXCLUSIVE would close a circle.
+        while (true) {
+            self.seal_mutex.lockUncancelable(io);
+            if (graph_store.tryAcquireStoreLock()) break;
+            self.seal_mutex.unlock(io);
+            io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        defer self.seal_mutex.unlock(io);
+        defer graph_store.releaseStoreLock();
+        geode.security.request_check.testPause("auth-check");
+        return self.verifyChain(&self.hmac_key);
     }
 
     /// Signal the periodic verification thread to stop and wait for it to finish.
@@ -539,8 +573,74 @@ pub const AuthGraphManager = struct {
     /// tampering.
     pub fn isChainTamperVerdict(err: anyerror) bool {
         return switch (err) {
-            error.MissingChainRoot, error.RecordCountMismatch, error.RecordHmacMismatch, error.ChainHashMismatch => true,
+            error.MissingChainRoot, error.RecordCountMismatch, error.RecordHmacMismatch, error.ChainHashMismatch, error.DuplicateAuthRecord, error.AuthRecordTooLong => true,
             else => false,
+        };
+    }
+
+    /// Is `err` a security graph that is damaged, not one that could not be read
+    /// just now (`graph_store.TransientHydrationError`)?
+    pub fn isUnreadable(err: anyerror) bool {
+        inline for (@typeInfo(graph_store.GraphQuarantineError).error_set.?) |e| {
+            if (err == @field(anyerror, e.name)) return true;
+        }
+        return false;
+    }
+
+    /// What to do about it; printed by a start and by the offline commands.
+    pub fn printUnreadable(data_dir: []const u8, err: anyerror) void {
+        std.debug.print(
+            "The users, roles, grants and policies of {0s} (graph __geode_security) cannot be read ({1s}). They are not empty, and nothing was changed. This says nothing about the other graphs: step 2 checks them.\n" ++
+                "  1. Copy the whole data directory first and work on the copy.\n" ++
+                "  2. geode storage verify --data-dir <copy>; for an encrypted store also: geode storage verify --check tde-page-tail --data-dir <copy>, and when it names damaged records: geode storage repair --tde-page-tail --i-have-a-backup --data-dir <copy>.\n" ++
+                "  3. geode auth verify --data-dir <copy> must then report the records and an intact chain.\n" ++
+                "  4. Otherwise restore a backup: geode restore <file> --data-dir <new directory> --hmac-key-file {0s}/.geode_hmac_key (without --hmac-key-file, but with the same keys set, when the server runs with GEODE_TDE_KEY or GEODE_AUTH_HMAC_KEY).\n",
+            .{ data_dir, @errorName(err) },
+        );
+    }
+
+    /// With no record loaded and no chain root: whether there was a chain, by
+    /// the label names of the graph, which stay when its nodes go. Null: an
+    /// empty store.
+    pub fn missingRecords() ?[]const u8 {
+        const adapter = graph_store.getGlobalAdapter() orelse return null;
+        var id: u32 = 0;
+        while (id < 4096) : (id += 1) {
+            const known = adapter.hydrationLabelString(SECURITY_GRAPH_NAME, id) orelse if (id == 0) continue else break;
+            if (std.mem.eql(u8, known, user_storage.AUTH_CHAIN_ROOT_LABEL)) return "this store once had an auth chain and has none now (its records were removed, or its first start or 'geode auth init' was interrupted)";
+        }
+        return null;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-SECWC-CHAIN-HOLDS-GRAPH; FEATURE="GQL Auth DDL Persistence"; ASPECT=RecordHolds; STATUS=TESTED; TEST=tests/test_audit_auth_chain_checkpoint.zig; OWNER=security; UPDATED=2026-12-24
+    /// Hold the security graph while stored records are read through pointers
+    /// into its cache: a checkpoint of the graph, which does not take
+    /// `auth_ddl_lock`, frees nodes the cache evicted. The caller holds
+    /// `auth_ddl_lock`; that is the lock order. A graph that stays busy is
+    /// `SecurityStoreUnavailable` (retryable), never a verdict on the records.
+    pub fn holdRecordsForRead(self: *Self) !geode.graph_storage_adapter.SecurityReadHold {
+        return self.holdRecordsForReadWithin(security_read_wait_ns);
+    }
+
+    fn holdRecordsForReadWithin(self: *Self, timeout_ns: u64) !geode.graph_storage_adapter.SecurityReadHold {
+        const adapter = graph_store.getGlobalAdapter() orelse return .{};
+        // Its first touch ends in a checkpoint of it, which needs it free.
+        self.storage.store.ensureGraphHydrated(SECURITY_GRAPH_NAME);
+        return adapter.holdSecurityGraphForRead(timeout_ns) catch |err| switch (err) {
+            error.ReadQueryCancelled => error.SecurityStoreUnavailable,
+            else => err,
+        };
+    }
+
+    /// As `holdRecordsForRead`, for a read whose result decides a write: the
+    /// write would wait for the read hold of its own thread. The seal takes
+    /// it per record, so that logins wait for one record, not for all.
+    fn holdRecordsForWrite(self: *Self) !geode.graph_storage_adapter.SecurityWriteHold {
+        const adapter = graph_store.getGlobalAdapter() orelse return .{};
+        self.storage.store.ensureGraphHydrated(SECURITY_GRAPH_NAME);
+        return adapter.holdSecurityGraphForWriteWithin(security_read_wait_ns) catch |err| switch (err) {
+            error.Deadline => error.SecurityStoreUnavailable,
+            else => err,
         };
     }
 
@@ -552,6 +652,8 @@ pub const AuthGraphManager = struct {
     /// 4. Recompute per-record HMACs and compare
     /// 5. Recompute chain hash and compare
     pub fn verifyChain(self: *Self, hmac_key: *const [32]u8) !void {
+        const hold = try self.holdRecordsForRead();
+        defer hold.release();
         const total_records = self.countAuthRecords();
 
         // SONNY-6594 (5): a root that cannot be read is the read's error, not
@@ -573,33 +675,35 @@ pub const AuthGraphManager = struct {
             return error.RecordCountMismatch;
         }
 
+        try self.refuseRecordCopies();
+
         // Collect all record HMACs and verify each one
         var hmac_list: std.ArrayList([32]u8) = .empty;
         defer hmac_list.deinit(self.allocator);
 
         // Verify user records
-        try self.verifyUserRecords(hmac_key, &hmac_list);
+        try self.verifyUserRecords(hmac_key, &hmac_list, null);
 
         // Verify role records
-        try self.verifyRoleRecords(hmac_key, &hmac_list);
+        try self.verifyRoleRecords(hmac_key, &hmac_list, null);
 
         // Verify permission records
-        try self.verifyPermissionRecords(hmac_key, &hmac_list);
+        try self.verifyPermissionRecords(hmac_key, &hmac_list, null);
 
         // Verify policy records
-        try self.verifyPolicyRecords(hmac_key, &hmac_list);
+        try self.verifyPolicyRecords(hmac_key, &hmac_list, null);
 
         // Verify graph grant records
-        try self.verifyGraphGrantRecords(hmac_key, &hmac_list);
+        try self.verifyGraphGrantRecords(hmac_key, &hmac_list, null);
 
         // SONNY-6341: FLE role grant records
-        try self.verifyFleRoleGrantRecords(hmac_key, &hmac_list);
+        try self.verifyFleRoleGrantRecords(hmac_key, &hmac_list, null);
 
         // SONNY-6608: MFA recovery-code records
-        try self.verifyMfaRecoveryRecords(hmac_key, &hmac_list);
+        try self.verifyMfaRecoveryRecords(hmac_key, &hmac_list, null);
 
         // SONNY-6614: MFA attempt records
-        try self.verifyMfaAttemptRecords(hmac_key, &hmac_list);
+        try self.verifyMfaAttemptRecords(hmac_key, &hmac_list, null);
 
         // SONNY-6352: the records read must be the records counted. A
         // mismatch (the maps changed between the count and the reads) fails
@@ -611,7 +715,7 @@ pub const AuthGraphManager = struct {
         sortHmacs(hmac_list.items);
 
         // Recompute chain hash
-        const computed_chain_hash = computeChainHashChecked(hmac_key, hmac_list.items, total_records);
+        const computed_chain_hash = try self.chainHash(hmac_key, hmac_list.items);
         const computed_hex = auth_hmac.hmacToHex(&computed_chain_hash);
 
         // Compare with stored chain hash
@@ -621,7 +725,218 @@ pub const AuthGraphManager = struct {
         }
     }
 
-    fn verifyUserRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8)) !void {
+    // CANARY: REQ=REQ-AUDIT-SECWC-RECORD-COPIES; FEATURE="PeriodicHmacVerification"; ASPECT=RefuseCopies; STATUS=TESTED; TEST=tests/test_audit_auth_record_copies.zig; OWNER=security; UPDATED=2026-12-24
+    /// One record on two nodes that differ, or one user name in two records:
+    /// `error.DuplicateAuthRecord`, whatever their HMACs say.
+    pub fn refuseRecordCopies(self: *Self) !void {
+        var groups = try record_copies.find(self.allocator, self.storage.store);
+        defer groups.deinit(self.allocator);
+        self.identical_copies = groups.items.items.len > groups.conflicts();
+        if (groups.conflicts() == 0) return;
+        for (groups.items.items) |g| if (g.conflict) log.err("a security record is stored in versions that differ (geode auth duplicates lists them)", &.{
+            Attr.string("record", g.label),
+            Attr.uint("record_id", g.id),
+            Attr.boolean("same_user_name", g.same_name),
+            Attr.uint("nodes", g.nodes.items.len),
+        });
+        return error.DuplicateAuthRecord;
+    }
+
+    /// Whether the record on `node_id` alone is as it was signed.
+    pub fn nodeVerifies(self: *Self, hmac_key: *const [32]u8, node_id: u64) !bool {
+        var one = Self{
+            .allocator = self.allocator,
+            .storage = try UserStorageBackend.initForNode(self.allocator, self.storage.store, node_id),
+            .next_user_id = 0,
+            .shutdown = .init(false),
+        };
+        defer one.deinit();
+        if (one.countAuthRecords() != 1) return false;
+        var findings: std.ArrayList(ChainFinding) = .empty;
+        defer findings.deinit(self.allocator);
+        try one.checkAllRecords(hmac_key, &findings);
+        return findings.items.len == 0;
+    }
+
+    fn checkAllRecords(self: *Self, hmac_key: *const [32]u8, findings: *std.ArrayList(ChainFinding)) !void {
+        var hmacs: std.ArrayList([32]u8) = .empty;
+        defer hmacs.deinit(self.allocator);
+        inline for (.{ verifyUserRecords, verifyRoleRecords, verifyPermissionRecords, verifyPolicyRecords, verifyGraphGrantRecords, verifyFleRoleGrantRecords, verifyMfaRecoveryRecords, verifyMfaAttemptRecords }) |check|
+            try check(self, hmac_key, &hmacs, findings);
+    }
+
+    /// Of every record or user name stored in versions that differ, keep the
+    /// node `keep` names and delete the others; `error.CopyNotDecided` unless
+    /// `keep` names exactly one of each. Signs nothing.
+    pub fn keepRecordCopies(self: *Self, keep: []const u64) !void {
+        var unit = try self.beginChange();
+        defer unit.close();
+        var groups = try record_copies.find(self.allocator, self.storage.store);
+        defer groups.deinit(self.allocator);
+        var named: usize = 0;
+        for (groups.items.items) |g| {
+            if (!g.conflict) continue;
+            var n: usize = 0;
+            for (g.nodes.items) |node| n += @intFromBool(std.mem.indexOfScalar(u64, keep, node) != null);
+            if (n != 1) return error.CopyNotDecided;
+            named += 1;
+        }
+        if (named != keep.len) return error.CopyNotDecided;
+        for (groups.items.items) |g| {
+            if (!g.conflict) continue;
+            for (g.nodes.items) |node| {
+                if (std.mem.indexOfScalar(u64, keep, node) != null) continue;
+                try self.storage.deleteNodeChecked(node);
+            }
+        }
+        // The maps may still name a deleted node.
+        const old_ids = try self.storage.cachedUserIds(self.allocator);
+        defer self.allocator.free(old_ids);
+        var fresh = try UserStorageBackend.init(self.allocator, self.storage.store);
+        defer fresh.deinit();
+        self.storage.restoreMaps(&fresh);
+        // A user whose only record went takes its grants along.
+        for (old_ids) |id| if (!self.storage.user_nodes.contains(id)) try self.storage.removeUser(id);
+        try unit.commit();
+    }
+
+    /// A stored record whose own HMAC does not verify.
+    pub const ChainFinding = struct {
+        kind: []const u8,
+        id: u64,
+        name_buf: [256]u8 = undefined,
+        name_len: usize = 0,
+        /// It has no HMAC at all.
+        unsigned: bool,
+    };
+
+    /// A stored record as the chain check sees it.
+    pub const SeenRecord = struct {
+        kind: []const u8,
+        id: u64,
+        node_id: u64,
+        /// Its stored HMAC; null: none that can be read.
+        stored: ?[32]u8,
+        verifies: bool,
+    };
+
+    /// Every record, in the order of the stored HMACs. The caller holds the
+    /// records and is the only user of the manager.
+    pub fn allRecords(self: *Self, allocator: Allocator, hmac_key: *const [32]u8) ![]SeenRecord {
+        var seen: std.ArrayList(SeenRecord) = .empty;
+        errdefer seen.deinit(allocator);
+        self.seen = &seen;
+        self.seen_allocator = allocator;
+        defer self.seen = null;
+        var findings: std.ArrayList(ChainFinding) = .empty;
+        defer findings.deinit(self.allocator);
+        try self.checkAllRecords(hmac_key, &findings);
+        std.mem.sort(SeenRecord, seen.items, {}, struct {
+            fn before(_: void, a: SeenRecord, b: SeenRecord) bool {
+                const x = a.stored orelse return b.stored != null;
+                return std.mem.lessThan(u8, &x, &(b.stored orelse return false));
+            }
+        }.before);
+        return seen.toOwnedSlice(allocator);
+    }
+
+    /// `computed` is the HMAC `key` gives the record on `node_id`. When the
+    /// stored one is another, `findings` gets the record, or, null, the
+    /// verification fails.
+    fn checkRecord(self: *Self, hmac_list: *std.ArrayList([32]u8), findings: ?*std.ArrayList(ChainFinding), kind: []const u8, id: u64, name: []const u8, node_id: u64, computed: [32]u8) !void {
+        const prop = try self.storage.store.getNodePropertyOrError(node_id, "hmac");
+        const stored: ?[]const u8 = if (prop) |p| (if (p == .String) p.String else null) else null;
+        if (stored) |hex| textRead(hex);
+        const computed_hex = auth_hmac.hmacToHex(&computed);
+        if (self.seen) |seen| {
+            var bytes: [32]u8 = undefined;
+            const readable = if (stored) |hex| hex.len == 64 and std.meta.isError(std.fmt.hexToBytes(&bytes, hex)) == false else false;
+            try seen.append(self.seen_allocator, .{
+                .kind = kind,
+                .id = id,
+                .node_id = node_id,
+                .stored = if (readable) bytes else null,
+                .verifies = if (stored) |hex| std.mem.eql(u8, &computed_hex, hex) else false,
+            });
+        }
+        if (stored) |hex| if (std.mem.eql(u8, &computed_hex, hex)) return hmac_list.append(self.allocator, computed);
+        const list = findings orelse return error.RecordHmacMismatch;
+        var f = ChainFinding{ .kind = kind, .id = id, .unsigned = stored == null };
+        f.name_len = @min(name.len, f.name_buf.len);
+        @memcpy(f.name_buf[0..f.name_len], name[0..f.name_len]);
+        try list.append(self.allocator, f);
+    }
+
+    /// What a chain that does not verify shows.
+    pub const ChainDiagnosis = struct {
+        /// `verifyChain`'s answer; null: it verifies.
+        verdict: ?anyerror,
+        findings: std.ArrayList(ChainFinding) = .empty,
+        /// Records stored, and counted by the seal (null: no seal).
+        stored: u64,
+        sealed: ?u64,
+        /// Stored nodes of a record type that hold no readable record: no
+        /// seal covers them, nothing uses them.
+        unusable: u64,
+        /// Records stored more than once.
+        copies: record_copies.Groups = .{},
+
+        pub fn deinit(self: *ChainDiagnosis, allocator: Allocator) void {
+            self.findings.deinit(allocator);
+            self.copies.deinit(allocator);
+        }
+
+        /// One line per fact. Names come from the store: control characters
+        /// are shown as '?'.
+        pub fn write(self: *const ChainDiagnosis, w: *std.Io.Writer) !void {
+            try w.print("verdict: {s}\n", .{if (self.verdict) |v| @errorName(v) else "the chain verifies"});
+            if (self.sealed) |n| {
+                try w.print("records: {d} stored, {d} sealed", .{ self.stored, n });
+                if (n > self.stored) try w.print(" (at least {d} sealed records are gone; how many in all is unknown, and which ones is not recorded in the chain)", .{n - self.stored});
+                if (n < self.stored) try w.print(" (at least {d} records were added after the last seal)", .{self.stored - n});
+                try w.writeByte('\n');
+            } else try w.print("records: {d} stored, no seal\n", .{self.stored});
+            for (self.findings.items) |*f| {
+                try w.print("does not verify: {s} {d}", .{ f.kind, f.id });
+                if (f.name_len > 0) {
+                    try w.writeAll(" '");
+                    for (f.name_buf[0..f.name_len]) |c| try w.writeByte(if (std.ascii.isPrint(c)) c else '?');
+                    try w.writeByte('\'');
+                }
+                try w.writeAll(if (f.unsigned) " (never signed)\n" else " (not as it was signed, or signed with another key)\n");
+            }
+            try self.copies.write(w);
+            if (self.unusable > 0) try w.print("unusable: {d} stored nodes hold no readable record; they stay as they are, unsigned and unused\n", .{self.unusable});
+        }
+    };
+
+    // CANARY: REQ=REQ-AUDIT-SECWC-RESEAL-CONFIRMED; FEATURE="AuthDDLPersistence"; ASPECT=DiagnoseChain; STATUS=TESTED; TEST=tests/test_audit_security_ddl_concurrency.zig; OWNER=security; UPDATED=2026-12-23
+    /// Everything that does not verify, where `verifyChain` stops at the
+    /// first. Changes nothing. The caller frees it.
+    pub fn diagnoseChain(self: *Self, hmac_key: *const [32]u8) !ChainDiagnosis {
+        const hold = try self.holdRecordsForRead();
+        defer hold.release();
+        const root = try self.storage.loadChainRoot();
+        var d = ChainDiagnosis{
+            .verdict = null,
+            .stored = self.countAuthRecords(),
+            .sealed = if (root) |r| r.record_count else null,
+            .unusable = (try self.storage.recordNodeCount()) -| self.countAuthRecords(),
+        };
+        errdefer d.deinit(self.allocator);
+        d.copies = try record_copies.find(self.allocator, self.storage.store);
+        for (d.copies.items.items) |g| if (!g.same_name) {
+            d.unusable -|= g.nodes.items.len - 1;
+        };
+        self.verifyChain(hmac_key) catch |err| {
+            if (!isChainTamperVerdict(err)) return err;
+            d.verdict = err;
+        };
+        try self.checkAllRecords(hmac_key, &d.findings);
+        return d;
+    }
+
+    fn verifyUserRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8), findings: ?*std.ArrayList(ChainFinding)) !void {
         // SONNY-6329: ids under the cache's lock; the loop reads graph nodes.
         const ids = try self.storage.cachedUserIds(self.allocator);
         defer self.allocator.free(ids);
@@ -632,77 +947,37 @@ pub const AuthGraphManager = struct {
 
             // Get stored HMAC from graph node
             const node_id = self.storage.user_nodes.get(record.id) orelse continue;
-            const stored_hmac_prop = (try self.storage.store.getNodePropertyOrError(node_id, "hmac"));
-            if (stored_hmac_prop == null or stored_hmac_prop.? != .String) {
-                return error.RecordHmacMismatch;
-            }
-            const stored_hex = stored_hmac_prop.?.String;
-            const computed_hex = auth_hmac.hmacToHex(&computed);
-            if (!std.mem.eql(u8, &computed_hex, stored_hex)) {
-                return error.RecordHmacMismatch;
-            }
-
-            try hmac_list.append(self.allocator, computed);
+            try self.checkRecord(hmac_list, findings, "user", record.id, record.getUsername(), node_id, computed);
         }
     }
 
-    fn verifyRoleRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8)) !void {
+    fn verifyRoleRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8), findings: ?*std.ArrayList(ChainFinding)) !void {
         var it = self.storage.roleIterator();
         while (it.next()) |record| {
             const computed = computeRoleHmac(hmac_key, record);
 
             const node_id = self.storage.role_nodes.get(record.id) orelse continue;
-            const stored_hmac_prop = (try self.storage.store.getNodePropertyOrError(node_id, "hmac"));
-            if (stored_hmac_prop == null or stored_hmac_prop.? != .String) {
-                return error.RecordHmacMismatch;
-            }
-            const stored_hex = stored_hmac_prop.?.String;
-            const computed_hex = auth_hmac.hmacToHex(&computed);
-            if (!std.mem.eql(u8, &computed_hex, stored_hex)) {
-                return error.RecordHmacMismatch;
-            }
-
-            try hmac_list.append(self.allocator, computed);
+            try self.checkRecord(hmac_list, findings, "role", record.id, record.getName(), node_id, computed);
         }
     }
 
-    fn verifyPermissionRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8)) !void {
+    fn verifyPermissionRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8), findings: ?*std.ArrayList(ChainFinding)) !void {
         var it = self.storage.permissionIterator();
         while (it.next()) |record| {
             const computed = computePermissionHmac(hmac_key, record);
 
             const node_id = self.storage.permission_nodes.get(record.id) orelse continue;
-            const stored_hmac_prop = (try self.storage.store.getNodePropertyOrError(node_id, "hmac"));
-            if (stored_hmac_prop == null or stored_hmac_prop.? != .String) {
-                return error.RecordHmacMismatch;
-            }
-            const stored_hex = stored_hmac_prop.?.String;
-            const computed_hex = auth_hmac.hmacToHex(&computed);
-            if (!std.mem.eql(u8, &computed_hex, stored_hex)) {
-                return error.RecordHmacMismatch;
-            }
-
-            try hmac_list.append(self.allocator, computed);
+            try self.checkRecord(hmac_list, findings, "permission", record.id, "", node_id, computed);
         }
     }
 
-    fn verifyPolicyRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8)) !void {
+    fn verifyPolicyRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8), findings: ?*std.ArrayList(ChainFinding)) !void {
         var it = self.storage.policyIterator();
         while (it.next()) |record| {
             const computed = computePolicyHmac(hmac_key, record);
 
             const node_id = self.storage.policy_nodes.get(record.id) orelse continue;
-            const stored_hmac_prop = (try self.storage.store.getNodePropertyOrError(node_id, "hmac"));
-            if (stored_hmac_prop == null or stored_hmac_prop.? != .String) {
-                return error.RecordHmacMismatch;
-            }
-            const stored_hex = stored_hmac_prop.?.String;
-            const computed_hex = auth_hmac.hmacToHex(&computed);
-            if (!std.mem.eql(u8, &computed_hex, stored_hex)) {
-                return error.RecordHmacMismatch;
-            }
-
-            try hmac_list.append(self.allocator, computed);
+            try self.checkRecord(hmac_list, findings, "policy", record.id, record.getName(), node_id, computed);
         }
     }
 
@@ -712,6 +987,8 @@ pub const AuthGraphManager = struct {
     /// `hmac_key` gives it?
     fn policyHmacVerifies(self: *Self, hmac_key: *const [32]u8, record: *const UserStorageBackend.PolicyRecord) !bool {
         const node_id = self.storage.policy_nodes.get(record.id) orelse return false;
+        const hold = try self.holdRecordsForRead();
+        defer hold.release();
         const stored = (try self.storage.store.getNodePropertyOrError(node_id, "hmac")) orelse return false;
         if (stored != .String) return false;
         const computed = computePolicyHmac(hmac_key, record);
@@ -782,8 +1059,12 @@ pub const AuthGraphManager = struct {
             });
             return error.ConflictingLegacyPolicyDecision;
         }
+        // Signing would settle on the version that happened to load.
+        try self.refuseRecordCopies();
         try self.refuseUnsignedLegacy(hmac_key, decisions);
 
+        var unit = try self.beginChange();
+        defer unit.close();
         // Collected first: the changes below change the cache.
         var unverified: std.ArrayList(u64) = .empty;
         defer unverified.deinit(self.allocator);
@@ -830,6 +1111,44 @@ pub const AuthGraphManager = struct {
         }
         // A malformed accepted record keeps no kind and still does not verify.
         try self.sealChainWith(hmac_key, .{ .accept = decisions.accept });
+        try unit.commit();
+    }
+
+    /// One change (`security_unit`) with the record maps, which go back with
+    /// the stored records when it is not committed.
+    pub const Change = struct {
+        mgr: *Self,
+        unit: security_unit.Unit,
+        maps: ?UserStorageBackend,
+
+        pub fn commit(self: *Change) !void {
+            return self.unit.commit();
+        }
+
+        pub fn close(self: *Change) void {
+            const guard = geode.security.auth_ddl_lock.acquire();
+            defer guard.release();
+            self.unit.close();
+            const maps = if (self.maps) |*m| m else return;
+            if (!self.unit.committed) self.mgr.storage.restoreMaps(maps);
+            maps.deinit();
+            self.mgr.writeAudit(self.unit.committed);
+        }
+    };
+
+    pub fn beginChange(self: *Self) !Change {
+        const guard = geode.security.auth_ddl_lock.acquire();
+        defer guard.release();
+        var maps: ?UserStorageBackend = if (security_unit.open()) null else try self.storage.copyMaps();
+        errdefer if (maps) |*m| m.deinit();
+        const outermost = maps != null;
+        var change: Change = .{ .mgr = self, .unit = security_unit.begin(), .maps = maps };
+        maps = null;
+        errdefer change.close();
+        // A change to one of two alike would make them differ, and a revoke
+        // would leave the other.
+        if (outermost and self.identical_copies) try record_copies.dropIdentical(self.allocator, &self.storage);
+        return change;
     }
 
     /// Recompute all per-record HMACs and the chain hash, after every auth
@@ -838,7 +1157,10 @@ pub const AuthGraphManager = struct {
     /// the recovery reseal (`resealChain`) signs one, on the operator's
     /// decision.
     pub fn sealChain(self: *Self, hmac_key: *const [32]u8) !void {
-        return self.sealChainWith(hmac_key, .{});
+        var unit = try self.beginChange();
+        defer unit.close();
+        try self.sealChainWith(hmac_key, .{});
+        try unit.commit();
     }
 
     fn sealChainWith(self: *Self, hmac_key: *const [32]u8, decisions: LegacyPolicyDecisions) !void {
@@ -848,7 +1170,7 @@ pub const AuthGraphManager = struct {
         self.seal_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.seal_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
 
-        const seal = try self.computeSealLocked(hmac_key, decisions, &.{});
+        const seal = try self.computeSealLocked(hmac_key, decisions);
         try self.persistSealLocked(seal);
     }
 
@@ -860,18 +1182,9 @@ pub const AuthGraphManager = struct {
 
     /// Everything of a seal that can fail with this manager's memory: the
     /// legacy-record check, each record's HMAC (stored on its node) and the
-    /// chain hash. `leaving`: policy records about to be removed, which the
-    /// seal leaves out (SONNY-6273, `dropPolicy`); they are not refused as
-    /// unsigned legacy records either, as the drop used to remove them
-    /// before sealing. Caller holds `seal_mutex`.
-    fn computeSealLocked(self: *Self, hmac_key: *const [32]u8, decisions: LegacyPolicyDecisions, leaving: []const u64) !ChainSeal {
-        if (leaving.len == 0) {
-            try self.refuseUnsignedLegacy(hmac_key, decisions);
-        } else {
-            // Only dropPolicy passes `leaving`, with no decisions of its own.
-            std.debug.assert(decisions.accept.len == 0 and decisions.drop.len == 0);
-            try self.refuseUnsignedLegacy(hmac_key, .{ .drop = leaving });
-        }
+    /// chain hash. Caller holds `seal_mutex`.
+    fn computeSealLocked(self: *Self, hmac_key: *const [32]u8, decisions: LegacyPolicyDecisions) !ChainSeal {
+        try self.refuseUnsignedLegacy(hmac_key, decisions);
 
         var hmac_list: std.ArrayList([32]u8) = .empty;
         defer hmac_list.deinit(self.allocator);
@@ -886,7 +1199,7 @@ pub const AuthGraphManager = struct {
         try self.sealPermissionRecords(hmac_key, &hmac_list);
 
         // Seal policy records
-        try self.sealPolicyRecords(hmac_key, &hmac_list, leaving);
+        try self.sealPolicyRecords(hmac_key, &hmac_list);
 
         // Seal graph grant records
         try self.sealGraphGrantRecords(hmac_key, &hmac_list);
@@ -903,11 +1216,26 @@ pub const AuthGraphManager = struct {
         // Sort HMACs for deterministic chain hash
         sortHmacs(hmac_list.items);
 
-        const total_records = self.countAuthRecords() - leaving.len;
+        const total_records = self.countAuthRecords();
+        if (hmac_list.items.len != total_records) return error.RecordCountMismatch;
         return .{
-            .chain_hash = computeChainHashChecked(hmac_key, hmac_list.items, total_records),
+            .chain_hash = try self.chainHash(hmac_key, hmac_list.items),
             .record_count = total_records,
         };
+    }
+
+    // CANARY: REQ=REQ-AUDIT-SECWC-CHAIN-SIZE; FEATURE="GQL Auth DDL Persistence"; ASPECT=ChainOfManyRecords; STATUS=TESTED; TEST=tests/test_audit_auth_chain_size.zig; OWNER=security; UPDATED=2026-12-24
+    /// HMAC-SHA256(key, record HMACs || their number as u64 LE), the bytes of
+    /// `auth_hmac.computeChainHash`, which holds 2047 records at most.
+    pub fn chainHash(self: *Self, hmac_key: *const [32]u8, record_hmacs: []const [32]u8) ![32]u8 {
+        const records = std.mem.sliceAsBytes(record_hmacs);
+        const buf = try self.allocator.alloc(u8, records.len + 8);
+        defer self.allocator.free(buf);
+        @memcpy(buf[0..records.len], records);
+        std.mem.writeInt(u64, buf[records.len..][0..8], record_hmacs.len, .little);
+        var out: [32]u8 = undefined;
+        _ = try cb.Mac.hmac(.sha256, hmac_key, buf, &out);
+        return out;
     }
 
     fn persistSealLocked(self: *Self, seal: ChainSeal) !void {
@@ -979,15 +1307,12 @@ pub const AuthGraphManager = struct {
         }
     }
 
-    fn sealPolicyRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8), leaving: []const u64) !void {
+    fn sealPolicyRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8)) !void {
         var ids: std.ArrayList(u64) = .empty;
         defer ids.deinit(self.allocator);
         {
             var it = self.storage.policy_cache.keyIterator();
-            while (it.next()) |key| {
-                if (std.mem.indexOfScalar(u64, leaving, key.*) != null) continue;
-                try ids.append(self.allocator, key.*);
-            }
+            while (it.next()) |key| try ids.append(self.allocator, key.*);
         }
 
         for (ids.items) |policy_id| {
@@ -1169,9 +1494,10 @@ pub const AuthGraphManager = struct {
         const password_hash = try geode_auth.hashPasswordArgon2id(self.allocator, password);
         defer self.allocator.free(password_hash);
 
+        var unit = try self.beginChange();
+        defer unit.close();
         // 4. Create User node with HMAC
-        const user_id = self.next_user_id;
-        self.next_user_id += 1;
+        const user_id = try self.takeUserId();
 
         // Set extra fields before persisting
         try self.storage.persistUserWithHmac(user_id, username, "admin@localhost", password_hash, "", hmac_key);
@@ -1206,6 +1532,7 @@ pub const AuthGraphManager = struct {
 
         // 6. Seal chain
         try self.sealChain(hmac_key);
+        try unit.commit();
 
         return BootstrapResult{
             .username = username,
@@ -1264,6 +1591,13 @@ pub const AuthGraphManager = struct {
         return true;
     }
 
+    /// The id of a new user. Ids are stored as i64.
+    pub fn takeUserId(self: *Self) error{UserIdsExhausted}!u64 {
+        if (self.next_user_id > std.math.maxInt(i64)) return error.UserIdsExhausted;
+        defer self.next_user_id += 1;
+        return self.next_user_id;
+    }
+
     // -- User Creation --
 
     /// Create a new user with HMAC and reseal the chain.
@@ -1279,16 +1613,10 @@ pub const AuthGraphManager = struct {
             }
         }
 
-        const user_id = self.next_user_id;
-        self.next_user_id += 1;
-        // SONNY-1333: a user whose save failed part way is taken out again,
-        // so the CREATE USER that reports the failure can be retried.
-        errdefer {
-            self.storage.removeUser(user_id) catch {};
-            self.sealChain(hmac_key) catch |err| {
-                log.err("SONNY-1333: the security chain could not be sealed after a failed CREATE USER", &.{Attr.string("error", @errorName(err))});
-            };
-        }
+        var unit = try self.beginChange();
+        defer unit.close();
+        const user_id = try self.takeUserId();
+        try self.noteAudit("CREATE_USER", user_id, username);
 
         // Persist with HMAC
         try self.storage.persistUserWithHmac(user_id, username, email, password_hash, "", hmac_key);
@@ -1305,6 +1633,7 @@ pub const AuthGraphManager = struct {
 
         // Reseal chain
         try self.sealChain(hmac_key);
+        try unit.commit();
 
         return user_id;
     }
@@ -1349,55 +1678,94 @@ pub const AuthGraphManager = struct {
         try self.storage.store.setNodeProperty(node_id, "hmac", .{ .String = &computed_hex });
     }
 
-    fn logSecurityGraphMutation(self: *Self, event_type: audit_mod.AuditEventType, action: []const u8, user_id: u64, username: []const u8, details: ?[]const u8) void {
-        audit_mod.logSecurityGraphEvent(self.allocator, .{
-            .event_type = event_type,
-            .action = action,
-            .user_id = user_id,
-            .username = username,
-            .details = details,
+    /// The audit entry of a change, noted before its first write and written
+    /// when the unit it is part of has ended: a success once that is
+    /// committed, else a failure.
+    /// `user_id` and `name` are the record changed: the manager does not know
+    /// who made the change (AZ-07; `auth_dispatch.auditAuthChange` does).
+    const AuditEntry = struct {
+        action: []const u8,
+        details: ?[]const u8 = null,
+        user_id: u64,
+        name_len: u8,
+        name: [255]u8,
+    };
+
+    fn noteAudit(self: *Self, action: []const u8, user_id: u64, name: []const u8) !void {
+        return self.noteAuditDetails(action, user_id, name, null);
+    }
+
+    /// `details` is a literal.
+    fn noteAuditDetails(self: *Self, action: []const u8, user_id: u64, name: []const u8, details: ?[]const u8) !void {
+        std.debug.assert(security_unit.open());
+        var entry: AuditEntry = .{ .action = action, .details = details, .user_id = user_id, .name_len = @intCast(@min(name.len, 255)), .name = undefined };
+        @memcpy(entry.name[0..entry.name_len], name[0..entry.name_len]);
+        try self.audit_entries.append(self.allocator, entry);
+    }
+
+    fn writeAudit(self: *Self, stored: bool) void {
+        var id_buf: [20]u8 = undefined;
+        for (self.audit_entries.items) |*e| audit_mod.logSecurityGraphEvent(self.allocator, .{
+            .action = e.action,
+            .details = if (stored) e.details else "the change failed",
+            .result_error = !stored,
+            .fields = &.{ .{ "target", e.name[0..e.name_len] }, .{ "target_id", std.fmt.bufPrint(&id_buf, "{d}", .{e.user_id}) catch unreachable } },
         });
+        self.audit_entries.clearAndFree(self.allocator);
     }
 
     pub fn upsertUserState(self: *Self, hmac_key: *const [32]u8, opts: UserStorageBackend.ManagedUserUpsert) !u64 {
+        var unit = try self.beginChange();
+        defer unit.close();
+        try self.noteAudit("UPSERT_USER_STATE", opts.user_id, opts.username);
         const version = try self.storage.upsertManagedUser(opts);
         try self.recomputeAndStoreUserHmac(opts.user_id, hmac_key);
         try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, "UPSERT_USER_STATE", opts.user_id, opts.username, null);
+        try unit.commit();
         return version;
     }
 
     pub fn assignUserRole(self: *Self, hmac_key: *const [32]u8, user_id: u64, role_id: u64) !u64 {
+        var unit = try self.beginChange();
+        defer unit.close();
         const old = self.storage.getUser(user_id) orelse return error.UserNotFound;
-        const changed = try self.storage.assignUserRole(user_id, role_id);
-        if (!changed) return old.auth_version;
-        // SONNY-3038: the edge and the record, or neither.
-        errdefer {
-            _ = self.storage.revokeUserRole(user_id, role_id) catch |err| logRestoreFailure("HAS_ROLE edge", err);
-            self.restoreUserRecord(hmac_key, old);
+        try self.noteAudit("ASSIGN_ROLE", user_id, old.getUsername());
+        const changed = blk: {
+            const hold = try self.holdRecordsForWrite();
+            defer hold.release();
+            break :blk try self.storage.assignUserRole(user_id, role_id);
+        };
+        if (!changed) {
+            _ = self.audit_entries.pop();
+            try unit.commit();
+            return old.auth_version;
         }
         const version = try self.storage.bumpUserAuthVersion(user_id);
         try self.recomputeAndStoreUserHmac(user_id, hmac_key);
         try self.sealChain(hmac_key);
-        const record = self.storage.getUser(user_id) orelse return error.UserNotFound;
-        self.logSecurityGraphMutation(.configuration_change, "ASSIGN_ROLE", user_id, record.getUsername(), null);
+        try unit.commit();
         return version;
     }
 
     pub fn revokeUserRole(self: *Self, hmac_key: *const [32]u8, user_id: u64, role_id: u64) !u64 {
+        var unit = try self.beginChange();
+        defer unit.close();
         const old = self.storage.getUser(user_id) orelse return error.UserNotFound;
-        const changed = try self.storage.revokeUserRole(user_id, role_id);
-        if (!changed) return old.auth_version;
-        // SONNY-3038: the edge and the record, or neither.
-        errdefer {
-            _ = self.storage.assignUserRole(user_id, role_id) catch |err| logRestoreFailure("HAS_ROLE edge", err);
-            self.restoreUserRecord(hmac_key, old);
+        try self.noteAudit("REVOKE_ROLE", user_id, old.getUsername());
+        const changed = blk: {
+            const hold = try self.holdRecordsForWrite();
+            defer hold.release();
+            break :blk try self.storage.revokeUserRole(user_id, role_id);
+        };
+        if (!changed) {
+            _ = self.audit_entries.pop();
+            try unit.commit();
+            return old.auth_version;
         }
         const version = try self.storage.bumpUserAuthVersion(user_id);
         try self.recomputeAndStoreUserHmac(user_id, hmac_key);
         try self.sealChain(hmac_key);
-        const record = self.storage.getUser(user_id) orelse return error.UserNotFound;
-        self.logSecurityGraphMutation(.configuration_change, "REVOKE_ROLE", user_id, record.getUsername(), null);
+        try unit.commit();
         return version;
     }
 
@@ -1407,6 +1775,8 @@ pub const AuthGraphManager = struct {
     /// Update a user record's login state (failed_attempts, lockout_until) in the graph store.
     /// Recomputes the record HMAC and reseals the chain.
     pub fn updateUserLoginState(self: *Self, hmac_key: *const [32]u8, user_id: u64, failed_attempts: u16, lockout_until: i64) !void {
+        var unit = try self.beginChange();
+        defer unit.close();
         var record = self.storage.getUser(user_id) orelse return error.UserNotFound;
         record.failed_login_attempts = failed_attempts;
         record.lockout_until = lockout_until;
@@ -1415,6 +1785,7 @@ pub const AuthGraphManager = struct {
         try self.storage.upsertUserNode(record);
         try self.recomputeAndStoreUserHmac(user_id, hmac_key);
         try self.sealChain(hmac_key);
+        try unit.commit();
     }
 
     // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-007; FEATURE="Runtime Auth Graph Persistence"; ASPECT=PasswordChange; STATUS=TESTED; TEST=tests/test_bug731_password_reset.zig; OWNER=security; UPDATED=2026-07-31
@@ -1434,20 +1805,20 @@ pub const AuthGraphManager = struct {
     /// so the reseal below is mandatory: a bare property write would fail
     /// `verifyChain` and brick the next startup.
     pub fn updateUserPassword(self: *Self, hmac_key: *const [32]u8, user_id: u64, new_password_hash: []const u8) !u64 {
-        const old = self.storage.getUser(user_id) orelse return error.UserNotFound;
-        // SONNY-3038: all of it or none of it.
-        errdefer self.restoreUserRecord(hmac_key, old);
-        var record = old;
+        var unit = try self.beginChange();
+        defer unit.close();
+        var record = self.storage.getUser(user_id) orelse return error.UserNotFound;
         record.password_hash_len = UserStorageBackend.copyIntoField(&record.password_hash, new_password_hash);
         record.password_reset_required = false;
         record.password_changed_at = compat_milliTimestamp();
         record.updated_at = compat_milliTimestamp();
         record.auth_version += 1;
+        try self.noteAudit("UPDATE_PASSWORD", user_id, record.getUsername());
         try self.storage.putCachedUser(user_id, record);
         try self.storage.upsertUserNode(record);
         try self.recomputeAndStoreUserHmac(user_id, hmac_key);
         try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, "UPDATE_PASSWORD", user_id, record.getUsername(), null);
+        try unit.commit();
         return record.auth_version;
     }
 
@@ -1456,47 +1827,27 @@ pub const AuthGraphManager = struct {
     // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-010; FEATURE="AuthDDLPersistence"; ASPECT=RemoveUser; STATUS=TESTED; TEST=geodetestlab/specs/geode_auth_ddl.yml; OWNER=security; UPDATED=2026-06-11
     /// Remove a user from the security graph and reseal the chain.
     pub fn removeUser(self: *Self, hmac_key: *const [32]u8, user_id: u64) !void {
-        try self.storage.removeUser(user_id);
+        var unit = try self.beginChange();
+        defer unit.close();
         // next_user_id is monotonically increasing; no need to decrement.
-        // SONNY-3038: the record is gone; a seal that failed is tried again
-        // (as a revoke's is), so a saved removal is not reported as failed.
-        self.sealChain(hmac_key) catch try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, "REMOVE_USER", user_id, "", null);
-    }
-
-    // CANARY: REQ=REQ-SONNY-3038-AUTH-WRITE-THROUGH; FEATURE="GQL Auth DDL Persistence"; ASPECT=UserRecordUndo; STATUS=TESTED; TEST=tests/test_sonny3038_auth_rls_low_findings.zig; OWNER=security; UPDATED=2026-11-11
-    /// SONNY-3038: put a user record back as it was before a change that
-    /// failed part way (its cached record, its node, its HMAC) and seal the
-    /// chain again. A password, active-flag or role change used to leave
-    /// whatever it had written: a record whose node or chain no longer
-    /// matched (the next start's verification failed), or a change that was
-    /// in force after the restart although the statement failed.
-    fn restoreUserRecord(self: *Self, hmac_key: *const [32]u8, old: UserStorageBackend.UserRecord) void {
-        self.storage.putCachedUser(old.id, old) catch |err| logRestoreFailure("user record", err);
-        self.storage.upsertUserNode(old) catch |err| logRestoreFailure("user node", err);
-        self.recomputeAndStoreUserHmac(old.id, hmac_key) catch |err| logRestoreFailure("user HMAC", err);
-        self.sealChain(hmac_key) catch |err| logRestoreFailure("chain seal", err);
-    }
-
-    fn logRestoreFailure(what: []const u8, err: anyerror) void {
-        log.err("SONNY-3038: a security-graph change that failed could not be undone; the next start may load it or fail chain verification", &.{
-            Attr.string("part", what),
-            Attr.string("error", @errorName(err)),
-        });
+        try self.noteAudit("REMOVE_USER", user_id, "");
+        try self.storage.removeUser(user_id);
+        try self.sealChain(hmac_key);
+        try unit.commit();
     }
 
     // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-011; FEATURE="AuthDDLPersistence"; ASPECT=SetUserActive; STATUS=TESTED; TEST=geodetestlab/specs/geode_auth_ddl.yml; OWNER=security; UPDATED=2026-06-11
     /// Set a user's active state. Bumps auth_version so existing sessions are
     /// invalidated when a user is disabled. Reseals the chain.
     pub fn setUserActive(self: *Self, hmac_key: *const [32]u8, user_id: u64, active: bool) !u64 {
-        const old = self.storage.getUser(user_id) orelse return error.UserNotFound;
-        // SONNY-3038: all of it or none of it.
-        errdefer self.restoreUserRecord(hmac_key, old);
+        var unit = try self.beginChange();
+        defer unit.close();
+        try self.noteAudit(if (active) "ENABLE_USER" else "DISABLE_USER", user_id, "");
         try self.storage.updateUser(user_id, null, null, active, null, null);
         const v = try self.storage.bumpUserAuthVersion(user_id);
         try self.recomputeAndStoreUserHmac(user_id, hmac_key);
         try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, if (active) "ENABLE_USER" else "DISABLE_USER", user_id, "", null);
+        try unit.commit();
         return v;
     }
 
@@ -1544,8 +1895,11 @@ pub const AuthGraphManager = struct {
     /// if a role with the same name already exists, return its id without
     /// writing or resealing.
     pub fn createRole(self: *Self, hmac_key: *const [32]u8, name: []const u8, description: []const u8) !u64 {
+        var unit = try self.beginChange();
+        defer unit.close();
         // Idempotency check: return existing role id without a write.
         if (try self.findRoleIdByName(name)) |existing_id| {
+            try unit.commit();
             return existing_id;
         }
 
@@ -1558,27 +1912,23 @@ pub const AuthGraphManager = struct {
         }
         const role_id = max_id + 1;
 
-        // SONNY-3038: a role whose save failed part way is taken out again
-        // (as a user is, SONNY-1333): CREATE ROLE reports the failure, and a
-        // role left stored would come back at the next start.
-        errdefer {
-            self.storage.removeRole(role_id) catch |err| logRestoreFailure("role record", err);
-            self.sealChain(hmac_key) catch |err| logRestoreFailure("chain seal", err);
-        }
+        try self.noteAudit("CREATE_ROLE", role_id, name);
         try self.storage.persistRole(role_id, name, description, 0, 0, false);
         try self.recomputeAndStoreRoleHmac(role_id, hmac_key);
         try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, "CREATE_ROLE", role_id, name, null);
+        try unit.commit();
         return role_id;
     }
 
     // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-015; FEATURE="AuthDDLPersistence"; ASPECT=RemoveRole; STATUS=TESTED; TEST=geodetestlab/specs/geode_auth_ddl.yml; OWNER=security; UPDATED=2026-06-11
     /// Remove a role from the security graph and reseal the chain.
     pub fn removeRole(self: *Self, hmac_key: *const [32]u8, role_id: u64) !void {
+        var unit = try self.beginChange();
+        defer unit.close();
+        try self.noteAudit("REMOVE_ROLE", role_id, "");
         try self.storage.removeRole(role_id);
-        // SONNY-3038: as removeUser.
-        self.sealChain(hmac_key) catch try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, "REMOVE_ROLE", role_id, "", null);
+        try self.sealChain(hmac_key);
+        try unit.commit();
     }
 
     // CANARY: REQ=REQ-GPS-CATALOG-002; FEATURE="GPS Policy Persistence"; ASPECT=FindPolicyIdByName; STATUS=TESTED; TEST=tests/test_gps_policy_persistence.zig; OWNER=security; UPDATED=2026-05-20
@@ -1597,7 +1947,13 @@ pub const AuthGraphManager = struct {
     /// SONNY-2750: audit a :Policy record that GPS hydration refused to load
     /// (it is not a GPS policy, or it is malformed). `reason` says why.
     pub fn auditRefusedPolicyRecord(self: *Self, record: *const UserStorageBackend.PolicyRecord, reason: []const u8) void {
-        self.logSecurityGraphMutation(.policy_violation, "REFUSE_POLICY_RECORD", record.id, record.getName(), reason);
+        audit_mod.logSecurityGraphEvent(self.allocator, .{
+            .event_type = .policy_violation,
+            .action = "REFUSE_POLICY_RECORD",
+            .user_id = record.id,
+            .username = record.getName(),
+            .details = reason,
+        });
     }
 
     // CANARY: REQ=REQ-GPS-CATALOG-002; FEATURE="GPS Policy Persistence"; ASPECT=CreatePolicy; STATUS=TESTED; TEST=tests/test_gps_policy_persistence.zig; OWNER=security; UPDATED=2026-05-20
@@ -1614,18 +1970,16 @@ pub const AuthGraphManager = struct {
         using_clause: ?[]const u8,
         enabled: bool,
     ) !u64 {
-        if (self.findPolicyIdByName(name)) |existing_id| return existing_id;
+        var unit = try self.beginChange();
+        defer unit.close();
+        if (self.findPolicyIdByName(name)) |existing_id| {
+            try unit.commit();
+            return existing_id;
+        }
 
         // SONNY-2777: the policy id sequence every policy writer shares.
         const policy_id = self.storage.nextPolicyId();
-        // SONNY-3038: a policy whose save failed part way is taken out again.
-        // CREATE POLICY took it out of the catalog and failed, and the stored
-        // record came back at the next start.
-        errdefer {
-            self.storage.removePolicy(policy_id) catch |err| logRestoreFailure("policy record", err);
-            self.sealChain(hmac_key) catch |err| logRestoreFailure("chain seal", err);
-        }
-
+        try self.noteAudit("CREATE_POLICY", policy_id, name);
         try self.storage.persistPolicy(.{
             .policy_id = policy_id,
             .name = name,
@@ -1644,7 +1998,7 @@ pub const AuthGraphManager = struct {
         });
         try self.recomputeAndStorePolicyHmac(policy_id, hmac_key);
         try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, "CREATE_POLICY", policy_id, name, null);
+        try unit.commit();
         return policy_id;
     }
 
@@ -1657,28 +2011,9 @@ pub const AuthGraphManager = struct {
     /// (a store written before names were unique, or by another writer); the
     /// drop removed the first only, and the other was loaded at the next
     /// start, so the dropped policy came back.
-    ///
-    /// SONNY-6273: removal and seal are one step. The records were removed
-    /// first and the chain sealed after; a seal that failed twice left them
-    /// gone with the chain still counting them (RecordCountMismatch: the next
-    /// start refused to load the security graph) while DROP POLICY failed and
-    /// the catalog kept the policy. Now the ids and the new seal (every
-    /// allocation of it) are computed while the records are still there; a
-    /// failure there changes nothing. Then the records go and the computed
-    /// seal is stored, which allocates nothing of this manager's. Only if
-    /// the graph store fails that write is the chain sealed again (twice),
-    /// as before; if both reseals fail too, the removed records are put
-    /// back and the chain is sealed over them, so the failed statement
-    /// leaves the policy stored, in the catalog, and under a chain that
-    /// verifies.
     pub fn dropPolicy(self: *Self, hmac_key: *const [32]u8, name: []const u8) !void {
-        // SONNY-6273: its own unit of undo (SONNY-1333). The failed DROP
-        // POLICY statement's undo replayed these store writes, the put-back
-        // below included, behind the record maps: the record put back was
-        // left with no node HMAC (verifyChain: RecordHmacMismatch). A
-        // ROLLBACK after a dropped policy brought its node back the same way.
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
+        var unit = try self.beginChange();
+        defer unit.close();
         var ids: std.ArrayList(u64) = .empty;
         defer ids.deinit(self.allocator);
         {
@@ -1689,56 +2024,17 @@ pub const AuthGraphManager = struct {
         }
         if (ids.items.len == 0) return error.PolicyNotFound;
 
-        // SONNY-6273: the records as they were, to put back if no seal of
-        // the records without them can be stored.
-        var removed: std.ArrayList(UserStorageBackend.PolicyRecord) = .empty;
-        defer removed.deinit(self.allocator);
-        try removed.ensureTotalCapacity(self.allocator, ids.items.len);
-
-        var removal_failure: ?anyerror = null;
-        var sealed = false;
-        {
-            self.seal_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            defer self.seal_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-            const seal = try self.computeSealLocked(hmac_key, .{}, ids.items);
-            for (ids.items) |policy_id| {
-                const before = self.storage.getPolicy(policy_id);
-                self.storage.removePolicy(policy_id) catch |err| {
-                    removal_failure = err;
-                    break;
-                };
-                if (before) |r| removed.appendAssumeCapacity(r);
-            }
-            if (removal_failure == null) {
-                if (self.persistSealLocked(seal)) |_| {
-                    sealed = true;
-                } else |err| log.warn("DROP POLICY: the graph store did not take the chain seal; sealing again", &.{Attr.string("error", @errorName(err))});
-            }
-        }
-        // A removal that stopped part way, or a seal the graph store did not
-        // take: seal what is there now (a retry, as a revoke's), so the
-        // chain matches the records whatever is answered.
-        if (!sealed) {
-            self.sealChain(hmac_key) catch self.sealChain(hmac_key) catch |err| {
-                // CANARY: REQ=REQ-SONNY-6273-DROP-POLICY-RESTORE; FEATURE="GPS Policy Persistence"; ASPECT=RecordsRestoredWhenUnsealed; STATUS=TESTED; TEST=tests/test_sonny6273_drop_policy_atomic.zig; OWNER=security; UPDATED=2026-11-15
-                // SONNY-6273: no seal of the records without the policy could
-                // be stored, so the chain root still describes them (or a
-                // seal that failed part way). The records go back, and the
-                // chain is sealed over what is then stored, so the chain and
-                // the records agree (the next start verifies: it failed with
-                // AuthChainTampered) and the failed statement keeps the
-                // policy, as the catalog does.
-                log.err("DROP POLICY: no chain seal could be stored; putting the policy records back", &.{Attr.string("error", @errorName(err))});
-                for (removed.items) |record| {
-                    self.storage.restorePolicyRecord(record) catch |rerr| logRestoreFailure("policy record", rerr);
-                    self.recomputeAndStorePolicyHmac(record.id, hmac_key) catch |rerr| logRestoreFailure("policy HMAC", rerr);
-                }
-                self.sealChain(hmac_key) catch |rerr| logRestoreFailure("chain seal", rerr);
-                return err;
-            };
-        }
-        if (removal_failure) |err| return err;
-        for (ids.items) |policy_id| self.logSecurityGraphMutation(.configuration_change, "DROP_POLICY", policy_id, name, null);
+        for (ids.items) |policy_id| try self.noteAudit("DROP_POLICY", policy_id, name);
+        // The store records running out of memory for the statement's relay and
+        // returns nothing; the start (SONNY-4877) has no statement.
+        const owns = geode.eval.enterInPredicateScope();
+        defer _ = geode.eval.exitInPredicateScope(owns);
+        for (ids.items) |policy_id| self.storage.removePolicy(policy_id) catch |err| {
+            const cause = geode.eval.takeDeferredLimitError(owns) orelse return err;
+            return if (cause == error.OutOfMemory) cause else err;
+        };
+        try self.sealChain(hmac_key);
+        try unit.commit();
     }
 
     // CANARY: REQ=REQ-GPS-CATALOG-002; FEATURE="GPS Policy Persistence"; ASPECT=AlterPolicy; STATUS=TESTED; TEST=tests/test_gap0858_alter_policy_persist.zig; OWNER=security; UPDATED=2026-06-09
@@ -1755,6 +2051,8 @@ pub const AuthGraphManager = struct {
         set_enabled: ?bool,
         rename_to: ?[]const u8,
     ) !void {
+        var unit = try self.beginChange();
+        defer unit.close();
         const policy_id = self.findPolicyIdByName(name) orelse return error.PolicyNotFound;
         const existing = self.storage.getPolicy(policy_id) orelse return error.PolicyNotFound;
         // SONNY-2750: a record with a missing or mistyped property was not
@@ -1778,19 +2076,11 @@ pub const AuthGraphManager = struct {
         const new_enabled = set_enabled orelse existing.enabled;
         const new_name = rename_to orelse existing.getName();
 
-        // SONNY-3038: all of it or none of it. A change that failed part way
-        // was left stored (or stored with a stale HMAC or seal), while ALTER
-        // POLICY put the catalog back and failed.
-        errdefer {
-            self.storage.restorePolicyRecord(existing) catch |err| logRestoreFailure("policy record", err);
-            self.recomputeAndStorePolicyHmac(policy_id, hmac_key) catch |err| logRestoreFailure("policy HMAC", err);
-            self.sealChain(hmac_key) catch |err| logRestoreFailure("chain seal", err);
-        }
-
         // Re-persist under the SAME id so upsertPolicyNode reuses the existing
         // node (in-place rename/toggle — no duplicate, no stale old-name node).
         // created_at is carried over from the existing record so the ALTER does
         // not falsify the original creation timestamp.
+        try self.noteAudit("ALTER_POLICY", policy_id, new_name);
         try self.storage.persistPolicy(.{
             .policy_id = policy_id,
             .name = new_name,
@@ -1815,7 +2105,181 @@ pub const AuthGraphManager = struct {
         });
         try self.recomputeAndStorePolicyHmac(policy_id, hmac_key);
         try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, "ALTER_POLICY", policy_id, new_name, null);
+        try unit.commit();
+    }
+
+    // -- Policies that name a user or a graph that is gone --
+
+    /// `access_given`: grants and allowing policies, not denies and restrictions.
+    pub const Forget = enum { everything, access_given };
+
+    pub const PolicyEdit = struct {
+        /// `kept`: a deny that names a dropped user. Taking a deny away is
+        /// an administrator's own act.
+        what: enum { dropped, rewritten, kept },
+        before: UserStorageBackend.PolicyRecord,
+        /// `rewritten`: the record as stored now.
+        after: UserStorageBackend.PolicyRecord,
+    };
+
+    // CANARY: REQ=REQ-AUDIT-ACCESS-GONE-NAMES; FEATURE="GPS Policy Persistence"; ASPECT=PlanEdits; STATUS=TESTED; TEST=tests/test_audit_access_records_unit.zig; OWNER=security; UPDATED=2026-12-22
+    /// What the removal of `gone` does to the stored policies and `geode.rls`
+    /// restrictions; nothing is changed yet. The caller frees the slice.
+    fn planPolicyEdits(self: *Self, gone: policy_expression.Gone, what: Forget) ![]PolicyEdit {
+        const denies_stay = what == .access_given;
+        var edits: std.ArrayList(PolicyEdit) = .empty;
+        errdefer edits.deinit(self.allocator);
+        var it = self.storage.policyIterator();
+        while (it.next()) |record| {
+            if (record.malformed) continue;
+            var edit = PolicyEdit{ .what = .dropped, .before = record.*, .after = record.* };
+            const kind = record.effectiveKind();
+            if (gone == .graph and kind != .invalid and std.mem.eql(u8, record.getGraph(), gone.graph)) {
+                if (denies_stay and !(kind == .gps and record.permissive)) edit.what = .kept;
+                try edits.append(self.allocator, edit);
+                continue;
+            }
+            switch (kind) {
+                .rls_deny => {
+                    if (gone != .user or !std.mem.eql(u8, record.getUsingClause() orelse "", gone.user)) continue;
+                    edit.what = .kept;
+                },
+                .gps => {
+                    const rest = policy_expression.withoutName(self.allocator, record.getUsingClause() orelse "true", gone) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        // Such a policy is not in force: it does not load.
+                        log.warn("a policy's expression does not compile; the names in it are left", &.{Attr.string("policy", record.getName())});
+                        continue;
+                    };
+                    defer if (rest == .source) self.allocator.free(rest.source);
+                    if (rest == .same) continue;
+                    if (denies_stay and !record.permissive) {
+                        edit.what = .kept;
+                    } else if (rest == .source) {
+                        if (rest.source.len > 511) return error.FieldTooLong;
+                        edit.what = .rewritten;
+                        edit.after.using_clause = @splat(0);
+                        edit.after.using_clause_len = UserStorageBackend.copyIntoField(&edit.after.using_clause, rest.source);
+                        edit.after.updated_at = compat_milliTimestamp();
+                        edit.after.kind = .gps;
+                    }
+                },
+                else => continue,
+            }
+            try edits.append(self.allocator, edit);
+        }
+        return edits.toOwnedSlice(self.allocator);
+    }
+
+    /// Store `edits`, in the change that is open; the caller seals.
+    fn applyPolicyEdits(self: *Self, hmac_key: *const [32]u8, edits: []const PolicyEdit, why: []const u8) !void {
+        for (edits) |*e| {
+            try self.noteAuditDetails(switch (e.what) {
+                .dropped => "DROP_POLICY",
+                .rewritten => "ALTER_POLICY",
+                .kept => "KEEP_DENY_POLICY",
+            }, e.before.id, e.before.getName(), why);
+            switch (e.what) {
+                .kept => {},
+                .dropped => try self.storage.removePolicy(e.before.id),
+                .rewritten => {
+                    try self.storage.restorePolicyRecord(e.after);
+                    try self.recomputeAndStorePolicyHmac(e.after.id, hmac_key);
+                },
+            }
+        }
+    }
+
+    /// `edits` in words, for the administrator; null when there are none.
+    pub fn describePolicyEdits(allocator: std.mem.Allocator, edits: []const PolicyEdit) !?[]u8 {
+        if (edits.len == 0) return null;
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        for (edits, 0..) |*e, i| {
+            if (i > 0) out.writer.writeAll("; ") catch return error.OutOfMemory;
+            const what = switch (e.what) {
+                .dropped => "dropped policy",
+                .rewritten => "took the name out of policy",
+                .kept => "KEPT deny",
+            };
+            if (e.before.effectiveKind() == .gps)
+                out.writer.print("{s} {s}", .{ what, e.before.getName() }) catch return error.OutOfMemory
+            else
+                out.writer.print("{s} of geode.rls on {s}:{s}", .{ what, e.before.getGraph(), e.before.getTable() }) catch return error.OutOfMemory;
+            if (e.what == .kept) out.writer.writeAll(" (it applies to whatever has the name next; remove it yourself)") catch return error.OutOfMemory;
+        }
+        return try out.toOwnedSlice();
+    }
+
+    // CANARY: REQ=REQ-AUDIT-ACCESS-DROPPED-GRAPH; FEATURE="GQL Auth DDL Persistence"; ASPECT=ForgetGraph; STATUS=TESTED; TEST=tests/test_audit_access_records_unit.zig; OWNER=security; UPDATED=2026-12-22
+    /// DROP GRAPH's write-through: every grant on `graph_name`, live (first)
+    /// and stored, and what the policies say of it. A later graph of the name
+    /// is another graph. One change: an error means nothing stored went; call it
+    /// again. The caller applies the returned edits to
+    /// the live policies and frees the slice (`allocator`).
+    pub fn forgetGraph(self: *Self, hmac_key: *const [32]u8, policy: ?*geode.multi_graph_security.GraphRBACPolicy, graph_name: []const u8) ![]PolicyEdit {
+        return self.forgetGraphAs(hmac_key, policy, graph_name, .everything);
+    }
+
+    fn forgetGraphAs(self: *Self, hmac_key: *const [32]u8, policy: ?*geode.multi_graph_security.GraphRBACPolicy, graph_name: []const u8, what: Forget) ![]PolicyEdit {
+        if (policy) |p| p.forgetGraph(graph_name);
+        var unit = try self.beginChange();
+        defer unit.close();
+        try self.noteAudit("REMOVE_GRANTS_OF_DROPPED_GRAPH", 0, graph_name);
+        const removed = try self.storage.removeGrantsOfGraph(graph_name);
+        if (removed == 0) _ = self.audit_entries.pop();
+        const edits = try self.planPolicyEdits(.{ .graph = graph_name }, what);
+        errdefer self.allocator.free(edits);
+        try self.applyPolicyEdits(hmac_key, edits, "its graph was dropped");
+        if (removed + edits.len > 0) try self.sealChain(hmac_key);
+        try unit.commit();
+        return edits;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-M-3-DROPPED-TENANT; FEATURE="GQL Auth DDL Persistence"; ASPECT=ForgetTenant; STATUS=TESTED; TEST=tests/test_audit_access_records_unit.zig; OWNER=security; UPDATED=2026-12-23
+    /// M-3: as `deleteUserAndPolicies` does it for a user: the policies that
+    /// give access lose the name of a tenant that is dropped, denies keep it.
+    pub fn forgetTenant(self: *Self, hmac_key: *const [32]u8, tenant: []const u8) ![]PolicyEdit {
+        var unit = try self.beginChange();
+        defer unit.close();
+        const edits = try self.planPolicyEdits(.{ .tenant = tenant }, .access_given);
+        errdefer self.allocator.free(edits);
+        try self.applyPolicyEdits(hmac_key, edits, "the tenant it names was dropped");
+        if (edits.len > 0) try self.sealChain(hmac_key);
+        try unit.commit();
+        return edits;
+    }
+
+    /// Startup, before grants and policies are loaded: what is still stored
+    /// about `dropped`, graphs that were dropped and are not there now, goes
+    /// as `forgetGraph` does it. Returns how many records it removed or changed.
+    pub fn forgetDroppedGraphs(self: *Self, hmac_key: *const [32]u8, dropped: []const []const u8, what: Forget) !usize {
+        if (dropped.len == 0) return 0;
+        // Counted once: the store keeps every name ever dropped.
+        const stored = try self.storage.listGraphGrants(self.allocator);
+        defer self.allocator.free(stored);
+        var grants_on = std.StringHashMap(usize).init(self.allocator);
+        defer grants_on.deinit();
+        for (stored) |*g| {
+            const n = try grants_on.getOrPutValue(g.getGraphName(), 0);
+            n.value_ptr.* += 1;
+        }
+        var total: usize = 0;
+        for (dropped) |name| {
+            const grants = grants_on.get(name) orelse 0;
+            const planned = try self.planPolicyEdits(.{ .graph = name }, what);
+            defer self.allocator.free(planned);
+            if (grants + planned.len == 0) continue;
+            const edits = try self.forgetGraphAs(hmac_key, null, name, what);
+            defer self.allocator.free(edits);
+            var kept: usize = 0;
+            for (edits) |*e| kept += @intFromBool(e.what == .kept);
+            const text = try describePolicyEdits(self.allocator, edits);
+            defer if (text) |t| self.allocator.free(t);
+            log.warn("removed what was stored about a dropped graph", &.{ Attr.string("graph", name), Attr.uint("grants", grants), Attr.uint("policies", edits.len - kept), Attr.uint("denies_kept", kept), Attr.string("changes", text orelse "") });
+            total += grants + edits.len - kept;
+        }
+        return total;
     }
 
     // -- geode.rls.* restrictions (SONNY-3034) --
@@ -1848,19 +2312,16 @@ pub const AuthGraphManager = struct {
         if (r.kind != .rls_deny and r.kind != .rls_attribute) return error.InvalidPolicyKind;
         const ddl_guard = geode.security.auth_ddl_lock.acquire();
         defer ddl_guard.release();
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
+        var unit = try self.beginChange();
+        defer unit.close();
         {
             var it = self.storage.policyIterator();
             while (it.next()) |record| {
-                if (rlsRestrictionMatches(record, r)) return;
+                if (rlsRestrictionMatches(record, r)) return unit.commit();
             }
         }
         const policy_id = self.storage.nextPolicyId();
-        errdefer {
-            self.storage.removePolicy(policy_id) catch |err| logRestoreFailure("policy record", err);
-            self.sealChain(hmac_key) catch |err| logRestoreFailure("chain seal", err);
-        }
+        try self.noteAudit("ADD_RLS_RESTRICTION", policy_id, r.kind.property().?);
         try self.storage.persistPolicy(.{
             .policy_id = policy_id,
             .name = r.kind.property().?,
@@ -1879,17 +2340,16 @@ pub const AuthGraphManager = struct {
         });
         try self.recomputeAndStorePolicyHmac(policy_id, hmac_key);
         try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, "ADD_RLS_RESTRICTION", policy_id, r.kind.property().?, null);
+        try unit.commit();
     }
 
-    /// SONNY-3034: remove every stored record of `r` and reseal (one step,
-    /// as `dropPolicy`). Nothing stored: nothing to do. An error means the
-    /// records are still stored.
+    /// SONNY-3034: remove every stored record of `r` and reseal. Nothing
+    /// stored: nothing to do. An error means the records are still stored.
     pub fn removeRlsRestriction(self: *Self, hmac_key: *const [32]u8, r: RlsRestriction) !void {
         const ddl_guard = geode.security.auth_ddl_lock.acquire();
         defer ddl_guard.release();
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
+        var unit = try self.beginChange();
+        defer unit.close();
         var ids: std.ArrayList(u64) = .empty;
         defer ids.deinit(self.allocator);
         {
@@ -1898,29 +2358,12 @@ pub const AuthGraphManager = struct {
                 if (rlsRestrictionMatches(record, r)) try ids.append(self.allocator, record.id);
             }
         }
-        if (ids.items.len == 0) return;
+        if (ids.items.len == 0) return unit.commit();
 
-        var removal_failure: ?anyerror = null;
-        var sealed = false;
-        {
-            self.seal_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            defer self.seal_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-            const seal = try self.computeSealLocked(hmac_key, .{}, ids.items);
-            for (ids.items) |policy_id| {
-                self.storage.removePolicy(policy_id) catch |err| {
-                    removal_failure = err;
-                    break;
-                };
-            }
-            if (removal_failure == null) {
-                if (self.persistSealLocked(seal)) |_| {
-                    sealed = true;
-                } else |err| log.warn("geode.rls remove: the graph store did not take the chain seal; sealing again", &.{Attr.string("error", @errorName(err))});
-            }
-        }
-        if (!sealed) self.sealChain(hmac_key) catch try self.sealChain(hmac_key);
-        if (removal_failure) |err| return err;
-        for (ids.items) |policy_id| self.logSecurityGraphMutation(.configuration_change, "REMOVE_RLS_RESTRICTION", policy_id, r.kind.property().?, null);
+        for (ids.items) |policy_id| try self.noteAudit("REMOVE_RLS_RESTRICTION", policy_id, r.kind.property().?);
+        for (ids.items) |policy_id| try self.storage.removePolicy(policy_id);
+        try self.sealChain(hmac_key);
+        try unit.commit();
     }
 
     /// SONNY-3034: every stored restriction, for startup hydration, copied
@@ -1984,53 +2427,94 @@ pub const AuthGraphManager = struct {
     /// derived deterministically from the (user_id, graph_name, action) triple
     /// using Wyhash so duplicate calls are idempotent at the storage level.
     pub fn grantUserGraphPermission(self: *Self, hmac_key: *const [32]u8, user_id: u64, graph_name: []const u8, action: u8) !void {
+        var unit = try self.beginChange();
+        defer unit.close();
         const grant_id = graphGrantId(user_id, graph_name, action);
+        try self.noteAudit("GRANT_GRAPH_PERMISSION", user_id, graph_name);
         try self.storage.persistGraphGrant(grant_id, user_id, graph_name, action);
         try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, "GRANT_GRAPH_PERMISSION", user_id, graph_name, null);
+        try unit.commit();
     }
 
     // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-017; FEATURE="AuthDDLPersistence"; ASPECT=RevokeUserGraphPermission; STATUS=TESTED; TEST=geodetestlab/specs/geode_auth_ddl.yml; OWNER=security; UPDATED=2026-06-11
     /// Revoke a graph-level permission grant for a user. Returns true if a
     /// matching grant was found and removed.
     pub fn revokeUserGraphPermission(self: *Self, hmac_key: *const [32]u8, user_id: u64, graph_name: []const u8, action: u8) !bool {
-        const removed = try self.storage.revokeGraphGrant(user_id, graph_name, action);
-        if (removed) {
-            try self.sealChain(hmac_key);
-            self.logSecurityGraphMutation(.configuration_change, "REVOKE_GRAPH_PERMISSION", user_id, graph_name, null);
-        }
+        var unit = try self.beginChange();
+        defer unit.close();
+        try self.noteAudit("REVOKE_GRAPH_PERMISSION", user_id, graph_name);
+        const removed = blk: {
+            const hold = try self.holdRecordsForWrite();
+            defer hold.release();
+            geode.security.request_check.testPause("revoke-held");
+            break :blk try self.storage.revokeGraphGrant(user_id, graph_name, action);
+        };
+        if (removed) try self.sealChain(hmac_key) else _ = self.audit_entries.pop();
+        try unit.commit();
         return removed;
+    }
+
+    /// Delete the records of users that are not stored (an older version left a
+    /// dropped user's grants) and seal the chain, in one change. Returns how
+    /// many records went. For a chain that has been verified.
+    pub fn removeOrphanedUserRecords(self: *Self, hmac_key: *const [32]u8) !usize {
+        const ids = try self.storage.recordedUserIds(self.allocator, true);
+        defer self.allocator.free(ids);
+        if (ids.len == 0) return 0;
+        var unit = try self.beginChange();
+        defer unit.close();
+        var total: usize = 0;
+        for (ids) |id| {
+            const n = try self.storage.removeRecordsOfUser(id);
+            total += n;
+            try self.noteAudit("REMOVE_ORPHANED_USER_RECORDS", id, "");
+            log.warn("removed the grants and MFA records of a user that does not exist (an older version left them when it dropped the user)", &.{ Attr.uint("user_id", id), Attr.uint("records", n) });
+        }
+        try self.sealChain(hmac_key);
+        try unit.commit();
+        return total;
     }
 
     // CANARY: REQ=REQ-SONNY-6341-FLE-ROLE-GRANT-STORE; FEATURE="FieldLevelEncryption"; ASPECT=SealedFleRoleGrants; STATUS=TESTED; TEST=tests/test_sonny6341_fle_role_binding.zig; OWNER=security; UPDATED=2026-11-12
     /// SONNY-6341: let `user_id` act under FLE role `role`. Stored and the
-    /// chain resealed, or nothing: a reseal that fails takes the record out
-    /// again, so the caller can refuse the grant (fail closed).
+    /// chain resealed, or nothing, so the caller can refuse the grant (fail
+    /// closed).
     pub fn grantUserFleRole(self: *Self, hmac_key: *const [32]u8, user_id: u64, role: []const u8) !void {
-        const was_there = self.storage.fle_role_grant_nodes.contains(UserStorageBackend.fleRoleGrantId(user_id, role));
+        var unit = try self.beginChange();
+        defer unit.close();
+        try self.noteAudit("GRANT_FLE_ROLE", user_id, role);
         _ = try self.storage.persistFleRoleGrant(user_id, role);
-        self.sealChain(hmac_key) catch |err| {
-            if (!was_there) {
-                _ = self.storage.revokeFleRoleGrant(user_id, role);
-                self.sealChain(hmac_key) catch {};
-            }
-            return err;
-        };
-        self.logSecurityGraphMutation(.configuration_change, "GRANT_FLE_ROLE", user_id, role, null);
+        try self.sealChain(hmac_key);
+        try unit.commit();
     }
 
     /// SONNY-6341: take FLE role `role` from `user_id`; false when it was
-    /// not granted. An error means the revoke may not be saved.
+    /// not granted. An error means it is still stored.
     pub fn revokeUserFleRole(self: *Self, hmac_key: *const [32]u8, user_id: u64, role: []const u8) !bool {
-        if (!self.storage.revokeFleRoleGrant(user_id, role)) return false;
+        var unit = try self.beginChange();
+        defer unit.close();
+        try self.noteAudit("REVOKE_FLE_ROLE", user_id, role);
+        if (!try self.storage.revokeFleRoleGrant(user_id, role)) {
+            _ = self.audit_entries.pop();
+            try unit.commit();
+            return false;
+        }
         try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, "REVOKE_FLE_ROLE", user_id, role, null);
+        try unit.commit();
         return true;
     }
 
     /// SONNY-6341: every FLE role grant of a user being dropped.
     pub fn revokeAllUserFleRoles(self: *Self, hmac_key: *const [32]u8, user_id: u64) !void {
-        if (try self.storage.revokeAllFleRoleGrants(user_id) > 0) try self.sealChain(hmac_key);
+        var unit = try self.beginChange();
+        defer unit.close();
+        const removed = blk: {
+            const hold = try self.holdRecordsForWrite();
+            defer hold.release();
+            break :blk try self.storage.revokeAllFleRoleGrants(user_id);
+        };
+        if (removed > 0) try self.sealChain(hmac_key);
+        try unit.commit();
     }
 
     // CANARY: REQ=REQ-SONNY-6608-MFA-WRITE-THROUGH; FEATURE="MFA authentication"; ASPECT=EnrollmentWriteThrough; STATUS=TESTED; TEST=tests/test_sonny6608_mfa_persist.zig; OWNER=security; UPDATED=2026-11-15
@@ -2042,23 +2526,18 @@ pub const AuthGraphManager = struct {
     /// field gets: integrity (the HMAC chain) and, with GEODE_TDE_KEY set,
     /// page encryption at rest; there is no field-level encryption.
     pub fn enrollMfaWriteThrough(self: *Self, hmac_key: *const [32]u8, username: []const u8, secret_base32: []const u8, digests: []const [32]u8) !void {
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
+        var unit = try self.beginChange();
+        defer unit.close();
         const uid = (try self.findUserIdByName(username)) orelse return error.UserNotFound;
-        const old = self.storage.getUser(uid) orelse return error.UserNotFound;
-        const old_digests = try self.storage.mfaRecoveryDigests(self.allocator, uid);
-        defer if (old_digests) |d| self.allocator.free(d);
         // SONNY-6609: the secret is stored sealed, never in plaintext.
         var sealed_buf: [UserStorageBackend.mfa_secret_field_len]u8 = undefined;
         const sealed = try sealMfaSecret(hmac_key, uid, secret_base32, &sealed_buf);
-        // Undone in reverse: the digests first, then the record (which seals).
-        errdefer self.restoreUserRecord(hmac_key, old);
-        errdefer self.storage.setMfaRecoveryDigests(uid, old_digests orelse @as([]const [32]u8, &.{})) catch |err| logRestoreFailure("MFA recovery codes", err);
+        try self.noteAudit("MFA_ENROLL", uid, username);
         try self.storage.updateUser(uid, null, null, null, false, sealed);
         try self.recomputeAndStoreUserHmac(uid, hmac_key);
         try self.storage.setMfaRecoveryDigests(uid, digests);
         try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, "MFA_ENROLL", uid, username, null);
+        try unit.commit();
     }
 
     // CANARY: REQ=REQ-SONNY-6609-MFA-SECRET-SEALED; FEATURE="MFA authentication"; ASPECT=SecretSealedAtRest; STATUS=TESTED; TEST=tests/test_sonny6609_mfa_at_rest.zig; OWNER=security; UPDATED=2026-11-15
@@ -2162,18 +2641,18 @@ pub const AuthGraphManager = struct {
         const old = self.storage.getUser(user_id) orelse return error.UserNotFound;
         const stored = old.getMFASecret() orelse return false;
         if (isSealedMfaSecret(stored)) return false;
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
+        var unit = try self.beginChange();
+        defer unit.close();
         var sealed_buf: [UserStorageBackend.mfa_secret_field_len]u8 = undefined;
         const sealed = try sealMfaSecret(hmac_key, user_id, stored, &sealed_buf);
-        errdefer self.restoreUserRecord(hmac_key, old);
         var record = old;
         record.mfa_secret_len = UserStorageBackend.copyIntoField(&record.mfa_secret, sealed);
+        try self.noteAudit("MFA_SECRET_SEALED", user_id, record.getUsername());
         try self.storage.putCachedUser(user_id, record);
         try self.storage.upsertUserNode(record);
         try self.recomputeAndStoreUserHmac(user_id, hmac_key);
         try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, "MFA_SECRET_SEALED", user_id, record.getUsername(), null);
+        try unit.commit();
         return true;
     }
 
@@ -2181,25 +2660,28 @@ pub const AuthGraphManager = struct {
     /// the user's stored `mfa_enabled`. Turning it on needs a stored secret
     /// (`error.MfaNotEnrolled`). All of it or none of it.
     pub fn setMfaEnabledWriteThrough(self: *Self, hmac_key: *const [32]u8, username: []const u8, enabled: bool) !void {
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
+        var unit = try self.beginChange();
+        defer unit.close();
         const uid = (try self.findUserIdByName(username)) orelse return error.UserNotFound;
         const old = self.storage.getUser(uid) orelse return error.UserNotFound;
         if (enabled and old.getMFASecret() == null) return error.MfaNotEnrolled;
-        errdefer self.restoreUserRecord(hmac_key, old);
+        try self.noteAudit(if (enabled) "MFA_ENABLE" else "MFA_DISABLE", uid, username);
         try self.storage.updateUser(uid, null, null, null, enabled, null);
         try self.recomputeAndStoreUserHmac(uid, hmac_key);
         try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, if (enabled) "MFA_ENABLE" else "MFA_DISABLE", uid, username, null);
+        try unit.commit();
     }
 
     /// SONNY-6608: `user_id`'s stored MFA recovery-code digests (the caller
     /// frees them), or null.
     pub fn mfaRecoveryDigests(self: *Self, allocator: std.mem.Allocator, user_id: u64) !?[][32]u8 {
+        const hold = try self.holdRecordsForRead();
+        defer hold.release();
         return self.storage.mfaRecoveryDigests(allocator, user_id);
     }
 
-    /// SONNY-6341: every stored FLE role grant (roles borrow from the store).
+    /// SONNY-6341: every stored FLE role grant (roles borrow from the store:
+    /// the caller holds `holdRecordsForRead` while it uses them).
     pub fn listFleRoleGrants(self: *Self, allocator: std.mem.Allocator) ![]UserStorageBackend.FleRoleGrantRecord {
         return self.storage.listFleRoleGrants(allocator);
     }
@@ -2225,60 +2707,21 @@ pub const AuthGraphManager = struct {
         // DDL holds it already; re-entrant), before any graph lock.
         const ddl_guard = geode.security.auth_ddl_lock.acquire();
         defer ddl_guard.release();
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
-        var stored_new: [max_actions]bool = undefined;
+        var unit = try self.beginChange();
+        defer unit.close();
         var live_new: [max_actions]bool = undefined;
         var touched: usize = 0;
-        errdefer self.undoGraphGrants(hmac_key, pol, user_id, graph_name, actions[0..touched], stored_new[0..touched], live_new[0..touched]);
+        // The store undoes itself; the live table's new grants are taken out.
+        errdefer for (actions[0..touched], live_new[0..touched]) |action, l| {
+            if (l) _ = pol.?.revokeGraphPermission(user_id, graph_name, action);
+        };
         for (actions, 0..) |action, i| {
-            stored_new[i] = !self.storage.hasGraphGrant(user_id, graph_name, action);
             live_new[i] = if (pol) |p| !p.hasGraphGrant(user_id, graph_name, action) else false;
             touched = i + 1;
             try self.grantUserGraphPermission(hmac_key, user_id, graph_name, action);
             if (pol) |p| try p.grantGraphPermission(user_id, graph_name, action);
         }
-    }
-
-    /// SONNY-1333: the write-throughs above are their own unit of undo. The
-    /// statement undo (SONNY-3348) replays a failed statement's store writes
-    /// but not this manager's record maps or the HMAC chain, so it would undo
-    /// the security graph behind their back (and a statement that recorded a
-    /// limit fences, silently, the writes that undo a failed save). They run
-    /// with capture and the fence suspended, as the transaction undo does.
-    fn suspendStatementUndo() void {
-        geode.statement_undo.suspendCapture();
-    }
-
-    /// The undo of a failed `grantGraphPermissionsWriteThrough`. The chain is
-    /// sealed again whatever was undone: a failed seal, or a re-stored grant
-    /// held before, left it stale.
-    fn undoGraphGrants(
-        self: *Self,
-        hmac_key: *const [32]u8,
-        pol: ?*geode.multi_graph_security.GraphRBACPolicy,
-        user_id: u64,
-        graph_name: []const u8,
-        actions: []const u8,
-        stored_new: []const bool,
-        live_new: []const bool,
-    ) void {
-        for (actions, stored_new, live_new) |action, s, l| {
-            if (l) if (pol) |p| {
-                _ = p.revokeGraphPermission(user_id, graph_name, action);
-            };
-            if (s) self.storage.discardGraphGrant(user_id, graph_name, action) catch |err| {
-                log.err("SONNY-1333: a failed GRANT left its record stored; it is loaded at the next start unless revoked", &.{
-                    Attr.uint("user_id", user_id),
-                    Attr.string("graph", graph_name),
-                    Attr.uint("action", @as(u64, action)),
-                    Attr.string("error", @errorName(err)),
-                });
-            };
-        }
-        self.sealChain(hmac_key) catch |err| {
-            log.err("SONNY-1333: the security chain could not be sealed after a failed GRANT", &.{Attr.string("error", @errorName(err))});
-        };
+        try unit.commit();
     }
 
     // CANARY: REQ=REQ-SONNY-1333-GRANT-PERSIST-FAIL-CLOSED; FEATURE="GQL Auth DDL Persistence"; ASPECT=RevokeWriteThrough; STATUS=TESTED; TEST=tests/test_sonny1333_grant_persist_show_grants.zig; OWNER=security; UPDATED=2026-11-11
@@ -2299,17 +2742,12 @@ pub const AuthGraphManager = struct {
         // SONNY-6359: as grantGraphPermissionsWriteThrough.
         const ddl_guard = geode.security.auth_ddl_lock.acquire();
         defer ddl_guard.release();
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
+        // Before anything that can fail: the privilege stops at once.
         const live_removed = if (pol) |p| p.revokeGraphPermission(user_id, graph_name, action) else false;
-        const stored_removed = self.revokeUserGraphPermission(hmac_key, user_id, graph_name, action) catch |err| {
-            // The record may be gone with only the seal failed. Seal again:
-            // if that holds, the revoke is saved. Otherwise the chain stays
-            // stale (a retry that finds no record would not seal it).
-            if (self.storage.hasGraphGrant(user_id, graph_name, action)) return err;
-            self.sealChain(hmac_key) catch return err;
-            return true;
-        };
+        var unit = try self.beginChange();
+        defer unit.close();
+        const stored_removed = try self.revokeUserGraphPermission(hmac_key, user_id, graph_name, action);
+        try unit.commit();
         return live_removed or stored_removed;
     }
 
@@ -2321,12 +2759,21 @@ pub const AuthGraphManager = struct {
     pub fn listGraphGrantsForUser(self: *Self, allocator: std.mem.Allocator, user_id: u64) ![]user_storage.UserStorageBackend.GraphGrantRecord {
         const ddl_guard = geode.security.auth_ddl_lock.acquire();
         defer ddl_guard.release();
+        const hold = try self.holdRecordsForRead();
+        defer hold.release();
         const all = try self.storage.listGraphGrants(allocator);
         defer allocator.free(all);
         var out: std.ArrayList(user_storage.UserStorageBackend.GraphGrantRecord) = .empty;
         errdefer out.deinit(allocator);
         for (all) |g| {
-            if (g.user_id == user_id) try out.append(allocator, g);
+            if (g.user_id != user_id) continue;
+            // One stored twice (0.8.23) is one grant, in force if one of them is.
+            const seen = for (out.items) |*o| {
+                if (o.id == g.id) break o;
+            } else null;
+            if (seen) |o| {
+                if (g.in_force) o.* = g;
+            } else try out.append(allocator, g);
         }
         return out.toOwnedSlice(allocator);
     }
@@ -2345,15 +2792,9 @@ pub const AuthGraphManager = struct {
         is_superuser: bool,
         role_name: ?[]const u8,
     ) !u64 {
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
+        var unit = try self.beginChange();
+        defer unit.close();
         const uid = try self.createUser(hmac_key, username, email, password_hash, is_superuser);
-        errdefer self.removeUser(hmac_key, uid) catch |err| {
-            log.err("SONNY-1333: a failed CREATE USER left its user stored", &.{
-                Attr.string("user", username),
-                Attr.string("error", @errorName(err)),
-            });
-        };
         if (role_name) |rn| {
             // createRole is idempotent.
             _ = try self.createRole(hmac_key, rn, "");
@@ -2361,6 +2802,7 @@ pub const AuthGraphManager = struct {
                 _ = try self.assignUserRole(hmac_key, uid, rid);
             }
         }
+        try unit.commit();
         return uid;
     }
 
@@ -2369,26 +2811,43 @@ pub const AuthGraphManager = struct {
     /// An error means the user is still stored. No such stored user: nothing
     /// to do.
     pub fn deleteUserWriteThrough(self: *Self, hmac_key: *const [32]u8, username: []const u8) !void {
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
-        // Not stored: a removal whose seals failed may have left the chain
-        // unsealed (removeUser); seal it, so the retry that reports success
-        // leaves a chain that verifies.
-        const uid = (try self.findUserIdByName(username)) orelse return self.sealChain(hmac_key);
+        self.allocator.free(try self.deleteUserAndPolicies(hmac_key, username));
+    }
+
+    // CANARY: REQ=REQ-AUDIT-ACCESS-GONE-NAMES; FEATURE="GQL Auth DDL Persistence"; ASPECT=PoliciesForgetTheUser; STATUS=TESTED; TEST=tests/test_audit_access_records_unit.zig; OWNER=security; UPDATED=2026-12-22
+    /// `deleteUserWriteThrough`, and the user's name goes from the policies: a
+    /// later user of the name is somebody else. One change. The caller applies
+    /// the returned edits to the live policies and frees the slice
+    /// (`allocator`).
+    pub fn deleteUserAndPolicies(self: *Self, hmac_key: *const [32]u8, username: []const u8) ![]PolicyEdit {
+        var unit = try self.beginChange();
+        defer unit.close();
+        const uid = (try self.findUserIdByName(username)) orelse {
+            try unit.commit();
+            return &.{};
+        };
+        try self.noteAudit("REMOVE_USER", uid, username);
+        const edits = try self.planPolicyEdits(.{ .user = username }, .access_given);
+        errdefer self.allocator.free(edits);
+        try self.applyPolicyEdits(hmac_key, edits, "the user it names was dropped");
         // SONNY-6341: a dropped user's FLE role grants go with it (a user made
         // later under the name holds none).
         try self.revokeAllUserFleRoles(hmac_key, uid);
-        try self.removeUser(hmac_key, uid);
+        try self.storage.removeUser(uid);
+        try self.sealChain(hmac_key);
+        try unit.commit();
+        return edits;
     }
 
     /// SONNY-3038: a password change's write-through
     /// (`server_init.writerUpdatePassword`): stored, or an error and the
     /// stored record as it was.
     pub fn updatePasswordWriteThrough(self: *Self, hmac_key: *const [32]u8, username: []const u8, new_password_hash: []const u8) !void {
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
-        const uid = (try self.findUserIdByName(username)) orelse return;
+        var unit = try self.beginChange();
+        defer unit.close();
+        const uid = (try self.findUserIdByName(username)) orelse return unit.commit();
         _ = try self.updateUserPassword(hmac_key, uid, new_password_hash);
+        try unit.commit();
     }
 
     // CANARY: REQ=REQ-SONNY-6369-LEGACY-HASH-UPGRADE; FEATURE="SecurePasswordVerify"; ASPECT=StoreUpgradedHash; STATUS=TESTED; TEST=tests/test_sonny6369_query_exit_and_auth_residuals.zig; OWNER=security; UPDATED=2026-11-12
@@ -2401,31 +2860,32 @@ pub const AuthGraphManager = struct {
     /// when the stored hash is no longer `old_hash` (a concurrent change wins).
     /// All of it or none of it.
     pub fn replaceLegacyPasswordHashWriteThrough(self: *Self, hmac_key: *const [32]u8, username: []const u8, old_hash: []const u8, new_hash: []const u8) !void {
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
+        var unit = try self.beginChange();
+        defer unit.close();
         const uid = (try self.findUserIdByName(username)) orelse return error.UserNotFound;
         const old = self.storage.getUser(uid) orelse return error.UserNotFound;
         if (!std.mem.eql(u8, old.getPasswordHash(), old_hash)) return error.PasswordHashChanged;
-        errdefer self.restoreUserRecord(hmac_key, old);
         var record = old;
         record.password_hash_len = UserStorageBackend.copyIntoField(&record.password_hash, new_hash);
         record.hash_algorithm_len = UserStorageBackend.copyIntoField(&record.hash_algorithm, "argon2id");
         record.updated_at = compat_milliTimestamp();
+        try self.noteAudit("REHASH_PASSWORD", uid, record.getUsername());
         try self.storage.putCachedUser(uid, record);
         try self.storage.upsertUserNode(record);
         try self.recomputeAndStoreUserHmac(uid, hmac_key);
         try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, "REHASH_PASSWORD", uid, record.getUsername(), null);
+        try unit.commit();
     }
 
     /// SONNY-3038: ALTER USER ... ENABLE / DISABLE's write-through
     /// (`server_init.writerSetActive`): stored, or an error and the stored
     /// record as it was.
     pub fn setActiveWriteThrough(self: *Self, hmac_key: *const [32]u8, username: []const u8, active: bool) !void {
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
-        const uid = (try self.findUserIdByName(username)) orelse return;
+        var unit = try self.beginChange();
+        defer unit.close();
+        const uid = (try self.findUserIdByName(username)) orelse return unit.commit();
         _ = try self.setUserActive(hmac_key, uid, active);
+        try unit.commit();
     }
 
     /// SONNY-3038: a built-in role change's write-through
@@ -2435,54 +2895,26 @@ pub const AuthGraphManager = struct {
     /// Done step by step, a failure part way left the user stored with no
     /// built-in role, or with two. Custom-role edges are not touched.
     pub fn setBuiltinRoleWriteThrough(self: *Self, hmac_key: *const [32]u8, username: []const u8, role_name: []const u8, builtin_names: []const []const u8) !void {
-        const max_roles = 8;
-        if (builtin_names.len > max_roles) return error.TooManyBuiltinRoles;
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
-        const uid = (try self.findUserIdByName(username)) orelse return;
-        const old = self.storage.getUser(uid) orelse return error.UserNotFound;
-
-        var revoked: [max_roles]u64 = undefined;
-        var revoked_count: usize = 0;
-        var created_role: ?u64 = null;
-        var assigned_role: ?u64 = null;
-        errdefer {
-            if (assigned_role) |rid| _ = self.storage.revokeUserRole(uid, rid) catch |err| logRestoreFailure("HAS_ROLE edge", err);
-            for (revoked[0..revoked_count]) |rid| _ = self.storage.assignUserRole(uid, rid) catch |err| logRestoreFailure("HAS_ROLE edge", err);
-            if (created_role) |rid| self.storage.removeRole(rid) catch |err| logRestoreFailure("role record", err);
-            self.restoreUserRecord(hmac_key, old);
-        }
-
+        var unit = try self.beginChange();
+        defer unit.close();
+        const uid = (try self.findUserIdByName(username)) orelse return unit.commit();
         // A user has exactly one built-in role at a time (see writerSetRole).
         for (builtin_names) |other| {
             if (std.mem.eql(u8, other, role_name)) continue;
             const rid = (try self.findRoleIdByName(other)) orelse continue;
-            const before = self.authVersionOf(uid);
-            // The version moves only when an edge was removed.
-            if (try self.revokeUserRole(hmac_key, uid, rid) != before) {
-                revoked[revoked_count] = rid;
-                revoked_count += 1;
-            }
+            _ = try self.revokeUserRole(hmac_key, uid, rid);
         }
 
-        const existed = (try self.findRoleIdByName(role_name)) != null;
         const rid = try self.createRole(hmac_key, role_name, "");
-        if (!existed) created_role = rid;
-        const before = self.authVersionOf(uid);
-        if (try self.assignUserRole(hmac_key, uid, rid) != before) assigned_role = rid;
+        _ = try self.assignUserRole(hmac_key, uid, rid);
+        try unit.commit();
     }
 
-    fn authVersionOf(self: *Self, user_id: u64) u64 {
-        const record = self.storage.getUser(user_id) orelse return 0;
-        return record.auth_version;
-    }
-
-    // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-018; FEATURE="AuthDDLPersistence"; ASPECT=ListGraphGrants; STATUS=TESTED; TEST=geodetestlab/specs/geode_auth_ddl_persistence.yml; OWNER=security; UPDATED=2026-06-11
-    /// List all persisted graph grants. Caller owns the returned slice.
-    /// SONNY-6359: under `auth_ddl_lock` (see `listGraphGrantsForUser`).
     pub fn listGraphGrants(self: *Self, allocator: std.mem.Allocator) ![]user_storage.UserStorageBackend.GraphGrantRecord {
         const ddl_guard = geode.security.auth_ddl_lock.acquire();
         defer ddl_guard.release();
+        const hold = try self.holdRecordsForRead();
+        defer hold.release();
         return self.storage.listGraphGrants(allocator);
     }
 
@@ -2522,6 +2954,8 @@ pub const AuthGraphManager = struct {
         if (user_record.is_superuser) return true;
 
         const user_id = user_record.id;
+        const hold = try self.holdRecordsForRead();
+        defer hold.release();
 
         // Enumerate the in-memory grant id set and resolve each grant's
         // backing node properties. We deliberately mirror the lookup
@@ -2554,7 +2988,10 @@ pub const AuthGraphManager = struct {
                 .String => |s| s,
                 else => continue,
             };
+            if (user_storage.grant_name_read_hook) |hook| hook(stored_gname);
             if (!std.mem.eql(u8, stored_gname, graph_name)) continue;
+            const granted_at = (try self.storage.store.getNodePropertyOrError(node_id, "granted_at")) orelse continue;
+            if (granted_at != .Int or !self.storage.grantInForce(user_id, granted_at.Int)) continue;
 
             return true;
         }
@@ -2578,6 +3015,8 @@ pub const AuthGraphManager = struct {
         for (ids.items) |grant_id| {
             const node_id = self.storage.graph_grant_nodes.get(grant_id) orelse continue;
             // Read properties from graph to build a stable HMAC input.
+            const hold = try self.holdRecordsForWrite();
+            defer hold.release();
             const computed = try computeGraphGrantHmacFromNode(hmac_key, self.storage.store, node_id, grant_id);
             const computed_hex = auth_hmac.hmacToHex(&computed);
             try self.storage.store.setNodeProperty(node_id, "hmac", .{ .String = &computed_hex });
@@ -2596,6 +3035,8 @@ pub const AuthGraphManager = struct {
         }
         for (ids.items) |uid| {
             const node_id = self.storage.mfa_recovery_nodes.get(uid) orelse continue;
+            const hold = try self.holdRecordsForWrite();
+            defer hold.release();
             const computed = try computeMfaRecoveryHmacFromNode(hmac_key, self.storage.store, node_id);
             const computed_hex = auth_hmac.hmacToHex(&computed);
             try self.storage.store.setNodeProperty(node_id, "hmac", .{ .String = &computed_hex });
@@ -2603,15 +3044,11 @@ pub const AuthGraphManager = struct {
         }
     }
 
-    fn verifyMfaRecoveryRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8)) !void {
+    fn verifyMfaRecoveryRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8), findings: ?*std.ArrayList(ChainFinding)) !void {
         var it = self.storage.mfa_recovery_nodes.iterator();
         while (it.next()) |e| {
             const computed = try computeMfaRecoveryHmacFromNode(hmac_key, self.storage.store, e.value_ptr.*);
-            const stored = (try self.storage.store.getNodePropertyOrError(e.value_ptr.*, "hmac")) orelse return error.RecordHmacMismatch;
-            if (stored != .String) return error.RecordHmacMismatch;
-            const computed_hex = auth_hmac.hmacToHex(&computed);
-            if (!std.mem.eql(u8, &computed_hex, stored.String)) return error.RecordHmacMismatch;
-            try hmac_list.append(self.allocator, computed);
+            try self.checkRecord(hmac_list, findings, "MFA recovery codes of user", e.key_ptr.*, "", e.value_ptr.*, computed);
         }
     }
 
@@ -2626,6 +3063,8 @@ pub const AuthGraphManager = struct {
         }
         for (ids.items) |uid| {
             const node_id = self.storage.mfa_attempt_nodes.get(uid) orelse continue;
+            const hold = try self.holdRecordsForWrite();
+            defer hold.release();
             const computed = try computeMfaAttemptsHmacFromNode(hmac_key, self.storage.store, node_id);
             const computed_hex = auth_hmac.hmacToHex(&computed);
             try self.storage.store.setNodeProperty(node_id, "hmac", .{ .String = &computed_hex });
@@ -2633,15 +3072,11 @@ pub const AuthGraphManager = struct {
         }
     }
 
-    fn verifyMfaAttemptRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8)) !void {
+    fn verifyMfaAttemptRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8), findings: ?*std.ArrayList(ChainFinding)) !void {
         var it = self.storage.mfa_attempt_nodes.iterator();
         while (it.next()) |e| {
             const computed = try computeMfaAttemptsHmacFromNode(hmac_key, self.storage.store, e.value_ptr.*);
-            const stored = (try self.storage.store.getNodePropertyOrError(e.value_ptr.*, "hmac")) orelse return error.RecordHmacMismatch;
-            if (stored != .String) return error.RecordHmacMismatch;
-            const computed_hex = auth_hmac.hmacToHex(&computed);
-            if (!std.mem.eql(u8, &computed_hex, stored.String)) return error.RecordHmacMismatch;
-            try hmac_list.append(self.allocator, computed);
+            try self.checkRecord(hmac_list, findings, "MFA attempts of user", e.key_ptr.*, "", e.value_ptr.*, computed);
         }
     }
 
@@ -2649,23 +3084,19 @@ pub const AuthGraphManager = struct {
     /// transition (into lockout, or the reset after a stored one): the
     /// user's MfaAttempts record, the chain resealed. All of it or none.
     pub fn setMfaAttemptsWriteThrough(self: *Self, hmac_key: *const [32]u8, username: []const u8, state: UserStorageBackend.MfaAttemptState) !void {
-        suspendStatementUndo();
-        defer geode.statement_undo.resumeCapture();
+        var unit = try self.beginChange();
+        defer unit.close();
         const uid = (try self.findUserIdByName(username)) orelse return error.UserNotFound;
-        const old = try self.storage.getMfaAttempts(uid);
-        errdefer {
-            if (old) |o| {
-                self.storage.setMfaAttempts(uid, o) catch |err| logRestoreFailure("MFA attempts", err);
-            } else _ = self.storage.removeMfaAttempts(uid);
-            self.sealChain(hmac_key) catch |err| logRestoreFailure("chain seal", err);
-        }
+        try self.noteAudit(if (state.lockout_until_ms != 0) "MFA_LOCKOUT" else "MFA_ATTEMPTS_RESET", uid, username);
         try self.storage.setMfaAttempts(uid, state);
         try self.sealChain(hmac_key);
-        self.logSecurityGraphMutation(.configuration_change, if (state.lockout_until_ms != 0) "MFA_LOCKOUT" else "MFA_ATTEMPTS_RESET", uid, username, null);
+        try unit.commit();
     }
 
     /// SONNY-6614: `user_id`'s stored offline MFA attempts, or null.
     pub fn mfaAttempts(self: *Self, user_id: u64) !?UserStorageBackend.MfaAttemptState {
+        const hold = try self.holdRecordsForRead();
+        defer hold.release();
         return self.storage.getMfaAttempts(user_id);
     }
 
@@ -2680,6 +3111,8 @@ pub const AuthGraphManager = struct {
         }
         for (ids.items) |grant_id| {
             const node_id = self.storage.fle_role_grant_nodes.get(grant_id) orelse continue;
+            const hold = try self.holdRecordsForWrite();
+            defer hold.release();
             const computed = try computeFleRoleGrantHmacFromNode(hmac_key, self.storage.store, node_id, grant_id);
             const computed_hex = auth_hmac.hmacToHex(&computed);
             try self.storage.store.setNodeProperty(node_id, "hmac", .{ .String = &computed_hex });
@@ -2687,35 +3120,46 @@ pub const AuthGraphManager = struct {
         }
     }
 
-    fn verifyFleRoleGrantRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8)) !void {
+    fn verifyFleRoleGrantRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8), findings: ?*std.ArrayList(ChainFinding)) !void {
         var it = self.storage.fle_role_grant_nodes.iterator();
         while (it.next()) |e| {
             const computed = try computeFleRoleGrantHmacFromNode(hmac_key, self.storage.store, e.value_ptr.*, e.key_ptr.*);
-            const stored = (try self.storage.store.getNodePropertyOrError(e.value_ptr.*, "hmac")) orelse return error.RecordHmacMismatch;
-            if (stored != .String) return error.RecordHmacMismatch;
-            const computed_hex = auth_hmac.hmacToHex(&computed);
-            if (!std.mem.eql(u8, &computed_hex, stored.String)) return error.RecordHmacMismatch;
-            try hmac_list.append(self.allocator, computed);
+            try self.checkRecord(hmac_list, findings, "FLE role grant", e.key_ptr.*, "", e.value_ptr.*, computed);
         }
     }
 
-    fn verifyGraphGrantRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8)) !void {
+    fn verifyGraphGrantRecords(self: *Self, hmac_key: *const [32]u8, hmac_list: *std.ArrayList([32]u8), findings: ?*std.ArrayList(ChainFinding)) !void {
         var it = self.storage.graph_grant_nodes.keyIterator();
         while (it.next()) |key| {
             const grant_id = key.*;
             const node_id = self.storage.graph_grant_nodes.get(grant_id) orelse continue;
             const computed = try computeGraphGrantHmacFromNode(hmac_key, self.storage.store, node_id, grant_id);
-            const stored_hmac_prop = (try self.storage.store.getNodePropertyOrError(node_id, "hmac"));
-            if (stored_hmac_prop == null or stored_hmac_prop.? != .String) {
-                return error.RecordHmacMismatch;
-            }
-            const stored_hex = stored_hmac_prop.?.String;
-            const computed_hex = auth_hmac.hmacToHex(&computed);
-            if (!std.mem.eql(u8, &computed_hex, stored_hex)) {
-                return error.RecordHmacMismatch;
-            }
-            try hmac_list.append(self.allocator, computed);
+            const found = if (findings) |f| f.items.len else 0;
+            try self.checkRecord(hmac_list, findings, "graph grant", grant_id, "", node_id, computed);
+            if (findings) |f| if (f.items.len > found) try self.nameGrant(&f.items[found], node_id);
         }
+    }
+
+    /// Say which grant a finding is about: its privilege, graph and user.
+    fn nameGrant(self: *Self, finding: *ChainFinding, node_id: u64) !void {
+        const store = self.storage.store;
+        const user_id = try store.getNodePropertyOrError(node_id, "user_id");
+        const action = try store.getNodePropertyOrError(node_id, "action");
+        const graph = try store.getNodePropertyOrError(node_id, "graph_name");
+        const id: i64 = if (user_id) |v| (if (v == .Int) v.Int else -1) else -1;
+        const user = if (id < 0) null else self.storage.getUser(@intCast(id));
+        const privilege = switch (if (action) |v| (if (v == .Int) v.Int else -1) else -1) {
+            0 => "READ",
+            1 => "WRITE",
+            2 => "SCHEMA",
+            else => "unknown privilege",
+        };
+        const graph_name = if (graph) |v| (if (v == .String) v.String else "") else "";
+        textRead(graph_name);
+        var w = std.Io.Writer.fixed(&finding.name_buf);
+        // error-policy: A — a name longer than the buffer is shown cut off
+        w.print("{s} for user {s} on graph {s}", .{ privilege, if (user) |*u| u.getUsername() else "(none)", graph_name }) catch {};
+        finding.name_len = w.end;
     }
 };
 
@@ -2872,16 +3316,21 @@ fn sortHmacs(hmacs: [][32]u8) void {
     std.mem.sortUnstable([32]u8, hmacs, Ctx{}, Ctx.lessThan);
 }
 
-fn computeChainHashChecked(hmac_key: *const [32]u8, record_hmacs: []const [32]u8, record_count: u64) [32]u8 {
-    // error-policy: D — computeChainHash's only error is RecordCountMismatch;
-    // every call site passes record_count == record_hmacs.len by construction.
-    return auth_hmac.computeChainHash(hmac_key, record_hmacs, record_count) catch unreachable;
+/// HMAC of a record held in fixed-size fields, or of numbers only.
+fn computeRecordHmacChecked(hmac_key: *const [32]u8, props: []const auth_hmac.KeyValue) [32]u8 {
+    // error-policy: D — computeRecordHmac fails for more than 128 properties
+    // or 64 KiB of them; the callers pass fewer than 20, with texts from
+    // fields of 512 bytes at most.
+    return auth_hmac.computeRecordHmac(hmac_key, props) catch unreachable;
 }
 
-fn computeRecordHmacChecked(hmac_key: *const [32]u8, props: []const auth_hmac.KeyValue) [32]u8 {
-    // error-policy: D — computeRecordHmac's only error is TooManyProperties
-    // (>128 props); every call site passes a fixed-size props array well under that.
-    return auth_hmac.computeRecordHmac(hmac_key, props) catch unreachable;
+/// HMAC of a record with a text read from its node. No writer stores one of
+/// more than a few hundred bytes, but somebody who can write the data files can.
+fn storedRecordHmac(hmac_key: *const [32]u8, props: []const auth_hmac.KeyValue) error{AuthRecordTooLong}![32]u8 {
+    return auth_hmac.computeRecordHmac(hmac_key, props) catch |err| switch (err) {
+        error.SerializeOverflow => error.AuthRecordTooLong,
+        error.TooManyProperties => unreachable, // the callers pass six at most
+    };
 }
 
 /// Derive a stable, deterministic grant id from the (user_id, graph_name, action) triple.
@@ -2901,6 +3350,7 @@ fn computeGraphGrantHmacFromNode(hmac_key: *const [32]u8, store: *graph_store.Gr
     const uid_str = std.fmt.bufPrint(&uid_buf, "{d}", .{user_id_val}) catch "0";
 
     const graph_name = if ((try store.getNodePropertyOrError(node_id, "graph_name"))) |v| if (v == .String) v.String else "" else "";
+    textRead(graph_name);
 
     const action_val = if ((try store.getNodePropertyOrError(node_id, "action"))) |v| if (v == .Int) v.Int else 0 else 0;
     var action_buf: [10]u8 = undefined;
@@ -2923,7 +3373,7 @@ fn computeGraphGrantHmacFromNode(hmac_key: *const [32]u8, store: *graph_store.Gr
         .{ .key = "user_id", .value = uid_str },
     };
 
-    return computeRecordHmacChecked(hmac_key, &props);
+    return storedRecordHmac(hmac_key, &props);
 }
 
 /// SONNY-6614: the HMAC of a MfaAttempts node, from its stored fields.
@@ -2954,6 +3404,7 @@ fn computeMfaRecoveryHmacFromNode(hmac_key: *const [32]u8, store: *graph_store.G
     var uid_buf: [20]u8 = undefined;
     const uid_str = std.fmt.bufPrint(&uid_buf, "{d}", .{user_id_val}) catch "-1";
     const digests = if ((try store.getNodePropertyOrError(node_id, "digests"))) |v| if (v == .String) v.String else "" else "";
+    textRead(digests);
     const created_val = if ((try store.getNodePropertyOrError(node_id, "created_at"))) |v| if (v == .Int) v.Int else 0 else 0;
     var created_buf: [20]u8 = undefined;
     const created_str = std.fmt.bufPrint(&created_buf, "{d}", .{created_val}) catch "0";
@@ -2963,7 +3414,7 @@ fn computeMfaRecoveryHmacFromNode(hmac_key: *const [32]u8, store: *graph_store.G
         .{ .key = "kind", .value = "MfaRecoveryCodes" },
         .{ .key = "user_id", .value = uid_str },
     };
-    return computeRecordHmacChecked(hmac_key, &props);
+    return storedRecordHmac(hmac_key, &props);
 }
 
 /// SONNY-6341: the HMAC of a FleRoleGrant node, from its stored fields.
@@ -2974,6 +3425,7 @@ fn computeFleRoleGrantHmacFromNode(hmac_key: *const [32]u8, store: *graph_store.
     var uid_buf: [20]u8 = undefined;
     const uid_str = std.fmt.bufPrint(&uid_buf, "{d}", .{user_id_val}) catch "0";
     const role = if ((try store.getNodePropertyOrError(node_id, "role"))) |v| if (v == .String) v.String else "" else "";
+    textRead(role);
     const granted_at_val = if ((try store.getNodePropertyOrError(node_id, "granted_at"))) |v| if (v == .Int) v.Int else 0 else 0;
     var granted_at_buf: [20]u8 = undefined;
     const granted_at_str = std.fmt.bufPrint(&granted_at_buf, "{d}", .{granted_at_val}) catch "0";
@@ -2984,7 +3436,7 @@ fn computeFleRoleGrantHmacFromNode(hmac_key: *const [32]u8, store: *graph_store.
         .{ .key = "kind", .value = "FleRoleGrant" },
         .{ .key = "user_id", .value = uid_str },
     };
-    return computeRecordHmacChecked(hmac_key, &props);
+    return storedRecordHmac(hmac_key, &props);
 }
 
 // -- Tests --
@@ -3111,14 +3563,8 @@ test "verifyChain fails after tampering with a user property" {
     try testing.expectError(error.RecordHmacMismatch, mgr.verifyChain(&hmac_key));
 }
 
-// gap0900-read-write-deadlock: the deadlock fix moved verifyChain behind the
-// non-blocking `acquireStoreWriteLockCancelable` in `runVerifyRound`. The
-// tamper-detection guarantee MUST survive that change: when runVerifyRound
-// acquires the lock (the uncontended test case always does) it must still run
-// verifyChain and observe tampering. runVerifyRound itself logs-and-returns on
-// failure (fire-and-continue, matching the loop), so we assert the underlying
-// verifyChain still rejects the tampered chain — which is what runVerifyRound
-// invokes under the lock.
+// gap0900-read-write-deadlock, GAP-0959: whatever locks `runVerifyRound`
+// takes, it must run verifyChain and observe tampering.
 test "runVerifyRound path: verifyChain still detects tampering after deadlock fix" {
     var store = try graph_store.GraphStore.init(testing.allocator);
     defer store.deinit();
@@ -3134,17 +3580,19 @@ test "runVerifyRound path: verifyChain still detects tampering after deadlock fi
     }
     mgr.hmac_key = hmac_key; // runVerifyRound reads self.hmac_key
 
-    // Clean chain verifies (the bound is generous and the lock is uncontended,
-    // so the cancelable acquire always succeeds here).
+    // Clean chain verifies.
     try mgr.verifyChain(&hmac_key);
     mgr.runVerifyRound(); // exercises the real acquire→verify→release body
+    try testing.expectEqual(VerifyRound.passed, mgr.last_verify_round.load(.acquire));
 
-    // Tamper, then confirm verifyChain (the function runVerifyRound calls under
-    // the exclusive lock) still detects it.
+    // Tamper, then confirm verifyChain (the function runVerifyRound calls)
+    // still detects it.
     var record = mgr.storage.getUser(result.user_id).?;
     record.is_superuser = false;
     try mgr.storage.user_cache.put(result.user_id, record);
     try testing.expectError(error.RecordHmacMismatch, mgr.verifyChain(&hmac_key));
+    mgr.runVerifyRound();
+    try testing.expectEqual(VerifyRound.mismatch, mgr.last_verify_round.load(.acquire));
 }
 
 // gap0900-read-write-deadlock: interval 0 must mean DISABLED, not a tight

@@ -361,6 +361,9 @@ test "gRPC: a FOR WRITE policy scoped to g1 does not let a readonly user write g
         .expression_source = "current_user() = 'otto'",
         .enabled = true,
     });
+    // A readonly user binds a graph by a grant on it.
+    try grant(&w.pol, "otto", "g1", READ);
+    try grant(&w.pol, "otto", "g2", READ);
     const s1 = try w.session("otto", .ReadOnly, "g1");
     const s2 = try w.session("otto", .ReadOnly, "g2");
     try expectRuns(ga, s1, "CREATE (:P {v: 1})");

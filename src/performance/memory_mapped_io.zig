@@ -110,7 +110,6 @@ pub const MemoryMappedFile = struct {
 
         const bytes_read = try file.readPositionalAll(io, mapping, 0);
         if (bytes_read != file_size) {
-            allocator.free(mapping);
             file.close(io);
             return error.IncompleteRead;
         }
@@ -251,7 +250,6 @@ pub fn MemoryMappedArray(comptime T: type) type {
                 try mapped_file.getMutableMapping();
 
             if (mapping.len % @sizeOf(T) != 0) {
-                mapped_file.deinit();
                 return error.InvalidFileSize;
             }
 

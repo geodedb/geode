@@ -257,12 +257,14 @@ pub fn isConcreteScope(tid: []const u8) bool {
 /// `executeProgramWithContext`) and by the QUIC handler before its fast
 /// paths (SONNY-6612 (2)).
 ///
-/// SONNY-6612 (2): once tenants are administered (the registry holds a
-/// tenant other than the default), a session scoped to a tenant the registry
-/// does not know is refused too (`TenantNotRegistered`, fail closed): it read
-/// and wrote under any tenant id a client asserted. With no registry, or an
-/// empty one (single tenant, or client-asserted tenancy not administered
-/// through the registry), nothing is refused.
+/// SONNY-6612 (2): once tenants are administered (a tenant other than the
+/// default was ever created, `TenantRegistry.isAdministered`), a session
+/// scoped to a tenant the registry does not know is refused too
+/// (`TenantNotRegistered`, fail closed): it read and wrote under any tenant
+/// id a client asserted, or under one that was dropped, the last one too.
+/// With no registry, or one that never held a tenant (single tenant, or
+/// client-asserted tenancy not administered through the registry), nothing
+/// is refused.
 pub fn refuseDroppingTenant(maybe_tid: ?[]const u8) error{ TenantDropping, TenantNotRegistered }!void {
     const tid = maybe_tid orelse return;
     if (!isConcreteScope(tid)) return;
@@ -271,7 +273,7 @@ pub fn refuseDroppingTenant(maybe_tid: ?[]const u8) error{ TenantDropping, Tenan
         log.warn("tenant is being dropped; its statement is refused", &.{logging.Attr.string("tenant", tid)});
         return error.TenantDropping;
     }
-    if (!reg.contains(tid) and reg.hasNonDefaultTenant()) {
+    if (!reg.contains(tid) and reg.isAdministered()) {
         log.warn("tenant is not registered; its statement is refused", &.{logging.Attr.string("tenant", tid)});
         return error.TenantNotRegistered;
     }

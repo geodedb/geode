@@ -110,8 +110,10 @@ pub const Scope = struct {
     exceeded: bool = false,
     /// SONNY-1841: per-stream (connection close) cancel flag captured at install.
     cancel: ?*const std.atomic.Value(bool) = null,
-    /// SONNY-1841: per-reader (QUIC CANCEL / stall watchdog) cancel flag.
+    /// SONNY-1841: per-reader stall watchdog cancel flag.
     watchdog_cancel: ?*const std.atomic.Value(bool) = null,
+    /// Client CANCEL of this statement.
+    statement_cancel: ?*const read_budget.StatementCancel = null,
     prev: ?*Scope = null,
 
     pub fn init() Scope {
@@ -119,6 +121,7 @@ pub const Scope = struct {
             .budget_bytes = budgetBytes(),
             .cancel = read_budget.streamCancelSource(),
             .watchdog_cancel = read_budget.watchdogCancelSource(),
+            .statement_cancel = read_budget.statementCancelSource(),
         };
     }
 };
@@ -176,6 +179,9 @@ pub fn cancelled() bool {
     if (s.watchdog_cancel) |flag| {
         if (flag.load(.acquire)) return true;
     }
+    if (s.statement_cancel) |state| {
+        if (state.load(.acquire) == .cancelled) return true;
+    }
     return false;
 }
 
@@ -194,6 +200,9 @@ pub fn check() CheckError!void {
     }
     if (s.watchdog_cancel) |flag| {
         if (flag.load(.acquire)) return error.WriteQueryCancelled;
+    }
+    if (s.statement_cancel) |state| {
+        if (state.load(.acquire) == .cancelled) return error.WriteQueryCancelled;
     }
 }
 

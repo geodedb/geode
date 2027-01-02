@@ -36,6 +36,7 @@ fn compat_microTimestamp() i64 {
 }
 const Allocator = std.mem.Allocator;
 const graph_store = @import("geode").graph_store;
+const graph_layout_lock = @import("geode").graph_layout_lock;
 /// SONNY-6329: the io `user_cache_lock` is taken with (as PolicyCatalog's).
 const cache_lock_io = std.Io.Threaded.global_single_threaded.io();
 const auth_hmac = @import("auth_lib").hmac;
@@ -51,10 +52,10 @@ const Attr = logging.Attr;
 // user storage.
 const SECURITY_GRAPH_NAME = graph_store.SECURITY_GRAPH_NAME;
 pub const USER_LABEL = "User";
-const ROLE_LABEL = "Role";
+pub const ROLE_LABEL = "Role";
 const PERMISSION_LABEL = "Permission";
 const POLICY_LABEL = "Policy";
-const AUTH_CHAIN_ROOT_LABEL = "AuthChainRoot";
+pub const AUTH_CHAIN_ROOT_LABEL = "AuthChainRoot";
 const HAS_ROLE_EDGE = "HAS_ROLE";
 pub const GRAPH_GRANT_LABEL = "GraphGrant";
 /// SONNY-6341: a user's permission to act under one FLE role.
@@ -121,6 +122,10 @@ pub fn userRecordHmac(hmac_key: *const [32]u8, record: *const UserStorageBackend
     return computeRecordHmacChecked(hmac_key, &props);
 }
 
+/// Test instrumentation: called by the readers of stored graph grants with a
+/// grant's graph name, before they use it.
+pub var grant_name_read_hook: ?*const fn (graph_name: []const u8) void = null;
+
 pub const UserStorageBackend = struct {
     allocator: Allocator,
     store: *graph_store.GraphStore,
@@ -160,8 +165,16 @@ pub const UserStorageBackend = struct {
     /// SONNY-6614: user id -> its MfaAttempts node id.
     mfa_attempt_nodes: std.AutoHashMap(u64, u64),
 
+    /// `initForNode`: read this node only.
+    only_node: ?[1]u64 = null,
+
     // AuthChainRoot singleton node ID (null if not yet created)
     chain_root_node: ?u64,
+    /// I-3: the highest user id ever given out, and the value the chain root
+    /// keeps (its `last_user_id`), so an id is not used again once the user
+    /// that had it is gone.
+    last_user_id: u64,
+    stored_last_user_id: u64,
 
     const Self = @This();
 
@@ -406,6 +419,8 @@ pub const UserStorageBackend = struct {
         graph_name_len: u16,
         action: u8, // 0=Read, 1=Write, 2=Schema (mirrors PermissionRecord.action encoding)
         granted_at: i64,
+        /// `grantInForce`. Not stored.
+        in_force: bool = true,
         granted_by: u64,
 
         pub fn getGraphName(self: *const GraphGrantRecord) []const u8 {
@@ -415,8 +430,13 @@ pub const UserStorageBackend = struct {
 
     pub fn init(allocator: Allocator, store: *graph_store.GraphStore) !Self {
         try ensureSecurityGraph(store);
+        var self = initEmpty(allocator, store);
+        try self.loadCache();
+        return self;
+    }
 
-        var self = Self{
+    fn initEmpty(allocator: Allocator, store: *graph_store.GraphStore) Self {
+        return .{
             .allocator = allocator,
             .store = store,
             .user_cache = std.AutoHashMap(u64, UserRecord).init(allocator),
@@ -432,10 +452,9 @@ pub const UserStorageBackend = struct {
             .mfa_recovery_nodes = std.AutoHashMap(u64, u64).init(allocator),
             .mfa_attempt_nodes = std.AutoHashMap(u64, u64).init(allocator),
             .chain_root_node = null,
+            .last_user_id = 0,
+            .stored_last_user_id = 0,
         };
-
-        try self.loadCache();
-        return self;
     }
 
     pub fn deinit(self: *Self) void {
@@ -453,7 +472,32 @@ pub const UserStorageBackend = struct {
         self.mfa_attempt_nodes.deinit();
     }
 
+    const record_maps = .{ "user_cache", "role_cache", "permission_cache", "policy_cache", "user_nodes", "role_nodes", "permission_nodes", "policy_nodes", "graph_grant_nodes", "fle_role_grant_nodes", "mfa_recovery_nodes", "mfa_attempt_nodes" };
+
+    /// The record maps as they are now, for a change that may be rolled back:
+    /// `restoreMaps` cannot fail. Under `auth_ddl_lock`.
+    pub fn copyMaps(self: *Self) !Self {
+        var copy = self.*;
+        copy.user_cache_lock = .init;
+        inline for (record_maps) |f| @field(copy, f) = .init(self.allocator);
+        errdefer copy.deinit();
+        inline for (record_maps) |f| @field(copy, f) = try @field(self, f).clone();
+        return copy;
+    }
+
+    /// Put the maps `copyMaps` made back; `copy` then holds the changed ones.
+    pub fn restoreMaps(self: *Self, copy: *Self) void {
+        const lock_io = std.Io.Threaded.global_single_threaded.io();
+        self.user_cache_lock.lockUncancelable(lock_io);
+        defer self.user_cache_lock.unlock(lock_io);
+        inline for (record_maps) |f| std.mem.swap(@TypeOf(@field(self, f)), &@field(self, f), &@field(copy, f));
+        self.chain_root_node = copy.chain_root_node;
+        self.stored_last_user_id = copy.stored_last_user_id;
+    }
+
     fn ensureSecurityGraph(store: *graph_store.GraphStore) !void {
+        const changing = graph_layout_lock.changing();
+        defer changing.release();
         store.createGraph(SECURITY_GRAPH_NAME) catch |err| switch (err) {
             error.GraphAlreadyExists => {},
             else => return err,
@@ -479,8 +523,63 @@ pub const UserStorageBackend = struct {
         _ = try self.loadChainRoot();
     }
 
+    /// Stored nodes of every record type the auth chain covers.
+    pub fn recordNodeCount(self: *Self) !u64 {
+        var n: u64 = 0;
+        for (record_labels) |label|
+            n += if (try labelNodes(self.store, label)) |nodes| nodes.len else 0;
+        return n;
+    }
+
+    pub const record_labels = [_][]const u8{ USER_LABEL, ROLE_LABEL, PERMISSION_LABEL, POLICY_LABEL, GRAPH_GRANT_LABEL, FLE_ROLE_GRANT_LABEL, MFA_RECOVERY_CODES_LABEL, MFA_ATTEMPTS_LABEL };
+
+    /// The nodes the loaders read; with `only_node`, no other.
+    fn recordNodes(self: *Self, label: []const u8) !?[]const u64 {
+        const nodes = (try labelNodes(self.store, label)) orelse return null;
+        const only = if (self.only_node) |*n| n else return nodes;
+        return if (std.mem.indexOfScalar(u64, nodes, only[0]) != null) only else null;
+    }
+
+    /// The record on one node, as the loaders read it, with nothing else.
+    pub fn initForNode(allocator: Allocator, store: *graph_store.GraphStore, node_id: u64) !Self {
+        var self = initEmpty(allocator, store);
+        errdefer self.deinit();
+        self.only_node = .{node_id};
+        try self.loadCache();
+        return self;
+    }
+
+    /// The id `node_id`'s record is mapped under; null when it holds none.
+    pub fn recordKey(store: *graph_store.GraphStore, label: []const u8, node_id: u64) !?u64 {
+        const node = (try store.getNodePtrHydratedChecked(node_id)) orelse return null;
+        if (!std.mem.eql(u8, node.graph_name, SECURITY_GRAPH_NAME)) return null;
+        const is = struct {
+            fn is(a: []const u8, b: []const u8) bool {
+                return std.mem.eql(u8, a, b);
+            }
+        }.is;
+        if (is(label, MFA_RECOVERY_CODES_LABEL) or is(label, MFA_ATTEMPTS_LABEL)) return try mfaRecoveryKeyFromNode(store, node_id);
+        const id = try getIntProp(store, node_id, "id", -1);
+        if (is(label, GRAPH_GRANT_LABEL)) return (try graphGrantIdFromNode(store, node_id)) orelse @bitCast(id);
+        if (is(label, FLE_ROLE_GRANT_LABEL)) return (try fleRoleGrantIdFromNode(store, node_id)) orelse @bitCast(id);
+        return if (id < 0) null else @intCast(id);
+    }
+
+    /// Whether the grant's own fields give `key`.
+    pub fn isWholeGrant(store: *graph_store.GraphStore, label: []const u8, node_id: u64, key: u64) !bool {
+        const id = if (std.mem.eql(u8, label, GRAPH_GRANT_LABEL)) try graphGrantIdFromNode(store, node_id) else try fleRoleGrantIdFromNode(store, node_id);
+        return id == key;
+    }
+
+    /// The node the record `key` was loaded from.
+    pub fn mappedNode(self: *const Self, label: []const u8, key: u64) ?u64 {
+        const maps = [_]*const std.AutoHashMap(u64, u64){ &self.user_nodes, &self.role_nodes, &self.permission_nodes, &self.policy_nodes, &self.graph_grant_nodes, &self.fle_role_grant_nodes, &self.mfa_recovery_nodes, &self.mfa_attempt_nodes };
+        for (record_labels, maps) |l, map| if (std.mem.eql(u8, l, label)) return map.get(key);
+        return null;
+    }
+
     fn loadUsersFromGraph(self: *Self) !void {
-        const nodes_opt = self.store.getNodesByLabel(SECURITY_GRAPH_NAME, USER_LABEL);
+        const nodes_opt = try self.recordNodes(USER_LABEL);
         if (nodes_opt == null) return;
 
         for (nodes_opt.?) |node_id| {
@@ -533,162 +632,56 @@ pub const UserStorageBackend = struct {
         return record;
     }
 
-    // -----------------------------------------------------------------------
-    // GAP-0061: engine-direct (slot-space) security-graph :User reads.
-    //
-    // The in-memory GraphStore hydration of `__geode_security` can QUARANTINE
-    // the whole graph on a single unreadable node/edge blob: the streaming
-    // slab reader raises `error.DataCorruption`, `loadOneGraphFromAdapterFull`
-    // catches it and marks the graph done+failed. After that,
-    // `store.getNodesByLabel(__geode_security, ...)` returns null even though
-    // the storage ENGINE still holds intact, individually-readable :User
-    // records. This locked admins out of a crash-reopened database: the server
-    // login resolver (`findUserByUsernameInGraph`) returned null → every query
-    // failed with "Authentication failed", while the admin-bootstrap guard
-    // CORRECTLY refused to re-seed (the engine confirmed the persisted
-    // credential still exists) — so the persisted credential could never load.
-    //
-    // These helpers read the label slots + node properties straight from the
-    // storage engine (the EXACT reads the bootstrap guard's
-    // `countCredentialBearingPersistedUsers` already proves succeed
-    // post-crash), entirely independent of the GraphStore in-memory hydration
-    // and IdMap. The static `*InGraph` lookups below fall back to them whenever
-    // the in-memory path yields no match, so the persisted admin credential
-    // always LOADS — even when hydration is degraded. This does NOT weaken the
-    // persisted-credential-wins policy; it makes that credential reliably
-    // loadable after a crash. `adapter` is passed as `anytype` (the same
-    // pattern `auth_graph_manager.countCredentialBearingPersistedUsers` uses)
-    // to avoid a circular `graph_storage` import in this module.
-    // -----------------------------------------------------------------------
-
-    fn edGetInt(allocator: Allocator, adapter: anytype, slot: u64, key: []const u8, default: i64) i64 {
-        const maybe = adapter.getNodeProperty(SECURITY_GRAPH_NAME, slot, key, allocator) catch return default;
-        const v = maybe orelse return default;
-        switch (v) {
-            .int => |i| return i,
-            .string => |s| {
-                allocator.free(s);
-                return default;
-            },
-            .ext => |e| {
-                allocator.free(e.data);
-                return default;
-            },
-            else => return default,
-        }
-    }
-
-    fn edGetBool(allocator: Allocator, adapter: anytype, slot: u64, key: []const u8, default: bool) bool {
-        const maybe = adapter.getNodeProperty(SECURITY_GRAPH_NAME, slot, key, allocator) catch return default;
-        const v = maybe orelse return default;
-        switch (v) {
-            .bool => |b| return b,
-            .string => |s| {
-                allocator.free(s);
-                return default;
-            },
-            .ext => |e| {
-                allocator.free(e.data);
-                return default;
-            },
-            else => return default,
-        }
-    }
-
-    /// Copy an engine string property into the fixed `dest` field, freeing the
-    /// transient engine-owned string. Returns bytes written (0 when absent or
-    /// not a string), leaving `dest` zeroed via `copyIntoField(dest, "")`.
-    fn edCopyStr(allocator: Allocator, adapter: anytype, slot: u64, key: []const u8, dest: []u8) u16 {
-        const maybe = adapter.getNodeProperty(SECURITY_GRAPH_NAME, slot, key, allocator) catch return copyIntoField(dest, "");
-        const v = maybe orelse return copyIntoField(dest, "");
-        switch (v) {
-            .string => |s| {
-                defer allocator.free(s);
-                return copyIntoField(dest, s);
-            },
-            .ext => |e| {
-                allocator.free(e.data);
-                return copyIntoField(dest, "");
-            },
-            else => return copyIntoField(dest, ""),
-        }
-    }
-
-    /// Rebuild one :User record from the engine by slot id (mirrors
-    /// `loadUserRecordFromNode`, but reads engine-direct via the adapter rather
-    /// than the in-memory GraphStore). Returns null when the slot carries no
-    /// valid `id` property.
-    fn loadUserRecordEngineDirect(allocator: Allocator, adapter: anytype, slot: u64) ?UserRecord {
-        const id_val = edGetInt(allocator, adapter, slot, "id", -1);
-        if (id_val < 0) return null;
-        const user_id: u64 = @intCast(id_val);
-
-        var record = blankUserRecord(user_id);
-        record.username_len = edCopyStr(allocator, adapter, slot, "username", &record.username);
-        record.email_len = edCopyStr(allocator, adapter, slot, "email", &record.email);
-        record.password_hash_len = edCopyStr(allocator, adapter, slot, "password_hash", &record.password_hash);
-        _ = edCopyStr(allocator, adapter, slot, "salt", &record.salt);
-        record.is_active = edGetBool(allocator, adapter, slot, "is_active", true);
-        record.is_superuser = edGetBool(allocator, adapter, slot, "is_superuser", false);
-        record.mfa_enabled = edGetBool(allocator, adapter, slot, "mfa_enabled", false);
-        record.mfa_secret_len = edCopyStr(allocator, adapter, slot, "mfa_secret", &record.mfa_secret);
-        // SONNY-2757 (P29): out of range, the record is tampered: not loaded.
-        record.failed_login_attempts = storedInt(u16, edGetInt(allocator, adapter, slot, "failed_login_attempts", 0), "failed_login_attempts", user_id) orelse return null;
-        record.lockout_until = edGetInt(allocator, adapter, slot, "lockout_until", 0);
-        record.last_login = edGetInt(allocator, adapter, slot, "last_login", 0);
-        record.created_at = edGetInt(allocator, adapter, slot, "created_at", compat_milliTimestamp());
-        record.updated_at = edGetInt(allocator, adapter, slot, "updated_at", record.created_at);
-        record.hash_algorithm_len = edCopyStr(allocator, adapter, slot, "hash_algorithm", &record.hash_algorithm);
-        record.is_default_user = edGetBool(allocator, adapter, slot, "is_default_user", false);
-        record.password_reset_required = edGetBool(allocator, adapter, slot, "password_reset_required", false);
-        record.auth_version = @intCast(@max(1, edGetInt(allocator, adapter, slot, "auth_version", 1)));
-        record.attributes_json_len = edCopyStr(allocator, adapter, slot, "attributes_json", &record.attributes_json);
-        record.password_changed_at = edGetInt(allocator, adapter, slot, "password_changed_at", 0);
-        return record;
-    }
-
-    /// GAP-0061 fallback: engine-direct scan for a user by username, used when
-    /// the in-memory security-graph hydration is quarantined/empty.
-    ///
-    /// ENG-3954: reports `error.SecurityStoreUnavailable` when the engine could
-    /// not be scanned at all (no adapter, or the scan failed) so the auth path
-    /// can tell that apart from a complete scan that found no match.
-    fn findUserByUsernameEngineDirect(allocator: Allocator, username: []const u8) !?UserRecord {
+    /// Does the storage engine hold a :User record of this name? Asked when the
+    /// resident records have none. GAP-0061 logged a user in from what it read
+    /// here, which no chain check had seen; now it only tells "no such user"
+    /// from "not to be read" (ENG-3954).
+    fn engineHasUser(allocator: Allocator, username: []const u8) error{SecurityStoreUnavailable}!bool {
         const adapter = graph_store.getGlobalAdapter() orelse return SecurityStoreUnavailable;
         const slots = adapter.getNodesByLabel(SECURITY_GRAPH_NAME, USER_LABEL, allocator) catch return SecurityStoreUnavailable;
         defer allocator.free(slots);
         for (slots) |slot| {
-            const record = loadUserRecordEngineDirect(allocator, adapter, slot) orelse continue;
-            if (std.mem.eql(u8, record.getUsername(), username)) return record;
-        }
-        return null;
-    }
-
-    /// GAP-0061 fallback: engine-direct list of every persisted :User record.
-    fn listUsersEngineDirect(allocator: Allocator) ![]UserRecord {
-        const adapter = graph_store.getGlobalAdapter() orelse return allocator.alloc(UserRecord, 0);
-        const slots = adapter.getNodesByLabel(SECURITY_GRAPH_NAME, USER_LABEL, allocator) catch return allocator.alloc(UserRecord, 0);
-        defer allocator.free(slots);
-        var records = std.ArrayList(UserRecord).empty;
-        defer records.deinit(allocator);
-        for (slots) |slot| {
-            const record = loadUserRecordEngineDirect(allocator, adapter, slot) orelse continue;
-            try records.append(allocator, record);
-        }
-        return records.toOwnedSlice(allocator);
-    }
-
-    pub fn hasUserRecordsInGraph(store: *graph_store.GraphStore) bool {
-        if (store.getNodesByLabel(SECURITY_GRAPH_NAME, USER_LABEL)) |nodes| {
-            if (nodes.len > 0) return true;
-        }
-        // GAP-0061: the in-memory hydration may be quarantined (getNodesByLabel
-        // returns null even though the engine holds records). Ask the engine.
-        if (graph_store.getGlobalAdapter()) |adapter| {
-            const n = adapter.countNodesByLabel(SECURITY_GRAPH_NAME, USER_LABEL) catch return false;
-            return n > 0;
+            const value = (adapter.getNodeProperty(SECURITY_GRAPH_NAME, slot, "username", allocator) catch return SecurityStoreUnavailable) orelse continue;
+            if (value != .string) continue;
+            defer allocator.free(value.string);
+            if (std.mem.eql(u8, value.string, username)) return true;
         }
         return false;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-SECWC-RECORD-COPIES; FEATURE="AuthOutcomeClassification"; ASPECT=LoginPicksNoCopy; STATUS=TESTED; TEST=tests/test_audit_auth_record_copies.zig; OWNER=security; UPDATED=2026-12-24
+    /// A name two different records carry names nobody: the first one found
+    /// was used, whichever the auth chain had checked.
+    fn requireSameUser(a: *const UserRecord, b: *const UserRecord) error{SecurityStoreUnavailable}!void {
+        const same = a.id == b.id and a.is_active == b.is_active and a.is_superuser == b.is_superuser and
+            a.password_reset_required == b.password_reset_required and a.auth_version == b.auth_version and
+            std.mem.eql(u8, a.getPasswordHash(), b.getPasswordHash());
+        if (same) return;
+        log.err("two different records of one user name are stored; the user is refused until one is chosen (geode auth duplicates)", &.{
+            Attr.uint("record_id", a.id),
+            Attr.uint("other_record_id", b.id),
+        });
+        return SecurityStoreUnavailable;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-SECWC-UNREADABLE; FEATURE="AuthOutcomeClassification"; ASPECT=UnreadableIsNotEmpty; STATUS=TESTED; TEST=tests/test_audit_auth_unreadable.zig; OWNER=security; UPDATED=2026-12-24
+    /// The nodes of `label`, or the error of a security graph that cannot be
+    /// read. `getNodesByLabel` answers null for both, and a damaged graph was
+    /// taken for one with no users, grants and policies.
+    fn labelNodes(store: *graph_store.GraphStore, label: []const u8) graph_store.HydrationReadError!?[]const u64 {
+        try store.requireGraphHydrated(SECURITY_GRAPH_NAME);
+        return store.getNodesByLabel(SECURITY_GRAPH_NAME, label);
+    }
+
+    pub fn hasUserRecordsInGraph(store: *graph_store.GraphStore) !bool {
+        if (try labelNodes(store, USER_LABEL)) |nodes| {
+            if (nodes.len > 0) return true;
+        }
+        const adapter = graph_store.getGlobalAdapter() orelse return false;
+        return (adapter.countNodesByLabel(SECURITY_GRAPH_NAME, USER_LABEL) catch |err| switch (err) {
+            error.GraphNotFound => 0,
+            else => return err,
+        }) > 0;
     }
 
     /// ENG-3954 / #874: the security store could not be consulted at all, so
@@ -716,32 +709,28 @@ pub const UserStorageBackend = struct {
     /// `error.Unauthenticated` upstream, which the per-IP limiter COUNTS.
     /// CANARY: REQ=REQ-SEC-AUTH-UNAVAILABLE-002; FEATURE="AuthOutcomeClassification"; ASPECT=StorageLookup; STATUS=TESTED; TEST=tests/test_auth_unavailable_classification.zig; OWNER=security; UPDATED=2026-08-29
     pub fn findUserByUsernameInGraphChecked(store: *graph_store.GraphStore, username: []const u8) !?UserRecord {
-        // SONNY-6594 (5): a body that cannot be read is not "no such user":
-        // the engine-direct fallback below may still find the user; if it
-        // does not, the read's error is the answer.
+        // SONNY-6594 (5): a body that cannot be read is not "no such user".
         var read_error: ?anyerror = null;
-        if (store.getNodesByLabel(SECURITY_GRAPH_NAME, USER_LABEL)) |nodes| {
+        var found: ?UserRecord = null;
+        if (try labelNodes(store, USER_LABEL)) |nodes| {
             for (nodes) |node_id| {
+                const name = getStringProp(store, node_id, "username", "") catch |err| {
+                    read_error = err;
+                    continue;
+                };
+                if (!std.mem.eql(u8, name, username)) continue;
                 const record = (loadUserRecordFromNode(store, node_id) catch |err| {
                     read_error = err;
                     continue;
                 }) orelse continue;
-                if (std.mem.eql(u8, record.getUsername(), username)) {
-                    return record;
-                }
+                if (found) |*other| {
+                    try requireSameUser(other, &record);
+                } else found = record;
             }
         }
-        // GAP-0061: engine-direct fallback when the in-memory path had no match
-        // (quarantined hydration, or an unreadable resident node body). Without
-        // this the persisted admin credential is unloadable after a crash and
-        // every query returns "Authentication failed". Its
-        // `error.SecurityStoreUnavailable` propagates: with no trustworthy
-        // enumeration, "no such user" is not a supportable answer. The verdict is
-        // identical for every unresolvable principal, so this adds no
-        // username-enumeration oracle (#829).
-        if (try findUserByUsernameEngineDirect(store.allocator, username)) |record| return record;
+        if (found) |record| return record;
         if (read_error) |err| return err;
-        return null;
+        return if (try engineHasUser(store.allocator, username)) SecurityStoreUnavailable else null;
     }
 
     /// Legacy option-returning lookup, kept for the non-auth callers (bootstrap,
@@ -753,23 +742,18 @@ pub const UserStorageBackend = struct {
     }
 
     pub fn listUsersFromGraph(allocator: Allocator, store: *graph_store.GraphStore) ![]UserRecord {
-        if (store.getNodesByLabel(SECURITY_GRAPH_NAME, USER_LABEL)) |nodes| {
-            if (nodes.len > 0) {
-                var records = std.ArrayList(UserRecord).empty;
-                defer records.deinit(allocator);
-                for (nodes) |node_id| {
-                    const record = (try loadUserRecordFromNode(store, node_id)) orelse continue;
-                    try records.append(allocator, record);
-                }
-                return records.toOwnedSlice(allocator);
-            }
+        const nodes = (try labelNodes(store, USER_LABEL)) orelse &.{};
+        var records = std.ArrayList(UserRecord).empty;
+        defer records.deinit(allocator);
+        for (nodes) |node_id| {
+            const record = (try loadUserRecordFromNode(store, node_id)) orelse continue;
+            try records.append(allocator, record);
         }
-        // GAP-0061: engine-direct fallback (quarantined/empty in-memory path).
-        return listUsersEngineDirect(allocator);
+        return records.toOwnedSlice(allocator);
     }
 
-    pub fn findUserAuthVersionByUsernameInGraph(store: *graph_store.GraphStore, username: []const u8) ?u64 {
-        const record = findUserByUsernameInGraph(store, username) orelse return null;
+    pub fn findUserAuthVersionByUsernameInGraph(store: *graph_store.GraphStore, username: []const u8) !?u64 {
+        const record = (try findUserByUsernameInGraphChecked(store, username)) orelse return null;
         return @max(@as(u64, 1), record.auth_version);
     }
 
@@ -778,7 +762,7 @@ pub const UserStorageBackend = struct {
     // fails the load / listing, instead of the record being skipped as if
     // absent (a role, permission, policy or grant silently missing).
     fn loadRolesFromGraph(self: *Self) !void {
-        const nodes_opt = self.store.getNodesByLabel(SECURITY_GRAPH_NAME, ROLE_LABEL);
+        const nodes_opt = try self.recordNodes(ROLE_LABEL);
         if (nodes_opt == null) return;
 
         for (nodes_opt.?) |node_id| {
@@ -807,7 +791,7 @@ pub const UserStorageBackend = struct {
     }
 
     fn loadPermissionsFromGraph(self: *Self) !void {
-        const nodes_opt = self.store.getNodesByLabel(SECURITY_GRAPH_NAME, PERMISSION_LABEL);
+        const nodes_opt = try self.recordNodes(PERMISSION_LABEL);
         if (nodes_opt == null) return;
 
         for (nodes_opt.?) |node_id| {
@@ -834,7 +818,7 @@ pub const UserStorageBackend = struct {
     }
 
     fn loadPoliciesFromGraph(self: *Self) !void {
-        const nodes_opt = self.store.getNodesByLabel(SECURITY_GRAPH_NAME, POLICY_LABEL);
+        const nodes_opt = try self.recordNodes(POLICY_LABEL);
         if (nodes_opt == null) return;
 
         for (nodes_opt.?) |node_id| {
@@ -932,7 +916,7 @@ pub const UserStorageBackend = struct {
     /// startup every clamped grant collapsed onto one key, and its HMAC (sealed
     /// under the real id) failed to verify. Deriving the id from the fields the
     /// HMAC already covers gives the real id for new and existing records.
-    fn graphGrantIdFromNode(store: *graph_store.GraphStore, node_id: u64) !?u64 {
+    fn graphGrantIdFromNode(store: *graph_store.GraphStore, node_id: u64) anyerror!?u64 {
         const uid_val = (try getIntProp(store, node_id, "user_id", -1));
         if (uid_val < 0) return null;
         const action_val = (try getIntProp(store, node_id, "action", -1));
@@ -942,7 +926,7 @@ pub const UserStorageBackend = struct {
     }
 
     fn loadGraphGrantsFromGraph(self: *Self) !void {
-        const nodes_opt = self.store.getNodesByLabel(SECURITY_GRAPH_NAME, GRAPH_GRANT_LABEL);
+        const nodes_opt = try self.recordNodes(GRAPH_GRANT_LABEL);
         if (nodes_opt == null) return;
 
         for (nodes_opt.?) |node_id| {
@@ -957,7 +941,7 @@ pub const UserStorageBackend = struct {
             const grant_id = (try graphGrantIdFromNode(self.store, node_id)) orelse
                 @as(u64, @bitCast((try getIntProp(self.store, node_id, "id", -1))));
 
-            try self.graph_grant_nodes.put(grant_id, node_id);
+            try self.mapNewest(&self.graph_grant_nodes, grant_id, node_id);
         }
     }
 
@@ -977,39 +961,29 @@ pub const UserStorageBackend = struct {
         try self.upsertGraphGrantNode(record);
     }
 
+    // CANARY: REQ=REQ-AUDIT-SECWC-REVOKE-ALL-COPIES; FEATURE="GQL Auth DDL Persistence"; ASPECT=RevokeRemovesEveryCopy; STATUS=TESTED; TEST=tests/test_audit_revoke_repeated_grant.zig; OWNER=security; UPDATED=2026-12-24
+    /// Remove every stored node of the grant, found by its fields: 0.8.23
+    /// stored one twice, and the copy left gave the right back at the next
+    /// start. False when there was none; an error when one could not be
+    /// removed (the caller's change then removes none).
     pub fn revokeGraphGrant(self: *Self, user_id: u64, graph_name: []const u8, action: u8) !bool {
-        // Scan graph_grant_nodes to find the matching node by user_id, graph_name, action
-        const nodes_opt = self.store.getNodesByLabel(SECURITY_GRAPH_NAME, GRAPH_GRANT_LABEL);
-        if (nodes_opt == null) return false;
+        const grant_id = graphGrantId(user_id, graph_name, action);
+        return self.removeCopies(GRAPH_GRANT_LABEL, graphGrantIdFromNode, &self.graph_grant_nodes, grant_id);
+    }
 
-        for (nodes_opt.?) |node_id| {
-            // Gap 0034 discipline (see loadUserRecordFromNode): hydrate-on-miss
-            // so a snapshot-served/evicted body still resolves from the engine.
+    fn removeCopies(self: *Self, label: []const u8, comptime idFromNode: fn (*graph_store.GraphStore, u64) anyerror!?u64, map: *std.AutoHashMap(u64, u64), id: u64) !bool {
+        const nodes = try self.allocator.dupe(u64, (try labelNodes(self.store, label)) orelse return false);
+        defer self.allocator.free(nodes);
+        var removed = false;
+        for (nodes) |node_id| {
             const node = (try self.store.getNodePtrHydratedChecked(node_id)) orelse continue;
             if (!std.mem.eql(u8, node.graph_name, SECURITY_GRAPH_NAME)) continue;
-
-            const grant_id = (try graphGrantIdFromNode(self.store, node_id)) orelse continue;
-
-            const uid_val = (try getIntProp(self.store, node_id, "user_id", -1));
-            if (uid_val < 0) continue;
-            const stored_user_id: u64 = @intCast(uid_val);
-            if (stored_user_id != user_id) continue;
-
-            // SONNY-2757 (P29): an action out of range matches nothing.
-            const stored_action = storedInt(u8, (try getIntProp(self.store, node_id, "action", -1)), "action", grant_id) orelse continue;
-            if (stored_action != action) continue;
-
-            const stored_graph = (try getStringProp(self.store, node_id, "graph_name", ""));
-            if (!std.mem.eql(u8, stored_graph, graph_name)) continue;
-
-            // Found the matching grant. SONNY-1333: the node goes first, and
-            // the map entry only once it is gone, so a failed delete leaves
-            // the grant stored and a retry finds it.
+            if ((try idFromNode(self.store, node_id)) != id) continue;
             try self.deleteNodeChecked(node_id);
-            _ = self.graph_grant_nodes.remove(grant_id);
-            return true;
+            removed = true;
         }
-        return false;
+        if (removed) _ = map.remove(id);
+        return removed;
     }
 
     // CANARY: REQ=REQ-SONNY-6359-GRANT-READERS-LOCKED; FEATURE="GQL Auth DDL Persistence"; ASPECT=HasGraphGrantLocked; STATUS=TESTED; TEST=tests/test_sonny6359_auth_residuals.zig; OWNER=security; UPDATED=2026-11-12
@@ -1038,7 +1012,7 @@ pub const UserStorageBackend = struct {
     /// allocation, the storage adapter) the node stays, and a revoked grant
     /// would be loaded again at the next start. SONNY-6293: every record
     /// removal (policy, role, user, permission) goes through it.
-    fn deleteNodeChecked(self: *Self, node_id: u64) !void {
+    pub fn deleteNodeChecked(self: *Self, node_id: u64) !void {
         if (!takeDeleteFault()) self.store.deleteNode(node_id);
         if (try self.store.nodeExistsForUndo(node_id)) return error.SecurityRecordDeleteFailed;
     }
@@ -1050,8 +1024,15 @@ pub const UserStorageBackend = struct {
     /// it. Production code never sets it.
     pub var fail_deletes_for_testing: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
+    /// Deletes to let through before `fail_deletes_for_testing` counts.
+    pub var skip_deletes_for_testing: std.atomic.Value(u32) = .init(0);
+
     fn takeDeleteFault() bool {
         var n = fail_deletes_for_testing.load(.acquire);
+        if (n > 0 and skip_deletes_for_testing.load(.acquire) > 0) {
+            _ = skip_deletes_for_testing.fetchSub(1, .acq_rel);
+            return false;
+        }
         while (n > 0) {
             n = fail_deletes_for_testing.cmpxchgWeak(n, n - 1, .acq_rel, .acquire) orelse return true;
         }
@@ -1059,7 +1040,7 @@ pub const UserStorageBackend = struct {
     }
 
     pub fn listGraphGrants(self: *Self, allocator: Allocator) ![]GraphGrantRecord {
-        const nodes_opt = self.store.getNodesByLabel(SECURITY_GRAPH_NAME, GRAPH_GRANT_LABEL);
+        const nodes_opt = try labelNodes(self.store, GRAPH_GRANT_LABEL);
         if (nodes_opt == null or nodes_opt.?.len == 0) {
             return allocator.alloc(GraphGrantRecord, 0);
         }
@@ -1078,10 +1059,13 @@ pub const UserStorageBackend = struct {
             var record = blankGraphGrantRecord(grant_id);
             const uid_val = (try getIntProp(self.store, node_id, "user_id", 0));
             record.user_id = if (uid_val >= 0) @intCast(uid_val) else 0;
-            record.graph_name_len = copyIntoField(&record.graph_name, (try getStringProp(self.store, node_id, "graph_name", "")));
+            const graph_name = try getStringProp(self.store, node_id, "graph_name", "");
+            if (grant_name_read_hook) |hook| hook(graph_name);
+            record.graph_name_len = copyIntoField(&record.graph_name, graph_name);
             // SONNY-2757 (P29): out of range, the record is tampered: not listed.
             record.action = storedInt(u8, (try getIntProp(self.store, node_id, "action", 0)), "action", grant_id) orelse continue;
-            record.granted_at = try getIntProp(self.store, node_id, "granted_at", compat_timestamp());
+            record.granted_at = try getIntProp(self.store, node_id, "granted_at", 0);
+            record.in_force = self.grantInForce(record.user_id, record.granted_at);
             const gb_val = (try getIntProp(self.store, node_id, "granted_by", 0));
             record.granted_by = if (gb_val >= 0) @intCast(gb_val) else 0;
 
@@ -1098,6 +1082,7 @@ pub const UserStorageBackend = struct {
         id: u64,
         user_id: u64,
         role: []const u8, // borrowed from the store
+        in_force: bool, // `grantInForce`
     };
 
     /// The id of an FLE role grant: a hash of who and which role, so a
@@ -1109,7 +1094,7 @@ pub const UserStorageBackend = struct {
         return h.final();
     }
 
-    fn fleRoleGrantIdFromNode(store: *graph_store.GraphStore, node_id: u64) !?u64 {
+    fn fleRoleGrantIdFromNode(store: *graph_store.GraphStore, node_id: u64) anyerror!?u64 {
         const uid_val = (try getIntProp(store, node_id, "user_id", -1));
         if (uid_val < 0) return null;
         const role = (try getStringProp(store, node_id, "role", ""));
@@ -1118,7 +1103,7 @@ pub const UserStorageBackend = struct {
     }
 
     fn loadFleRoleGrantsFromGraph(self: *Self) !void {
-        const nodes_opt = self.store.getNodesByLabel(SECURITY_GRAPH_NAME, FLE_ROLE_GRANT_LABEL);
+        const nodes_opt = try self.recordNodes(FLE_ROLE_GRANT_LABEL);
         if (nodes_opt == null) return;
         for (nodes_opt.?) |node_id| {
             const node = (try self.store.getNodePtrHydratedChecked(node_id)) orelse continue;
@@ -1127,7 +1112,7 @@ pub const UserStorageBackend = struct {
             // mapped (under its stored id) so the chain check sees it.
             const grant_id = (try fleRoleGrantIdFromNode(self.store, node_id)) orelse
                 @as(u64, @bitCast((try getIntProp(self.store, node_id, "id", -1))));
-            try self.fle_role_grant_nodes.put(grant_id, node_id);
+            try self.mapNewest(&self.fle_role_grant_nodes, grant_id, node_id);
         }
     }
 
@@ -1135,7 +1120,11 @@ pub const UserStorageBackend = struct {
     pub fn persistFleRoleGrant(self: *Self, user_id: u64, role: []const u8) !u64 {
         if (role.len == 0 or role.len > 127) return error.FieldTooLong;
         const grant_id = fleRoleGrantId(user_id, role);
-        if (self.fle_role_grant_nodes.contains(grant_id)) return grant_id;
+        if (self.fle_role_grant_nodes.get(grant_id)) |node_id| {
+            if (!self.grantInForce(user_id, try getIntProp(self.store, node_id, "granted_at", 0)))
+                try self.store.setNodeProperty(node_id, "granted_at", .{ .Int = compat_timestamp() });
+            return grant_id;
+        }
         const node_id = try self.createEntityNode(FLE_ROLE_GRANT_LABEL);
         errdefer self.store.deleteNode(node_id);
         try self.store.setNodeProperty(node_id, "id", .{ .Int = @bitCast(grant_id) });
@@ -1146,10 +1135,17 @@ pub const UserStorageBackend = struct {
         return grant_id;
     }
 
-    /// Remove the grant; false when there was none.
-    pub fn revokeFleRoleGrant(self: *Self, user_id: u64, role: []const u8) bool {
-        const kv = self.fle_role_grant_nodes.fetchRemove(fleRoleGrantId(user_id, role)) orelse return false;
-        self.store.deleteNode(kv.value);
+    /// Remove the grant, every copy of it; false when there was none.
+    pub fn revokeFleRoleGrant(self: *Self, user_id: u64, role: []const u8) !bool {
+        return self.removeCopies(FLE_ROLE_GRANT_LABEL, fleRoleGrantIdFromNode, &self.fle_role_grant_nodes, fleRoleGrantId(user_id, role));
+    }
+
+    /// SONNY-6293: the record's node, checked, then its mapping; false when
+    /// there is none.
+    fn removeMappedNode(self: *Self, map: *std.AutoHashMap(u64, u64), key: u64) !bool {
+        const node_id = map.get(key) orelse return false;
+        try self.deleteNodeChecked(node_id);
+        _ = map.remove(key);
         return true;
     }
 
@@ -1161,9 +1157,7 @@ pub const UserStorageBackend = struct {
         while (it.next()) |e| {
             if ((try getIntProp(self.store, e.value_ptr.*, "user_id", -1)) == safeI64(user_id)) try doomed.append(self.allocator, e.key_ptr.*);
         }
-        for (doomed.items) |id| {
-            if (self.fle_role_grant_nodes.fetchRemove(id)) |kv| self.store.deleteNode(kv.value);
-        }
+        for (doomed.items) |id| _ = try self.removeMappedNode(&self.fle_role_grant_nodes, id);
         return doomed.items.len;
     }
 
@@ -1181,6 +1175,7 @@ pub const UserStorageBackend = struct {
                 .id = id,
                 .user_id = @intCast((try getIntProp(self.store, node_id, "user_id", 0))),
                 .role = (try getStringProp(self.store, node_id, "role", "")),
+                .in_force = self.grantInForce(@intCast(try getIntProp(self.store, node_id, "user_id", 0)), try getIntProp(self.store, node_id, "granted_at", 0)),
             });
         }
         return out.toOwnedSlice(allocator);
@@ -1204,7 +1199,7 @@ pub const UserStorageBackend = struct {
     }
 
     fn loadMfaRecoveryCodesFromGraph(self: *Self) !void {
-        const nodes = self.store.getNodesByLabel(SECURITY_GRAPH_NAME, MFA_RECOVERY_CODES_LABEL) orelse return;
+        const nodes = (try self.recordNodes(MFA_RECOVERY_CODES_LABEL)) orelse return;
         for (nodes) |node_id| {
             const node = (try self.store.getNodePtrHydratedChecked(node_id)) orelse continue;
             if (!std.mem.eql(u8, node.graph_name, SECURITY_GRAPH_NAME)) continue;
@@ -1216,7 +1211,7 @@ pub const UserStorageBackend = struct {
     /// none removes the record.
     pub fn setMfaRecoveryDigests(self: *Self, user_id: u64, digests: []const [32]u8) !void {
         if (digests.len == 0) {
-            _ = self.removeMfaRecoveryDigests(user_id);
+            _ = try self.removeMfaRecoveryDigests(user_id);
             return;
         }
         if (digests.len > max_mfa_recovery_codes) return error.FieldTooLong;
@@ -1265,6 +1260,97 @@ pub const UserStorageBackend = struct {
         return try out.toOwnedSlice(allocator);
     }
 
+    // CANARY: REQ=REQ-AUDIT-SECWC-DROPPED-USER; FEATURE="GQL Auth DDL Persistence"; ASPECT=GrantsGoWithTheUser; STATUS=TESTED; TEST=tests/test_audit_dropped_user_grants.zig; OWNER=security; UPDATED=2026-12-24
+    /// The records keyed by a user's id, and the map that holds one node of
+    /// each. A record stored twice (0.8.23) has a node no map holds, so the
+    /// functions below go by the stored `user_id`.
+    const owned = .{
+        .{ GRAPH_GRANT_LABEL, "graph_grant_nodes" },
+        .{ FLE_ROLE_GRANT_LABEL, "fle_role_grant_nodes" },
+        .{ MFA_RECOVERY_CODES_LABEL, "mfa_recovery_nodes" },
+        .{ MFA_ATTEMPTS_LABEL, "mfa_attempt_nodes" },
+    };
+
+    /// Delete every record keyed by `user_id`; returns how many went. DROP
+    /// USER left the per-graph grants, and a user given the id after a
+    /// restart had them.
+    pub fn removeRecordsOfUser(self: *Self, user_id: u64) !usize {
+        var removed: usize = 0;
+        inline for (owned) |o| {
+            const nodes = try self.allocator.dupe(u64, (try labelNodes(self.store, o[0])) orelse &.{});
+            defer self.allocator.free(nodes);
+            for (nodes) |node_id| {
+                if ((try self.ownerOf(node_id)) != user_id) continue;
+                try self.deleteNodeChecked(node_id);
+                const map = &@field(self, o[1]);
+                var it = map.iterator();
+                const key = while (it.next()) |e| {
+                    if (e.value_ptr.* == node_id) break e.key_ptr.*;
+                } else null;
+                if (key) |k| _ = map.remove(k);
+                removed += 1;
+            }
+        }
+        return removed;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-ACCESS-DROPPED-GRAPH; FEATURE="GQL Auth DDL Persistence"; ASPECT=GrantsGoWithTheGraph; STATUS=TESTED; TEST=tests/test_audit_access_records_unit.zig; OWNER=security; UPDATED=2026-12-22
+    /// Delete every grant on `graph_name`, also one stored twice, whose second
+    /// node no map holds. Returns how many went.
+    pub fn removeGrantsOfGraph(self: *Self, graph_name: []const u8) !usize {
+        const nodes = try self.allocator.dupe(u64, (try labelNodes(self.store, GRAPH_GRANT_LABEL)) orelse &.{});
+        defer self.allocator.free(nodes);
+        var removed: usize = 0;
+        for (nodes) |node_id| {
+            if ((try self.ownerOf(node_id)) == null) continue;
+            if (!std.mem.eql(u8, try getStringProp(self.store, node_id, "graph_name", ""), graph_name)) continue;
+            try self.deleteNodeChecked(node_id);
+            var it = self.graph_grant_nodes.iterator();
+            const key = while (it.next()) |e| {
+                if (e.value_ptr.* == node_id) break e.key_ptr.*;
+            } else null;
+            if (key) |k| _ = self.graph_grant_nodes.remove(k);
+            removed += 1;
+        }
+        return removed;
+    }
+
+    fn ownerOf(self: *Self, node_id: u64) !?u64 {
+        const node = (try self.store.getNodePtrHydratedChecked(node_id)) orelse return null;
+        if (!std.mem.eql(u8, node.graph_name, SECURITY_GRAPH_NAME)) return null;
+        const uid = try getIntProp(self.store, node_id, "user_id", -1);
+        return if (uid < 0) null else @intCast(uid);
+    }
+
+    /// The ids these records name, each once; with `without_user`, only those
+    /// no stored user has. The caller frees them.
+    pub fn recordedUserIds(self: *Self, allocator: Allocator, without_user: bool) ![]u64 {
+        var ids: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
+        defer ids.deinit(allocator);
+        inline for (owned) |o| for ((try labelNodes(self.store, o[0])) orelse &.{}) |node_id| {
+            const uid = (try self.ownerOf(node_id)) orelse continue;
+            if (without_user and self.user_nodes.contains(uid)) continue;
+            try ids.put(allocator, uid, {});
+        };
+        return allocator.dupe(u64, ids.keys());
+    }
+
+    /// Is a grant made at `granted_at` (seconds) the one of the user that has
+    /// the id now? Not when it is older than the user: a dropped user may have
+    /// left it. A clock set back looks the same; no right comes from a doubt.
+    /// A GRANT writes the time anew, which confirms it.
+    pub fn grantInForce(self: *Self, user_id: u64, granted_at: i64) bool {
+        const user = self.getUser(user_id) orelse return false;
+        return granted_at >= @divFloor(user.created_at, std.time.ms_per_s);
+    }
+
+    /// Of two nodes of one grant the map holds the newer.
+    fn mapNewest(self: *Self, map: *std.AutoHashMap(u64, u64), id: u64, node_id: u64) !void {
+        const entry = try map.getOrPut(id);
+        if (entry.found_existing and try getIntProp(self.store, entry.value_ptr.*, "granted_at", 0) >= try getIntProp(self.store, node_id, "granted_at", 0)) return;
+        entry.value_ptr.* = node_id;
+    }
+
     // CANARY: REQ=REQ-SONNY-6614-MFA-ATTEMPT-STORE; FEATURE="MFA authentication"; ASPECT=DurableAttemptRecord; STATUS=TESTED; TEST=tests/test_sonny6614_offline_verify.zig; OWNER=security; UPDATED=2026-11-15
     /// SONNY-6614: a user's MFA verification attempts as the offline
     /// `geode user mfa-verify` counts them (each run is a new process, so an
@@ -1277,7 +1363,7 @@ pub const UserStorageBackend = struct {
     };
 
     fn loadMfaAttemptsFromGraph(self: *Self) !void {
-        const nodes = self.store.getNodesByLabel(SECURITY_GRAPH_NAME, MFA_ATTEMPTS_LABEL) orelse return;
+        const nodes = (try self.recordNodes(MFA_ATTEMPTS_LABEL)) orelse return;
         for (nodes) |node_id| {
             const node = (try self.store.getNodePtrHydratedChecked(node_id)) orelse continue;
             if (!std.mem.eql(u8, node.graph_name, SECURITY_GRAPH_NAME)) continue;
@@ -1312,17 +1398,13 @@ pub const UserStorageBackend = struct {
     }
 
     /// Remove `user_id`'s attempt record; false when it had none.
-    pub fn removeMfaAttempts(self: *Self, user_id: u64) bool {
-        const kv = self.mfa_attempt_nodes.fetchRemove(user_id) orelse return false;
-        self.store.deleteNode(kv.value);
-        return true;
+    pub fn removeMfaAttempts(self: *Self, user_id: u64) !bool {
+        return self.removeMappedNode(&self.mfa_attempt_nodes, user_id);
     }
 
     /// Remove `user_id`'s recovery codes; false when it had none.
-    pub fn removeMfaRecoveryDigests(self: *Self, user_id: u64) bool {
-        const kv = self.mfa_recovery_nodes.fetchRemove(user_id) orelse return false;
-        self.store.deleteNode(kv.value);
-        return true;
+    pub fn removeMfaRecoveryDigests(self: *Self, user_id: u64) !bool {
+        return self.removeMappedNode(&self.mfa_recovery_nodes, user_id);
     }
 
     // User operations
@@ -1539,15 +1621,13 @@ pub const UserStorageBackend = struct {
     /// memory first and the delete went unchecked: a node left behind was
     /// loaded again at the next start, and the sealed count did not match.
     pub fn removeUser(self: *Self, user_id: u64) !void {
+        // Before the user: one that cannot be removed fails the DROP USER.
+        _ = try self.removeRecordsOfUser(user_id);
         if (self.user_nodes.get(user_id)) |node_id| {
             try self.deleteNodeChecked(node_id);
             _ = self.user_nodes.remove(user_id);
         }
         _ = self.removeCachedUser(user_id);
-        // SONNY-6608: the user's MFA recovery codes go with it, SONNY-6614:
-        // and its MFA attempt record.
-        _ = self.removeMfaRecoveryDigests(user_id);
-        _ = self.removeMfaAttempts(user_id);
     }
 
     /// A copy of the cached record (SONNY-6329: under `user_cache_lock`).
@@ -1590,6 +1670,7 @@ pub const UserStorageBackend = struct {
         self.user_cache_lock.lockUncancelable(cache_lock_io);
         defer self.user_cache_lock.unlock(cache_lock_io);
         try self.user_cache.put(user_id, record);
+        self.last_user_id = @max(self.last_user_id, user_id);
     }
 
     /// SONNY-6329: take a record out of the cache (exclusive
@@ -1654,7 +1735,7 @@ pub const UserStorageBackend = struct {
     };
 
     pub fn loadChainRoot(self: *Self) !?ChainRootRecord {
-        const nodes_opt = self.store.getNodesByLabel(SECURITY_GRAPH_NAME, AUTH_CHAIN_ROOT_LABEL);
+        const nodes_opt = try labelNodes(self.store, AUTH_CHAIN_ROOT_LABEL);
         if (nodes_opt == null) return null;
         const nodes = nodes_opt.?;
         if (nodes.len == 0) return null;
@@ -1672,10 +1753,12 @@ pub const UserStorageBackend = struct {
         // signal (root deleted/corrupted on disk) stays loud. SONNY-6594 (5):
         // a root that cannot be READ is the read's error, not "no root" (which
         // `verifyChain` reports as MissingChainRoot, "POSSIBLE TAMPERING").
-        const node = (try self.store.getNodePtrHydratedChecked(node_id)) orelse return null;
+        const node = (try self.store.nodes.getOrHydrate(node_id)) orelse return null;
         if (!std.mem.eql(u8, node.graph_name, SECURITY_GRAPH_NAME)) return null;
 
         self.chain_root_node = node_id;
+        self.stored_last_user_id = @intCast(@max(0, try getIntProp(self.store, node_id, "last_user_id", 0)));
+        self.last_user_id = @max(self.last_user_id, self.stored_last_user_id);
 
         var record = ChainRootRecord{
             .chain_hash = [_]u8{0} ** 64,
@@ -1721,6 +1804,11 @@ pub const UserStorageBackend = struct {
             break :blk new_id;
         };
 
+        // Not part of the chain's hash: an older version ignores it.
+        if (self.last_user_id != self.stored_last_user_id) {
+            try self.store.setNodeProperty(node_id, "last_user_id", .{ .Int = safeI64(self.last_user_id) });
+            self.stored_last_user_id = self.last_user_id;
+        }
         try self.store.setNodeProperty(node_id, "chain_hash", .{ .String = chain_hash_hex });
         if (takeChainRootFault()) return error.ChainRootWriteFailed;
         try self.store.setNodeProperty(node_id, "record_count", .{ .Int = safeI64(record_count) });

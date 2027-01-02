@@ -8,6 +8,7 @@ const write_walk = @import("write_walk.zig");
 const result_utils = @import("result_utils.zig");
 const value_utilities = @import("value_utilities.zig");
 const graph_store = @import("../graph_store.zig");
+const fle_values = @import("../fle_values.zig");
 const graph_storage_adapter = @import("../storage/graph_storage_adapter.zig");
 const stored_property_equality = @import("stored_property_equality.zig");
 const distinct_set = @import("distinct_set.zig");
@@ -2986,18 +2987,19 @@ fn collectStartSlots(
         }
         break :blk try slots.toOwnedSlice(allocator);
     };
-    errdefer allocator.free(initial);
+    var initial_live = true;
+    defer if (initial_live) allocator.free(initial);
 
     // Fewer label-index slots than the window needs: the index may be stale,
     // so collect the start slots from a full scan instead.
     if (stale_index_threshold) |needed| {
         if (pattern.labels.len > 0 and initial.len < needed) {
-            allocator.free(initial);
             return scanAndFilterStartSlots(allocator, adapter, graph_name, pattern, param_names, param_values, context);
         }
     }
 
     if (pattern.labels.len <= 1 and pattern.props == null) {
+        initial_live = false;
         return initial;
     }
 
@@ -3008,7 +3010,6 @@ fn collectStartSlots(
             try filtered.append(allocator, slot_id);
         }
     }
-    allocator.free(initial);
     return try filtered.toOwnedSlice(allocator);
 }
 
@@ -3242,6 +3243,8 @@ fn materializeNodeProjected(
         scratch.free(labels);
     }
 
+    const tenant = try fle_values.engineNodeTenant(scratch, adapter, graph_name, slot_id);
+    errdefer fle_values.freeTenant(scratch, tenant);
     const node = try allocator.create(graph_store.Node);
     errdefer allocator.destroy(node);
     node.* = .{
@@ -3249,6 +3252,7 @@ fn materializeNodeProjected(
         .labels = labels,
         .properties = graph_store.CompactPropertyMap.init(scratch),
         .graph_name = try scratch.dupe(u8, graph_name),
+        .tenant_id = tenant,
     };
     errdefer {
         node.properties.deinit();
@@ -3295,6 +3299,8 @@ pub fn materializeNode(allocator: std.mem.Allocator, graph_name: []const u8, slo
         scratch.free(labels);
     }
 
+    const tenant = try fle_values.engineNodeTenant(scratch, adapter, graph_name, slot_id);
+    errdefer fle_values.freeTenant(scratch, tenant);
     const node = try allocator.create(graph_store.Node);
     errdefer allocator.destroy(node);
     node.* = .{
@@ -3302,6 +3308,7 @@ pub fn materializeNode(allocator: std.mem.Allocator, graph_name: []const u8, slo
         .labels = labels,
         .properties = graph_store.CompactPropertyMap.init(scratch),
         .graph_name = try scratch.dupe(u8, graph_name),
+        .tenant_id = tenant,
     };
     errdefer {
         node.properties.deinit();
@@ -3334,6 +3341,8 @@ fn materializeEdge(allocator: std.mem.Allocator, graph_name: []const u8, edge_st
     const from_id = try resolveExternalNodeId(allocator, adapter, store, graph_name, edge_step.actual_from_slot);
     const to_id = try resolveExternalNodeId(allocator, adapter, store, graph_name, edge_step.actual_to_slot);
 
+    const tenant = try fle_values.engineEdgeTenant(scratch, adapter, graph_name, edge_step.actual_from_slot, edge_step.edge_id);
+    errdefer fle_values.freeTenant(scratch, tenant);
     const edge = try allocator.create(graph_store.Edge);
     errdefer allocator.destroy(edge);
     edge.* = .{
@@ -3343,6 +3352,7 @@ fn materializeEdge(allocator: std.mem.Allocator, graph_name: []const u8, edge_st
         .label = try edgeTypeName(scratch, graph_name, edge_step.rel_type),
         .properties = graph_store.CompactPropertyMap.init(scratch),
         .graph_name = try scratch.dupe(u8, graph_name),
+        .tenant_id = tenant,
     };
     errdefer {
         edge.properties.deinit();
@@ -3543,6 +3553,7 @@ fn applyResultFilters(
     const keep = try allocator.alloc(bool, result.rows.len);
     defer allocator.free(keep);
     for (result.rows, keep) |row, *k| {
+        try execution.checkBudgets();
         const env = Env{
             .names = result.columns,
             .values = row,

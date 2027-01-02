@@ -228,6 +228,10 @@ fn serverLabel(server: []const u8) ServerLabel {
 /// a server restore of a real store; --timeout <seconds> sets it.
 const default_server_answer_timeout_s: u32 = 300;
 const max_server_answer_timeout_s: u32 = 7 * 24 * 60 * 60;
+/// Without --timeout, `geode backup create` waits this long for the server to
+/// have made the backup, and then as long as bytes come at all: at most
+/// `default_server_answer_timeout_s` for the next ones.
+const default_backup_made_timeout_s: u32 = 60 * 60;
 
 /// --timeout's value: whole seconds, 1 to a week. Anything else is a usage
 /// error (exits 2).
@@ -296,6 +300,13 @@ fn printBackupUsage() void {
         "Use 'geode backup <subcommand> --help' for detailed usage\n", .{});
 }
 
+/// SONNY-6386: the complete backup is at --output; only the sync of its
+/// directory (making the rename durable) failed.
+fn exitUnsynced(output: []const u8) noreturn {
+    std.debug.print("Error: the backup is complete at {s}, but syncing its directory failed, so the rename may not survive a crash; sync the filesystem before relying on it.\n", .{output});
+    std.process.exit(@intFromEnum(ExitCode.general_error));
+}
+
 // GAP-0137: Updated to support TLS certificate verification
 fn cmdBackupCreate(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !void {
     var output: ?[]const u8 = null;
@@ -309,8 +320,9 @@ fn cmdBackupCreate(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usiz
     // A local data-directory backup runs only when asked for with --local.
     // It never stands in for a failed remote backup.
     var local: bool = false;
+    var allow_damaged: bool = false;
     var data_dir: ?[]const u8 = null;
-    var timeout_s: u32 = default_server_answer_timeout_s;
+    var timeout_s: ?u32 = null;
 
     // Parse arguments
     var i: usize = start_idx;
@@ -330,8 +342,12 @@ fn cmdBackupCreate(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usiz
                 "  --local                Back up a local data directory instead of a server\n" ++
                 "                         (no server is contacted)\n" ++
                 "  --data-dir <path>      Data directory for --local (default: $GEODE_DATA_DIR)\n" ++
+                "  --allow-damaged        Back up damaged graphs too, as they are. Without it the\n" ++
+                "                         backup of a store with one fails and names its files\n" ++
                 "  --timeout <seconds>    How long the whole remote backup may take: the server's\n" ++
-                "                         answer and every byte of the file (default: 300)\n" ++
+                "                         answer and every byte of the file. Default: an hour for\n" ++
+                "                         the server to make it, and no limit while bytes arrive\n" ++
+                "                         (at most 300 seconds without any)\n" ++
                 "  --insecure-tls-skip-verify  Skip TLS certificate verification\n" ++
                 "  --insecure             (deprecated) Alias for --insecure-tls-skip-verify\n" ++
                 "  --ca-cert <path>       CA certificate path for server verification\n" ++
@@ -397,6 +413,8 @@ fn cmdBackupCreate(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usiz
             compress = true;
         } else if (std.mem.eql(u8, argv[i], "--local")) {
             local = true;
+        } else if (std.mem.eql(u8, argv[i], "--allow-damaged")) {
+            allow_damaged = true;
         } else if (std.mem.eql(u8, argv[i], "--data-dir")) {
             if (i + 1 >= argv.len) {
                 std.debug.print("Error: --data-dir requires a value\n", .{});
@@ -503,7 +521,8 @@ fn cmdBackupCreate(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usiz
             std.debug.print("Error: --local requires a non-empty data directory\n", .{});
             std.process.exit(@intFromEnum(ExitCode.usage_error));
         }
-        executeLocalDirectoryBackup(allocator, output.?, backup_type_str, compress, dir) catch |err| {
+        executeLocalDirectoryBackup(allocator, output.?, backup_type_str, compress, allow_damaged, dir) catch |err| {
+            if (err == error.BackupDirSyncFailed) exitUnsynced(output.?);
             std.debug.print("Error: Local backup of {s} failed: {}\n", .{ dir, err });
             std.process.exit(@intFromEnum(ExitCode.general_error));
         };
@@ -512,13 +531,8 @@ fn cmdBackupCreate(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usiz
             std.debug.print("Error: --data-dir is only valid with --local\n", .{});
             std.process.exit(@intFromEnum(ExitCode.usage_error));
         }
-        executeBackup(allocator, output.?, backup_type_str, server, compress, tls_config, username, password, timeout_s) catch |err| {
-            if (err == error.BackupDirSyncFailed) {
-                // SONNY-6386: the complete backup is at --output; only the
-                // sync of its directory (making the rename durable) failed.
-                std.debug.print("Error: the backup is complete at {s}, but syncing its directory failed, so the rename may not survive a crash; sync the filesystem before relying on it.\n", .{output.?});
-                std.process.exit(@intFromEnum(ExitCode.general_error));
-            }
+        executeBackup(allocator, output.?, backup_type_str, server, compress, allow_damaged, tls_config, username, password, timeout_s) catch |err| {
+            if (err == error.BackupDirSyncFailed) exitUnsynced(output.?);
             // SONNY-6531: executeRemoteBackup said what is wrong with --server.
             if (err == error.InvalidServerAddress) std.process.exit(@intFromEnum(ExitCode.general_error));
             std.debug.print("Error: Backup from server {f} failed: {}. No backup was created.\n", .{ serverLabel(server), err });
@@ -542,6 +556,7 @@ const BackupFileInfo = struct {
     backup_type: backup_types.BackupType,
     timestamp: i64,
     compression: backup_types.CompressionType,
+    damaged: bool = false,
 };
 
 fn formatSize(bytes: u64) []const u8 {
@@ -675,6 +690,7 @@ fn cmdBackupList(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize)
                     info.backup_type = decoded.header.backup_type;
                     info.timestamp = decoded.header.timestamp;
                     info.compression = decoded.header.compression;
+                    info.damaged = decoded.header.damaged != 0;
 
                     backup_files.append(allocator, info) catch {
                         allocator.free(full_name);
@@ -709,9 +725,13 @@ fn cmdBackupList(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize)
         const type_str = @tagName(info.backup_type);
         const comp_str = @tagName(info.compression);
         const size_str = formatSize(info.size_bytes);
-        std.debug.print("{s:<50} {s:<12} {s:<10} {s:<12}\n", .{ info.name, type_str, size_str, comp_str });
+        std.debug.print("{s:<50} {s:<12} {s:<10} {s:<12}{s}\n", .{ info.name, type_str, size_str, comp_str, if (info.damaged) " DAMAGED" else "" });
     }
 
+    for (backup_files.items) |info| if (info.damaged) {
+        std.debug.print("\nDAMAGED: made with --allow-damaged, of a store with damaged files, which are in it as they were\n", .{});
+        break;
+    };
     std.debug.print("\nTotal: {} backup(s)\n", .{backup_files.items.len});
     std.process.exit(@intFromEnum(ExitCode.success));
 }
@@ -767,6 +787,7 @@ fn cmdBackupInfo(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize)
     std.debug.print("  type:          {s}\n", .{@tagName(header.backup_type)});
     std.debug.print("  compression:   {s}\n", .{@tagName(header.compression)});
     std.debug.print("  Encrypted:     {}\n", .{header.encrypted});
+    if (header.damaged != 0) std.debug.print("  WARNING:       {s}\n", .{backup_types.damaged_note});
     if (header.timestamp > 0) {
         std.debug.print("  timestamp:     {d} (epoch ms: {d})\n", .{ @divFloor(header.timestamp, 1000), header.timestamp });
     } else {
@@ -804,49 +825,19 @@ const CleanupCandidate = struct {
     delete: bool = false,
 };
 
-/// The backup id of a server-managed backup file name (`full_<hex>.backup`).
-fn backupIdFromName(name: []const u8) ?u64 {
-    if (!std.mem.startsWith(u8, name, "full_") or !std.mem.endsWith(u8, name, ".backup")) return null;
-    return std.fmt.parseInt(u64, name["full_".len .. name.len - ".backup".len], 16) catch null;
-}
-
-/// Rewrite `dir/metadata.json` without the entries for the backups about to
-/// be deleted (written to a temporary file 0600, then renamed over it), so
-/// a restore never selects a deleted backup. No metadata.json: nothing to do.
-fn dropFromMetadata(allocator: std.mem.Allocator, dir: std.Io.Dir, doomed: []const CleanupCandidate) !void {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const data = dir.readFileAlloc(io, "metadata.json", allocator, .limited(2 * 1024 * 1024)) catch |err| switch (err) {
+/// Take the backups about to be deleted out of the directory's list, so a
+/// restore never selects a deleted backup. No list: nothing to do.
+fn dropFromMetadata(allocator: std.mem.Allocator, lock: *backup_types.registry.Lock, doomed: []const CleanupCandidate) !void {
+    lock.dir.access(std.Io.Threaded.global_single_threaded.io(), backup_types.registry.list_name, .{}) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
-    defer allocator.free(data);
-    const parsed = try std.json.parseFromSlice([]backup_types.BackupMetadata, allocator, data, .{});
-    defer parsed.deinit();
-    var kept: std.ArrayList(backup_types.BackupMetadata) = .empty;
-    defer kept.deinit(allocator);
-    outer: for (parsed.value) |entry| {
-        for (doomed) |c| {
-            if (c.delete and backupIdFromName(c.name) == entry.backup_id) continue :outer;
-        }
-        try kept.append(allocator, entry);
+    var ids: std.ArrayList(u64) = .empty;
+    defer ids.deinit(allocator);
+    for (doomed) |c| {
+        if (c.delete) if (backup_types.registry.idFromName(c.name)) |id| try ids.append(allocator, id);
     }
-    if (kept.items.len == parsed.value.len) return;
-    const json = try std.json.Stringify.valueAlloc(allocator, kept.items, .{});
-    defer allocator.free(json);
-    const perms: std.Io.File.Permissions = if (comptime builtin.os.tag == .windows) .default_file else std.Io.File.Permissions.fromMode(0o600);
-    const tmp_name = "metadata.json.cleanup-tmp";
-    {
-        const f = try dir.createFile(io, tmp_name, .{ .permissions = perms });
-        defer f.close(io);
-        try f.writeStreamingAll(io, json);
-        try f.sync(io);
-    }
-    dir.rename(tmp_name, dir, "metadata.json", io) catch |err| {
-        // error-policy: A — remove our own temporary file; the caller reports
-        // the failure and deletes nothing.
-        dir.deleteFile(io, tmp_name) catch {};
-        return err;
-    };
+    if (ids.items.len != 0) try lock.update(allocator, null, ids.items);
 }
 
 // CANARY: REQ=REQ-CLI-BACKUP-CLEANUP-001; FEATURE="CLIBackupCleanup"; ASPECT=RetentionCleanup; STATUS=TESTED; TEST=tests/test_sonny6289_backup_cleanup_info.zig; OWNER=cli; UPDATED=2026-11-11
@@ -986,7 +977,12 @@ fn cmdBackupCleanup(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usi
     }
 
     if (to_delete > 0) {
-        dropFromMetadata(allocator, dir, candidates.items) catch |err| {
+        // Held until this process ends: a server's backup would list them again.
+        var lock = backup_types.registry.Lock.take(dir_path) catch |err| {
+            std.debug.print("error: {s}\nBackup cleanup failed: cannot lock {s}; nothing was deleted\n", .{ @errorName(err), dir_path });
+            std.process.exit(@intFromEnum(ExitCode.general_error));
+        };
+        dropFromMetadata(allocator, &lock, candidates.items) catch |err| {
             std.debug.print("error: {s}\nCannot update {s}/metadata.json; nothing was deleted\n", .{ @errorName(err), dir_path });
             std.process.exit(@intFromEnum(ExitCode.general_error));
         };
@@ -1079,7 +1075,7 @@ pub fn cmdRestore(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize
                 "                         key on the command line)\n" ++
                 "  --unverified-auth      Key lost: restore the auth records unverified; no\n" ++
                 "                         server starts on them until an operator accepts them\n" ++
-                "                         with 'geode auth reseal --data-dir <dir>'\n" ++
+                "                         ('geode auth reseal --help': --accept-unverified)\n" ++
                 "  --yes                  Skip confirmation prompts\n" ++
                 "  --confirm              Skip confirmation prompts (alias for --yes)\n" ++
                 "  --insecure-tls-skip-verify  Skip TLS certificate verification\n" ++
@@ -2185,10 +2181,11 @@ fn executeRemoteBackup(
     mode: []const u8,
     server: []const u8,
     compress: bool,
+    allow_damaged: bool,
     tls_config: TlsConfig,
     username: ?[]const u8,
     password: ?[]const u8,
-    timeout_s: u32,
+    timeout_s: ?u32,
 ) !void {
     // SONNY-6531: say what is wrong with --server, as the MCP path does.
     const parsed = zig_quic_bridge.parseHostPort(server, 3141) catch |err| {
@@ -2208,7 +2205,7 @@ fn executeRemoteBackup(
         },
         null,
         null,
-        .{ .timeout_ms = zig_quic_bridge.timeoutMsFromSeconds(timeout_s), .hello_name = "geode-backup" },
+        .{ .timeout_ms = zig_quic_bridge.timeoutMsFromSeconds(timeout_s orelse default_server_answer_timeout_s), .hello_name = "geode-backup" },
     ) catch |err| {
         std.debug.print("Error: Failed to initialize client: {}\n", .{err});
         return err;
@@ -2261,6 +2258,7 @@ fn executeRemoteBackup(
     const backup_req = schema.BackupRequest{
         .backup_type = mode,
         .compress = compress,
+        .allow_damaged = allow_damaged,
     };
     writeProtoMessage(allocator, &client, .{ .backup = backup_req }) catch |err| {
         std.debug.print("Error: Failed to send BACKUP request: {}\n", .{err});
@@ -2269,10 +2267,14 @@ fn executeRemoteBackup(
     // SONNY-6430: --timeout bounds the whole backup, the server's answer and
     // every byte of the file. Each 64 KiB chunk had a fixed 30 s of its own,
     // whatever --timeout said.
-    const deadline_ms = monoMs() + @as(u64, timeout_s) * 1000;
+    const deadline_ms: ?u64 = if (timeout_s) |s| monoMs() + @as(u64, s) * 1000 else null;
 
-    const backup_resp_msg = readProtoMessage(arena.allocator(), &client, @max(deadline_ms -| monoMs(), 1)) catch |err| {
-        std.debug.print("Error: Failed to receive backup response: {}\n", .{err});
+    const answer_s = timeout_s orelse default_backup_made_timeout_s;
+    const backup_resp_msg = readProtoMessage(arena.allocator(), &client, @as(u64, answer_s) * 1000) catch |err| {
+        if (err == error.Timeout)
+            std.debug.print("Error: Failed to receive backup response: no answer within {d} s (Timeout). The server may still be making the backup; it then keeps it in its backup directory. Raise --timeout for a large store\n", .{answer_s})
+        else
+            std.debug.print("Error: Failed to receive backup response: {}\n", .{err});
         return err;
     };
     const backup_resp = switch (backup_resp_msg) {
@@ -2286,6 +2288,7 @@ fn executeRemoteBackup(
         std.debug.print("Backup error: {s}\n", .{backup_resp.message});
         return error.BackupFailed;
     }
+    if (std.mem.indexOf(u8, backup_resp.message, "WARNING") != null) std.debug.print("{s}\n", .{backup_resp.message});
 
     const backup_size = backup_resp.size_bytes;
     std.debug.print("Receiving backup ({} bytes) from {f}...\n", .{ backup_size, serverLabel(server) });
@@ -2334,10 +2337,12 @@ fn executeRemoteBackup(
         const remaining = backup_size - bytes_received;
         const chunk_size = @min(remaining, chunk_buf.len);
 
-        const left_ms = deadline_ms -| monoMs();
+        const left_ms = if (deadline_ms) |d| d -| monoMs() else @as(u64, default_server_answer_timeout_s) * 1000;
         const bytes_read = (if (left_ms == 0) error.ReceiveTimeout else client.receiveRawBytes(chunk_buf[0..chunk_size], left_ms)) catch |err| {
-            if (err == error.ReceiveTimeout) {
-                std.debug.print("Error: the backup did not arrive within --timeout {d} s ({d} of {d} bytes received); raise --timeout for a large store\n", .{ timeout_s, bytes_received, backup_size });
+            if (err == error.ReceiveTimeout and timeout_s == null) {
+                std.debug.print("Error: no byte of the backup arrived for {d} s ({d} of {d} bytes received). The server has the whole backup in its backup directory\n", .{ default_server_answer_timeout_s, bytes_received, backup_size });
+            } else if (err == error.ReceiveTimeout) {
+                std.debug.print("Error: the backup did not arrive within --timeout {d} s ({d} of {d} bytes received); raise --timeout for a large store\n", .{ timeout_s.?, bytes_received, backup_size });
             } else {
                 std.debug.print("Error: Failed to receive backup data: {}\n", .{err});
             }
@@ -2380,10 +2385,11 @@ fn executeBackup(
     mode: []const u8,
     server: []const u8,
     compress: bool,
+    allow_damaged: bool,
     tls_config: TlsConfig,
     username: ?[]const u8,
     password: ?[]const u8,
-    timeout_s: u32,
+    timeout_s: ?u32,
 ) !void {
     std.debug.print("Creating {s} backup to: {s}\n", .{ mode, dest });
 
@@ -2391,12 +2397,12 @@ fn executeBackup(
     // A failed remote backup is an error. It used to fall back to a local
     // data-directory backup and report success, which handed the caller a
     // different backup (and, with GEODE_DATA_DIR unset, read all of /tmp).
-    return executeRemoteBackup(allocator, dest, mode, server, compress, tls_config, username, password, timeout_s);
+    return executeRemoteBackup(allocator, dest, mode, server, compress, allow_damaged, tls_config, username, password, timeout_s);
 }
 
 // CANARY: REQ=REQ-BACKUP-LOCAL-001; FEATURE="Local Directory Backup"; ASPECT=DataExport; STATUS=TESTED; TEST=tests/test_backup_create_remote_failure.zig; OWNER=cli; UPDATED=2026-10-24
 // Local directory backup (`backup create --local`) - reads the given Geode data directory.
-fn executeLocalDirectoryBackup(allocator: std.mem.Allocator, dest: []const u8, mode: []const u8, compress: bool, data_dir: []const u8) !void {
+fn executeLocalDirectoryBackup(allocator: std.mem.Allocator, dest: []const u8, mode: []const u8, compress: bool, allow_damaged: bool, data_dir: []const u8) !void {
     if (!std.mem.eql(u8, mode, "full")) {
         return error.UnsupportedBackupMode;
     }
@@ -2413,6 +2419,7 @@ fn executeLocalDirectoryBackup(allocator: std.mem.Allocator, dest: []const u8, m
         // SONNY-6355: encrypted under GEODE_TDE_KEY when it is set; an
         // unusable key fails the backup rather than writing plaintext.
         .encryption = backup_types.encryptionFromEnv(),
+        .allow_damaged = allow_damaged,
     };
 
     const backup_dir = std.fs.path.dirname(dest) orelse ".";
@@ -2421,9 +2428,18 @@ fn executeLocalDirectoryBackup(allocator: std.mem.Allocator, dest: []const u8, m
 
     // SONNY-6323: written once, at dest. createFullBackup wrote
     // full_<id>.backup and metadata.json beside dest, then this copied it.
-    _ = try mgr.writeFullBackupFile(dest);
+    _ = mgr.writeFullBackupFile(dest) catch |err| {
+        if (err == error.BackupStoreDamaged) {
+            for (mgr.damaged()) |g| std.debug.print("Error: {f}\n", .{g});
+            std.debug.print("Nothing was backed up: keep the older backups. --allow-damaged backs these files up as they are.\n", .{});
+        }
+        return err;
+    };
 
     std.debug.print("Local backup completed: {s}\n", .{dest});
+    for (mgr.damaged()) |g| {
+        std.debug.print("WARNING: {f}. The backup has these files as they are; keep the older backups\n", .{g});
+    }
 }
 
 // CANARY: REQ=REQ-BACKUP-RESTORE-001; FEATURE="Backup Restore"; ASPECT=RemoteRestore; STATUS=TESTED; TEST=geodetestlab/specs/backup_restore_operations.yml; OWNER=cli; UPDATED=2026-01-09
@@ -2659,7 +2675,8 @@ fn printHmacKeyRequired() void {
             "that key (.geode_hmac_key). Supply the source server's key: --hmac-key-file <source data dir>/.geode_hmac_key,\n" ++
             "or set GEODE_AUTH_HMAC_KEY or GEODE_TDE_KEY as the source server had it; the restore verifies the chain with it.\n" ++
             "If the key is lost, --unverified-auth restores the records unverified, and no server starts on them until an\n" ++
-            "operator accepts them with 'geode auth reseal --data-dir <dir>'.\n",
+            "operator accepts them with 'geode auth reseal --data-dir <dir> --accept-unverified --new-key', which brings\n" ++
+            "back only the users, grants and policies the operator confirms ('geode auth reseal --help').\n",
         .{},
     );
 }
@@ -2687,7 +2704,8 @@ fn settleRestoredAuth(allocator: std.mem.Allocator, probe: []const u8, staging: 
         std.debug.print(
             "RESTORE: WARNING: --unverified-auth: the __geode_security auth records are restored WITHOUT verification.\n" ++
                 "A server will refuse to start on this directory (AuthChainTampered) until an operator who has checked them\n" ++
-                "accepts them, re-sealing them under a new key: geode auth reseal --data-dir <dir>\n",
+                "accepts them, re-sealing them under a new key: geode auth reseal --data-dir <dir> --accept-unverified --new-key\n" ++
+                "(users and grants come back out of force unless confirmed: 'geode auth reseal --help').\n",
             .{},
         );
         return;
@@ -2763,24 +2781,32 @@ fn executeLocalRestore(
             std.process.exit(@intFromEnum(ExitCode.usage_error));
         };
         const backup_dir = std.fs.path.dirname(source) orelse ".";
-        selected_owned = try backup_types.selectPointInTimeBackup(allocator, backup_dir, target_ms);
+        var passed_over: backup_types.PassedOver = .empty;
+        defer passed_over.deinit(allocator);
+        selected_owned = backup_types.selectPointInTimeBackupIn(allocator, &.{backup_dir}, target_ms, &passed_over) catch |err| {
+            if (passed_over.items.len != 0) std.debug.print("RESTORE: Not restored: {s}\n", .{passed_over.items});
+            return err;
+        };
+        if (passed_over.items.len != 0) std.debug.print("RESTORE: WARNING: newer backups were passed over: {s}\n", .{passed_over.items});
         backup_path = selected_owned.?;
         std.debug.print("RESTORE: Target time (ms): {d}; selected backup {s}\n", .{ target_ms, backup_path });
     }
 
     // Verify the whole backup before looking at the target, so a bad file
     // reports its own error whatever the target.
-    var decoded = try backup_types.readBackupFile(allocator, backup_path, null);
-    defer decoded.deinit(allocator);
+    const target_arg = data_dir_arg orelse posixGetenv("GEODE_DATA_DIR");
+    var opened = try backup_types.openBackupFile(allocator, backup_path, null, target_arg orelse ".");
+    defer opened.deinit();
     std.debug.print("RESTORE: Backup verified: version {d}, type {s}, compression {s}, encrypted {}, {d} files, {d} bytes\n", .{
-        decoded.header.version,
-        @tagName(decoded.header.backup_type),
-        @tagName(decoded.header.compression),
-        decoded.header.encrypted,
-        decoded.stats.files,
-        decoded.stats.bytes,
+        opened.header.version,
+        @tagName(opened.header.backup_type),
+        @tagName(opened.header.compression),
+        opened.header.encrypted,
+        opened.stats().files,
+        opened.stats().bytes,
     });
-    const km = try backup_types.archiveKeyMaterial(decoded.archive);
+    if (opened.header.damaged != 0) std.debug.print("RESTORE: WARNING: {s}\n", .{backup_types.damaged_note});
+    const km = backup_types.archiveKeyMaterial(opened.content.entries);
     if (km.any()) {
         var names_buf: [128]u8 = undefined;
         std.debug.print("RESTORE: WARNING: this backup was made by an older geode and holds key material ({s}); those files are restored mode 0600. Treat the backup file as secret and consider rotating these keys.\n", .{km.names(&names_buf)});
@@ -2789,7 +2815,7 @@ fn executeLocalRestore(
         std.debug.print("RESTORE: the backup's lock file (.geode.lock) is not restored\n", .{});
     }
 
-    const target = data_dir_arg orelse posixGetenv("GEODE_DATA_DIR") orelse {
+    const target = target_arg orelse {
         std.debug.print("Error: geode restore needs a target directory: --data-dir <path> or GEODE_DATA_DIR\n", .{});
         std.process.exit(@intFromEnum(ExitCode.usage_error));
     };
@@ -2799,7 +2825,7 @@ fn executeLocalRestore(
     }
     std.debug.print("RESTORE: Target directory: {s}\n", .{target});
 
-    var staged = backup_types.stageRestore(allocator, decoded.archive, target) catch |err| {
+    var staged = backup_types.stageRestore(allocator, &opened, target) catch |err| {
         if (err == error.RestoreTargetNotEmpty) {
             std.debug.print("RESTORE: target directory '{s}' is not empty; restore writes only into a new or empty directory\n", .{target});
         }
@@ -2810,7 +2836,7 @@ fn executeLocalRestore(
     // SONNY-6348: the checks that open the store (counts, the auth chain)
     // write to it, so they run on a throwaway copy; the staged copy that is
     // committed holds exactly the archive (plus a planted key file).
-    var probe = try backup_types.writeProbeCopy(allocator, decoded.archive, staged.target_dir);
+    var probe = try backup_types.writeProbeCopy(allocator, &opened, staged.target_dir);
     defer probe.deinit();
     const graphs = try backup_types.countRestoredStore(allocator, probe.dir);
     defer backup_types.freeRestoredGraphs(allocator, graphs);
@@ -2826,7 +2852,7 @@ fn executeLocalRestore(
 
     std.debug.print("RESTORE: Restored and verified {d} files ({d} bytes) into {s}\n", .{ staged.stats.files, staged.stats.bytes, target });
     for (graphs) |g| {
-        std.debug.print("  graph '{s}': {d} nodes, {d} edges\n", .{ g.name, g.nodes, g.edges });
+        std.debug.print("  {f}\n", .{g});
     }
 }
 

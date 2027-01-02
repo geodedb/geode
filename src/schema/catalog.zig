@@ -499,6 +499,59 @@ pub const Catalog = struct {
         try tde.writeEncryptedFile(self.allocator, catalog_path, buffer.items);
     }
 
+    // CANARY: REQ=REQ-AUDIT-CATALOG-MISSING-GRAPH; FEATURE="SchemaCatalog"; ASPECT=OneMissingGraph; STATUS=TESTED; TEST=tests/test_audit_backup_consistency.zig; OWNER=catalog; UPDATED=2026-12-22
+    /// Whether opening a graph failed because its files are not there, or not
+    /// a graph's: a shortage of memory, descriptors or disk is not that, and
+    /// fails the load, which the next statement tries again.
+    fn graphMissing(err: anyerror) bool {
+        return switch (err) {
+            error.OutOfMemory, error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.ThreadQuotaExceeded, error.LockedMemoryLimitExceeded, error.NoSpaceLeft, error.DiskQuota, error.WouldBlock, error.DeviceBusy => false,
+            else => true,
+        };
+    }
+
+    /// A graph the catalog file lists.
+    pub const ListedGraph = struct { name: []u8, uuid: [16]u8 };
+
+    /// The graphs the catalog file in `data_dir` lists; none when there is no
+    /// file. Opens nothing, unlike `load`. Free with `freeListedGraphs`.
+    pub fn readListedGraphs(allocator: std.mem.Allocator, data_dir: []const u8) ![]ListedGraph {
+        const path = try std.fmt.allocPrint(allocator, "{s}/geode_catalog.dat", .{data_dir});
+        defer allocator.free(path);
+        std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), path, .{}) catch |err| {
+            if (err == error.FileNotFound) return allocator.alloc(ListedGraph, 0);
+            return err;
+        };
+        const data = try tde.readDecryptedFile(allocator, path);
+        defer allocator.free(data);
+        var reader: std.Io.Reader = .fixed(data);
+        const header = reader.takeArray(16) catch return error.InvalidCatalogFile;
+        const schema_count = std.mem.readInt(u32, header[0..4], .little);
+        const graph_count = std.mem.readInt(u32, header[4..8], .little);
+        for (0..schema_count) |_| {
+            const len = reader.takeInt(u32, .little) catch return error.InvalidCatalogFile;
+            _ = reader.take(len) catch return error.InvalidCatalogFile;
+        }
+        var out: std.ArrayList(ListedGraph) = .empty;
+        errdefer {
+            for (out.items) |g| allocator.free(g.name);
+            out.deinit(allocator);
+        }
+        for (0..graph_count) |_| {
+            const len = reader.takeInt(u32, .little) catch return error.InvalidCatalogFile;
+            const name = reader.take(len) catch return error.InvalidCatalogFile;
+            const uuid = reader.takeArray(16) catch return error.InvalidCatalogFile;
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(.{ .name = try allocator.dupe(u8, name), .uuid = uuid.* });
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn freeListedGraphs(allocator: std.mem.Allocator, graphs: []ListedGraph) void {
+        for (graphs) |g| allocator.free(g.name);
+        allocator.free(graphs);
+    }
+
     /// Load catalog from disk
     pub fn load(self: *Catalog) !void {
         if (!self.isPersisted()) return;
@@ -574,7 +627,16 @@ pub const Catalog = struct {
             const graph_name = entry.key_ptr.*;
             const uuid = entry.value_ptr.*;
             if (!store.graphExists(graph_name)) {
-                try store.openOrCreateGraphWithUuid(graph_name, uuid);
+                store.openOrCreateGraphWithUuid(graph_name, uuid) catch |err| {
+                    if (!graphMissing(err)) return err;
+                    // Its own statements fail (the store has no such graph);
+                    // everything else is served.
+                    log.err("the schema catalog lists a graph the store does not have; statements on it fail until it is restored from a backup or removed with DROP GRAPH", &.{
+                        Attr.string("graph", graph_name),
+                        Attr.string("error", @errorName(err)),
+                    });
+                    continue;
+                };
                 // Key lifetime: `graph_name` is owned by self.graphs (freed at
                 // catalog deinit), and the registration below runs within this
                 // call — no dupe needed.

@@ -140,6 +140,9 @@ pub const ServerHandle = struct {
     /// when they are inherited, under GEODE_TEST_INHERIT_SERVER_STDERR).
     log_path_buf: [256]u8 = undefined,
     log_path_len: usize = 0,
+    /// Set by the first release. A second one (`defer deinit` beside
+    /// `stopGracefully`) joined the freed thread pool and hung for ever.
+    released: bool = false,
 
     pub fn logPath(self: *const ServerHandle) []const u8 {
         return self.log_path_buf[0..self.log_path_len];
@@ -179,6 +182,8 @@ pub const ServerHandle = struct {
     }
 
     pub fn deinit(self: *ServerHandle) void {
+        if (self.released) return;
+        self.released = true;
         // Zig 0.16: kill/wait take an Io parameter.  proto_test_util is
         // a synchronous test helper — the process-global single-threaded
         // io vtable is the right fit (same shape every other stdio site
@@ -878,6 +883,8 @@ pub const UploadBackupResult = struct {
 };
 
 pub const QuicProtoClient = struct {
+    /// The identity `executeAndCollect` forwards (ExecuteRequest field 4).
+    principal_envelope_bytes: ?[]const u8 = null,
     allocator: std.mem.Allocator,
     client: quic.QuicClient,
     stream: *quic.QuicClientStream,
@@ -1302,6 +1309,8 @@ pub const QuicProtoClient = struct {
             if (n == 0) return error.EndOfStream;
             self.resetReadWaitMisses();
             remaining -= n;
+            // As the CLI: the wait is for the next bytes, whatever the size.
+            deadline = ReadDeadline.init(self, wait);
         }
     }
 
@@ -1386,8 +1395,11 @@ pub const QuicProtoClient = struct {
     }
 
     pub fn backup(self: *QuicProtoClient, allocator: std.mem.Allocator, backup_type: []const u8, compress: bool) !BackupResult {
+        return self.backupAs(allocator, .{ .backup_type = backup_type, .compress = compress });
+    }
+
+    pub fn backupAs(self: *QuicProtoClient, allocator: std.mem.Allocator, req: schema.BackupRequest) !BackupResult {
         try self.ensureHello(allocator);
-        const req = schema.BackupRequest{ .backup_type = backup_type, .compress = compress };
         try self.writeMessage(.{ .backup = req });
         var packet = try self.readPacketWait(allocator, .{ .while_server_alive_ms = 10000 });
         defer packet.deinit(allocator);
@@ -1537,7 +1549,7 @@ pub const QuicProtoClient = struct {
         return self.helloFull(allocator, username, password, null, null, fle_role);
     }
 
-    fn helloFull(
+    pub fn helloFull(
         self: *QuicProtoClient,
         allocator: std.mem.Allocator,
         username: []const u8,
@@ -1829,6 +1841,7 @@ pub const QuicProtoClient = struct {
             .timeout_secs = query_timeout_secs,
             .page_size = page_size,
             .params = params,
+            .principal_envelope_bytes = self.principal_envelope_bytes,
         }) catch |err| {
             if (timing) |stats| stats.total_ns = compat_monoNs() -| total_start_ns;
             return err;
@@ -1866,6 +1879,10 @@ pub const QuicProtoClient = struct {
 };
 
 pub const GrpcProtoClient = struct {
+    /// The identity `executeAndCollect` forwards (ExecuteRequest field 4).
+    principal_envelope_bytes: ?[]const u8 = null,
+    /// The FLE role `helloWithTenant` names (HelloRequest.role).
+    fle_role: ?[]const u8 = null,
     allocator: std.mem.Allocator,
     stream: std.Io.net.Stream,
     session_id: []const u8 = "",
@@ -1958,7 +1975,7 @@ pub const GrpcProtoClient = struct {
             allocator,
             self.stream,
             try self.stream_ids.take(),
-            .{ .username = username, .password = password, .tenant_id = tenant },
+            .{ .username = username, .password = password, .tenant_id = tenant, .role = self.fle_role },
             .{},
         );
         defer {
@@ -2071,6 +2088,7 @@ pub const GrpcProtoClient = struct {
             .timeout_secs = 5,
             .page_size = page_size,
             .params = params,
+            .principal_envelope_bytes = self.principal_envelope_bytes,
         });
         defer result.deinit();
 

@@ -15,6 +15,7 @@ core
 /.openssl-sysroot/
 /out/
 /results
+/test-scratch/
 /.mcp.json
 /.geode_embedded/
 /data/

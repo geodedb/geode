@@ -29,15 +29,22 @@ pub fn shutdown() void {
 }
 
 fn response(allocator: std.mem.Allocator, status: jobs.Snapshot) !schema.RestoreResponse {
-    errdefer status.deinit(allocator);
+    defer allocator.free(status.passed_over);
+    errdefer allocator.free(status.job_id);
+    errdefer allocator.free(status.restore_dir);
     const state = try allocator.dupe(u8, @tagName(status.state));
     errdefer allocator.free(state);
     const phase = try allocator.dupe(u8, @tagName(status.progress.phase));
     errdefer allocator.free(phase);
     const message = switch (status.state) {
         .queued, .running => try allocator.dupe(u8, "Restore pending; poll job_id for progress. The server still serves its current data."),
-        .completed => try std.fmt.allocPrint(allocator, "Restore verified and staged. The server still serves its current data; restart with --data-dir {s} to use the restored copy.", .{status.restore_dir}),
-        .failed => try std.fmt.allocPrint(allocator, "Restore failed: {s}", .{status.error_name}),
+        .completed => try std.fmt.allocPrint(allocator, "Restore verified and staged. The server still serves its current data; restart with --data-dir {s} to use the restored copy.{s}{s}{s}", .{
+            status.restore_dir,
+            if (status.passed_over.len == 0) "" else " Newer backups were passed over: ",
+            status.passed_over,
+            if (status.passed_over.len == 0) "" else ".",
+        }),
+        .failed => try std.fmt.allocPrint(allocator, "Restore failed: {s}{s}{s}", .{ status.error_name, if (status.passed_over.len == 0) "" else ". Not restored: ", status.passed_over }),
     };
     // Transfer owned snapshot strings into the response. All other fields are
     // owned copies too, so normal protobuf deinitialization is sufficient.
@@ -63,10 +70,11 @@ pub fn handle(allocator: std.mem.Allocator, request: schema.RestoreRequest, user
         try current.start(allocator, store, directory, adapter.data_dir, target_time)
     else
         try current.startAndWait(allocator, store, directory, adapter.data_dir, target_time);
-    // Synchronous callers retain completion semantics and pin their result
-    // until it has been returned; async acceptance is never success.
-    const detail = std.fmt.allocPrint(allocator, "job {s}: {s}; live data unchanged", .{ status.job_id, @tagName(status.state) }) catch null;
-    defer if (detail) |owned| allocator.free(owned);
-    audit.logSecurityGraphEvent(allocator, .{ .event_type = .configuration_change, .action = "SERVER_RESTORE", .username = username, .details = detail orelse "offline restore requested; live data unchanged", .result_failure = status.state == .failed });
+    // The job records its end itself, with the backup it used.
+    if (request.async_restore) {
+        const detail = std.fmt.allocPrint(allocator, "job {s}: accepted; live data unchanged", .{status.job_id}) catch null;
+        defer if (detail) |owned| allocator.free(owned);
+        audit.logSecurityGraphEvent(allocator, .{ .event_type = .configuration_change, .action = "SERVER_RESTORE", .username = username, .details = detail orelse "restore job accepted; live data unchanged" });
+    }
     return response(allocator, status);
 }

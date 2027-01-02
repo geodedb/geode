@@ -309,9 +309,9 @@ test "SONNY-2776: the stream-close teardown (QUIC's invalidated session too) rol
     var state = ServerState{ .allocator = testing.allocator };
     state.in_txn = true;
     state.txn_id = 77;
-    try state.noteTxnWrite("g1");
+    try state.noteTxnWrite("g1", .{ .create = true });
     // A second graph never replaces the first.
-    try state.noteTxnWrite("g2");
+    try state.noteTxnWrite("g2", .{ .create = true });
     try testing.expectEqualStrings("g1", state.txn_graph.?);
     try testing.expect(state.txnWouldSpanGraphs("g2"));
     try testing.expect(!state.txnWouldSpanGraphs("g1"));
@@ -346,6 +346,7 @@ test "SONNY-2776: the QUIC handler makes the same graph choices (source text; th
     // four count fast paths, node-scan streaming, the executor, and (since
     // SONNY-2802) the two PROFILE paths.
     try testing.expect(std.mem.indexOf(u8, src, "if (stmt_plan.is_mutation and state.txnWouldSpanGraphs(lock_graph)) {") != null);
-    try testing.expectEqual(@as(usize, 8), std.mem.count(u8, src, "updateTxnStateFromProgram(state, &parse_result.program, if (stmt_plan.is_mutation) lock_graph else null);"));
-    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, src, "updateTxnStateFromProgram(state, &parse_result.program);"));
+    try testing.expectEqual(@as(usize, 5), std.mem.count(u8, src, "try state.noteProgram(&parse_result.program, if (stmt_plan.is_mutation) lock_graph else null);"));
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, src, "state.settleProgram(&parse_result.program, if (stmt_plan.is_mutation) lock_graph else null) catch |err| {"));
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, src, "noteProgram(&parse_result.program, null)"));
 }

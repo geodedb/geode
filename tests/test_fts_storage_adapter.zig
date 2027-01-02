@@ -23,6 +23,7 @@ const Hit = adapter.Hit;
 /// with no path gymnastics. `base_path` is purely descriptive (the adapter
 /// never does I/O through it; all child ops are base_dir-relative).
 const Harness = struct {
+    alloc: std.mem.Allocator,
     tmp: std.testing.TmpDir,
     io: std.Io,
     base_dir: std.Io.Dir,
@@ -37,7 +38,7 @@ const Harness = struct {
         const base_dir = try tmp.dir.createDirPathOpen(io, "fts", .{});
 
         const a = try FtsStorageAdapter.init(alloc, io, base_dir, "fts");
-        return .{ .tmp = tmp, .io = io, .base_dir = base_dir, .a = a };
+        return .{ .alloc = alloc, .tmp = tmp, .io = io, .base_dir = base_dir, .a = a };
     }
 
     /// Tear down the adapter and base_dir but KEEP the tmp dir alive so the
@@ -461,4 +462,209 @@ test "dropIndex removes the index" {
     // Dropping a name that was never registered must surface IndexNotFound
     // (regression: previously returned a stray error.WrongOnPurpose).
     try std.testing.expectError(error.IndexNotFound, h.a.dropIndex("nope"));
+}
+
+// --- ST-2: segments encrypted under a key derived from the at-rest key ---
+
+const key_a: adapter.SegmentKeys = .{ .at_rest_key = @splat(0xA1), .graph_uuid = @splat(1), .derive = &deriveKey };
+const key_b: adapter.SegmentKeys = .{ .at_rest_key = @splat(0xB2), .graph_uuid = @splat(1), .derive = &deriveKey };
+
+fn deriveKey(keys: *const adapter.SegmentKeys, index_name: []const u8) anyerror!adapter.SegmentKey {
+    var out: adapter.SegmentKey = undefined;
+    inline for (.{ .{ "key", &out.key }, .{ "check", &out.check } }) |part| {
+        var h = std.crypto.auth.hmac.sha2.HmacSha256.init(&keys.at_rest_key);
+        h.update(&keys.graph_uuid);
+        h.update(part[0]);
+        h.update(index_name);
+        h.final(part[1]);
+    }
+    return out;
+}
+const secret_word = "zyzzyvaquokka";
+
+var last_exposure: ?adapter.PlaintextExposure = null;
+fn recordExposure(_: []const u8, _: []const u8, e: adapter.PlaintextExposure) void {
+    last_exposure = e;
+}
+
+/// Close the adapter and open another over the same directory with `key`.
+fn reopen(h: *Harness, key: ?adapter.SegmentKeys) !void {
+    h.closeAdapterKeepDir();
+    h.a = try FtsStorageAdapter.init(h.alloc, h.io, h.base_dir, "fts");
+    h.a.segment_keys = key;
+    h.a.exposure_hook = recordExposure;
+    last_exposure = null;
+}
+
+const IndexFiles = struct { segments: usize = 0, plaintext: usize = 0, quarantined: usize = 0 };
+
+fn indexFiles(h: *Harness) !IndexFiles {
+    const alloc = std.testing.allocator;
+    var out: IndexFiles = .{};
+    var dir = try h.tmp.dir.openDir(h.io, "fts", .{ .iterate = true });
+    defer dir.close(h.io);
+    var walker = try dir.walk(alloc);
+    defer walker.deinit();
+    while (try walker.next(h.io)) |entry| {
+        if (entry.kind != .file or std.mem.endsWith(u8, entry.path, ".wal")) continue;
+        if (std.mem.endsWith(u8, entry.path, ".corrupt")) out.quarantined += 1;
+        const bytes = try dir.readFileAlloc(h.io, entry.path, alloc, .limited(16 << 20));
+        defer alloc.free(bytes);
+        if (std.mem.indexOf(u8, entry.path, "seg_") != null) out.segments += 1;
+        if (std.mem.indexOf(u8, bytes, secret_word) != null) out.plaintext += 1;
+    }
+    return out;
+}
+
+fn expectFound(h: *Harness, want: usize) !void {
+    const alloc = std.testing.allocator;
+    const hits = try h.a.search("idx", alloc, secret_word, 10);
+    defer alloc.free(hits);
+    try std.testing.expectEqual(want, hits.len);
+}
+
+test "ST-2 an index created under a key has encrypted segments, and only that key opens it" {
+    var h = try Harness.init(std.testing.allocator);
+    defer h.deinit(std.testing.allocator);
+    try reopen(&h, key_a);
+
+    try h.a.createIndex("idx");
+    try std.testing.expectEqual(adapter.PlaintextExposure.wal, last_exposure.?);
+    try h.a.indexNode("idx", 1, &.{tp(secret_word, &.{0})});
+    try h.a.flush("idx");
+    const files = try indexFiles(&h);
+    try std.testing.expect(files.segments > 0);
+    try std.testing.expectEqual(@as(usize, 0), files.plaintext);
+
+    try reopen(&h, key_b);
+    try std.testing.expectError(error.FulltextIndexKeyMismatch, h.a.openIndex("idx"));
+    try reopen(&h, null);
+    try std.testing.expectError(error.FulltextIndexEncrypted, h.a.openIndex("idx"));
+
+    // Neither attempt touched it.
+    try reopen(&h, key_a);
+    try h.a.openIndex("idx");
+    try expectFound(&h, 1);
+    try std.testing.expectEqual(@as(usize, 0), (try indexFiles(&h)).quarantined);
+}
+
+test "ST-2 an index written without a key still opens under one, and a rebuild encrypts it" {
+    var h = try Harness.init(std.testing.allocator);
+    defer h.deinit(std.testing.allocator);
+    try h.a.createIndex("idx");
+    try h.a.indexNode("idx", 1, &.{tp(secret_word, &.{0})});
+    try h.a.flush("idx");
+    // The word is found in a plaintext segment: the scan can see it.
+    try std.testing.expect((try indexFiles(&h)).plaintext > 0);
+
+    try reopen(&h, key_a);
+    try h.a.openIndex("idx");
+    try std.testing.expectEqual(adapter.PlaintextExposure.segments_and_wal, last_exposure.?);
+    try expectFound(&h, 1);
+    try std.testing.expectEqual(@as(usize, 0), (try indexFiles(&h)).quarantined);
+
+    // What CALL geode.fts.rebuild does: drop, create, backfill.
+    try h.a.dropIndex("idx");
+    try h.a.createIndex("idx");
+    try h.a.indexNode("idx", 1, &.{tp(secret_word, &.{0})});
+    try h.a.flush("idx");
+    try std.testing.expectEqual(adapter.PlaintextExposure.wal, last_exposure.?);
+    try expectFound(&h, 1);
+    try std.testing.expectEqual(@as(usize, 0), (try indexFiles(&h)).plaintext);
+}
+
+/// Flip one byte in the middle of every postings file under `sub`.
+fn damagePostings(h: *Harness, sub: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var dir = try h.tmp.dir.openDir(h.io, sub, .{ .iterate = true });
+    defer dir.close(h.io);
+    var walker = try dir.walk(alloc);
+    defer walker.deinit();
+    var n: usize = 0;
+    while (try walker.next(h.io)) |entry| {
+        if (!std.mem.eql(u8, std.fs.path.basename(entry.path), "postings.bin")) continue;
+        const bytes = try dir.readFileAlloc(h.io, entry.path, alloc, .limited(16 << 20));
+        defer alloc.free(bytes);
+        bytes[bytes.len / 2] ^= 1;
+        try dir.writeFile(h.io, .{ .sub_path = entry.path, .data = bytes });
+        n += 1;
+    }
+    try std.testing.expect(n > 0);
+}
+
+test "I-3 an index with a damaged segment is refused, also after a restart, until it is built again" {
+    // fts-storage 0.1.7 does not free the files of a segment it had read
+    // before the damaged one (`SegmentReader.initWithAead`).
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var h = try Harness.init(arena.allocator());
+    defer h.deinit(arena.allocator());
+    try reopen(&h, key_a);
+    try h.a.createIndex("idx");
+    try h.a.indexNode("idx", 1, &.{tp(secret_word, &.{0})});
+    try h.a.flush("idx");
+    // Left in the write-ahead log: opening the index replays it.
+    try h.a.indexNode("idx", 2, &.{tp("later", &.{0})});
+    h.closeAdapterKeepDir();
+    h.a = try FtsStorageAdapter.init(h.alloc, h.io, h.base_dir, "fts");
+    try damagePostings(&h, "fts/idx");
+
+    for (0..3) |_| {
+        try reopen(&h, key_a);
+        for (0..2) |_| try std.testing.expectError(error.FulltextIndexDamaged, h.a.openIndex("idx"));
+        try std.testing.expect(h.a.getIndex("idx") == null);
+    }
+    // What CALL geode.fts.rebuild does.
+    try h.a.dropIndex("idx");
+    try h.a.createIndex("idx");
+    try h.a.indexNode("idx", 1, &.{tp(secret_word, &.{0})});
+    try h.a.flush("idx");
+    try reopen(&h, key_a);
+    try h.a.openIndex("idx");
+    try expectFound(&h, 1);
+}
+
+test "I-4 the segments of one index do not open as another's" {
+    var h = try Harness.init(std.testing.allocator);
+    defer h.deinit(std.testing.allocator);
+    try reopen(&h, key_a);
+    for ([_][]const u8{ "idx", "other" }, [_][]const u8{ secret_word, "plainword" }) |name, word| {
+        try h.a.createIndex(name);
+        try h.a.indexNode(name, 1, &.{tp(word, &.{0})});
+        try h.a.flush(name);
+    }
+    h.closeAdapterKeepDir();
+    h.a = try FtsStorageAdapter.init(std.testing.allocator, h.io, h.base_dir, "fts");
+    var dir = try h.tmp.dir.openDir(h.io, "fts", .{});
+    defer dir.close(h.io);
+    try dir.rename("idx/segments", dir, "aside", h.io);
+    try dir.rename("other/segments", dir, "idx/segments", h.io);
+    try dir.rename("aside", dir, "other/segments", h.io);
+    try reopen(&h, key_a);
+    for ([_][]const u8{ "idx", "other" }) |name| try std.testing.expectError(error.FulltextIndexDamaged, h.a.openIndex(name));
+    // The whole directory of another index, its key check included.
+    try h.a.dropIndex("other");
+    try dir.rename("idx", dir, "other", h.io);
+    try std.testing.expectError(error.FulltextIndexKeyMismatch, h.a.openIndex("other"));
+}
+
+// CANARY: REQ=REQ-AUDIT-FTS-INDEX-NAME-IS-NO-PATH; FEATURE="FullText"; ASPECT=OneDirectoryName; STATUS=TESTED; TEST=tests/test_fts_storage_adapter.zig; OWNER=fts; UPDATED=2026-12-24
+test "an index name that is a path is refused and opens or makes nothing" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit(alloc);
+    try h.a.createIndex("idx");
+    for ([_][]const u8{ "", ".", "..", "/", "../idx", "../fts/idx", "./idx", "idx/", "idx/../idx", "a\\b", "idx\x00", "n" ** 256 }) |name| {
+        try std.testing.expectError(error.InvalidIndexName, h.a.openIndex(name));
+        try std.testing.expectError(error.InvalidIndexName, h.a.createIndex(name));
+        try std.testing.expectError(error.InvalidIndexName, h.a.dropIndex(name));
+        try std.testing.expect(h.a.getIndex(name) == null);
+    }
+    // Beside `fts` and in it: nothing new.
+    for ([_][]const u8{ ".", "fts" }, [_][]const u8{ "fts", "idx" }) |path, only| {
+        var dir = try h.tmp.dir.openDir(h.io, path, .{ .iterate = true });
+        defer dir.close(h.io);
+        var it = dir.iterate();
+        while (try it.next(h.io)) |entry| try std.testing.expectEqualStrings(only, entry.name);
+    }
 }

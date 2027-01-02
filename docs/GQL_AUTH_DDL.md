@@ -141,12 +141,96 @@ made up a row (`unknown` / `user` / `active`) for a missing one.
 
 Failures are GQLSTATUS errors, never a 00000 status row starting `error:`
 (SONNY-6359): `CREATE USER` / `geode.auth.user_create` of a user that exists
-fails with 42710 and of a reserved name (`geode-cluster`) with 42939;
+fails with 42710, of a reserved name (`geode-cluster`) with 42939 and with a
+role that is no built-in one with 22023, creating nothing (it created a
+`user`; `geode.auth.user_import` answers the same);
 `geode.auth.user_assign_role` without a user or role fails with 22023 and of
 a user that does not exist with 42002 for an Admin; a privilege other than
 `READ`, `WRITE`, `SCHEMA` or `ALL` fails with 22023; and an
 `ALTER USER ... ENABLE | DISABLE` or role change that fails for another
 reason (the security graph cannot be read) fails with that error (58000).
+
+Every mutating `geode.auth.*` call, and so every auth DDL statement, leaves
+one audit record: action `geode.auth.<procedure>`, `username` the user who
+ran it, `target_user` the user it acted on, and result `success` or
+`failure` with the error's name in `error`. The other arguments that are
+recorded (`role`, `permission`, `resource`, `attribute`, `name`, `scope`) are
+separate `details` keys. A user's own password change is recorded as
+`geode.auth.user_change_password`. Passwords, hashes and codes are never
+recorded. A policy statement that fails is recorded under its `GPS_*_POLICY`
+action. The storage layer's own records (`UPSERT_USER_STATE`, `ASSIGN_ROLE`,
+...) name the record changed in `details.target` and `details.target_id`, not
+as the actor.
+
+`DROP USER` removes the user's attributes, per-graph grants, FLE role grants,
+MFA records and tenant bindings with it, and its id is not given to another
+user (the id of a user an earlier version dropped can be, when it left no
+record). It also takes the user's name out of policies:
+
+| Policy that names the user | `DROP USER` |
+|---|---|
+| Allow policy that can hold for nobody else | Dropped. |
+| Allow policy that names others too, or has other conditions | Rewritten without the name; it holds for the others as before. |
+| Deny policy, `geode.rls` label deny | **Kept**, and applies to a user created again under the name. Removing a deny is an administrator's own act. |
+
+The answer lists what was changed and kept, and the audit records each. A
+failed `DROP USER` puts the policies back.
+
+An open session of a user that is dropped or disabled is refused (28000) at
+its next request. A transaction it left open is rolled back by the server
+within about a second (longer while its graph is locked), without waiting for
+that request.
+
+A `REVOKE` takes effect at once on open sessions: a session on a graph its
+user may no longer bind is refused with 42501, a result being sent, or still
+being computed, stops, and `COMMIT` of changes the user may no longer make is
+refused with 42501 and rolls back. When a statement had stored its change
+already, the message says so: do not repeat it.
+
+A program or statement that is running when its user is dropped, disabled or
+revoked changes nothing more: the server asks again before each statement of a
+program, before an auto-commit change is made durable (the change is undone),
+and before COMMIT. The error (28000 or 42501) says whether earlier statements
+of the program are stored. One moment is left: a change whose commit record was
+already being written when the account changed is stored, and answered as
+stored. A field encryption (`geode.fle.migrateEncrypt`) and a cascading
+`geode.tenant.drop` ask before each batch or row and stop with 42501; what they
+did stays, and running them again finishes them. So does
+`geode.tenant.backfill_edge_tags`, before each graph; its message names the
+graphs that are done. A `/*+BATCH*/` of merges is applied in up to 16 parts side
+by side, and asks before each merge. When one is refused, those applied before
+stay: the message (28000 or 42501) says how many of the merges were done, and
+that what they changed is stored. `DROP USER`, `ALTER USER`, `REVOKE` and the
+other changes of accounts, roles and policies answer when the merges that were
+let in before them are durable, so none of a refused batch is stored after the
+answer. The one exception: they wait 5 seconds at most; when the disk takes
+longer, merges that were already applied may become durable after the answer
+(the server logs a warning), and no further merge is begun. A batch that fails in
+part for another reason says the same with its own code.
+`CREATE INDEX` and `CREATE CONSTRAINT` ask before they are recorded, and an
+index again once it is built; a refused one is removed.
+
+A transaction undoes changes to graph data only. When a refused one had written
+time-series points or had changed indexes, constraints, accounts or policies,
+the message says that these were not undone.
+
+A `COMMIT` that cannot lock its graph within `GEODE_GRAPH_WRITE_LOCK_TIMEOUT_MS`
+answers 40001: the transaction is rolled back, and nothing of it is committed. So
+does a statement of a transaction that cannot lock its graph in time. Run the
+whole transaction again. The changes are undone as soon as the graph is free,
+whether or not the session sends anything; what the session sends
+after `COMMIT`'s 40001 waits for that, up to the same limit, and then runs
+without a `ROLLBACK`; past the limit it answers 40001 too, and only that request
+has to be sent again. After a statement's 40001 the session answers 25P02 until
+it sends `ROLLBACK` (or `COMMIT`, which answers 40000).
+
+A `BEGIN` message in an open transaction is refused with 25001, and in one that
+failed with 25P02 (`BeginResponse.error`, with an empty `tx_id`). It never joins
+the open one.
+
+A session may send HELLO again to log in as another user. That rolls back its
+open transaction and drops its unread result, whether or not the login
+succeeds.
 
 The other `geode.auth.*` procedures follow the same rule (SONNY-6367). A
 user that does not exist fails with 42002 for an Admin (42501 for anyone
@@ -212,7 +296,9 @@ whose condition is `true` or names the user with `current_user() = '<name>'`).
 Then one row per graph the user holds per-graph grants on, read from the
 `GraphGrant` records in `__geode_security` (what the next start loads):
 `policy_name` is null, `actions` lists the granted privileges (`read`,
-`write`, `schema`), `effect` is `allow`, `enabled` is true. The procedure
+`write`, `schema`), `effect` is `allow`, `enabled` is true. A grant that is
+not in force (older than its user, see `DROP USER` below) has a row of its own
+with `enabled` false and says so in `actions`. The procedure
 `CALL geode.auth.grant_list([<username>])` returns the stored grants one
 row per grant (`username`, `graph`, `action`) with the same authorization
 (SONNY-1333).
@@ -316,9 +402,28 @@ All auth DDL mutations persist to the HMAC-chained `__geode_security` graph via
 `AuthGraphManager` and survive a server restart. Specifically:
 
 - **`CREATE USER`** → a `User` node is created in `__geode_security`.
-- **`DROP USER`** → the `User` node is removed from `__geode_security`. A user
+- **`DROP USER`** → the `User` node is removed from `__geode_security`, and with
+  it, in one change, the user's per-graph grants, FLE role grants and MFA
+  records, or the statement fails and nothing is removed. Older versions left the
+  per-graph grants, and after a restart the
+  next user created could get the dropped user's id and so its grants. A start
+  removes what is left of users that do not exist, and names them in the log.
+  Where the id has been given to somebody already, the grant is older than the
+  user. Such a grant is **not in force**: the start names it with its user, graph
+  and privilege, and `SHOW GRANTS` and `geode user permissions` show it. `GRANT`
+  it again if it is meant for this user (that writes its time anew), or `REVOKE`
+  it. Only a clock that was set back between `CREATE USER` and `GRANT` makes a
+  proper grant look like this; no change of a user, import, backup or restore
+  does. A user
   that does not exist fails with 42002 (SONNY-6609; it answered `deleted
   <name>`); `DROP USER IF EXISTS` answers `no user <name>; nothing dropped`.
+  A user created later under the same name is another account: it has only its
+  own role, grants and attributes, and sessions of the dropped user are refused
+  with 28000. In earlier versions (measured on 0.8.23 and 0.8.27) the new user
+  could keep the old one's rights until the server was restarted, whatever
+  `SHOW USERS` said; `ALTER USER ... SET ROLE` with the same role did not end
+  it. On those versions restart the server after re-using a name, or do not
+  re-use names.
 - **`ALTER USER … SET PASSWORD`** → the `password_hash` property is updated on
   the `User` node and `auth_version` is bumped (invalidating live sessions).
 - **`ALTER USER … SET ROLE`** / **`GRANT ROLE … TO …`** → the user's built-in
@@ -374,28 +479,174 @@ so the stored record, its HMAC and the chain agree and the next start
 verifies; the same holds for `CREATE` and `ALTER POLICY`, and `DROP POLICY`
 removes every stored policy of the name.
 
-**`DROP POLICY` is one step (SONNY-6273).** It computes the new chain seal
-(every allocation of it) while the policy's records are still stored, then
-removes them and stores that seal. A failure before the removal answers an
-error with the records, the catalog entry and the chain as they were: a
-deny policy keeps denying, an allow policy keeps allowing, now and after a
-restart, and the retry drops it. Once the records are gone the drop
-succeeds sealed; only if the graph store refuses the seal write is the
-chain sealed again (twice).
+**One security change at a time.** Changes to users, roles, grants, policies,
+`geode.rls.*` restrictions and FLE role grants wait for each other, on every
+session and session graph. Each is stored whole, chain seal included, before
+the next one starts, and a server killed in the middle of one starts again with
+all of it or none. The same holds inside an explicit transaction: the change is
+not part of the transaction. It is stored when its statement answers, other
+sessions see it at once, `ROLLBACK`, a `COMMIT` that fails and a lost connection
+keep it, and an open transaction holds up nobody else's change. A statement that
+fails after its security change keeps the change too. If the security graph
+has an engine transaction of some other writer open when a change starts, the
+change is refused with 40001 before it alters anything; repeat it.
+
+**When the chain does not verify.** The server refuses to start: it logs `AUTH
+TAMPER DETECTED` with the reason and exits. Besides tampering and a wrong key,
+versions before this fix could cause it: concurrent policy and other security
+changes that "could not be undone" (their log says so) left a record without
+its count in the chain (`RecordCountMismatch`). To recover, with the server
+stopped:
+
+1. Copy the data directory.
+2. Run `geode auth reseal --data-dir <dir>`. It needs the server's HMAC key and
+   the data directory's lock. It lists every record that does not verify, how
+   many records the seal counted and how many are stored, and then what a reseal
+   would sign: every user with its role, per-graph grants and FLE roles, every
+   role record, and the number of the other records. It changes nothing.
+3. Check those records, and the others with `geode user list` and
+   `geode policy list` (each with `--data-dir <dir>`), against the server's
+   log and its audit log. The chain shows that records were changed, added or
+   removed after the last seal. It does not show who did it: an interrupted
+   change and somebody writing the data files leave the same traces, and it
+   does not say which record is missing. A record no logged change explains was
+   not left by an interrupted change. When in doubt, restore a backup.
+4. Sign the records: `geode auth reseal --data-dir <dir> --accept-unverified`.
+   What the old seal does not confirm stays out of force, and the list of step 2
+   names each such record with the reason:
+
+   - A **user** comes back disabled and cannot log in.
+   - A **grant** or FLE role comes back not in force. Repeating the `GRANT`
+     renews it.
+   - A **policy** can allow or deny, so nothing is signed until you confirm or
+     drop each one.
+   - A **role record** that names a built-in role and is not as it was signed
+     must be confirmed or dropped first, too: its users have the right of the
+     role it names, so a changed name made them admins. After
+     `--drop role:<name>` they have no role until you give them one
+     (`ALTER USER ... SET ROLE`).
+   - Other role records and MFA records are kept. Without the key no record can
+     be checked: compare the role each user is listed with.
+
+   **A user who was deleted earlier can be among them**, with the old password
+   and rights: 0.8.23 could lose the mark of the deletion on an encrypted store.
+   Users, roles, grants and policies can be missing, too. Where the old seal
+   matches the stored records but for one that is too many, or for records that
+   fail their own check, only those are left out. Where sealed records are
+   missing, it confirms none, and how many are missing is unknown.
+
+   Bring back what you have checked, by the name the list shows:
+   `--confirm user:alice --confirm grant:READ:sales:alice --confirm policy:p1`,
+   or `--drop policy:p1` to delete one. `--admin <name> --password-file <path>`
+   keeps an admin who proves it with the password (a file only you can read, or
+   `/dev/stdin`). `--confirm-all` brings back
+   everything listed, deleted users included. Later, `geode user enable <name>`
+   (server stopped) enables a user. A policy record without a kind that does not
+   verify is refused until you decide it by id
+   ([GPS policy DDL](security/gps-policy-ddl.md)). What did not verify and was
+   accepted goes into the audit log (`GEODE_AUDIT_LOG_PATH`, else
+   `<dir>/audit.jsonl`) before anything is signed, also where the server's own
+   auditing is off; without that record the reseal is refused
+   (`GEODE_DISABLE_AUDIT=1` turns it off).
+
+   Where the command cannot be run, a start does steps 2 and 4, under the same
+   conditions: with `GEODE_AUTH_RESEAL_CHAIN=1` alone it lists what does not
+   verify, changes nothing and refuses to start; with
+   `GEODE_AUTH_RESEAL_ACCEPT_UNVERIFIED=1` as well it signs the records, once
+   the audit log has what was accepted. It confirms nobody: it refuses while the
+   old seal does not confirm every policy and an admin who can log in, and while
+   a role record must be decided. Unset both before the next start.
+5. Start the server and repeat the changes it had refused.
+
+**Signed with a key of zeros.** After a start with `GEODE_AUTH_RESEAL_CHAIN=1`,
+versions 0.5.0 to 0.8.27 signed the whole chain with a key of 32 zero bytes at
+the next security change, and refused the start after that. `geode auth reseal`
+names this case. Anybody can sign with that key, so it confirms nothing and
+lists every record as not as it was signed. Check the whole list; if it is
+right, run it with `--accept-unverified --confirm-all`. Naming only the admin
+disables everybody else. A start with the two variables refuses such a store.
+TOTP secrets enrolled in such a run count as exposed and must be enrolled again.
+
+**The 2,048th record.** The chain of 0.8.27 and earlier holds 2,047 records:
+users, roles, permissions, policies, per-graph grants, FLE role grants and MFA
+records together (`geode auth verify` on a stopped store, or a copy of it, prints
+their number). The change that stored one more ended the server with
+`SerializeOverflow`, and that version cannot start on the store or reseal it. The
+record is stored, but its statement was never answered. This version has no such
+limit and brings the store up with the steps above: the list of step 2 names the
+record. It comes back out of force unless you confirm it.
+
+**Going back to 0.8.27.** Copy the stopped data directory before the upgrade.
+An unencrypted store of 1,500 records that this version made and sealed starts on
+0.8.27 with its users and grants in force (tested over QUIC). So does an
+encrypted store of 206 records, also after a kill, and it opens in this version
+again. 0.8.27 does not know a grant that is not in force: revoke those a reseal
+left out before you go back. With 2,048 records or more, 0.8.27 does not start
+even on its own store: restore the copy.
+
+**A record stored twice.** The HMAC of a record does not cover the node it is
+stored on. Before this fix, somebody who could write the data files, without the
+HMAC key, could put a signed copy beside a record and change the original: the
+chain verified on the copy, and the login or the role lookup read the changed
+one. Two nodes that hold one record, or two user records with one name, are now
+refused as `DuplicateAuthRecord` unless both say the same in every field and role
+edge, also when both are signed: an old signed copy would bring back an old
+password or a removed right. The server's start, the periodic check, `geode auth
+verify`, every offline command that changes something and both restores check it.
+Neither `geode auth reseal` nor `GEODE_AUTH_RESEAL_CHAIN=1` chooses between
+versions or removes one.
+
+Version 0.8.23 could leave this too, without an attacker, when it could not read
+a stored user, role or policy and gave its id to a new one. With the server
+stopped:
+
+1. Copy the data directory.
+2. Run `geode auth duplicates --data-dir <dir>`. It shows each version with its
+   node number, fields and roles, whether it is signed, and whether its password
+   hash is the same, without showing a hash. It changes nothing.
+3. Compare the versions with the server's log and its audit log. That a version
+   is signed does not make it the right one.
+4. Keep one version of every record listed: `geode auth duplicates --data-dir
+   <dir> --keep <node> [--keep <node>]... --delete-others` (without
+   `--delete-others` it changes nothing). The choice goes into the audit log
+   before anything is deleted. The command signs nothing: if the chain then does
+   not verify, `geode auth reseal` shows why.
+
+Per-graph and FLE role grants are an exception. One stored twice gives the same
+right once, and 0.8.23 stored a grant again when it was repeated after a restart,
+so such a store starts, and the next security change removes the second one.
+
+**What the chain does not protect.** It detects changes by somebody who can write
+the data files and does not have the HMAC key. By default that key is the file
+`.geode_hmac_key` in the same directory, so it gives no protection there: whoever
+can write the directory can read the key and sign what they like. Keep the key
+elsewhere (`GEODE_AUTH_HMAC_KEY`) where that matters. The `HAS_ROLE` edge that
+gives a user a role is not sealed yet: an edge added to the files without the key
+is not detected.
+
+**A change that fails is rolled back whole.** Whichever of its writes, its seal
+or its commit fails, `DROP`, `REVOKE`, a password and enable / disable included,
+the records, the chain and the enforcement are as they were, now and after a
+restart, and the audit log has the change as failed. If the storage engine
+cannot undo it cleanly, the security graph is quarantined: security statements
+answer 58000 until a restart, which opens the last committed state, without the
+failed change and with a chain that verifies.
+
+`REVOKE` removes every stored copy of the grant (0.8.23 and earlier could store one twice, and
+a `REVOKE` that took one of them gave the right back at the next start), or
+fails with 58030 and removes none of them.
 
 `SHOW GRANTS` reads the stored records, so it shows what the next start
-will load. These write-throughs undo themselves and run outside the
-statement undo (SONNY-3348), so a `GRANT`, `REVOKE`, `CREATE USER` or any
-of the statements above inside an explicit transaction is not undone by
-`ROLLBACK`. Residuals: if the undo of a failed change itself fails (a
-second failure), the error is logged and what the first one wrote remains;
-a removal (`DROP USER`, `DROP ROLE`, `REVOKE`) whose chain seal fails
-twice is reported failed with the record already gone, and the chain does
-not verify until the next saved change reseals it (for `DROP POLICY`, only
-when the graph store refuses the seal write twice, SONNY-6273); a lock that
-could not be recorded (no memory) is logged and not enforced; and a failure
-inside the graph store's own node create or delete can leave a
-half-written node behind, which these undos do not repair.
+will load. These statements run outside the statement undo (SONNY-3348), so a
+`GRANT`, `REVOKE`, `CREATE USER` or any of the statements above inside an
+explicit transaction is not undone by `ROLLBACK`. Residual: a lock that could
+not be recorded (no memory) is logged and not enforced.
+
+An offline command (`geode user`, `geode role`, `geode grant`, `geode revoke`,
+`geode auth init`) stores its change the same way, and says what it did only
+once it is stored. Each, and `geode auth verify` and `geode auth reseal`, first
+undoes what a server or a command that was killed had not finished, as the
+server's start does.
 
 On startup, `server_init` hydrates the security state from `__geode_security`:
 users are loaded via the existing `PersistentUserResolver`; custom roles are
@@ -409,6 +660,35 @@ could run with part of its roles, grants or policies (a deny policy that was
 not loaded hides nothing). A stored FLE role grant whose user was deleted is
 not loaded (it names no one). Hydration still tolerates the records it always
 tolerated by design: a duplicate or uncompilable stored policy (GAP-0923).
+
+**When `__geode_security` is damaged.** A graph that cannot be read is not an
+empty one: the server refuses to start with exit code 65, names the storage
+error (`DataCorruption`, `ChecksumMismatch`, ...) and prints the way out. It
+used to start with no users and without its grants and policies. The offline
+commands (`geode auth ...`, `geode user ...`) stop with exit code 1 and the same
+text. A short shortage (memory, file descriptors, disk space) is named as such,
+exit code 1: start again when it is over. What to do:
+
+1. Copy the whole data directory and work on the copy.
+2. `geode storage verify --data-dir <copy>`. It names every graph that cannot be
+   read, and exits 1 when there is one. For a store encrypted by an earlier
+   version also `geode storage verify --check tde-page-tail --data-dir <copy>`
+   and, when it names damaged records, `geode storage repair --tde-page-tail
+   --i-have-a-backup --data-dir <copy>`.
+3. `geode auth verify --data-dir <copy>` must then report the records and an
+   intact chain.
+4. Otherwise restore a backup into a new directory, with the old directory's key:
+   `geode restore <file> --data-dir <new> --hmac-key-file <old>/.geode_hmac_key`.
+   When the server runs with `GEODE_TDE_KEY` or `GEODE_AUTH_HMAC_KEY`, set the
+   same keys for the restore and leave `--hmac-key-file` out.
+
+If the graph becomes unreadable while the server runs, logins that need it and
+statements that read or change users and grants fail; the policies and grants
+already loaded stay in force. An administrator can no longer log in from a
+record of a damaged graph (GAP-0061 allowed it, without checking the record).
+
+`geode auth verify` also fails, with exit code 1, on a store without records that
+once had an auth chain.
 
 ### Offline `geode grant` / `geode revoke` (SONNY-6586)
 
@@ -473,8 +753,36 @@ operator's choice.
   never allowed by a grant.
 - **Durable.** Grants survive a restart with the same scope: they are
   reloaded from their `GraphGrant` nodes.
+- **Dropped with the graph.** `DROP GRAPH g` removes the grants on `g`, the
+  policies `ON GRAPH g` and the `geode.rls` restrictions on `g`, denies
+  included, and takes `current_graph() = 'g'` out of other policies. A
+  graph created later under the name starts without them. A `DROP GRAPH` that
+  fails changes none. If the graph was dropped and its records could not all
+  be removed, the answer is 58030; until they are, `CREATE GRAPH g` tries
+  that again first and creates nothing when it fails (58030).
+  `DROP GRAPH IF EXISTS g` tries it again too.
+  `CREATE OR REPLACE GRAPH g` replaces the content of `g`; it is not a drop,
+  and grants and policies stay.
+- **Graphs that do not exist.** `GRANT ... ON GRAPH g` before the first
+  `CREATE GRAPH g` is kept, across restarts too.
+- **Left of a dropped graph.** A drop marks the graph before it goes and
+  clears the mark once the records are gone. When a stand-alone server starts,
+  it finishes the drops still marked (a crash cut them short), with a warning
+  and audit records. Everything else stored for a name without a graph stays,
+  also when given after a `DROP GRAPH`.
+- **Dropped by an earlier version.** Those drops left no mark, so what is
+  stored for their names may be left over or may be meant for a graph still to
+  be created. The first start with this version removes the grants and allow
+  policies for those names, once; denies and restrictions stay. It logs what it
+  removed: grant again what you need. The store knows the names of graphs
+  dropped since 2026-11-13; finish an earlier drop with
+  `DROP GRAPH IF EXISTS g`.
+- **Dropped tenant.** `geode.tenant.drop` takes `current_tenant() = 't'` out of
+  allow policies (one that can hold for no other tenant is dropped); a deny that
+  names the tenant stays and applies to a later tenant of the name.
 - **Bind.** Binding a graph needs `READ` on it (or `admin`, or `readwrite` in
-  a single-tenant deployment). A user that should write `g` and does not
+  a single-tenant deployment). An allow policy alone does not bind a graph
+  other than the default one. A user that should write `g` and does not
   bind graphs through its role needs `READ` and `WRITE` on `g`.
 
 Until 2026-10, for a user with an explicit role, a runtime `GRANT` took
@@ -520,7 +828,10 @@ source server's `GEODE_TDE_KEY` (and `GEODE_AUTH_HMAC_KEY`, if it had one) and
 no key file (SONNY-6386). A server restore (QUIC/gRPC `restore`) verifies the restored copy's chain with
 the server's own key before it reports success; a backup sealed under another
 key fails and leaves nothing behind. To accept records whose key is lost, an
-operator re-seals them under a new key: `geode auth reseal --data-dir <dir>`.
+operator re-seals them under a new key:
+`geode auth reseal --data-dir <dir> --accept-unverified --new-key`. Without the
+key no record can be checked, so every user and grant comes back out of force
+unless it is confirmed ("When the chain does not verify", step 4).
 
 `<data dir>` is the directory the server resolved and locked, however it was
 given: `--data-dir`, else `GEODE_DATA_DIR`, else the per-user default

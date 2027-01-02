@@ -80,6 +80,15 @@ CREATE INDEX <name> FOR (n:Label) ON (n.prop[, n.prop2]) USING fulltext;
 Creates a fulltext index over the named string properties of `:Label` nodes and
 **backfills** all existing matching nodes into the index.
 
+A name has at most 255 bytes; the index's directory carries it. A longer one is
+refused (22023) and nothing is created. This holds also for the name
+`idx_<label>_<property>...` of an index created without one.
+
+With `GEODE_TDE_KEY` set the statement is refused (0A000) unless the server
+runs with `GEODE_TDE_ALLOW_PLAINTEXT_FULLTEXT=1`: the index's write-ahead log
+is not encrypted. See
+[Full-text indexes](TDE_FILE_LEVEL_ENCRYPTION.md#full-text-indexes).
+
 ### `CALL geode.fts.search`
 
 ```text
@@ -90,6 +99,11 @@ Returns one row per match with two columns:
 
 - `node` — the matching node's id
 - `score` — the BM25 relevance score
+
+`<index>` is the name of a full-text index of the session's graph, as
+`SHOW INDEXES` lists it. Any other name, in this and the other `geode.fts.*`
+procedures, is refused with the same error whether it is unknown, a path,
+another graph's index or a directory left on disk.
 
 The optional third argument caps the number of results. The call is reachable
 over the QUIC wire because results ride the generic GQL Execute+rows protocol —
@@ -162,6 +176,11 @@ during the drop: the
 (`EngineConfig.single_writer_thread_check`) makes a cross-worker-thread `DROP`
 safe.
 
+The index's files, which hold the indexed text, are deleted with it. If they
+cannot be, the index is dropped all the same, the statement answers 58030 and
+the server log names the index: remove the cause, then create an index of that
+name and drop it again.
+
 ---
 
 ## Architecture
@@ -213,7 +232,10 @@ After an index exists, ordinary write paths keep it current automatically:
   that carry the index's label, so a label removed by a path that does no
   index maintenance (an undo of `SET n:L`, a replicated apply) does not
   surface the node either.
-- **Delete** — deleting a node removes it from the index.
+- **Delete** — deleting a node removes it from every search result. Its words
+  stay in the index's files until `CALL geode.fts.rebuild('<index>')`. The same
+  holds for the nodes that `geode.tenant.drop` deletes: rebuild the full-text
+  indexes of the graphs the tenant wrote to if its text must leave the disk.
 - **Bulk-MERGE fast path** — `MERGE` statements shaped for the connection-thread
   fast path (`executeBulkSimpleMerge` in `quic_connection_handler.zig`, and its
   concurrent `/*+BATCH*/` sibling `executeBatchSimpleMerge`) are also
@@ -222,6 +244,14 @@ After an index exists, ordinary write paths keep it current automatically:
   thread — never a group-commit worker thread — satisfying the fts engine's
   single-writer-thread contract. Bulk-MERGE'd nodes are searchable
   **immediately**, no rebuild required.
+- **A search may see another version than the nodes** — on the bulk paths
+  (simple `CREATE`, bulk `MERGE`, `/*+BATCH*/`) the index is brought up to date
+  after the write, when reads may run again (before the write is answered). A
+  read of another client in between sees the new node, but `geode.fts.*` does
+  not find it yet, or finds it by its old text. The vector indexes behind
+  `knn` are the same. All other parts of a read are of one version; see
+  [ENHANCED_TRANSACTION_ISOLATION.md](ENHANCED_TRANSACTION_ISOLATION.md)
+  (GAP-0959).
 - **After a restart** — the hooks find an index through a label -> index
   registry held in memory. The first hook on a graph after a restart fills
   it from the catalog's fulltext rows (written by CREATE INDEX, removed by

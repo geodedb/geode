@@ -578,7 +578,7 @@ const Exec = struct {
     }
 };
 
-test "SONNY-6324 (2): while the catalog cannot be loaded, string property writes and reads are refused; other writes run" {
+test "SONNY-6324 (2): while the catalog cannot be loaded, property writes and property reads are refused; other writes run" {
     var f = try Fixture.init();
     defer f.deinit();
 
@@ -608,8 +608,10 @@ test "SONNY-6324 (2): while the catalog cannot be loaded, string property writes
     const read_err = e.refused("MATCH (n:Sonny6324W) RETURN n.name AS name");
     try testing.expectEqual(error.FleCatalogUnavailable, read_err);
 
-    // FLE encrypts strings only: an integer write runs.
-    try e.run("CREATE (:Sonny6324W {n: 2})");
+    // Audit GS-1: a protected field may hold any type, so an integer is
+    // refused too; a write with no property runs.
+    try expectCode(e.refused("CREATE (:Sonny6324W {n: 2})"), "58030");
+    try e.run("CREATE (:Sonny6324W)");
 
     // Resolved (file removed: a fresh store), everything runs again.
     std.Io.Dir.cwd().deleteFile(io(), f.path) catch {};

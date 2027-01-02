@@ -6,6 +6,7 @@ const value_types = @import("../value_types.zig");
 const decimal_text = @import("../types/decimal_text.zig");
 const fle_hooks = @import("fle_hooks.zig");
 const fle_integration = @import("../fle_integration.zig"); // SONNY-6347
+const fle_values = @import("../fle_values.zig");
 // A4b: fulltext write-maintenance hook (delete-then-index on SET).
 const fts_index_ops = @import("fts_index_ops.zig");
 
@@ -141,28 +142,23 @@ fn valueMapToJson(allocator: std.mem.Allocator, map: std.StringHashMap(Value)) !
 /// is actually registered for this label+property combination.
 /// GAP-0511: Previously called on every setNodeProperty, causing a full O(N)
 /// index drop+rebuild under the graph write lock per property set. Now checks
-/// hasAdvancedIndexForProperty first — O(1) hash map probe that short-circuits
-/// for the common case (no advanced index on the mutated property).
+/// hasAdvancedIndexForProperty first, which short-circuits for the common case
+/// (no advanced index on the mutated property). Only the indexes that serve
+/// the written entity's `graph` (every one when null: it could not be read).
+// CANARY: REQ=REQ-AUDIT-M1-REBUILD-OWN-GRAPH; FEATURE="VectorIndex"; ASPECT=RebuildWrittenGraph; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-22
 fn rebuildAdvancedIndexesForProperty(
     store: *graph_store.GraphStore,
+    graph: ?[]const u8,
     label: []const u8,
     property: []const u8,
 ) void {
     const manager = index_manager.getGlobalIndexManager() orelse return;
     if (!manager.hasAdvancedIndexForProperty(label, property)) return;
 
-    var names = std.ArrayList([]const u8).empty;
-    defer names.deinit(store.allocator);
-
-    var iter = manager.advanced_property_indexes.iterator();
-    while (iter.next()) |entry| {
-        const meta = entry.value_ptr.*;
-        if (std.mem.eql(u8, meta.label, label) and std.mem.eql(u8, meta.property, property)) {
-            names.append(store.allocator, meta.name) catch continue;
-        }
-    }
-
-    queueAdvancedIndexRebuild(store, manager, &names);
+    const names = manager.advancedIndexNamesForPropertyInGraphAlloc(store.allocator, graph, label, property) catch |err|
+        return logNamesFailure(label, err);
+    defer freeNames(store.allocator, names);
+    queueAdvancedIndexRebuild(store, manager, names);
 }
 
 // GAP-0815: Public wrapper so the batch-CREATE fast path in
@@ -171,10 +167,11 @@ fn rebuildAdvancedIndexesForProperty(
 // path, without duplicating the short-circuit check.
 pub fn rebuildAdvancedIndexesForPropertyPublic(
     store: *graph_store.GraphStore,
+    graph: []const u8,
     label: []const u8,
     property: []const u8,
 ) void {
-    rebuildAdvancedIndexesForProperty(store, label, property);
+    rebuildAdvancedIndexesForProperty(store, graph, label, property);
 }
 
 /// geode#875 RC-1: keep advanced indexes current for a single node property
@@ -182,11 +179,11 @@ pub fn rebuildAdvancedIndexesForPropertyPublic(
 /// HNSW insert of the one changed node — NOT the O((K+M)·M) full drop+rebuild
 /// the write path used to run per write (133 s for a single write at 24 k).
 /// Falls back to a full rebuild when:
-///   * a deferred rebuild context is active (an open txn undo log, or a
+///   * a deferred rebuild context is active (the writer's own open txn, or a
 ///     per-statement pending-rebuild set) — the deferred rebuild dedupes AND is
 ///     the only rollback-safe path (HNSW cannot un-insert on rollback), or
-///   * the incremental insert declines (an OVERWRITE of an already-indexed id, a
-///     non-vector index type, or a value that does not coerce to a vector).
+///   * the incremental insert declines (a non-vector index type, or no memory).
+/// An overwrite is taken in place (PS-8).
 fn maintainAdvancedIndexesForNodeWrite(
     store: *graph_store.GraphStore,
     label: []const u8,
@@ -197,25 +194,108 @@ fn maintainAdvancedIndexesForNodeWrite(
     const manager = index_manager.getGlobalIndexManager() orelse return;
     if (!manager.hasAdvancedIndexForProperty(label, property)) return;
 
-    if (advancedIndexRebuildIsDeferred(store, manager, label, property)) {
-        rebuildAdvancedIndexesForProperty(store, label, property);
+    // SONNY-6703: the node's own graph picks the indexes that take it; one
+    // that cannot be read falls to the rebuild, which selects by graph.
+    const node_graph = graphOfNode(store, node_id);
+    if (advancedIndexRebuildIsDeferred(manager, label, property) or rebuildIsOwed(store, manager, node_graph, label, property)) {
+        rebuildAdvancedIndexesForProperty(store, node_graph, label, property);
         return;
     }
 
-    // SONNY-6703: the node's own graph picks the indexes that take it; one
-    // that cannot be read falls to the rebuild, which selects by graph.
-    const node_graph: ?[]const u8 = if (store.nodes.getOrHydratePtr(node_id) catch null) |n| n.graph_name else null;
     if (!manager.tryIncrementalInsertForPropertyInGraph(node_graph, label, property, node_id, prop)) {
-        rebuildAdvancedIndexesForProperty(store, label, property);
+        rebuildAdvancedIndexesForProperty(store, node_graph, label, property);
+        return;
     }
+    compactVectorIndexes(store, manager, node_graph, label, property);
+}
+
+/// Queue, or without a queue run, the rebuild a vector index is due for its
+/// retired ids.
+fn compactVectorIndexes(store: *graph_store.GraphStore, manager: *index_manager.IndexManager, graph: ?[]const u8, label: []const u8, property: []const u8) void {
+    if (manager.takeVectorCompactionDue(graph orelse return, label, property, 0)) rebuildAdvancedIndexesForProperty(store, graph, label, property);
+}
+
+// CANARY: REQ=REQ-AUDIT-I5-BULK-OVERWRITE; FEATURE="VectorIndex"; ASPECT=RebuildInsteadOfInserts; STATUS=TESTED; TEST=tests/test_audit_vector_overwrite.zig; OWNER=index; UPDATED=2026-12-22
+/// Before a statement overwrites or removes `count` values of `property` (null:
+/// any) under `label`: when that makes a vector index due for its rebuild,
+/// queue it now. The writes then leave the index alone (`advancedIndexRebuildIsDeferred`),
+/// where each did an insert under the graph's EXCLUSIVE lock that the rebuild
+/// threw away.
+pub fn queueRebuildForOverwrites(store: *graph_store.GraphStore, graph: []const u8, label: []const u8, property: ?[]const u8, count: usize) void {
+    const manager = index_manager.getGlobalIndexManager() orelse return;
+    if (!manager.hasAdvancedIndexForLabel(label)) return;
+    if (@import("../txn_undo_log.zig").threadInTxn()) return; // its writes are deferred as it is
+    const ctx = @import("../execution.zig").getActiveContext() orelse return;
+    if (ctx.pending_index_rebuilds == null) return;
+    if (!manager.takeVectorCompactionDue(graph, label, property, count)) return;
+    if (property) |p| rebuildAdvancedIndexesForProperty(store, graph, label, p) else rebuildAdvancedIndexesForLabel(store, graph, label);
+}
+
+/// What the vector indexes need of an entity a DELETE takes: copies, or null
+/// when no advanced index is on its labels. `retire` after the delete.
+pub const DeletedEntity = struct {
+    id: u64,
+    graph: []const u8,
+    labels: [][]const u8,
+
+    pub fn of(allocator: std.mem.Allocator, id: u64, graph: []const u8, labels: []const []const u8) !?DeletedEntity {
+        const manager = index_manager.getGlobalIndexManager() orelse return null;
+        for (labels) |l| {
+            if (manager.hasAdvancedIndexForLabel(l)) break;
+        } else return null;
+        const copies = try allocator.alloc([]const u8, labels.len);
+        var n: usize = 0;
+        errdefer {
+            for (copies[0..n]) |l| allocator.free(l);
+            allocator.free(copies);
+        }
+        while (n < labels.len) : (n += 1) copies[n] = try allocator.dupe(u8, labels[n]);
+        return .{ .id = id, .graph = try allocator.dupe(u8, graph), .labels = copies };
+    }
+
+    pub fn deinit(self: DeletedEntity, allocator: std.mem.Allocator) void {
+        for (self.labels) |l| allocator.free(l);
+        allocator.free(self.labels);
+        allocator.free(self.graph);
+    }
+
+    /// An undo that brings the entity back rebuilds the indexes over it.
+    pub fn retire(self: DeletedEntity, store: *graph_store.GraphStore) void {
+        const manager = index_manager.getGlobalIndexManager() orelse return;
+        for (self.labels) |label| {
+            manager.removeDeletedEntity(self.graph, label, self.id);
+            if (manager.takeVectorCompactionDue(self.graph, label, null, 0)) rebuildAdvancedIndexesForLabel(store, self.graph, label);
+        }
+    }
+};
+
+/// The node no longer has `property` under `label` (either was removed): take
+/// it out of the vector indexes, or rebuild where that cannot be done.
+fn removeFromAdvancedIndexes(store: *graph_store.GraphStore, graph: ?[]const u8, label: []const u8, property: []const u8, node_id: u64) void {
+    const manager = index_manager.getGlobalIndexManager() orelse return;
+    if (!manager.hasAdvancedIndexForProperty(label, property)) return;
+    const g = graph orelse return rebuildAdvancedIndexesForProperty(store, null, label, property);
+    if (advancedIndexRebuildIsDeferred(manager, label, property) or rebuildIsOwed(store, manager, g, label, property) or
+        !manager.tryIncrementalRemoveForPropertyInGraph(g, label, property, node_id)) return rebuildAdvancedIndexesForProperty(store, g, label, property);
+    compactVectorIndexes(store, manager, g, label, property);
+}
+
+fn graphOfNode(store: *graph_store.GraphStore, node_id: u64) ?[]const u8 {
+    return if (store.nodes.getOrHydratePtr(node_id) catch null) |n| n.graph_name else null;
+}
+
+fn graphOfEdge(store: *graph_store.GraphStore, edge_id: u64) ?[]const u8 {
+    return if (store.edges.getOrHydratePtr(edge_id) catch null) |e| e.graph_name else null;
 }
 
 /// True when a node property write's advanced-index maintenance must be
 /// DEFERRED to a batched full rebuild instead of taking the incremental insert.
 /// Mirrors the branch selection in `queueAdvancedIndexRebuild`. Two cases:
 ///
-///   * an open txn undo log — the deferred rebuild is the only rollback-safe
-///     path, because HNSW cannot un-insert on rollback; and
+///   * the WRITER's own transaction is open (another session's is no reason:
+///     its COMMIT, whenever it came, would run this write's maintenance) — the
+///     deferred rebuild is the only rollback-safe path, because HNSW cannot
+///     un-insert on rollback; and
 ///   * this statement ALREADY queued a full rebuild of an index covering
 ///     (label, property) — i.e. a CREATE INDEX whose backfill is deliberately
 ///     deferred out of the exclusive write lock. Racing an incremental insert
@@ -229,58 +309,63 @@ fn maintainAdvancedIndexesForNodeWrite(
 /// queued a full O(N) drop+rebuild (measured 100 s for ONE write at
 /// 3 000 x 256 dims). The queue being INSTALLED is not the signal; the queue
 /// holding a rebuild for THIS property is.
+// CANARY: REQ=REQ-AUDIT-PR6-OWN-TXN-DEFERS; FEATURE="VectorIndex"; ASPECT=DeferByWritersTxn; STATUS=TESTED; TEST=tests/test_audit_index_rebuild_queue.zig; OWNER=index; UPDATED=2026-12-22
 fn advancedIndexRebuildIsDeferred(
-    store: *graph_store.GraphStore,
     manager: *index_manager.IndexManager,
     label: []const u8,
     property: []const u8,
 ) bool {
     const txn_undo_log = @import("../txn_undo_log.zig");
-    if (txn_undo_log.getGlobalUndoLog(store.allocator).active) return true;
+    if (txn_undo_log.threadInTxn()) return true;
     const execution = @import("../execution.zig");
     if (execution.getActiveContext()) |ctx| {
-        if (ctx.pending_index_rebuilds) |rebuilds| {
-            if (rebuilds.count() == 0) return false;
-            var iter = manager.advanced_property_indexes.iterator();
-            while (iter.next()) |entry| {
-                const meta = entry.value_ptr.*;
-                if (!std.mem.eql(u8, meta.label, label) or !std.mem.eql(u8, meta.property, property)) continue;
-                if (rebuilds.contains(meta.name)) return true;
-            }
-        }
+        if (ctx.pending_index_rebuilds) |rebuilds| return manager.anyQueuedForProperty(rebuilds, label, property);
     }
     return false;
 }
 
-fn rebuildAdvancedIndexesForLabel(store: *graph_store.GraphStore, label: []const u8) void {
+/// Whether an index over (label, property) is owed a rebuild that failed: this
+/// write runs it (an insert would leave the rows it missed out).
+fn rebuildIsOwed(store: *graph_store.GraphStore, manager: *index_manager.IndexManager, graph: ?[]const u8, label: []const u8, property: []const u8) bool {
+    const names = manager.advancedIndexNamesForPropertyInGraphAlloc(store.allocator, graph, label, property) catch |err| {
+        logNamesFailure(label, err);
+        return false;
+    };
+    defer freeNames(store.allocator, names);
+    return @import("../txn_undo_log.zig").anyOwedRebuild(names);
+}
+
+fn rebuildAdvancedIndexesForLabel(store: *graph_store.GraphStore, graph: ?[]const u8, label: []const u8) void {
     const manager = index_manager.getGlobalIndexManager() orelse return;
     if (!manager.hasAdvancedIndexForLabel(label)) return;
 
-    var names = std.ArrayList([]const u8).empty;
-    defer names.deinit(store.allocator);
+    const names = manager.advancedIndexNamesForLabelInGraphAlloc(store.allocator, graph, label) catch |err|
+        return logNamesFailure(label, err);
+    defer freeNames(store.allocator, names);
+    queueAdvancedIndexRebuild(store, manager, names);
+}
 
-    var iter = manager.advanced_property_indexes.iterator();
-    while (iter.next()) |entry| {
-        const meta = entry.value_ptr.*;
-        if (std.mem.eql(u8, meta.label, label)) {
-            names.append(store.allocator, meta.name) catch continue;
-        }
-    }
+fn logNamesFailure(label: []const u8, err: anyerror) void {
+    // error-policy: B — the mutation stands; its indexes stay stale.
+    log.warn("the advanced indexes on '{s}' could not be listed for a rebuild: {s}", .{ label, @errorName(err) });
+}
 
-    queueAdvancedIndexRebuild(store, manager, &names);
+fn freeNames(allocator: std.mem.Allocator, names: [][]u8) void {
+    for (names) |n| allocator.free(n);
+    allocator.free(names);
 }
 
 fn queueAdvancedIndexRebuild(
     store: *graph_store.GraphStore,
     manager: *@import("../index/index_manager.zig").IndexManager,
-    names: *std.ArrayList([]const u8),
+    names: []const []u8,
 ) void {
-    if (names.items.len == 0) return;
+    if (names.len == 0) return;
 
     const txn_undo_log = @import("../txn_undo_log.zig");
-    const undo_log = txn_undo_log.getGlobalUndoLog(store.allocator);
-    if (undo_log.active) {
-        for (names.items) |name| {
+    if (txn_undo_log.threadInTxn()) {
+        const undo_log = txn_undo_log.getGlobalUndoLog(store.allocator);
+        for (names) |name| {
             undo_log.queueAdvancedIndexRebuild(name) catch |err| {
                 // error-policy: B — a dropped rebuild entry leaves the advanced
                 // index stale after the txn resolves; the mutation itself is
@@ -297,7 +382,8 @@ fn queueAdvancedIndexRebuild(
             // Use the same allocator that will free the keys (gpa in QUIC handler).
             // Using store.allocator here would cause Invalid free when gpa frees them.
             const alloc = ctx.pending_index_rebuilds_allocator orelse store.allocator;
-            for (names.items) |name| {
+            for (names) |name| {
+                if (rebuilds.contains(name)) continue;
                 // error-policy: B — an OOM here drops the pending rebuild and
                 // leaves the advanced index stale; log loudly and continue.
                 const name_copy = alloc.dupe(u8, name) catch {
@@ -313,27 +399,14 @@ fn queueAdvancedIndexRebuild(
         }
     }
 
-    // SONNY-3319: the names are the index manager's own strings, and a
-    // rebuild that fails drops its index and frees them; the log line below
-    // then read freed memory (the next vector SET after a wrong-dimension one
-    // crashed). Every name is copied before any rebuild runs.
-    for (names.items) |*name| {
-        name.* = store.allocator.dupe(u8, name.*) catch {
-            log.warn("failed to copy advanced index name for rebuild: OutOfMemory", .{});
-            name.* = "";
-            continue;
-        };
-    }
-    defer for (names.items) |name| {
-        if (name.len != 0) store.allocator.free(name);
-    };
-    for (names.items) |name| {
-        if (name.len == 0) continue;
+    // SONNY-3319: `names` are copies; a rebuild that fails frees the index
+    // manager's own.
+    for (names) |name| {
+        txn_undo_log.takeOwedRebuild(name);
         manager.rebuildAdvancedIndex(store, name) catch |err| {
-            // error-policy: B — a failed rebuild leaves the advanced index
-            // stale (queries may serve stale entries); the mutation itself
-            // committed, so log loudly instead of failing the statement.
-            log.warn("advanced index rebuild failed for '{s}': {s}", .{ name, @errorName(err) });
+            // error-policy: B — the mutation itself committed: logged, and
+            // retried when the index is still there.
+            _ = txn_undo_log.keepFailedAdvancedIndexRebuild(store.allocator, name, err);
         };
     }
 }
@@ -351,13 +424,19 @@ pub fn coercePropertyValue(allocator: std.mem.Allocator, value: Value) !graph_st
     };
 }
 
-pub fn clearNodeProperties(store: *graph_store.GraphStore, node: *graph_store.Node) void {
+/// Remove the node's properties, except the FLE-encrypted ones `replacement`
+/// (a map) sets again: the stored value says which label governs the new one
+/// (`fle_values`, rule 1).
+fn clearNodeProperties(store: *graph_store.GraphStore, node: *graph_store.Node, replacement: Value) !void {
     var keys = std.ArrayList([]const u8).empty;
     defer keys.deinit(store.allocator);
 
     var prop_iter = node.properties.iterator();
     while (prop_iter.next()) |prop_entry| {
-        keys.append(store.allocator, prop_entry.key_ptr.*) catch return;
+        const key = prop_entry.key_ptr.*;
+        if (replacement.Map.get(key)) |v| if (v != .Null and fle_integration.fieldEncryptedInAnyType(key)) continue;
+        try fle_values.checkValueRemoval(store.allocator, node, key);
+        try keys.append(store.allocator, key);
     }
 
     for (keys.items) |key| {
@@ -379,6 +458,51 @@ pub fn clearEdgeProperties(store: *graph_store.GraphStore, edge: *graph_store.Ed
     }
 }
 
+/// The node's stored plaintext `key` was replaced by its envelope outside a
+/// property write of the executor: the vector and full-text indexes over it
+/// on any of the node's labels are rebuilt without the old value.
+pub fn queueIndexRebuildsForSealed(store: *graph_store.GraphStore, node_id: u64, key: []const u8) !void {
+    const pinned = (try store.nodes.pin(node_id)) orelse return;
+    defer pinned.release();
+    const node = pinned.ptr;
+    for (node.labels) |label| rebuildAdvancedIndexesForProperty(store, node.graph_name, label, key);
+    fts_index_ops.queueRebuildForRemovedText(node.graph_name, node.labels, key);
+}
+
+/// Rebuild every advanced (vector, ...) index over `key` that serves
+/// `graph_name`, whatever its label, now and from the store.
+pub fn rebuildAdvancedIndexesOver(store: *graph_store.GraphStore, graph_name: []const u8, key: []const u8) !void {
+    const manager = index_manager.getGlobalIndexManager() orelse return;
+    var names = std.ArrayList([]const u8).empty;
+    defer {
+        for (names.items) |n| store.allocator.free(n);
+        names.deinit(store.allocator);
+    }
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        manager.rebuild_mutex.lockUncancelable(io); // it guards the map
+        defer manager.rebuild_mutex.unlock(io);
+        var iter = manager.advanced_property_indexes.iterator();
+        while (iter.next()) |entry| {
+            const meta = entry.value_ptr.*;
+            if (!std.mem.eql(u8, meta.property, key)) continue;
+            if (meta.graph.len > 0 and !std.mem.eql(u8, meta.graph, graph_name)) continue;
+            const name = try store.allocator.dupe(u8, meta.name);
+            errdefer store.allocator.free(name);
+            try names.append(store.allocator, name);
+        }
+    }
+    for (names.items) |name| try manager.rebuildAdvancedIndex(store, name);
+}
+
+/// `value` as a property holds it, owned by `allocator`.
+fn coerceForStore(allocator: std.mem.Allocator, value: Value) !graph_store.PropertyValue {
+    return switch (value) {
+        .Str => |s| .{ .String = try allocator.dupe(u8, s) },
+        else => try coercePropertyValue(allocator, value),
+    };
+}
+
 pub fn setNodePropertyFromValue(
     allocator: std.mem.Allocator,
     store: *graph_store.GraphStore,
@@ -393,14 +517,16 @@ pub fn setNodePropertyFromValue(
     // value and `CREATE (n {p: null})` stored it, so `keys(n)` named p.
     if (value == .Null) {
         const node = (try store.nodes.getOrHydratePtr(node_id)) orelse return error.NodeNotFound;
-        if (node.properties.contains(key)) removeNodeProperty(store, node, key);
+        if (node.properties.contains(key)) try removeNodeProperty(store, node, key);
         return;
     }
     // GAP-0854 follow-up: resolve the node's graph so the FLE hook can exclude
     // the internal __geode_security graph. Cheap pointer lookup; the security
     // graph must never receive an FLE envelope (its records feed the auth HMAC
     // chain, which is computed over plaintext).
-    const resident = store.getNodePtr(node_id);
+    const pinned = try store.nodes.pin(node_id);
+    defer if (pinned) |p| p.release();
+    const resident: ?*const graph_store.Node = if (pinned) |p| p.ptr else null;
     const node_graph: ?[]const u8 = if (resident) |n| n.graph_name else null;
     // CANARY: REQ=REQ-SONNY-3319-CURRENT-LABELS; FEATURE="VectorIndex"; ASPECT=WriteChokepointLabels; STATUS=TESTED; TEST=tests/test_sonny_write_allowlist_r4b.zig; OWNER=engine; UPDATED=2026-09-28
     // SONNY-3319: the node's labels as they are now, not as the caller read
@@ -411,11 +537,15 @@ pub fn setNodePropertyFromValue(
     // are used only for a node that is not resident.
     const labels: [][]const u8 = if (resident) |n| n.labels else caller_labels;
 
+    // A value that is sealed is no vector to any index (it is stored as its
+    // envelope), so it neither checks nor pins a dimension.
+    const protected = fle_values.governingLabel(labels, key) != null;
+
     // CANARY: REQ=REQ-GAP-0918-VECTOR-INDEX-VALIDATION; FEATURE="VectorIndex"; ASPECT=WriteChokepoint; STATUS=TESTED; TEST=tests/test_gap0918_vector_validation.zig; OWNER=index; UPDATED=2026-07-10
     // GAP-0918: reject dimension-mismatched vectors before they reach an
     // HNSW-indexed property (this is the single chokepoint for all node
     // property writes: CREATE, MATCH...SET, MERGE ON CREATE/MATCH).
-    switch (value) {
+    if (!protected) switch (value) {
         .ExtValue => |ev| {
             if (ev == .VectorF32) {
                 // ENG-3912(d): arm the guard from the catalog if this process
@@ -425,13 +555,13 @@ pub fn setNodePropertyFromValue(
             }
         },
         else => {},
-    }
+    };
     // CANARY: REQ=REQ-ENG-3922-VECTOR-DIM-GUARD; FEATURE="VectorIndex"; ASPECT=UnindexedDimWriteCheck; STATUS=TESTED; TEST=tests/test_eng3922_dim_guard.zig; OWNER=index; UPDATED=2026-08-29
     // ENG-3922(a): the same check now also covers an (label, property) with NO
     // vector index, scoped to the node's own graph (`node_graph`, already
     // resolved above — the most precise answer available at this point, since
     // the node exists).
-    switch (value) {
+    if (!protected) switch (value) {
         .ExtValue => |ev| {
             if (ev == .VectorF32) {
                 if (index_manager.ensureGlobalIndexManagerForDimGuard()) |mgr| {
@@ -443,10 +573,10 @@ pub fn setNodePropertyFromValue(
             }
         },
         else => {},
-    }
+    };
     // SONNY-7103: a value an index takes as a vector (a numeric list, a
     // VECTOR_I32) is held to the property's INDEXED pin too.
-    if (indexedOnlyVectorDim(value)) |dim| {
+    if (if (protected) null else indexedOnlyVectorDim(value)) |dim| {
         const statement_dispatcher = @import("statement_dispatcher.zig");
         try statement_dispatcher.armVectorDimGuard(allocator, labels, key);
         if (index_manager.ensureGlobalIndexManagerForDimGuard()) |mgr| {
@@ -454,26 +584,13 @@ pub fn setNodePropertyFromValue(
         }
     }
 
-    const prop_value = switch (value) {
-        .Str => |s| blk: {
-            // SONNY-6347: the record's stored tenant is the encryption
-            // identity's (hydrated here when the node is not resident).
-            const record_tenant = if (resident) |n| n.tenant_id else if (try store.nodes.getOrHydratePtr(node_id)) |n| n.tenant_id else fle_integration.tenantPreferringActiveContext();
-            const encrypted_or_plain = try fle_hooks.encryptPropertyIfNeeded(
-                allocator,
-                node_graph,
-                labels,
-                key,
-                s,
-                node_id,
-                record_tenant,
-            );
-            defer if (encrypted_or_plain.ptr != s.ptr or encrypted_or_plain.len != s.len) allocator.free(encrypted_or_plain);
-            break :blk graph_store.PropertyValue{ .String = try allocator.dupe(u8, encrypted_or_plain) };
-        },
-        else => try coercePropertyValue(allocator, value),
-    };
-    defer property_codec.freePropertyValue(allocator, prop_value);
+    const plain_value = try coerceForStore(allocator, value);
+    defer property_codec.freePropertyValue(allocator, plain_value);
+    // SONNY-6347: the record's stored tenant is the encryption identity's.
+    const record_tenant = if (resident) |n| n.tenant_id else fle_integration.tenantPreferringActiveContext();
+    const sealed = try fle_hooks.sealProperty(allocator, node_graph, .{ .kind = .node, .labels = labels, .id = node_id, .tenant = record_tenant, .stored = if (resident) |n| &n.properties else null }, key, plain_value);
+    defer sealed.deinit(allocator);
+    const prop_value = sealed.value;
 
     // Property-write atomicity, defence in depth: the statement-level pre-pass
     // (execution/write_precheck.zig) is what actually makes a statement
@@ -494,7 +611,7 @@ pub fn setNodePropertyFromValue(
     try store.setNodeProperty(node_id, key, prop_value);
 
     if (replaced_text) {
-        const graph_name = node_graph orelse if (store.getNodePtr(node_id)) |n| n.graph_name else graph_store.DEFAULT_GRAPH_NAME;
+        const graph_name = node_graph orelse graph_store.DEFAULT_GRAPH_NAME;
         fts_index_ops.queueRebuildForRemovedText(graph_name, labels, key);
     }
 
@@ -504,7 +621,7 @@ pub fn setNodePropertyFromValue(
     // effect of merely CHECKING it, so a statement that was subsequently
     // refused still pinned the property forever (verified: a refused mixed-dim
     // CREATE bricked an EMPTY property).
-    if (index_manager.getGlobalIndexManager()) |mgr| {
+    if (if (protected) null else index_manager.getGlobalIndexManager()) |mgr| {
         switch (value) {
             .ExtValue => |ev| {
                 if (ev == .VectorF32) {
@@ -567,27 +684,15 @@ pub fn setEdgePropertyFromValue(
     // GAP-0854 follow-up: resolve the edge's graph so the FLE hook can exclude
     // the internal __geode_security graph (HAS_ROLE etc. feed the auth chain).
     const edge_graph: ?[]const u8 = if ((try store.getEdgePtrHydratedChecked(edge_id))) |e| e.graph_name else null;
-    const prop_value = switch (value) {
-        .Str => |s| blk: {
-            // SONNY-6347: the record's stored tenant is the encryption identity's.
-            // SONNY-6567 (2): an edge that cannot be read fails the write; it
-            // was encrypted under the session's tenant instead of its own.
-            const record_tenant = if (try store.getEdgePtrHydratedChecked(edge_id)) |e| e.tenant_id else fle_integration.tenantPreferringActiveContext();
-            const encrypted_or_plain = try fle_hooks.encryptEdgePropertyIfNeeded(
-                allocator,
-                edge_graph,
-                edge_type,
-                key,
-                s,
-                edge_id,
-                record_tenant,
-            );
-            defer if (encrypted_or_plain.ptr != s.ptr or encrypted_or_plain.len != s.len) allocator.free(encrypted_or_plain);
-            break :blk graph_store.PropertyValue{ .String = try allocator.dupe(u8, encrypted_or_plain) };
-        },
-        else => try coercePropertyValue(allocator, value),
-    };
-    defer property_codec.freePropertyValue(allocator, prop_value);
+    const plain_value = try coerceForStore(allocator, value);
+    defer property_codec.freePropertyValue(allocator, plain_value);
+    // SONNY-6347: the record's stored tenant is the encryption identity's.
+    // SONNY-6567 (2): an edge that cannot be read fails the write; it
+    // was encrypted under the session's tenant instead of its own.
+    const record_tenant = if (try store.getEdgePtrHydratedChecked(edge_id)) |e| e.tenant_id else fle_integration.tenantPreferringActiveContext();
+    const sealed = try fle_hooks.sealProperty(allocator, edge_graph, .{ .kind = .edge, .labels = &.{edge_type}, .id = edge_id, .tenant = record_tenant }, key, plain_value);
+    defer sealed.deinit(allocator);
+    const prop_value = sealed.value;
 
     // Property-write atomicity, defence in depth — see setNodePropertyFromValue.
     // CANARY: REQ=REQ-PROPERTY-WRITE-ATOMICITY; FEATURE="PropertyStorage"; ASPECT=WriteChokepoint; STATUS=TESTED; TEST=tests/test_property_write_atomicity.zig; OWNER=engine; UPDATED=2026-08-25
@@ -596,7 +701,7 @@ pub fn setEdgePropertyFromValue(
     }
 
     try store.setEdgeProperty(edge_id, key, prop_value);
-    rebuildAdvancedIndexesForProperty(store, edge_type, key);
+    rebuildAdvancedIndexesForProperty(store, graphOfEdge(store, edge_id), edge_type, key);
 }
 
 // CANARY: REQ=REQ-SONNY-6705-SET-ALL-FROM-ELEMENT; FEATURE="SetClauseSemantics"; ASPECT=SetAllFromElement; STATUS=TESTED; TEST=tests/test_sonny6704_single_hop_repeated_variable.zig; OWNER=engine; UPDATED=2026-11-17
@@ -613,10 +718,7 @@ fn replacementMap(arena: std.mem.Allocator, rhs: Value) !Value {
             var map = std.StringHashMap(Value).init(arena);
             var it = src.properties.iterator();
             while (it.next()) |entry| {
-                const v: Value = if (entry.value_ptr.* == .String)
-                    Value{ .Str = try fle_integration.readStoredStringForEntity(arena, .node, if (src.labels.len > 0) src.labels[0] else "Unknown", entry.key_ptr.*, entry.value_ptr.String, src.id, src.tenant_id) }
-                else
-                    try property_codec.propertyValueToProjectedValue(arena, entry.value_ptr.*);
+                const v = try fle_values.readEntityValue(arena, fle_values.nodeOwner(src), entry.key_ptr.*, entry.value_ptr.*);
                 try map.put(entry.key_ptr.*, v);
             }
             return Value{ .Map = map };
@@ -625,10 +727,7 @@ fn replacementMap(arena: std.mem.Allocator, rhs: Value) !Value {
             var map = std.StringHashMap(Value).init(arena);
             var it = src.properties.iterator();
             while (it.next()) |entry| {
-                const v: Value = if (entry.value_ptr.* == .String)
-                    Value{ .Str = try fle_integration.readStoredStringForEntity(arena, .edge, src.label, entry.key_ptr.*, entry.value_ptr.String, src.id, src.tenant_id) }
-                else
-                    try property_codec.propertyValueToProjectedValue(arena, entry.value_ptr.*);
+                const v = try fle_values.readEntityValue(arena, fle_values.edgeOwner(src), entry.key_ptr.*, entry.value_ptr.*);
                 try map.put(entry.key_ptr.*, v);
             }
             return Value{ .Map = map };
@@ -640,11 +739,15 @@ fn replacementMap(arena: std.mem.Allocator, rhs: Value) !Value {
 pub fn replaceNodeProperties(
     allocator: std.mem.Allocator,
     store: *graph_store.GraphStore,
-    node: *graph_store.Node,
+    bound: *graph_store.Node,
     rhs: Value,
 ) !void {
     // SONNY-6705: `SET a = a` keeps a as it is.
-    if (rhs == .Node and rhs.Node.id == node.id) return;
+    if (rhs == .Node and rhs.Node.id == bound.id) return;
+    // `bound` can be a copy that was evicted before an earlier SET.
+    const pinned = (try store.nodes.pin(bound.id)) orelse return error.NodeNotFound;
+    defer pinned.release();
+    const node = pinned.ptr;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const props_value = try replacementMap(arena_state.allocator(), rhs);
@@ -652,7 +755,7 @@ pub fn replaceNodeProperties(
     // in the fulltext index (the clear below and the SETs after it see no old
     // value): queue its covering indexes for a rebuild at the statement's end.
     queueRebuildsForReplacedText(node, props_value);
-    clearNodeProperties(store, node);
+    try clearNodeProperties(store, node, props_value);
 
     var map_iter = props_value.Map.iterator();
     while (map_iter.next()) |entry| {
@@ -666,7 +769,7 @@ pub fn replaceNodeProperties(
         );
     }
 
-    for (node.labels) |label| rebuildAdvancedIndexesForLabel(store, label); // SONNY-6368: every label
+    for (node.labels) |label| rebuildAdvancedIndexesForLabel(store, node.graph_name, label); // SONNY-6368: every label
 }
 
 fn queueRebuildsForReplacedText(node: *graph_store.Node, props_value: Value) void {
@@ -687,11 +790,14 @@ fn queueRebuildsForReplacedText(node: *graph_store.Node, props_value: Value) voi
 pub fn replaceEdgeProperties(
     allocator: std.mem.Allocator,
     store: *graph_store.GraphStore,
-    edge: *graph_store.Edge,
+    bound: *graph_store.Edge,
     rhs: Value,
 ) !void {
     // SONNY-6705: `SET r = r` keeps r as it is.
-    if (rhs == .Edge and rhs.Edge.id == edge.id) return;
+    if (rhs == .Edge and rhs.Edge.id == bound.id) return;
+    const pinned = (try store.edges.pin(bound.id)) orelse return error.EdgeNotFound;
+    defer pinned.release();
+    const edge = pinned.ptr;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const props_value = try replacementMap(arena_state.allocator(), rhs);
@@ -709,7 +815,7 @@ pub fn replaceEdgeProperties(
         );
     }
 
-    rebuildAdvancedIndexesForLabel(store, edge.label);
+    rebuildAdvancedIndexesForLabel(store, edge.graph_name, edge.label);
 }
 
 // CANARY: REQ=REQ-SONNY-6368-REMOVE-MAINTENANCE; FEATURE="FullText"; ASPECT=RemoveProperty; STATUS=TESTED; TEST=tests/test_sonny6368_index_maintenance.zig; OWNER=engine; UPDATED=2026-11-12
@@ -723,11 +829,12 @@ pub fn removeNodeProperty(
     store: *graph_store.GraphStore,
     node: *graph_store.Node,
     key: []const u8,
-) void {
+) !void {
+    try fle_values.checkValueRemoval(store.allocator, node, key);
     // SONNY-6612 (1): a value that cannot be read may be indexed text.
     const removed_text = if (store.getNodePropertyOrError(node.id, key)) |maybe| (if (maybe) |pv| pv == .String and pv.String.len > 0 else false) else |_| true;
     store.removeNodeProperty(node.id, key);
-    for (node.labels) |label| rebuildAdvancedIndexesForProperty(store, label, key);
+    for (node.labels) |label| removeFromAdvancedIndexes(store, node.graph_name, label, key, node.id);
     if (removed_text) fts_index_ops.queueRebuildForRemovedText(node.graph_name, node.labels, key);
 }
 
@@ -743,7 +850,27 @@ pub fn addNodeLabel(
     node_id: u64,
     label: []const u8,
 ) !void {
+    // Audit GS-2: the store seals the plaintext values `label` protects; the
+    // indexes of the node's other labels over them are rebuilt without them.
+    var protected: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (protected.items) |k| allocator.free(k);
+        protected.deinit(allocator);
+    }
+    if (fle_integration.hasEncryptedFields()) {
+        if (try store.nodes.getOrHydratePtr(node_id)) |n| {
+            if (!hasLabel(n.labels, label)) for (n.properties.entries) |entry| {
+                if (!fle_integration.fieldRequiresEncryption(label, entry.key)) continue;
+                const key_copy = try allocator.dupe(u8, entry.key);
+                protected.append(allocator, key_copy) catch |err| {
+                    allocator.free(key_copy);
+                    return err;
+                };
+            };
+        }
+    }
     try store.addNodeLabel(node_id, label);
+    for (protected.items) |key| try queueIndexRebuildsForSealed(store, node_id, key);
     maintainAdvancedIndexesForLabelAdded(store, label, node_id);
     fts_index_ops.maintainFulltextOnWrite(allocator, null, node_id, &.{label}, .create) catch |err| {
         log.warn("fts maintain (SET label) failed for node {d} label '{s}': {}", .{ node_id, label, err });
@@ -764,12 +891,14 @@ pub fn removeNodeLabel(
     node_id: u64,
     label: []const u8,
 ) !void {
-    const carried = if (store.getNodePtr(node_id)) |n| hasLabel(n.labels, label) else true;
+    const pinned = try store.nodes.pin(node_id);
+    defer if (pinned) |p| p.release();
+    if (pinned) |p| if (fle_integration.hasEncryptedFields()) try fle_values.checkLabelRemoval(p.ptr, label);
+    const carried = if (pinned) |p| hasLabel(p.ptr.labels, label) else true;
     try store.removeNodeLabel(node_id, label);
     if (!carried) return;
-    rebuildAdvancedIndexesForLabel(store, label);
-    const graph_name = if (store.getNodePtr(node_id)) |n| n.graph_name else graph_store.DEFAULT_GRAPH_NAME;
-    fts_index_ops.queueRebuildForRemovedLabel(store, graph_name, node_id, label);
+    rebuildAdvancedIndexesForLabel(store, if (pinned) |p| p.ptr.graph_name else null, label);
+    fts_index_ops.queueRebuildForRemovedLabel(store, if (pinned) |p| p.ptr.graph_name else graph_store.DEFAULT_GRAPH_NAME, node_id, label);
 }
 
 fn hasLabel(labels: []const []const u8, label: []const u8) bool {
@@ -819,13 +948,13 @@ fn maintainAdvancedIndexesForLabelAdded(store: *graph_store.GraphStore, label: [
         // error-policy: B — out of memory: rebuild every index on the label
         // from the store instead (it queues, or runs, as any rebuild does).
         log.warn("advanced index maintenance for SET label '{s}': OutOfMemory; rebuilding its indexes", .{label});
-        return rebuildAdvancedIndexesForLabel(store, label);
+        return rebuildAdvancedIndexesForLabel(store, graphOfNode(store, node_id), label);
     }
     for (properties.items) |property| {
         // Borrowed: the statement's graph lock keeps it alive for the call.
         // SONNY-6612 (1): a value that cannot be read: rebuild the label's
         // indexes from the store instead of skipping the node.
-        const prop = (store.getNodePropertyOrError(node_id, property) catch return rebuildAdvancedIndexesForLabel(store, label)) orelse continue;
+        const prop = (store.getNodePropertyOrError(node_id, property) catch return rebuildAdvancedIndexesForLabel(store, graphOfNode(store, node_id), label)) orelse continue;
         maintainAdvancedIndexesForNodeWrite(store, label, property, node_id, prop);
     }
 }
@@ -836,5 +965,5 @@ pub fn removeEdgeProperty(
     key: []const u8,
 ) void {
     store.removeEdgeProperty(edge.id, key);
-    rebuildAdvancedIndexesForProperty(store, edge.label, key);
+    rebuildAdvancedIndexesForProperty(store, edge.graph_name, edge.label, key);
 }

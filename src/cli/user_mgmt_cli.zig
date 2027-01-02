@@ -56,7 +56,12 @@ const is_production_build = builtin.mode == .ReleaseSafe or builtin.mode == .Rel
 
 fn printOut(comptime fmt: []const u8, args: anytype) void {
     // Write to STDERR for help/info text to keep stdout clean for data output (pipe-friendly).
+    if (cli_auth.sayOnceStored(writeErr, fmt, args)) return;
     std.debug.print(fmt, args);
+}
+
+fn writeErr(text: []const u8) void {
+    std.debug.print("{s}", .{text});
 }
 
 fn printOutRaw(data: []const u8) void {
@@ -320,6 +325,15 @@ fn extractDataDir(argv: [][:0]u8) ?[]const u8 {
     return null;
 }
 
+/// I-3: a deleted user's tenant-binding grants go with it, as DROP USER's do.
+fn revokeTenantBindings(allocator: std.mem.Allocator, data_dir: ?[]const u8, username: []const u8) !void {
+    const dir = resolveDataDir(allocator, data_dir);
+    defer allocator.free(dir);
+    var reg = try geode.tenant_registry.TenantRegistry.initWithDataDir(allocator, dir);
+    defer reg.deinit();
+    _ = try reg.revokeAllBindings(username);
+}
+
 /// Resolve the data dir the offline auth store will be opened from:
 /// `initCliAuthManager`'s chain (SONNY-6345: `cli_auth.resolveCliDataDir`,
 /// the server's default directory when there is no --data-dir).
@@ -503,6 +517,7 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
     };
     defer cli_auth.deinitAndSaveCliAuth(allocator, &mgr);
     // SONNY-2798: verify the chain before a change, and seal the change.
+    errdefer cli_auth.dropChange();
     if (subcommandMutatesAuthStore(subcommand)) cli_auth.requireIntactChain(allocator, &mgr, "user", subcommand);
 
     if (std.mem.eql(u8, subcommand, "create")) {
@@ -591,8 +606,7 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
             if (role_given) assignRoleOrExit(allocator, &mgr, username, role);
         } else {
             // Create new user via storage
-            const user_id = mgr.next_user_id;
-            mgr.next_user_id += 1;
+            const user_id = try mgr.takeUserId();
             try mgr.storage.persistUser(user_id, username, email, password_hash, "");
             // SONNY-6367: the role (`user` when none is given, as CREATE
             // USER gives); a role node used to be stored and never assigned.
@@ -676,8 +690,7 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
             std.process.exit(@intFromEnum(ExitCode.general_error));
         }
 
-        const user_id = mgr.next_user_id;
-        mgr.next_user_id += 1;
+        const user_id = try mgr.takeUserId();
         mgr.storage.persistUser(user_id, username, email, hash_value.?, "") catch |err| {
             std.debug.print("Error: failed to import user '{s}': {s}\n", .{ username, @errorName(err) });
             std.process.exit(@intFromEnum(ExitCode.general_error));
@@ -751,12 +764,24 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
         }
         // SONNY-6352: a removal that fails is reported (it was dropped, and
         // the user reported deleted while it stayed stored).
-        const outcome = cli_auth.removeUserByName(&mgr, username) catch |err| {
+        const key = cli_auth.changeKey(allocator) catch |err| {
+            std.debug.print("Error: failed to delete user '{s}': no key to sign the change with ({s}) — the user was NOT deleted\n", .{ username, @errorName(err) });
+            std.process.exit(@intFromEnum(ExitCode.general_error));
+        };
+        var policy_note: ?[]u8 = null;
+        defer if (policy_note) |n| allocator.free(n);
+        const outcome = cli_auth.removeUserByName(allocator, &mgr, &key, username, &policy_note) catch |err| {
             std.debug.print("Error: failed to delete user '{s}': {s} — the user was NOT deleted\n", .{ username, @errorName(err) });
             std.process.exit(@intFromEnum(ExitCode.general_error));
         };
         switch (outcome) {
-            .removed => printOut("User '{s}' deleted\n", .{username}),
+            .removed => {
+                revokeTenantBindings(allocator, data_dir, username) catch |err| {
+                    std.debug.print("Warning: the tenant-binding grants of '{s}' could not be removed: {s}; the server removes them at its next start. Do not create another user '{s}' before then.\n", .{ username, @errorName(err), username });
+                };
+                printOut("User '{s}' deleted\n", .{username});
+                if (policy_note) |n| std.debug.print("Policies named the user: {s}\n", .{n});
+            },
             .not_found => {
                 std.debug.print("Error: user '{s}' not found\n", .{username});
                 std.process.exit(@intFromEnum(ExitCode.general_error));
@@ -829,8 +854,7 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
             // SONNY-6358: stored as the server stores it, never the password.
             const password_hash = hashPasswordOrExit(allocator, pw);
             defer allocator.free(password_hash);
-            const user_id = mgr.next_user_id;
-            mgr.next_user_id += 1;
+            const user_id = try mgr.takeUserId();
             try mgr.storage.persistUser(user_id, username, new_email orelse "unknown@example.com", password_hash, "");
             assignRoleOrExit(allocator, &mgr, username, new_role orelse "user");
         }
@@ -904,7 +928,7 @@ pub fn cmdUser(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
                     2 => "SCHEMA",
                     else => "UNKNOWN",
                 };
-                printOut("{s}{s}", .{ if (first) "" else ", ", name });
+                printOut("{s}{s}{s}", .{ if (first) "" else ", ", name, if (grants[i].in_force) "" else " (not in force: older than the user; GRANT it again or REVOKE it)" });
                 first = false;
             }
             printOut("\n", .{});
@@ -1417,6 +1441,7 @@ pub fn cmdRole(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !
         std.process.exit(@intFromEnum(ExitCode.general_error));
     };
     defer cli_auth.deinitAndSaveCliAuth(allocator, &mgr);
+    errdefer cli_auth.dropChange();
     // SONNY-2798: verify the chain before a change, and seal the change.
     if (std.mem.eql(u8, subcommand, "create") or std.mem.eql(u8, subcommand, "delete")) {
         cli_auth.requireIntactChain(allocator, &mgr, "role", subcommand);

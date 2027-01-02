@@ -38,6 +38,7 @@ const cluster_replication = @import("cluster_replication.zig");
 const raft_snapshot_manager = @import("raft_snapshot_manager.zig");
 const graph_storage_adapter = @import("../storage/graph_storage_adapter.zig");
 const fle_integration = @import("../fle_integration.zig");
+const graph_layout = @import("../storage/graph_layout_lock.zig");
 
 const logging = @import("logging");
 const log = logging.scoped("raft_apply");
@@ -909,6 +910,10 @@ fn applySchemaChange(allocator: Allocator, store_opt: ?*GraphStore, sc: SchemaCh
         log.err("raft apply: schema_change received but no store registered", &.{});
         return error.StoreNotAvailable;
     };
+    // Safe under `inner_mutex`: a backup pauses the applies before it takes
+    // the layout lock.
+    const layout = graph_layout.changing();
+    defer layout.release();
 
     switch (sc.operation) {
         .create_graph => {
@@ -982,7 +987,7 @@ fn applySchemaChange(allocator: Allocator, store_opt: ?*GraphStore, sc: SchemaCh
                 // dropped, and the apply fails.
                 // SONNY-6523 (5): or the drop could not be recorded on disk;
                 // nothing was dropped either.
-                error.OutOfMemory, error.DroppedGraphNamesNotSaved => return err,
+                error.OutOfMemory, error.DroppedGraphNamesNotSaved, error.AuditLogNotKept => return err,
             };
             log.info("raft apply: dropped graph via schema_change", &.{
                 Attr.string("graph", sc.graph),

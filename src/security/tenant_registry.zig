@@ -115,6 +115,8 @@ pub const TenantRegistry = struct {
     /// or `ANY_TENANT`) that user's sessions may bind. Persisted beside the
     /// registry in `{data_dir}/tenants/bindings.jsonl`. Guarded by `mu`.
     bindings: std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)),
+    /// See `isAdministered`. Guarded by `mu`.
+    administered: bool,
 
     pub fn init(allocator: std.mem.Allocator) TenantRegistry {
         return .{
@@ -123,6 +125,7 @@ pub const TenantRegistry = struct {
             .mu = .init,
             .dir_path = null,
             .bindings = .empty,
+            .administered = false,
         };
     }
 
@@ -148,8 +151,13 @@ pub const TenantRegistry = struct {
                 return error.TenantRegistryUnavailable;
             };
             self.dir_path = dir_path;
-            try self.hydrate();
+            const known = try self.hydrate();
             try self.hydrateBindings();
+            switch (known) {
+                .never_used => {},
+                .administered => try self.dropUnregisteredBindings(),
+                .unknown => self.warnUnregisteredBindings(),
+            }
         } else {
             log.warn("tenant_registry.non_durable_no_data_dir", &.{});
         }
@@ -217,6 +225,10 @@ pub const TenantRegistry = struct {
         }
         errdefer if (owned_parent) |op| self.allocator.free(op);
 
+        const was_administered = self.administered;
+        if (!std.mem.eql(u8, tenant_id, DEFAULT_TENANT_ID)) self.administered = true;
+        errdefer self.administered = was_administered;
+
         try self.tenants.put(self.allocator, owned_id, .{
             .tenant_id = owned_id,
             .parent = owned_parent,
@@ -264,7 +276,11 @@ pub const TenantRegistry = struct {
         };
     }
 
-    /// Drop a tenant from the registry. Returns TenantNotFound if absent.
+    // CANARY: REQ=REQ-AUDIT-I-1-DROPPED-TENANT-BINDINGS; FEATURE="TenantBinding"; ASPECT=DropTakesBindings; STATUS=TESTED; TEST=tests/test_audit_access_review.zig; OWNER=security; UPDATED=2026-12-22
+    /// Drop a tenant from the registry, and every binding grant naming it (a
+    /// tenant made later under the name is another tenant). The grants leave
+    /// their file first, so a stop between the two writes leaves the tenant
+    /// registered without them. Returns TenantNotFound if absent.
     /// Note: this removes the lifecycle record only; it does NOT delete the
     /// tenant's data rows (that is a separate, heavier operation deferred here).
     ///
@@ -279,6 +295,12 @@ pub const TenantRegistry = struct {
     ///     wired: the durable registry's parent links are the source of truth
     ///     for the hierarchy, so we refuse to orphan descendants here too.
     pub fn drop(self: *TenantRegistry, tenant_id: []const u8) !void {
+        return self.dropThen(tenant_id, null);
+    }
+
+    /// `drop`, then `dropped` once the record is gone from the file too and
+    /// before a tenant can be created again under the name.
+    pub fn dropThen(self: *TenantRegistry, tenant_id: []const u8, dropped: ?*const fn (tenant_id: []const u8) void) !void {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
@@ -292,7 +314,14 @@ pub const TenantRegistry = struct {
             }
         }
 
-        const entry = self.tenants.fetchRemove(tenant_id) orelse return RegistryError.TenantNotFound;
+        if (!self.tenants.contains(tenant_id)) return RegistryError.TenantNotFound;
+        const bound = self.hasBindingTo(tenant_id);
+        if (bound) self.persistBindings(tenant_id) catch |err| {
+            self.logPersistFailed("drop_bindings", tenant_id, err);
+            return err;
+        };
+
+        const entry = self.tenants.fetchRemove(tenant_id) orelse unreachable;
         // SONNY-6567 (4): the record is freed only once the file no longer
         // has it. A write that fails puts it back (the slot `fetchRemove`
         // freed is still there) and fails the drop; it was logged and the
@@ -301,8 +330,11 @@ pub const TenantRegistry = struct {
         self.persist() catch |err| {
             self.logPersistFailed("drop", tenant_id, err);
             self.tenants.putAssumeCapacity(entry.key, entry.value);
+            if (bound) self.persistBindings(null) catch |e| self.logPersistFailed("drop_restore_bindings (its grants are gone at the next start)", tenant_id, e);
             return err;
         };
+        if (bound) self.forgetBindingsTo(tenant_id);
+        if (dropped) |hook| hook(tenant_id);
         var rec = entry.value;
         self.freeRecord(&rec);
     }
@@ -383,6 +415,18 @@ pub const TenantRegistry = struct {
         return false;
     }
 
+    /// Was a tenant other than the default ever created here, dropped since or
+    /// not? Then only registered tenants are served and granted
+    /// (`tenancy.refuseDroppingTenant`, `grantBinding`): after the last one is
+    /// dropped too. False on a server that never had one, whose clients may
+    /// name any tenant. The registry file says it: it exists only once a
+    /// tenant was created, and a `default` row carries `administered`.
+    pub fn isAdministered(self: *TenantRegistry) bool {
+        self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        return self.administered;
+    }
+
     /// Copy a tenant's record into `out` (caller-owned dupes of id/parent). The
     /// caller must free `out.tenant_id` and `out.parent` (if non-null) with
     /// `caller_allocator`. Returns TenantNotFound if absent.
@@ -442,7 +486,9 @@ pub const TenantRegistry = struct {
     /// SONNY-7102: grant `username`'s sessions the right to bind `scope` (a
     /// tenant id, or `ANY_TENANT`). Written to the file before it returns, or
     /// not granted and an error. Returns false when the grant was already
-    /// held (nothing changes).
+    /// held (nothing changes). Once tenants are administered the tenant must
+    /// be registered (`TenantNotFound`): whoever creates it later is not to
+    /// find members in it.
     pub fn grantBinding(self: *TenantRegistry, username: []const u8, scope: []const u8) !bool {
         if (!validId(username)) return RegistryError.InvalidUsername;
         if (!validBindingScope(scope)) return RegistryError.InvalidBindingScope;
@@ -452,6 +498,10 @@ pub const TenantRegistry = struct {
 
         if (self.bindings.getPtr(username)) |scopes| {
             for (scopes.items) |held| if (std.mem.eql(u8, held, scope)) return false;
+        }
+        if (self.administered and !std.mem.eql(u8, scope, ANY_TENANT)) {
+            const rec = self.tenants.get(scope) orelse return RegistryError.TenantNotFound;
+            if (!rec.active) return RegistryError.TenantDropping;
         }
         const owned_scope = try self.allocator.dupe(u8, scope);
         var scope_owned = true;
@@ -472,7 +522,7 @@ pub const TenantRegistry = struct {
         };
         scope_owned = false;
 
-        self.persistBindings() catch |err| {
+        self.persistBindings(null) catch |err| {
             self.logPersistFailed("grant_binding", scope, err);
             self.removeBindingLocked(username, scope);
             return err;
@@ -500,7 +550,7 @@ pub const TenantRegistry = struct {
         defer if (restore_user_owned) self.allocator.free(restore_user);
 
         self.removeBindingLocked(username, scope);
-        self.persistBindings() catch |err| {
+        self.persistBindings(null) catch |err| {
             self.logPersistFailed("revoke_binding", scope, err);
             const gop = self.bindings.getOrPut(self.allocator, restore_user) catch return err;
             if (!gop.found_existing) {
@@ -521,7 +571,7 @@ pub const TenantRegistry = struct {
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
         const entry = self.bindings.fetchRemove(username) orelse return 0;
-        self.persistBindings() catch |err| {
+        self.persistBindings(null) catch |err| {
             self.logPersistFailed("revoke_all_bindings", username, err);
             self.bindings.putAssumeCapacity(entry.key, entry.value);
             return err;
@@ -532,6 +582,23 @@ pub const TenantRegistry = struct {
         scopes.deinit(self.allocator);
         self.allocator.free(entry.key);
         return n;
+    }
+
+    /// I-3: at startup, take back the grants of users that are no longer
+    /// stored (removed by a version, or a run, that left them), so a user
+    /// made later under the name does not hold them. Returns how many users.
+    pub fn retainBindingUsers(self: *TenantRegistry, ctx: anytype, comptime exists: fn (@TypeOf(ctx), []const u8) bool) !usize {
+        const grants = try self.listBindings(self.allocator);
+        defer freeGrants(self.allocator, grants);
+        var removed: usize = 0;
+        for (grants) |g| {
+            if (exists(ctx, g.username)) continue;
+            // 0: an earlier grant of the same user took them all.
+            if (try self.revokeAllBindings(g.username) == 0) continue;
+            log.warn("tenant_registry.unknown_user_bindings_removed", &.{Attr.string("username", g.username)});
+            removed += 1;
+        }
+        return removed;
     }
 
     /// SONNY-7102: the scopes `username` holds, copied with `caller_allocator`
@@ -631,6 +698,68 @@ pub const TenantRegistry = struct {
         self.allocator.free(entry.key);
     }
 
+    fn hasBindingTo(self: *TenantRegistry, scope: []const u8) bool {
+        var it = self.bindings.valueIterator();
+        while (it.next()) |scopes| {
+            for (scopes.items) |held| if (std.mem.eql(u8, held, scope)) return true;
+        }
+        return false;
+    }
+
+    /// Take `scope` out of every user's grants. A user left with none keeps
+    /// an empty list. Caller holds `mu`.
+    fn forgetBindingsTo(self: *TenantRegistry, scope: []const u8) void {
+        var it = self.bindings.valueIterator();
+        while (it.next()) |scopes| {
+            for (scopes.items, 0..) |held, i| if (std.mem.eql(u8, held, scope)) {
+                self.allocator.free(scopes.orderedRemove(i));
+                break;
+            };
+        }
+    }
+
+    /// At startup: remove the grants naming a tenant that is not registered.
+    /// A version whose drop left them, or a stop between a drop's two
+    /// writes, must not hand a tenant made later under the name its members.
+    fn dropUnregisteredBindings(self: *TenantRegistry) !void {
+        var removed: usize = 0;
+        var it = self.bindings.iterator();
+        while (it.next()) |entry| {
+            const scopes = entry.value_ptr;
+            var i: usize = 0;
+            while (i < scopes.items.len) {
+                const scope = scopes.items[i];
+                if (std.mem.eql(u8, scope, ANY_TENANT) or self.tenants.contains(scope)) {
+                    i += 1;
+                    continue;
+                }
+                log.warn("tenant_registry.unregistered_binding_removed", &.{
+                    Attr.string("username", entry.key_ptr.*),
+                    Attr.string("tenant", scope),
+                });
+                self.allocator.free(scopes.orderedRemove(i));
+                removed += 1;
+            }
+        }
+        if (removed > 0) try self.persistBindings(null);
+    }
+
+    // CANARY: REQ=REQ-AUDIT-ACCESS-UPGRADE-BINDINGS; FEATURE="TenantRegistry"; ASPECT=UnknownKeepsBindings; STATUS=TESTED; TEST=tests/test_audit_access_records_unit.zig; OWNER=security; UPDATED=2026-12-22
+    /// `.unknown` at startup: a strict server may bind its users to tenants
+    /// nobody registered, so a grant that names one is kept, and reported: if
+    /// its tenant was dropped, creating it again would let the user in.
+    fn warnUnregisteredBindings(self: *TenantRegistry) void {
+        var it = self.bindings.iterator();
+        while (it.next()) |entry| for (entry.value_ptr.items) |scope| {
+            if (std.mem.eql(u8, scope, ANY_TENANT) or self.tenants.contains(scope)) continue;
+            log.warn("tenant_registry.unregistered_binding_kept", &.{
+                Attr.string("username", entry.key_ptr.*),
+                Attr.string("tenant", scope),
+                Attr.string("hint", "revoke it with geode.tenant.revoke before you create a tenant of this name, unless the user belongs to it"),
+            });
+        };
+    }
+
     // ── Persistence ───────────────────────────────────────────────────────
 
     /// Atomically rewrite the on-disk registry from the in-memory map. No-op
@@ -663,6 +792,9 @@ pub const TenantRegistry = struct {
             } else {
                 try w.writeAll(",\"has_quota\":false");
             }
+            if (std.mem.eql(u8, rec.tenant_id, DEFAULT_TENANT_ID)) {
+                try w.writeAll(if (self.administered) ",\"administered\":true" else ",\"administered\":false");
+            }
             try w.writeAll("}\n");
         }
 
@@ -687,9 +819,11 @@ pub const TenantRegistry = struct {
 
     /// Load persisted tenants from disk into the in-memory map. No-op when
     /// non-durable or the file is missing. Called once at init (no lock needed —
-    /// init runs before the registry is published).
-    fn hydrate(self: *TenantRegistry) !void {
-        const dir_path = self.dir_path orelse return;
+    /// init runs before the registry is published). Sets `administered`.
+    /// `.unknown`: only a `default` row, written before `administered` was:
+    /// other tenants may have been dropped or never made.
+    fn hydrate(self: *TenantRegistry) !enum { never_used, administered, unknown } {
+        const dir_path = self.dir_path orelse return .never_used;
         const final_path = try std.fmt.allocPrint(self.allocator, "{s}/registry.jsonl", .{dir_path});
         defer self.allocator.free(final_path);
 
@@ -699,7 +833,7 @@ pub const TenantRegistry = struct {
             self.allocator,
             std.Io.Limit.limited(16 * 1024 * 1024),
         ) catch |err| switch (err) {
-            error.FileNotFound => return,
+            error.FileNotFound => return .never_used,
             else => {
                 // SONNY-6346: an unreadable registry is an error, not an
                 // empty one.
@@ -716,6 +850,7 @@ pub const TenantRegistry = struct {
         // tenant was silently gone. The file is rewritten whole on every
         // change (temp file + rename), so a bad line is corruption.
         var hydrated: usize = 0;
+        var default_marker: ?bool = null;
         var line_no: usize = 0;
         var line_it = std.mem.splitScalar(u8, data, '\n');
         while (line_it.next()) |line| {
@@ -776,6 +911,12 @@ pub const TenantRegistry = struct {
                 }
             }
 
+            if (std.mem.eql(u8, owned_id, DEFAULT_TENANT_ID)) {
+                if (obj.get("administered")) |v| if (v == .bool) {
+                    default_marker = v.bool;
+                };
+            } else self.administered = true;
+
             try self.tenants.put(self.allocator, owned_id, rec);
             hydrated += 1;
         }
@@ -783,13 +924,17 @@ pub const TenantRegistry = struct {
         if (hydrated > 0) {
             log.info("tenant_registry.hydrated", &.{Attr.int("count", @intCast(hydrated))});
         }
+        if (hydrated == 0 or (default_marker orelse false)) self.administered = true;
+        if (self.administered) return .administered;
+        return if (default_marker == null) .unknown else .never_used;
     }
 
     /// SONNY-7102: atomically rewrite `{dir}/bindings.jsonl` (one
     /// `{"username":...,"scope":...}` per grant) from the in-memory map. Both
     /// strings passed `validId` / `validBindingScope`, so neither needs JSON
-    /// escaping. No-op when non-durable. Caller must hold `mu`.
-    fn persistBindings(self: *TenantRegistry) !void {
+    /// escaping. Leaves out the grants naming `without` (a tenant being
+    /// dropped). No-op when non-durable. Caller must hold `mu`.
+    fn persistBindings(self: *TenantRegistry, without: ?[]const u8) !void {
         const dir_path = self.dir_path orelse return;
 
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
@@ -798,6 +943,7 @@ pub const TenantRegistry = struct {
         var it = self.bindings.iterator();
         while (it.next()) |entry| {
             for (entry.value_ptr.items) |scope| {
+                if (without) |gone| if (std.mem.eql(u8, scope, gone)) continue;
                 try w.print("{{\"username\":\"{s}\",\"scope\":\"{s}\"}}\n", .{ entry.key_ptr.*, scope });
             }
         }

@@ -14,6 +14,7 @@ fn tmpDirRealpathAlloc(allocator: std.mem.Allocator, tmp_sub_path: []const u8) !
 
 // Import from parent execution module
 const execution = @import("../execution.zig");
+const value_utilities = @import("value_utilities.zig");
 const ExecutionResult = execution.ExecutionResult;
 const ExecutionContext = execution.ExecutionContext;
 
@@ -29,6 +30,7 @@ pub const executeCallProcedure = procedure_registry.executeCallProcedure;
 
 /// SONNY-6561: the CDC frames' answers, one implementation for QUIC and gRPC.
 pub const CdcRefusal = procedure_registry.CdcRefusal;
+pub const PASSWORD_RESET_MESSAGE = procedure_registry.PASSWORD_RESET_MESSAGE;
 pub const cdcDiagnosticsAnswer = procedure_registry.cdcDiagnosticsAnswer;
 pub const cdcControlAnswer = procedure_registry.cdcControlAnswer;
 pub const CdcActor = procedure_registry.CdcActor;
@@ -106,7 +108,11 @@ pub fn executeCallStatement(allocator: std.mem.Allocator, call_stmt: ast.CallSta
         defer session.deinit();
         const prev_store = graph_store.pushActiveQueryReadStore(session.store());
         defer graph_store.popActiveQueryReadStore(prev_store);
-        return try executeCallUnsnapshotted(allocator, call_stmt, context);
+        var result = try executeCallUnsnapshotted(allocator, call_stmt, context);
+        errdefer result.deinit(allocator);
+        // RD-5: the snapshot its rows may point into ends here.
+        try value_utilities.ownResult(allocator, &result);
+        return result;
     }
 
     return try executeCallUnsnapshotted(allocator, call_stmt, context);

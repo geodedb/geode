@@ -977,10 +977,15 @@ pub const BeginRequest = struct {
 pub const BeginResponse = struct {
     session_id: []const u8 = "",
     tx_id: []const u8 = "",
+    /// Why no transaction was begun, with an empty `tx_id` (25001: one is
+    /// open; 25P02: the last one failed and is not ended or not undone yet).
+    /// Older clients ignore it.
+    @"error": ?Error = null,
 
     pub const _desc_table = .{
         .session_id = fd(1, .{ .scalar = .string }),
         .tx_id = fd(2, .{ .scalar = .string }),
+        .@"error" = fd(3, .{ .submessage = {} }),
     };
 
     pub fn deinit(self: *BeginResponse, allocator: std.mem.Allocator) void {
@@ -1270,11 +1275,14 @@ pub const BackupRequest = struct {
     backup_type: []const u8 = "",
     session_id: []const u8 = "",
     compress: bool = false,
+    /// Back up damaged graphs too, as they are; refused otherwise.
+    allow_damaged: bool = false,
 
     pub const _desc_table = .{
         .backup_type = fd(1, .{ .scalar = .string }),
         .session_id = fd(2, .{ .scalar = .string }),
         .compress = fd(3, .{ .scalar = .bool }),
+        .allow_damaged = fd(4, .{ .scalar = .bool }),
     };
 
     pub fn deinit(self: *BackupRequest, allocator: std.mem.Allocator) void {

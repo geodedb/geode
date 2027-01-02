@@ -240,9 +240,8 @@ services.geode = {
   # local files written by `geode backup create`; SONNY-6290). Schedule that
   # command yourself and copy the file with your own tool.
 
-  # No CDC option: the module has none, and a server captures no changes
-  # (SONNY-6570; change capture is SONNY-6572). GEODE_CDC_ENABLE=1 starts the
-  # CDC engine, which nothing feeds.
+  # No CDC option: the module has none. GEODE_CDC_ENABLE=1 captures committed
+  # changes on a standalone server; a cluster member does not start with it.
 
   # Monitoring and metrics
   monitoring = {
@@ -660,7 +659,7 @@ spec:
           name: geode-config
       - name: geode-logs
         emptyDir: {}
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 300
 
 ---
 # geode-service.yml

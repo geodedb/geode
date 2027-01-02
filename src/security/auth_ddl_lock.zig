@@ -40,6 +40,7 @@
 // the owning thread only counts.
 
 const std = @import("std");
+const poll_lock = @import("../storage/poll_lock.zig");
 
 const lock_io = std.Io.Threaded.global_single_threaded.io();
 
@@ -53,6 +54,14 @@ pub fn acquire() Guard {
     return .{};
 }
 
+/// `acquire`, or null when the lock is not free by `deadline_ns`
+/// (`poll_lock.now`): for a caller that holds locks which come after this one.
+pub fn tryAcquireUntil(deadline_ns: u64) ?Guard {
+    if (depth == 0 and !poll_lock.mutex(&mutex, deadline_ns)) return null;
+    depth += 1;
+    return .{};
+}
+
 pub const Guard = struct {
     pub fn release(_: Guard) void {
         std.debug.assert(depth > 0);
@@ -60,6 +69,17 @@ pub const Guard = struct {
         if (depth == 0) mutex.unlock(lock_io);
     }
 };
+
+// CANARY: REQ=REQ-AUDIT-SECWC-CONFLICT-CLEAN; FEATURE="GQL Auth DDL Persistence"; ASPECT=MissingCheckRefused; STATUS=TESTED; TEST=tests/test_audit_security_check_installed.zig; OWNER=security; UPDATED=2026-12-24
+/// Refuse a security change, before it changes anything, with `check`: the
+/// one the server installs together with the persistence of the change
+/// (`StorageAdapter.refuseBusySecurityGraph`). Without one the change is
+/// refused. Only a test build goes on without it.
+pub fn refuseBusy(check: ?*const fn () anyerror!void) !void {
+    if (check) |f| return f();
+    if (@import("builtin").is_test) return;
+    return error.SecurityCheckNotInstalled;
+}
 
 /// Whether the calling thread holds the lock (tests, assertions).
 pub fn heldByThisThread() bool {

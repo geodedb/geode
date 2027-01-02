@@ -6,6 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const geode = @import("geode");
 const ast = geode.ast;
+const countSteps = @import("document.zig").countSteps;
 
 pub const SemanticError = struct {
     message: []const u8,
@@ -94,7 +95,9 @@ pub const Scope = struct {
     }
 
     pub fn clear(self: *Scope) void {
-        self.bindings.clearRetainingCapacity();
+        // Clearing costs as much as the capacity: one large statement must not
+        // make every later one pay.
+        if (self.bindings.capacity() > 1024) self.bindings.clearAndFree() else self.bindings.clearRetainingCapacity();
     }
 };
 
@@ -218,6 +221,9 @@ fn inferType(expr: ast.Expr) InferredType {
     };
 }
 
+/// 1000 labels used once and 1000 used more often.
+const max_label_comparisons = 1_000_000;
+
 pub const SemanticAnalyzer = struct {
     allocator: Allocator,
     errors: std.ArrayList(SemanticError),
@@ -259,7 +265,20 @@ pub const SemanticAnalyzer = struct {
 
     /// Check for potential label typos by finding labels that appear only once
     /// and are very similar to other labels that appear multiple times.
+    ///
+    /// Every label used once is compared with every one used more often, so a
+    /// text with very many gets hints for as many as `max_label_comparisons`
+    /// reach.
     fn checkLabelTypos(self: *SemanticAnalyzer) !void {
+        var comparisons: usize = 0;
+        defer countSteps(comparisons);
+        var common: std.ArrayList([]const u8) = .empty;
+        defer common.deinit(self.allocator);
+        var all = self.labels.iterator();
+        while (all.next()) |entry| {
+            if (entry.value_ptr.* > 1) try common.append(self.allocator, entry.key_ptr.*);
+        }
+
         var it = self.labels.iterator();
         while (it.next()) |entry| {
             const label = entry.key_ptr.*;
@@ -268,33 +287,26 @@ pub const SemanticAnalyzer = struct {
             // Labels used only once might be typos
             if (count == 1) {
                 // Check if there's a similar label with more uses
-                var it2 = self.labels.iterator();
-                while (it2.next()) |entry2| {
-                    const other_label = entry2.key_ptr.*;
-                    const other_count = entry2.value_ptr.*;
+                for (common.items) |other_label| {
+                    if (comparisons == max_label_comparisons) return;
+                    comparisons += 1;
 
-                    // Skip self-comparison
-                    if (std.mem.eql(u8, label, other_label)) continue;
+                    // Skip if the labels only differ by trailing numbers (e.g., Person1 vs Person)
+                    // This is a common pattern for intentionally distinct labels
+                    if (isNumericSuffixVariant(label, other_label)) continue;
 
-                    // Check if the other label is more commonly used
-                    if (other_count > 1) {
-                        // Skip if the labels only differ by trailing numbers (e.g., Person1 vs Person)
-                        // This is a common pattern for intentionally distinct labels
-                        if (isNumericSuffixVariant(label, other_label)) continue;
+                    // Skip if they only differ by trailing single letter/number suffix
+                    // e.g., KNOWS_IN_A vs KNOWS_IN_B, or NodeA vs NodeB
+                    if (isSuffixVariant(label, other_label)) continue;
 
-                        // Skip if they only differ by trailing single letter/number suffix
-                        // e.g., KNOWS_IN_A vs KNOWS_IN_B, or NodeA vs NodeB
-                        if (isSuffixVariant(label, other_label)) continue;
+                    // Calculate edit distance
+                    const distance = levenshteinDistance(label, other_label);
 
-                        // Calculate edit distance
-                        const distance = levenshteinDistance(label, other_label);
-
-                        // If very similar (edit distance 1-2), warn about potential typo
-                        // But only if they're not suffix variants (already checked above)
-                        if (distance > 0 and distance <= 2 and label.len >= 4) {
-                            try self.addError("Label '{s}' is similar to '{s}' - possible typo?", .{ label, other_label }, 0, 0);
-                            break; // Only report one potential match per label
-                        }
+                    // If very similar (edit distance 1-2), warn about potential typo
+                    // But only if they're not suffix variants (already checked above)
+                    if (distance > 0 and distance <= 2 and label.len >= 4) {
+                        try self.addError("Label '{s}' is similar to '{s}' - possible typo?", .{ label, other_label }, 0, 0);
+                        break; // Only report one potential match per label
                     }
                 }
             }

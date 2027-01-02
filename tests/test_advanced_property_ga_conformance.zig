@@ -495,7 +495,7 @@ test "ga protocol extended lists and arrays project through the wire boundary" {
     }
 
     var dyn_array = try arrays.DynamicArray.fromInts(allocator, &[_]i64{ 4, 5, 6 });
-    defer dyn_array.deinit();
+    defer dyn_array.deinit(allocator);
     const array_value = Value{ .ExtValue = .{ .Array = dyn_array } };
     var proto_array_bytes = try proto_util.valueToProto(allocator, array_value);
     defer proto_array_bytes.deinit(allocator);

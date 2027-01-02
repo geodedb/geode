@@ -220,7 +220,9 @@ test "SONNY-6300 (3) a staged restore of 700 files makes them durable after writ
 
     const target = try join(allocator, root.path(), "restored");
     defer allocator.free(target);
-    var staged = try backup.stageRestore(allocator, decoded.archive, target);
+    var opened = try backup.openBackupFile(allocator, bpath, null, target);
+    defer opened.deinit();
+    var staged = try backup.stageRestore(allocator, &opened, target);
     defer staged.deinit();
     try staged.commit();
 

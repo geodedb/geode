@@ -193,7 +193,9 @@ Since SONNY-7102 three of them are true:
   session's HELLO tenant (QUIC and gRPC) is bound only as the authenticated
   principal's tenant-binding grants allow. Grants are durable, admin_tenant
   only and audited: `CALL geode.tenant.grant(user, scope)`,
-  `geode.tenant.revoke(user, scope)`, `geode.tenant.grants([user])`; a scope
+  `geode.tenant.revoke(user, scope)`, `geode.tenant.grants([user])`; once a
+  tenant has been created on the server, a grant names a registered tenant
+  (42704 otherwise) and goes when the tenant is dropped; a scope
   is a tenant id or `'*'` (any tenant: a service principal such as Lanning's,
   which opens one connection per tenant). A user with one granted tenant is
   bound to it without naming it; a claim no grant covers refuses the HELLO;
@@ -263,7 +265,10 @@ behavior.
   event carries its tenant (the tenant tag of the node or edge, never the
   session's claim) and its graph. Inside an explicit transaction the events
   wait for COMMIT; ROLLBACK drops them and ROLLBACK TO SAVEPOINT drops those
-  it undid. The newest `GEODE_CDC_STREAM_RETAIN` events (100000) are kept.
+  it undid. A dropped graph gives one `delete` event of entity type `graph`
+  per tenant with data in it. The newest `GEODE_CDC_STREAM_RETAIN` events
+  (100000) are kept, and a resume from a position the stream cannot continue
+  from is refused (55000 `CdcResumeGap`).
 - Consumers are bound to the session's verified tenant (the tenant
   `tenant_binding_server_verified` bound at HELLO):
   `CALL cdc.subscribe()` yields the session's `tenant` and a `resume_token`;
@@ -281,7 +286,9 @@ behavior.
   reads every tenant's rows.
 - Not covered: the engine's sinks do not receive the tenant events (none
   can be configured from a session), and changes not made by a statement
-  (a backup restore, a replica applying the leader's log) are not captured.
+  (a backup restore, a tenant drop's cascade) are not captured. A cluster
+  member refuses CDC (0A000 `CdcUnavailableInCluster`), because a replica
+  applying the leader's log captures nothing.
 - Evidence: `zig build test-sonny7111-cdc-tenant-binding`.
 
 `cdc_ordered_resumable` and `cdc_backpressure_dlq_observable` remain false.

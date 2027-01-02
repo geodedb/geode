@@ -50,6 +50,7 @@ const fle_admin = @import("fle_admin.zig");
 /// SONNY-6561: the CDC_DIAGNOSTICS / CDC_CONTROL frames, answered the same on
 /// every transport.
 pub const CdcRefusal = storage_dispatch.CdcRefusal;
+pub const PASSWORD_RESET_MESSAGE = storage_dispatch.PASSWORD_RESET_MESSAGE;
 pub const cdcDiagnosticsAnswer = storage_dispatch.cdcDiagnosticsAnswer;
 pub const cdcControlAnswer = storage_dispatch.cdcControlAnswer;
 pub const CdcActor = storage_dispatch.CdcActor;

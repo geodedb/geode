@@ -151,8 +151,9 @@ pub const AtomicWriter = struct {
     pub fn finish(self: *AtomicWriter, version: u32, checkpoint_epoch: u64, covered_lsn: u64) !void {
         std.debug.assert(!self.finished);
         const io = ioNow();
+        var closed = false;
         errdefer {
-            self.file.close(io);
+            if (!closed) self.file.close(io); // a failed rename comes after the close
             self.dir.deleteFile(io, self.tmp_name) catch {};
             self.allocator.free(self.buf);
             self.finished = true;
@@ -163,6 +164,7 @@ pub const AtomicWriter = struct {
         try self.file.writePositionalAll(io, &hdr, 0);
         try self.file.sync(io);
         self.file.close(io);
+        closed = true;
         try self.dir.rename(self.tmp_name, self.dir, self.final_name, io);
         self.allocator.free(self.buf);
         self.finished = true;
@@ -282,8 +284,38 @@ pub fn load(dir: std.Io.Dir, name: []const u8, magic: [8]u8, version: u32) ?Load
 /// 9b2d42eb hazard class).
 pub fn deleteFiles(dir: std.Io.Dir, final_name: []const u8, tmp_name: []const u8) void {
     const io = ioNow();
-    dir.deleteFile(io, final_name) catch {};
-    dir.deleteFile(io, tmp_name) catch {};
+    for ([_][]const u8{ final_name, tmp_name }) |name| dir.deleteFile(io, name) catch |err| switch (err) {
+        error.FileNotFound => {},
+        // error-policy: B — a stale snapshot stays, or the values in it do.
+        else => std.log.scoped(.hydration_snapshot).warn("{s} could not be removed: {s}", .{ name, @errorName(err) }),
+    };
+}
+
+/// The merge-index snapshot, the one hydration snapshot that holds property
+/// values (in plaintext).
+pub const MERGE_FILE = "hydration_merge.snap";
+pub const MERGE_TMP = "hydration_merge.snap.tmp";
+
+/// Held while a merge-index snapshot is written, and while one is removed for
+/// a scrub: a writer that read its values before the scrub cannot publish them
+/// after it. The holder waits for no graph lock.
+pub var merge_file_mutex: std.Io.Mutex = .init;
+
+// CANARY: REQ=REQ-AUDIT-SR2-VALUE-SNAPSHOTS; FEATURE="FieldLevelEncryption"; ASPECT=ScrubRemovesValueSnapshot; STATUS=TESTED; TEST=tests/test_audit_fle_types_labels.zig; OWNER=security; UPDATED=2026-12-22
+/// Audit SR-2: remove the graph's merge-index snapshot, durably. Unlike
+/// `deleteFiles` a failure is an error; a missing file is not. Without it the
+/// next open rebuilds the index from the engine. Caller holds
+/// `merge_file_mutex`.
+pub fn removeMergeFiles(graph_dir_path: []const u8) !void {
+    const io = ioNow();
+    // `.iterate`: a real directory fd, which fsync needs.
+    var dir = try std.Io.Dir.cwd().openDir(io, graph_dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    for ([_][]const u8{ MERGE_FILE, MERGE_TMP }) |name| {
+        dir.deleteFile(io, name) catch |err| if (err != error.FileNotFound) return err;
+    }
+    const dir_file = std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+    try dir_file.sync(io);
 }
 
 /// Bounds-checked little-endian payload reader. Any overrun surfaces as

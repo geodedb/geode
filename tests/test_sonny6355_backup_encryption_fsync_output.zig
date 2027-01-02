@@ -257,14 +257,19 @@ test "SONNY-6355 (2) createFullBackup and the metadata log are synced before the
     defer allocator.free(src);
     var bad: usize = 0;
     const create = fnBody(src, "pub fn createFullBackup(self: *BackupManager)") orelse return error.MissingFunction;
-    if (std.mem.indexOf(u8, create, ".sync = true") == null) {
+    const write = fnBody(src, "fn writeFullBackupInner(self: *BackupManager") orelse return error.MissingFunction;
+    const synced = std.mem.indexOf(u8, write, "file.sync(");
+    const renamed = std.mem.indexOf(u8, write, "cwd.rename(") orelse return error.MissingRename;
+    if (std.mem.indexOf(u8, create, "self.writeFullBackup(") == null or synced == null or synced.? > renamed) {
         bad += 1;
         std.debug.print("SONNY-6355 (2): createFullBackup writes the server's backup without syncing it\n", .{});
     }
-    const meta = fnBody(src, "fn writeMetadata(self: *BackupManager)") orelse return error.MissingFunction;
+    const list_src = try readRepoFile(allocator, "src/storage/backup_registry.zig");
+    defer allocator.free(list_src);
+    const meta = fnBody(list_src, "pub fn update(self: *Lock,") orelse return error.MissingFunction;
     if (std.mem.indexOf(u8, meta, ".sync(") == null) {
         bad += 1;
-        std.debug.print("SONNY-6355 (2): writeMetadata writes metadata.json without syncing it\n", .{});
+        std.debug.print("SONNY-6355 (2): Lock.update writes metadata.json without syncing it\n", .{});
     }
     try testing.expectEqual(@as(usize, 0), bad);
 }

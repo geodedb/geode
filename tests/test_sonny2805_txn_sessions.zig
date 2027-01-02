@@ -9,7 +9,7 @@
 //   id 0 to mean every entry: it undid another session's uncommitted change,
 //   which that session then "committed".
 // - R8-D: `COMMIT; START TRANSACTION; ...` in one request left the handler
-//   with no transaction (updateTxnStateFromProgram stopped at the COMMIT)
+//   with no transaction (noteProgram stopped at the COMMIT)
 //   while the executor had begun one. The next change of another graph
 //   escaped the one-graph rule, the client's ROLLBACK did nothing, and the
 //   entries stayed in the log.
@@ -687,9 +687,11 @@ fn readSource(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 test "SONNY-2799: the QUIC handler serves each message in its session's transaction, and audits the graph a request ran on (source text)" {
     const src = try readSource(testing.allocator, "src/server/quic_connection_handler.zig");
     defer testing.allocator.free(src);
-    try testing.expect(std.mem.indexOf(u8, src, "const txn_scope = state.enterSessionTxn();\n    defer state.leaveSessionTxn(txn_scope);") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "const txn_scope = state.enterRequest();\n    defer state.leaveRequest(txn_scope);") != null);
     // The audit logger was picked by `state.current_graph`, the copy synced
     // after a request: the graph of the request before.
     try testing.expectEqual(@as(usize, 0), std.mem.count(u8, src, "auditQueryExecution(state,"));
+    // One record per statement now, on the graph the program runs on.
+    try testing.expect(std.mem.indexOf(u8, src, "audited.parsed(&parse_result.program, &stmt_plan, lock_graph, query_graph_name, homeGraphName(state));") != null);
     try testing.expect(std.mem.indexOf(u8, src, "const graph_name = state.current_graph orelse graph_store.DEFAULT_GRAPH_NAME;\n    const adapter = graph_store.getGlobalAdapter() orelse return null;") == null);
 }

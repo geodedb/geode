@@ -15,6 +15,8 @@ pub const DeriveArgs = struct {
     tenant_id: ?[]const u8,
     active_graph: ?[]const u8,
     auth_version: u64,
+    /// The account logged in to (0: not known).
+    account_id: u64 = 0,
     auth_method: authn.AuthMethod,
     source: principal_mod.PrincipalSource,
 
@@ -28,7 +30,7 @@ pub const DeriveArgs = struct {
 
 pub fn derivePrincipal(args: DeriveArgs) principal_mod.Principal {
     return .{
-        .user_id = null,
+        .user_id = if (args.account_id == 0) null else args.account_id,
         .username = args.username,
         .session_id = args.session_id,
         .tenant_id = args.tenant_id,

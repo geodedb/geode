@@ -83,6 +83,7 @@ fn plantHasRoleEdge(
 
     const user_labels = [_][]const u8{"User"};
     const uid = try store.createNodeWithGraph(&user_labels, SECURITY_GRAPH);
+    try store.setNodeProperty(uid, "id", .{ .Int = 1 });
     try store.setNodeProperty(uid, "username", .{ .String = username });
 
     const role_labels = [_][]const u8{"Role"};

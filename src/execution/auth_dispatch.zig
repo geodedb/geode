@@ -69,7 +69,7 @@ const Value = value_types.Value;
 
 const user_mgmt = @import("../security/user_management.zig");
 const geode_auth = @import("geode_auth");
-const auth_ddl_lock = @import("../security/auth_ddl_lock.zig");
+const request_check = @import("../security/request_check.zig");
 // SONNY-6586: the grant rule offline `geode grant` applies too.
 const graph_grant_rules = @import("../security/graph_grant_rules.zig");
 const mfa_mod = @import("mfa");
@@ -180,13 +180,56 @@ pub const GrantPersistCallbacks = struct {
     /// SONNY-1333: the user's stored grants, for SHOW GRANTS. The caller
     /// frees them with `freeGrantEntries`.
     list_fn: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, user_id: u64) anyerror![]GrantEntry = null,
+    /// DROP GRAPH: remove the graph's grants, live and stored, and what the
+    /// policies say of it. An error: some are still stored; call it again.
+    forget_graph_fn: ?*const fn (ctx: ?*anyopaque, graph_name: []const u8) anyerror!void = null,
+    /// `geode.tenant.drop`: take the tenant's name out of the policies that
+    /// give access, live and stored.
+    forget_tenant_fn: ?*const fn (ctx: ?*anyopaque, tenant: []const u8) anyerror!void = null,
 };
+
+/// M-3: `tenant` is being dropped; a later tenant of the name is another one.
+pub fn forgetTenant(tenant: []const u8) error{TenantAccessNotRemoved}!void {
+    const f = g_grant_persist.forget_tenant_fn orelse return;
+    f(g_grant_persist.ctx, tenant) catch |err| {
+        log.err("geode.tenant.drop: the policies that name the tenant could not all be changed; the tenant is not dropped", &.{ Attr.string("tenant", tenant), Attr.string("error", @errorName(err)) });
+        return error.TenantAccessNotRemoved;
+    };
+}
+
+/// The access records of `graph_name` go with the graph (DROP GRAPH).
+pub fn forgetGraph(graph_name: []const u8) error{GraphAccessNotRemoved}!void {
+    const f = g_grant_persist.forget_graph_fn orelse return;
+    f(g_grant_persist.ctx, graph_name) catch |err| {
+        log.err("DROP GRAPH: the grants and policies of the dropped graph could not all be removed", &.{ Attr.string("graph", graph_name), Attr.string("error", @errorName(err)) });
+        return error.GraphAccessNotRemoved;
+    };
+}
+
+// CANARY: REQ=REQ-AUDIT-I-2-FORGET-PENDING; FEATURE="GQL Auth DDL"; ASPECT=FinishDrop; STATUS=TESTED; TEST=tests/test_audit_access_records_unit.zig; OWNER=security; UPDATED=2026-12-23
+/// I-2: the graph DROP GRAPH just dropped, or one whose drop could not finish
+/// this (`GraphStore.finish_drop_hook`, before the name is created again).
+/// Under `auth_ddl_lock`, so that only one does it: a second one would take
+/// what was given for the next graph of the name.
+pub fn finishDrop(graph_name: []const u8) error{GraphAccessNotRemoved}!void {
+    const adapter = @import("../graph_store.zig").getGlobalAdapter() orelse return forgetGraph(graph_name);
+    if (g_grant_persist.forget_graph_fn == null) return;
+    const guard = @import("../security/auth_ddl_lock.zig").acquire();
+    defer guard.release();
+    if (!adapter.dropUnfinished(graph_name)) return;
+    try forgetGraph(graph_name);
+    adapter.clearForgetPending(graph_name) catch |err| {
+        log.err("DROP GRAPH: the grants and policies of the dropped graph are removed, but that could not be recorded", &.{ Attr.string("graph", graph_name), Attr.string("error", @errorName(err)) });
+        return error.GraphAccessNotRemoved;
+    };
+}
 
 /// One stored per-graph grant (SONNY-1333, SHOW GRANTS).
 pub const GrantEntry = struct {
     graph_name: []const u8,
     /// 0=read, 1=write, 2=schema
     action: u8,
+    in_force: bool = true,
 };
 
 /// `GrantEntry`s for stored grant records (anything with `getGraphName()`
@@ -199,7 +242,7 @@ pub fn grantEntriesFrom(allocator: std.mem.Allocator, records: anytype) ![]Grant
         allocator.free(out);
     }
     for (records, 0..) |*r, i| {
-        out[i] = .{ .graph_name = try allocator.dupe(u8, r.getGraphName()), .action = r.action };
+        out[i] = .{ .graph_name = try allocator.dupe(u8, r.getGraphName()), .action = r.action, .in_force = r.in_force };
         made = i + 1;
     }
     return out;
@@ -724,35 +767,107 @@ pub fn execute(
         // __geode_security graph with no Raft slice — an ungated mutation
         // creates users/roles/grants on exactly ONE node (a security-relevant
         // divergence). Reads (user_list/role_list/user_show/...) stay open.
-        // Covers the direct CALL geode.auth.* route; the auth DDL route
-        // (admin_ddl.zig) gates at its own entry points and double-fires here
-        // via callAuthProcedure — identical error, harmless.
+        // Covers the direct CALL geode.auth.* route and the auth DDL
+        // (admin_ddl.zig), which runs through callAuthProcedure.
         // CANARY: REQ=REQ-DIST-CLUSTER-FAILCLOSED-UNREPLICATED; FEATURE="DistributedCluster"; ASPECT=GateAuthProcedures; STATUS=TESTED; TEST=tests/test_cluster_replicable_mutations.zig; OWNER=distributed; UPDATED=2026-06-10
-        if (!read_only_set.has(proc_name)) try cluster_mod.gateUnreplicatedWrite();
+        if (read_only_set.has(proc_name)) return try dispatch(allocator, proc_name, call_stmt, context);
 
-        // SONNY-6329: one security change at a time, its write-through and
-        // undo included (auth_ddl_lock.zig has the lock order).
-        const ddl_guard: ?auth_ddl_lock.Guard = if (read_only_set.has(proc_name)) null else auth_ddl_lock.acquire();
-        defer if (ddl_guard) |g| g.release();
-
-        if (dispatch_table.get(proc_name)) |handler| {
-            return try handler(allocator, proc_name, call_stmt, context);
-        }
-
-        // SONNY-6291: every other geode.auth.apikey_* (it answered "ok").
-        if (std.mem.startsWith(u8, proc_name, "geode.auth.apikey_")) {
-            return try handleApikeyNotSupported(allocator, proc_name, call_stmt, context);
-        }
-
-        return ExecutionError.UnknownProcedure;
+        const result = runChange(allocator, proc_name, call_stmt, context) catch |err| {
+            if (err != ExecutionError.UnknownProcedure) auditAuthChange(allocator, proc_name, call_stmt, context, @errorName(err));
+            return err;
+        };
+        auditAuthChange(allocator, proc_name, call_stmt, context, null);
+        return result;
     }
 
     return null;
 }
 
+fn runChange(allocator: std.mem.Allocator, proc_name: []const u8, call_stmt: ast.CallProcedure, context: ExecutionContext) anyerror!ExecutionResult {
+    try cluster_mod.gateUnreplicatedWrite();
+
+    // SONNY-6329: one security change at a time, its write-through and
+    // undo included (auth_ddl_lock.zig has the lock order).
+    const ddl_guard = try request_check.beginSecurityChange();
+    defer ddl_guard.release();
+    try @import("../storage/graph_storage_adapter.zig").StorageAdapter.refuseBusySecurityGraph();
+    return dispatch(allocator, proc_name, call_stmt, context);
+}
+
+fn dispatch(allocator: std.mem.Allocator, proc_name: []const u8, call_stmt: ast.CallProcedure, context: ExecutionContext) anyerror!ExecutionResult {
+    if (dispatch_table.get(proc_name)) |handler| {
+        return handler(allocator, proc_name, call_stmt, context);
+    }
+
+    // SONNY-6291: every other geode.auth.apikey_* (it answered "ok").
+    if (std.mem.startsWith(u8, proc_name, "geode.auth.apikey_")) {
+        return handleApikeyNotSupported(allocator, proc_name, call_stmt, context);
+    }
+
+    return ExecutionError.UnknownProcedure;
+}
+
+// CANARY: REQ=REQ-AUDIT-AZ-07-AUTH-CHANGE-AUDIT; FEATURE="GQL Auth DDL"; ASPECT=ActorTargetResult; STATUS=TESTED; TEST=tests/test_audit_access.zig; OWNER=security; UPDATED=2026-12-22
+/// AZ-07: the audit record of a mutating geode.auth.* call, and of the auth
+/// DDL, which runs through it: who (the session's user), on whom, and whether
+/// it succeeded. Only the arguments named here are recorded: the others hold
+/// passwords, hashes and codes.
+fn auditAuthChange(allocator: std.mem.Allocator, proc_name: []const u8, call_stmt: ast.CallProcedure, context: ExecutionContext, failure: ?[]const u8) void {
+    const audit_mod = @import("../security/audit.zig");
+    const args: []const *ast.Expr = if (call_stmt.procedure == .Call) call_stmt.procedure.Call.args else &.{};
+    const arg = struct {
+        fn at(list: []const *ast.Expr, i: usize) []const u8 {
+            if (i >= list.len or list[i].* != .String) return "";
+            return list[i].String;
+        }
+    }.at;
+    const name = proc_name["geode.auth.".len..];
+
+    var target: []const u8 = "";
+    var fields: [3]audit_mod.SecurityGraphEvent.Field = @splat(.{ "", "" });
+    if (std.mem.eql(u8, name, "grant") or std.mem.eql(u8, name, "revoke")) {
+        target = arg(args, 1);
+        fields[0] = .{ "permission", arg(args, 0) };
+        fields[1] = .{ "resource", arg(args, 2) };
+    } else if (std.mem.startsWith(u8, name, "user_") or std.mem.startsWith(u8, name, "mfa_")) {
+        target = arg(args, 0);
+        const extra: ?struct { []const u8, usize } = if (std.mem.eql(u8, name, "user_create"))
+            .{ "role", 3 }
+        else if (std.mem.eql(u8, name, "user_import"))
+            .{ "role", 4 }
+        else if (std.mem.eql(u8, name, "user_assign_role"))
+            .{ "role", 1 }
+        else if (std.mem.eql(u8, name, "user_set_attribute") or std.mem.eql(u8, name, "user_remove_attribute"))
+            .{ "attribute", 1 }
+        else
+            null;
+        if (extra) |e| fields[0] = .{ e[0], arg(args, e[1]) };
+    } else {
+        fields[0] = .{ "name", arg(args, 0) };
+    }
+    fields[2] = .{ "error", failure orelse "" };
+
+    audit_mod.logSecurityGraphEvent(allocator, .{
+        .event_type = .configuration_change,
+        .action = proc_name,
+        .user_id = if (context.principal) |p| (p.user_id orelse 0) else 0,
+        .username = context.user orelse "",
+        .target_username = target[0..@min(target.len, 256)],
+        .fields = &fields,
+        .result_failure = failure != null,
+    });
+}
+
 // ===========================================================================
 // Handler functions -- extracted from the former if-else dispatch chain.
 // ===========================================================================
+
+// CANARY: REQ=REQ-AUDIT-AZ-09-UNKNOWN-ROLE; FEATURE="GQL Auth DDL"; ASPECT=UnknownRoleRefused; STATUS=TESTED; TEST=tests/test_audit_access.zig; OWNER=security; UPDATED=2026-12-22
+/// AZ-09: the role a user is created with. One that is no string or names no
+/// built-in role is refused (22023); it used to make a "user", which reads.
+fn roleArg(expr: *const ast.Expr) error{InvalidArgs}![]const u8 {
+    return if (expr.* == .String) expr.String else error.InvalidArgs;
+}
 
 // CANARY: REQ=REQ-SONNY-6345-AUTH-RESULT-OWNERSHIP; FEATURE="GQL Auth DDL"; ASPECT=StatusRowsOwned; STATUS=TESTED; TEST=tests/test_sonny6345_auth_cli_and_grant.zig; OWNER=security; UPDATED=2026-11-12
 // SONNY-6345: this handler's result, and those of user_delete,
@@ -771,8 +886,9 @@ fn handleUserCreate(allocator: std.mem.Allocator, _: []const u8, call_stmt: ast.
         if (args.len >= 1 and args[0].* == .String) username = args[0].String;
         if (args.len >= 2 and args[1].* == .String) password = args[1].String;
         if (args.len >= 3 and args[2].* == .String) email = args[2].String;
-        if (args.len >= 4 and args[3].* == .String) role_str = args[3].String;
+        if (args.len >= 4) role_str = try roleArg(args[3]);
     }
+    const role = user_mgmt.Role.fromString(role_str) orelse return error.InvalidArgs;
 
     // GAP-0154: Handle auto-generated passwords from CLI --generate-password flag.
     // SONNY-6331: generated to meet the password policy.
@@ -786,7 +902,6 @@ fn handleUserCreate(allocator: std.mem.Allocator, _: []const u8, call_stmt: ast.
     // SONNY-6331: the password policy (user_management.createUser applies
     // it; a refusal is an error status, 22000, naming the rule). This
     // applied an older rule: 8 characters, a letter and a digit.
-    const role = user_mgmt.Role.fromString(role_str) orelse .User;
     // SONNY-6359: every failure is an error status (a duplicate 42710, a
     // reserved name 42939, a failed save 58030); the others answered 00000
     // with a status row "error: <name>".
@@ -846,13 +961,17 @@ fn handleUserImport(allocator: std.mem.Allocator, _: []const u8, call_stmt: ast.
         if (args.len >= 2 and args[1].* == .String) hash = args[1].String;
         if (args.len >= 3 and args[2].* == .String and args[2].String.len > 0) algorithm = args[2].String;
         if (args.len >= 4 and args[3].* == .String) email = args[3].String;
-        if (args.len >= 5 and args[4].* == .String and args[4].String.len > 0) role_str = args[4].String;
+        if (args.len >= 5) {
+            const given = try roleArg(args[4]);
+            if (given.len > 0) role_str = given;
+        }
     }
 
     // SONNY-6367: every refusal is an error status (an argument 22023, an
     // existing user 42710, FIPS 0A000); they answered 00000 with a status
     // row "error: <message>".
     if (username.len == 0 or hash.len == 0) return error.InvalidArgs;
+    const role = user_mgmt.Role.fromString(role_str) orelse return error.InvalidArgs;
     // Same accepted set as the offline import (user_mgmt_cli.zig).
     if (!std.mem.eql(u8, algorithm, "argon2id") and !std.mem.eql(u8, algorithm, "blake2b")) {
         return error.InvalidArgs;
@@ -863,7 +982,6 @@ fn handleUserImport(allocator: std.mem.Allocator, _: []const u8, call_stmt: ast.
     // existing principal is an account-takeover primitive.
     if (user_mgmt.getUser(username) != null) return error.UserAlreadyExists;
 
-    const role = user_mgmt.Role.fromString(role_str) orelse .User;
     user_mgmt.createUserWithHash(allocator, username, hash, email, role, false) catch |err| {
         log.warn("geode.auth.user_import failed", &.{Attr.string("error", @errorName(err))});
         // SONNY-3038: not saved, so not imported.
@@ -924,11 +1042,12 @@ fn handleUserDelete(allocator: std.mem.Allocator, proc_name: []const u8, call_st
     // Unauthenticated) and any other error answered "deleted <name>".
     // No such user: 42704 for an Admin (42501 otherwise), as the other
     // geode.auth.* procedures; DROP USER IF EXISTS answers it as a no-op.
-    user_mgmt.deleteUser(username) catch |err| {
+    const note = user_mgmt.deleteUserNoted(allocator, username) catch |err| {
         log.warn("geode.auth.user_delete failed", &.{ Attr.string("user", username), Attr.string("error", @errorName(err)) });
         if (err == error.Unauthenticated) return missingUser(allocator, proc_name, context);
         return err;
     };
+    defer if (note) |n| allocator.free(n);
     // SONNY-6608: the user's MFA enrollment goes with it (the stored one
     // with the user record); a user made again under the name is not
     // enrolled.
@@ -936,6 +1055,9 @@ fn handleUserDelete(allocator: std.mem.Allocator, proc_name: []const u8, call_st
     // SONNY-6614 / SONNY-6619: and SecurityManager's copy of the user,
     // removed entirely (it kept the dropped user, its secret and codes).
     if (g_sm_hooks.remove_user_fn) |f| f(g_sm_hooks.ctx, username);
+    // CANARY: REQ=REQ-AUDIT-AZ-05-DROPPED-ATTRIBUTES; FEATURE="GQL Auth DDL"; ASPECT=DropUserForgetsAttributes; STATUS=TESTED; TEST=tests/test_audit_access.zig; OWNER=security; UPDATED=2026-12-22
+    // AZ-05: and its attributes, which policies read.
+    user_attr_store.forgetUser(username);
     // SONNY-7102: and its tenant-binding grants (a user made again under the
     // name binds no tenant it was not granted).
     if (@import("../security/tenant_registry.zig").getGlobalRegistry()) |reg| {
@@ -945,7 +1067,7 @@ fn handleUserDelete(allocator: std.mem.Allocator, proc_name: []const u8, call_st
     columns[0] = try allocator.dupe(u8, "status");
     columns[1] = try allocator.dupe(u8, "username");
     const row = try allocator.alloc(Value, 2);
-    row[0] = Value{ .Str = try std.fmt.allocPrint(allocator, "deleted {s}", .{username}) };
+    row[0] = Value{ .Str = if (note) |n| try std.fmt.allocPrint(allocator, "deleted {s}; {s}", .{ username, n }) else try std.fmt.allocPrint(allocator, "deleted {s}", .{username}) };
     row[1] = Value{ .Str = try allocator.dupe(u8, username) };
     const rows = try allocator.alloc([]Value, 1);
     rows[0] = row;
@@ -1103,13 +1225,6 @@ fn handleUserAssignRole(allocator: std.mem.Allocator, proc_name: []const u8, cal
 // (principal_derive, gps.decide) can read the same side-table without
 // importing execution/.
 const user_attr_store = @import("user_attr_store");
-
-/// Public accessor for ABAC policy evaluation. Returns the attribute map
-/// for `username`, or null if no attributes are set. The map is owned by
-/// the side-table; callers must not free.
-pub fn getUserAttributes(username: []const u8) ?*const std.StringHashMap([]const u8) {
-    return user_attr_store.get(username);
-}
 
 fn handleUserSetAttribute(allocator: std.mem.Allocator, proc_name: []const u8, call_stmt: ast.CallProcedure, context: ExecutionContext) anyerror!ExecutionResult {
     var username: []const u8 = "";
@@ -1869,6 +1984,8 @@ fn handleGrantRevoke(allocator: std.mem.Allocator, proc_name: []const u8, call_s
             held = held or was_held;
         }
     } else persist_failure = error.NoGrantPersistence;
+    // I-2: also after a failure, which may have moved the live grants.
+    user_mgmt.notePersistentAuthMutation();
 
     if (persist_failure != null) {
         // The in-memory RBAC state may have moved; tell the LSP providers.
@@ -2008,12 +2125,15 @@ fn handleGrantList(allocator: std.mem.Allocator, proc_name: []const u8, call_stm
             const row = try allocator.alloc(Value, 3);
             row[0] = Value{ .Str = try allocator.dupe(u8, username) };
             row[1] = Value{ .Str = try allocator.dupe(u8, e.graph_name) };
-            row[2] = Value{ .Str = try allocator.dupe(u8, grantActionName(e.action)) };
+            row[2] = Value{ .Str = try std.mem.concat(allocator, u8, &.{ grantActionName(e.action), if (e.in_force) "" else not_in_force }) };
             try rows_list.append(allocator, row);
         }
     }
     return .{ .columns = columns, .rows = try rows_list.toOwnedSlice(allocator), .flags = std.ArrayList([]const u8).empty, .owns_value_memory = true };
 }
+
+/// After the privilege of a grant that gives nothing (`grantInForce`).
+pub const not_in_force = " (not in force: older than the user; GRANT it again or REVOKE it)";
 
 /// The privilege name of a stored grant action code.
 pub fn grantActionName(action: u8) []const u8 {

@@ -4,6 +4,9 @@ const std = @import("std");
 const graph_store = @import("../graph_store.zig");
 const backup = @import("storage/backup");
 const server = @import("backup_manager.zig");
+const AdminAccess = @import("admin_access.zig").AdminAccess;
+const request_check = @import("../security/request_check.zig");
+const audit = @import("../security/audit.zig");
 
 pub const State = enum { queued, running, completed, failed };
 pub const Snapshot = struct {
@@ -14,8 +17,11 @@ pub const Snapshot = struct {
     // Error names are static compiler-owned strings, never borrowed job storage.
     error_name: []const u8,
     finished_at_ms: u64,
+    /// Newer backups that were not taken, and why (`backup.restoreNewest`).
+    passed_over: []const u8 = "",
 
     pub fn deinit(self: Snapshot, allocator: std.mem.Allocator) void {
+        allocator.free(self.passed_over);
         allocator.free(self.job_id);
         allocator.free(self.restore_dir);
     }
@@ -96,7 +102,9 @@ pub const Manager = struct {
         errdefer self.allocator.free(target);
         const live = try self.allocator.dupe(u8, canonical_live);
         errdefer self.allocator.free(live);
-        job.* = .{ .manager = self, .live = live, .store = store, .id = id, .backup_dir = owned_backups, .target = target, .target_time = target_time, .pinned = retention == .synchronous_waiter };
+        var access = try AdminAccess.ofThisThread();
+        errdefer if (access) |*admin| admin.deinit();
+        job.* = .{ .manager = self, .live = live, .access = access, .store = store, .id = id, .backup_dir = owned_backups, .target = target, .target_time = target_time, .pinned = retention == .synchronous_waiter };
         // Allocate the entire acceptance response before starting work: OOM
         // must not launch a job whose id could never be returned to the caller.
         const accepted = try job.snapshot(response_allocator);
@@ -177,6 +185,8 @@ const Job = struct {
     backup_dir: []u8,
     target: []u8,
     live: []u8,
+    /// Who asked for it: it is not published for one who is gone by then.
+    access: ?AdminAccess = null,
     target_time: i64,
     thread: ?std.Thread = null,
     state: State = .queued,
@@ -184,11 +194,16 @@ const Job = struct {
     progress: backup.RestoreProgress = .{ .phase = .reading },
     error_name: []const u8 = "",
     finished_at_ms: u64 = 0,
+    passed_over: backup.PassedOver = .empty,
+    /// The backup that was restored; owned.
+    backup_name: []const u8 = "",
 
     fn snapshot(self: *const Job, allocator: std.mem.Allocator) !Snapshot {
         const id = try allocator.dupe(u8, &self.id);
         errdefer allocator.free(id);
-        return .{ .job_id = id, .restore_dir = try allocator.dupe(u8, self.target), .state = self.state, .progress = self.progress, .error_name = self.error_name, .finished_at_ms = self.finished_at_ms };
+        const passed_over = try allocator.dupe(u8, self.passed_over.items);
+        errdefer allocator.free(passed_over);
+        return .{ .job_id = id, .passed_over = passed_over, .restore_dir = try allocator.dupe(u8, self.target), .state = self.state, .progress = self.progress, .error_name = self.error_name, .finished_at_ms = self.finished_at_ms };
     }
 
     fn update(raw: *anyopaque, progress: backup.RestoreProgress) void {
@@ -201,23 +216,52 @@ const Job = struct {
     }
 
     fn restore(self: *Job) !void {
+        const prev_check = if (self.access) |*admin| request_check.install(&admin.check) else request_check.current();
+        defer request_check.restore(prev_check);
         const allocator = self.manager.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         const dirs = [_][]const u8{ self.backup_dir, server.legacy_backup_dir };
         const include_legacy = if (std.Io.Dir.cwd().access(io, server.legacy_backup_dir, .{})) |_| true else |_| false;
-        const path = try backup.selectPointInTimeBackupIn(allocator, if (include_legacy) &dirs else dirs[0..1], self.target_time);
-        defer allocator.free(path);
         // A job never writes to a caller-selected path. Use the staged
         // restore and authentication-chain verifier shared by offline restore.
         if (std.Io.Dir.cwd().access(io, self.target, .{})) |_| {
             return error.RestoreTargetNotEmpty;
         } else |err| if (err != error.FileNotFound) return err;
-        var result = try backup.restoreBackupInto(allocator, path, self.target, .{
+        var passed_over: backup.PassedOver = .empty;
+        defer {
+            self.manager.mutex.lockUncancelable(io);
+            defer self.manager.mutex.unlock(io);
+            std.mem.swap(backup.PassedOver, &self.passed_over, &passed_over);
+        }
+        var result = try backup.restoreNewest(allocator, if (include_legacy) &dirs else dirs[0..1], self.target_time, .{ .at = self.target }, .{
             .observer = .{ .context = self, .update = update },
             .hmac_key_from = self.live,
             .verify_auth = server.verifyStagedAuthChain,
-        });
+        }, &passed_over);
         defer result.deinit();
+        self.backup_name = allocator.dupe(u8, std.fs.path.basename(result.backup_path)) catch "";
+    }
+
+    /// The end of the job, before anybody is told: which backup it used, and
+    /// which newer ones it did not.
+    fn record(self: *const Job, failure: ?anyerror) void {
+        const username = if (self.access) |*admin| admin.username else return;
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(self.manager.allocator);
+        const details = if (self.describe(&text, failure)) |_| text.items else |_| "a restore job ended; live data unchanged";
+        audit.logSecurityGraphEvent(self.manager.allocator, .{ .event_type = .configuration_change, .action = "SERVER_RESTORE", .username = username, .details = details, .result_failure = failure != null });
+    }
+
+    fn describe(self: *const Job, text: *std.ArrayList(u8), failure: ?anyerror) !void {
+        const allocator = self.manager.allocator;
+        try text.print(allocator, "job {s}: ", .{&self.id});
+        if (failure) |err| {
+            try text.print(allocator, "failed: {s}", .{@errorName(err)});
+        } else {
+            try text.print(allocator, "completed: {s} restored into {s}", .{ self.backup_name, self.target });
+        }
+        if (self.passed_over.items.len != 0) try text.print(allocator, "; passed over: {s}", .{self.passed_over.items});
+        try text.appendSlice(allocator, "; live data unchanged");
     }
 
     fn worker(self: *Job) void {
@@ -227,6 +271,7 @@ const Job = struct {
         self.manager.mutex.unlock(io);
         const failure: ?anyerror = if (self.restore()) |_| null else |err| err;
         // restore's defers (including adapter teardown) have all completed.
+        self.record(failure);
         self.manager.mutex.lockUncancelable(io);
         self.finished_at_ms = @intCast(@max(std.Io.Clock.real.now(io).toMilliseconds(), 0));
         self.state = if (failure == null) .completed else .failed;
@@ -240,6 +285,9 @@ const Job = struct {
         allocator.free(self.backup_dir);
         allocator.free(self.target);
         allocator.free(self.live);
+        self.passed_over.deinit(allocator);
+        allocator.free(self.backup_name);
+        if (self.access) |*admin| admin.deinit();
         allocator.destroy(self);
     }
 };

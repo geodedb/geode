@@ -216,6 +216,10 @@ below for what is left.
   than 147 ms during a snapshot (budget: a quarter of the 1000 ms election
   timeout) while the copy took 3.7-4.2 s; the longest of them is the save
   and compaction under `inner_mutex` (141-167 ms for that store).
+- **A backup holds the applies too:** `StoreHold` (`src/storage/store_hold.zig`)
+  calls `pauseApplies` / `resumeApplies` around the short part of a backup in
+  which writers are held off. Committed entries queue as during a snapshot; a
+  snapshot that is due waits for the end of the backup's hold.
 - **A restart replays from the snapshot:** the log starts at the node's
   last snapshot I, and the store (checkpointed at I before the log was
   compacted) reflects some J >= I. The entries after I are applied again;

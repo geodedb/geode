@@ -150,6 +150,23 @@ noinline fn scribbleStack(n: usize) void {
     std.mem.doNotOptimizeAway(&buf);
 }
 
+/// The maps in `v` that free through another allocator than `a`.
+fn foreignMaps(v: geode.value_types.Value, a: std.mem.Allocator) usize {
+    var n: usize = 0;
+    switch (v) {
+        .Map => |m| {
+            n += @intFromBool(m.allocator.ptr != a.ptr);
+            var it = m.valueIterator();
+            while (it.next()) |x| n += foreignMaps(x.*, a);
+        },
+        .List => |l| for (l) |x| {
+            n += foreignMaps(x, a);
+        },
+        else => {},
+    }
+    return n;
+}
+
 test "SONNY-3315: parallel UNIONs of nodes and scalars free their results through the caller's allocator, under the debug allocator" {
     var f: fx.Fixture = undefined;
     try f.init();
@@ -165,6 +182,9 @@ test "SONNY-3315: parallel UNIONs of nodes and scalars free their results throug
         .{ .q = "MATCH (n:C) WHERE n.v >= 0 RETURN n AS v UNION ALL MATCH (m:C) WHERE m.v >= 0 RETURN m AS v", .rows = 6 },
         .{ .q = "MATCH (n:C) WHERE n.v >= 0 RETURN n.v AS v UNION ALL MATCH (m:C) WHERE m.v >= 0 RETURN m.v AS v UNION ALL MATCH (k:C) WHERE k.v > 0 RETURN k.v AS v", .rows = 8 },
         .{ .q = "MATCH (n:C) WHERE n.v >= 0 RETURN [[[n.v]]] AS v UNION ALL MATCH (m:C) WHERE m.v >= 0 RETURN m.v AS v", .rows = 6 },
+        // Audit 2026-12-22: a map keeps the arm's allocator too.
+        .{ .q = "MATCH (n:C) WHERE n.v >= 0 RETURN {i: n.v} AS v UNION ALL MATCH (m:C) WHERE m.v >= 0 RETURN {i: m.v} AS v", .rows = 6 },
+        .{ .q = "MATCH (n:C) WHERE n.v >= 0 RETURN [{i: {k: n.v}}] AS v UNION ALL MATCH (m:C) WHERE m.v >= 0 RETURN {l: [{i: m.v}]} AS v", .rows = 6 },
     };
     for (queries) |entry| {
         for (0..5) |_| {
@@ -181,6 +201,13 @@ test "SONNY-3315: parallel UNIONs of nodes and scalars free their results throug
             // The frame `tryParallelUnion` ran in is reused before the free.
             scribbleStack(64);
             try testing.expectEqual(entry.rows, res.rows.len);
+            // Maps left with the arm's allocator, whose frame is gone. Checked
+            // before the free, which could hang in it.
+            var foreign: usize = 0;
+            for (res.rows) |row| for (row) |v| {
+                foreign += foreignMaps(v, qa);
+            };
+            try testing.expectEqual(@as(usize, 0), foreign);
             res.deinit(qa);
             try testing.expect(parallel);
         }

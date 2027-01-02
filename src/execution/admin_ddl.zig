@@ -60,11 +60,10 @@ fn oneRowResult(
 pub fn executeCreateUser(allocator: std.mem.Allocator, s: ast.CreateUserStatement, ctx: ExecutionContext) !ExecutionResult {
     // Cluster fail-closed: auth state persists to the per-node __geode_security
     // graph with no Raft slice — an ungated CREATE USER exists on ONE node only
-    // (security-relevant divergence). Same gate on every mutating handler below;
-    // auth_dispatch.execute() gates the direct CALL geode.auth.* route too
-    // (the DDL route double-fires there — identical error, harmless).
+    // (security-relevant divergence). `auth_dispatch.execute` gates this and
+    // every mutating handler below, after its own authorization check, and
+    // audits the refusal (M-2: a gate here refused before the audit).
     // CANARY: REQ=REQ-DIST-CLUSTER-FAILCLOSED-UNREPLICATED; FEATURE="DistributedCluster"; ASPECT=GateAuthDDL; STATUS=TESTED; TEST=tests/test_cluster_replicable_mutations.zig; OWNER=distributed; UPDATED=2026-06-10
-    try cluster_mod.gateUnreplicatedWrite();
     return auth_dispatch.callAuthProcedure(allocator, ctx, "geode.auth.user_create", &.{
         s.name,
         s.password,
@@ -75,7 +74,6 @@ pub fn executeCreateUser(allocator: std.mem.Allocator, s: ast.CreateUserStatemen
 }
 
 pub fn executeAlterUser(allocator: std.mem.Allocator, s: ast.AlterUserStatement, ctx: ExecutionContext) !ExecutionResult {
-    try cluster_mod.gateUnreplicatedWrite(); // cluster fail-closed (see executeCreateUser)
     return switch (s.action) {
         .set_password => |pw| auth_dispatch.callAuthProcedure(allocator, ctx, "geode.auth.user_reset_password", &.{ s.name, pw }),
         .set_role => |r| auth_dispatch.callAuthProcedure(allocator, ctx, "geode.auth.user_assign_role", &.{ s.name, r }),
@@ -94,7 +92,6 @@ pub fn executeDropUser(allocator: std.mem.Allocator, s: ast.DropUserStatement, c
     // failure with its error (a delete that could not be saved:
     // UserNotPersisted, 58030). DROP USER IF EXISTS of a missing user is a
     // no-op that says so.
-    try cluster_mod.gateUnreplicatedWrite(); // cluster fail-closed (see executeCreateUser)
     return auth_dispatch.callAuthProcedure(allocator, ctx, "geode.auth.user_delete", &.{s.name}) catch |err| {
         if (s.if_exists and err == error.UserNotFound) return auth_dispatch.dropUserAbsentResult(allocator, s.name);
         return err;
@@ -102,7 +99,6 @@ pub fn executeDropUser(allocator: std.mem.Allocator, s: ast.DropUserStatement, c
 }
 
 pub fn executeCreateRole(allocator: std.mem.Allocator, s: ast.CreateRoleStatement, ctx: ExecutionContext) !ExecutionResult {
-    try cluster_mod.gateUnreplicatedWrite(); // cluster fail-closed (see executeCreateUser)
     return auth_dispatch.callAuthProcedure(allocator, ctx, "geode.auth.role_create", &.{
         s.name,
         s.description orelse "",
@@ -114,12 +110,10 @@ pub fn executeDropRole(allocator: std.mem.Allocator, s: ast.DropRoleStatement, c
     // (fetchRemove is a no-op), so IF EXISTS changes nothing. It propagates a
     // removal that could not be saved (SONNY-3038, RoleNotPersisted, 58030).
     _ = s.if_exists;
-    try cluster_mod.gateUnreplicatedWrite(); // cluster fail-closed (see executeCreateUser)
     return auth_dispatch.callAuthProcedure(allocator, ctx, "geode.auth.role_delete", &.{s.name});
 }
 
 pub fn executeGrant(allocator: std.mem.Allocator, s: ast.GrantStatement, ctx: ExecutionContext) !ExecutionResult {
-    try cluster_mod.gateUnreplicatedWrite(); // cluster fail-closed (see executeCreateUser)
     return switch (s.subject) {
         .role => |role_name| auth_dispatch.callAuthProcedure(allocator, ctx, "geode.auth.user_assign_role", &.{ s.grantee, role_name }),
         .privilege => |p| auth_dispatch.callAuthProcedure(allocator, ctx, "geode.auth.grant", &.{
@@ -131,7 +125,6 @@ pub fn executeGrant(allocator: std.mem.Allocator, s: ast.GrantStatement, ctx: Ex
 }
 
 pub fn executeRevoke(allocator: std.mem.Allocator, s: ast.RevokeStatement, ctx: ExecutionContext) !ExecutionResult {
-    try cluster_mod.gateUnreplicatedWrite(); // cluster fail-closed (see executeCreateUser)
     return auth_dispatch.callAuthProcedure(allocator, ctx, "geode.auth.revoke", &.{
         ast.grantPrivilegeName(s.privilege),
         s.grantee,
@@ -163,7 +156,8 @@ pub fn executeShowPermissions(allocator: std.mem.Allocator, target: ?[]const u8,
 /// effect, enabled. First the GPS policies that apply to the user, then
 /// (SONNY-1333) one row per graph the user holds per-graph grants on (GRANT
 /// ... ON GRAPH), as stored in __geode_security, with a null policy_name and
-/// the granted privileges in `actions`. Without FOR, the current user. The
+/// the granted privileges in `actions`; one not in force (older than its user)
+/// has a row of its own, not enabled. Without FOR, the current user. The
 /// grants come from `geode.auth.grant_list`, which carries the authorization:
 /// a user may list its own; another user's need the Admin role.
 pub fn executeShowGrants(allocator: std.mem.Allocator, target: ?[]const u8, ctx: ExecutionContext) !ExecutionResult {
@@ -212,8 +206,9 @@ pub fn executeShowGrants(allocator: std.mem.Allocator, target: ?[]const u8, ctx:
     var i: usize = 0;
     while (i < grants.rows.len) {
         const graph = grants.rows[i][1].Str;
+        const in_force = !std.mem.endsWith(u8, grants.rows[i][2].Str, auth_dispatch.not_in_force);
         var actions_buf = std.ArrayList(u8).empty;
-        while (i < grants.rows.len and std.mem.eql(u8, grants.rows[i][1].Str, graph)) : (i += 1) {
+        while (i < grants.rows.len and std.mem.eql(u8, grants.rows[i][1].Str, graph) and in_force != std.mem.endsWith(u8, grants.rows[i][2].Str, auth_dispatch.not_in_force)) : (i += 1) {
             if (actions_buf.items.len > 0) try actions_buf.appendSlice(allocator, ", ");
             try actions_buf.appendSlice(allocator, grants.rows[i][2].Str);
         }
@@ -222,7 +217,7 @@ pub fn executeShowGrants(allocator: std.mem.Allocator, target: ?[]const u8, ctx:
         row[1] = Value{ .Str = try allocator.dupe(u8, graph) };
         row[2] = Value{ .Str = try actions_buf.toOwnedSlice(allocator) };
         row[3] = Value{ .Str = try allocator.dupe(u8, "allow") };
-        row[4] = Value{ .Bool = true };
+        row[4] = Value{ .Bool = in_force };
         try rows_list.append(allocator, row);
     }
 

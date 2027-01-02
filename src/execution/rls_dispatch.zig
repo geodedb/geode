@@ -21,6 +21,7 @@
 ///
 /// CANARY: REQ=REQ-RLS-DDL-001; FEATURE="RLS deny-policy procedure"; ASPECT=AddDenyPolicy; STATUS=TESTED; TEST=geode-test-harness/geodetestlab-cli/specs/rls_cross_tenant_query_shapes.yml; OWNER=security; UPDATED=2026-05-22
 const std = @import("std");
+const StorageAdapter = @import("../storage/graph_storage_adapter.zig").StorageAdapter;
 
 const ast = @import("../gql/ast.zig");
 const value_types = @import("../value_types.zig");
@@ -36,6 +37,7 @@ const ExecutionContext = execution.ExecutionContext;
 const Value = value_types.Value;
 
 const user_mgmt = @import("../security/user_management.zig");
+const request_check = @import("../security/request_check.zig");
 const audit_mod = @import("../security/audit.zig");
 
 // REQ=GAP-0284: the expression RLS engine and its global publisher. The
@@ -138,6 +140,9 @@ pub fn execute(
     }
 
     if (dispatch_table.get(proc_name)) |handler| {
+        const ddl_guard = if (read_only_set.has(proc_name)) null else try request_check.beginSecurityChange();
+        defer if (ddl_guard) |g| g.release();
+        if (ddl_guard != null) try StorageAdapter.refuseBusySecurityGraph();
         return try handler(allocator, proc_name, call_stmt, context);
     }
     return null;
@@ -228,6 +233,7 @@ fn handleAddDenyPolicy(
             .action = "RLS_ADD_DENY_POLICY",
             .user_id = actor_user_id,
             .username = actor_username,
+            .target_username = username,
             .details = detail_str,
         });
     }
@@ -284,6 +290,7 @@ fn handleRemoveDenyPolicy(
             .action = "RLS_REMOVE_DENY_POLICY",
             .user_id = actor_user_id,
             .username = actor_username,
+            .target_username = username,
             .details = detail_str,
         });
     }
@@ -417,6 +424,23 @@ pub fn applyStoredRestriction(kind: RestrictionKind, graph: []const u8, label: [
     }
 }
 
+/// Take a restriction whose stored record is gone out of force (its graph was
+/// dropped).
+pub fn retractRestriction(kind: RestrictionKind, graph: []const u8, label: []const u8, subject: []const u8, attribute: []const u8) void {
+    switch (kind) {
+        .deny => if (g_callbacks.remove_deny_fn) |remove_fn| {
+            _ = remove_fn(g_callbacks.ctx, graph, label, subject);
+        },
+        .attribute => {
+            const engine: *RLSEngine = @ptrCast(@alignCast(rls_types.getGlobalExprRLSEngine() orelse return));
+            engine.deletePolicy(attributePolicyId(graph, label, subject, attribute)) catch |err| if (err != error.PolicyNotFound) {
+                // It goes on restricting a graph made again under the name until the next start.
+                log.warn("a restriction of a dropped graph stays in force until the next start", &.{ Attr.string("graph", graph), Attr.string("label", label), Attr.string("error", @errorName(err)) });
+            };
+        },
+    }
+}
+
 /// CALL geode.rls.add_attribute_policy(graph, label, row_property, attribute_key)
 ///
 /// Installs a restrictive expression RLS policy on (graph, label) that, per
@@ -464,7 +488,9 @@ fn handleAddAttributePolicy(
     try cluster_mod.gateUnreplicatedWrite();
     try installAttributePolicy(engine, graph, label, row_property, attribute_key);
     persistRestriction(.attribute, graph, label, row_property, attribute_key) catch |err| {
-        engine.deletePolicy(attributePolicyId(graph, label, row_property, attribute_key)) catch {};
+        // error-policy: B — the primary error is returned; the policy is then
+        // enforced until a restart, and stored nowhere.
+        engine.deletePolicy(attributePolicyId(graph, label, row_property, attribute_key)) catch |undo| log.err("a policy that could not be stored could not be taken out either", &.{ Attr.string("graph", graph), Attr.string("label", label), Attr.string("error", @errorName(undo)) });
         return err;
     };
 

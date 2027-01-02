@@ -91,6 +91,16 @@ pub fn serverBackupDir(allocator: std.mem.Allocator) ![]u8 {
     return dir;
 }
 
+/// What backups left that the last server was killed in. For the startup;
+/// makes no directory.
+pub fn removeKilledBackups(allocator: std.mem.Allocator) void {
+    const adapter = graph_store.getGlobalAdapter() orelse return;
+    const override: ?[]const u8 = if (std.c.getenv(backup_dir_env)) |v| std.mem.span(v) else null;
+    const dir = resolveServerBackupDir(allocator, adapter.data_dir, override) catch return; // a backup says why
+    defer allocator.free(dir);
+    backup.removeLeftovers(allocator, dir);
+}
+
 /// Simplified backup manager for server integration (GraphStore only).
 /// SONNY-6355: whether server backups are encrypted (GEODE_TDE_KEY set).
 pub const encryptionFromEnv = backup.encryptionFromEnv;
@@ -134,11 +144,25 @@ pub const SimplifiedBackupManager = struct {
         return self.inner.ingestUploadedBackup(file_bytes, expected_checksum);
     }
 
+    /// Delete a backup made for a request that lost its access.
+    pub fn discard(self: *SimplifiedBackupManager, backup_id: u64) !void {
+        return self.inner.discard(backup_id);
+    }
+
     /// Load metadata log from disk.
     pub fn loadMetadata(self: *SimplifiedBackupManager) !void {
         _ = try self.inner.loadMetadata();
     }
 };
+
+/// Why a backup or an upload failed (`what`: "Backup failed").
+pub fn failureText(allocator: std.mem.Allocator, what: []const u8, err: anyerror) error{OutOfMemory}![]u8 {
+    return switch (err) {
+        error.SessionInvalidated, error.Unauthenticated => std.fmt.allocPrint(allocator, "{s}: session invalidated due to credential or role change; no file was kept", .{what}),
+        error.BackupListBusy => std.fmt.allocPrint(allocator, "{s}: BackupListBusy: another program holds the lock of the list of backups (.metadata.lock in the backup directory); no file was kept, try again", .{what}),
+        else => std.fmt.allocPrint(allocator, "{s}: {s}", .{ what, @errorName(err) }),
+    };
+}
 
 /// Outcome of a server restore request, for the QUIC and gRPC handlers'
 /// RestoreResponse. `message` and `restore_dir` are owned by the caller.
@@ -215,11 +239,14 @@ fn restoreForServerInner(allocator: std.mem.Allocator, backup_dirs: []const []co
     };
     const live_dir = adapter.data_dir;
 
-    var restored = backup.restoreBesideDataDir(allocator, backup_dirs, live_dir, target_ms, verifyStagedAuthChain) catch |err| {
+    var passed_over: backup.PassedOver = .empty;
+    defer passed_over.deinit(allocator);
+    var restored = backup.restoreBesideDataDir(allocator, backup_dirs, live_dir, target_ms, verifyStagedAuthChain, &passed_over) catch |err| {
+        const and_these: []const u8 = if (passed_over.items.len == 0) "" else ". Not restored: ";
         if (err == error.AuthChainVerificationFailed) {
-            return refused(allocator, "Restore failed: AuthChainVerificationFailed: the backup's __geode_security auth records do not verify with this server's HMAC key (sealed under another key?); nothing was restored and the data directory {s} was not changed. Restore it offline with geode restore <file> --data-dir <dir> --hmac-key-file <the source server's .geode_hmac_key>", .{live_dir});
+            return refused(allocator, "Restore failed: AuthChainVerificationFailed: the backup's __geode_security auth records do not verify with this server's HMAC key (sealed under another key, or changed or damaged); nothing was restored and the data directory {s} was not changed. Restore it offline with geode restore <file> --data-dir <dir> --hmac-key-file <the source server's .geode_hmac_key>{s}{s}", .{ live_dir, and_these, passed_over.items });
         }
-        return refused(allocator, "Restore failed: {s}; nothing was restored and the data directory {s} was not changed", .{ @errorName(err), live_dir });
+        return refused(allocator, "Restore failed: {s}; nothing was restored and the data directory {s} was not changed{s}{s}", .{ @errorName(err), live_dir, and_these, passed_over.items });
     };
     defer restored.deinit();
 
@@ -229,12 +256,21 @@ fn restoreForServerInner(allocator: std.mem.Allocator, backup_dirs: []const []co
         std.fs.path.basename(restored.backup_path), restored.target_dir, restored.stats.files, restored.stats.bytes,
     });
     for (restored.graphs, 0..) |g, i| {
-        try msg.print(allocator, "{s} graph '{s}': {d} nodes, {d} edges", .{ if (i == 0) "" else ";", g.name, g.nodes, g.edges });
+        try msg.print(allocator, "{s} {f}", .{ if (i == 0) "" else ";", g });
     }
     try msg.print(allocator, "). This server still serves {s}; to serve the restored data, stop it and start it with --data-dir {s}", .{ live_dir, restored.target_dir });
+    if (passed_over.items.len != 0) {
+        try msg.print(allocator, ". Newer backups were passed over: {s}", .{passed_over.items});
+    }
     if (std.mem.startsWith(u8, restored.backup_path, legacy_backup_dir)) {
         try msg.print(allocator, ". The backup came from the legacy {s} directory; new backups are written to {s}", .{ legacy_backup_dir, backup_dirs[0] });
     }
+    for (restored.graphs) |g| {
+        if (!g.isDamaged()) continue;
+        try msg.appendSlice(allocator, ". WARNING: what the damaged graphs' pages held is lost; an older backup may still have it");
+        break;
+    }
+    if (restored.of_damaged) try msg.print(allocator, ". WARNING: {s}", .{backup.damaged_note});
     if (restored.copied_hmac_key) {
         try msg.appendSlice(allocator, ". This server's HMAC key file was copied in; the restored auth chain, if any, was verified with this server's key before the restore was kept");
     }
@@ -302,4 +338,38 @@ fn realtimeMs() i64 {
         std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
     if (rc != 0) return std.math.maxInt(i64);
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
+/// What a client reads when a backup was made. Caller frees.
+pub fn backupDone(allocator: std.mem.Allocator, mgr: *const SimplifiedBackupManager) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("Backup completed successfully");
+    for (mgr.inner.damaged(), 0..) |g, i| try w.print("{s} {f}", .{ if (i == 0) "; WARNING:" else ".", g });
+    if (mgr.inner.damaged().len > 0) try w.writeAll(". The backup has these files as they are: keep the older backups");
+    return out.toOwnedSlice();
+}
+
+/// What a client reads when a backup failed. Caller frees.
+pub fn backupFailure(allocator: std.mem.Allocator, mgr: *const SimplifiedBackupManager, err: anyerror) ![]u8 {
+    if (err == error.BackupStoreDamaged) {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try out.writer.writeAll("Backup failed: BackupStoreDamaged:");
+        for (mgr.inner.damaged(), 0..) |g, i| try out.writer.print("{s} {f}", .{ if (i == 0) "" else ".", g });
+        try out.writer.writeAll(". Nothing was backed up: keep the older backups. geode backup create --allow-damaged backs these files up as they are");
+        return out.toOwnedSlice();
+    }
+    const why = switch (err) {
+        error.BackupStoreBusy => "the store was busy for too long to hold it still for a copy; nothing was backed up, try again",
+        error.BackupHoldTooLong => "too much changed while the data directory was copied: writes were held off for as long as they may be (GEODE_BACKUP_MAX_HOLD_MS, 5000) and go on; nothing was backed up, try again when fewer writes run",
+        error.BackupDirSyncFailed => "the backup file is complete, but its directory could not be synced, so it may be gone after a power loss; it is not listed",
+        error.BackupNoSpace => "the backup directory has too little free space: a backup needs that of the data directory for a copy, and as much again for the backup itself unless it is compressed; the server log has the numbers",
+        error.BackupLogsNoSpace => "checkpoints replaced more of the write-ahead logs than the data directory's disk has room to keep until the backup has read them; free some space there, or make the backup when less is written",
+        error.BackupTooLargeToEncrypt => "more than one encrypted backup file may hold (64 GiB; 2 GiB with FIPS cryptography); compress it",
+        error.GraphsDisagree => "the schema catalog, the graph registry and the graph directories do not name the same graphs; the server log names those that differ",
+        else => return failureText(allocator, "Backup failed", err),
+    };
+    return std.fmt.allocPrint(allocator, "Backup failed: {s}: {s}", .{ @errorName(err), why });
 }

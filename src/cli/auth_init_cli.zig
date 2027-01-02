@@ -8,8 +8,10 @@
 
 const std = @import("std");
 const cli_auth = @import("cli_auth_helpers.zig");
+const record_list = @import("auth_record_list.zig");
 const AuthGraphManager = cli_auth.AuthGraphManager;
 const auth_graph_manager = @import("auth_graph_manager");
+const geode = @import("geode");
 // SONNY-2778: `writeAdminPasswordFile`, shared with the server and SecurityManager.
 const geode_auth = @import("geode_auth");
 
@@ -181,6 +183,12 @@ pub fn cmdAuthInit(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usiz
     defer allocator.free(result.username);
     defer allocator.free(result.password);
 
+    // Stored before the password is written or the admin reported.
+    cli_auth.sealAndSaveNow(allocator, &mgr) catch |err| {
+        std.debug.print("Error: Failed to store the admin user: {s}; nothing was changed.\n", .{@errorName(err)});
+        std.process.exit(@intFromEnum(ExitCode.general_error));
+    };
+
     // Issue #819 (CWE-200 information disclosure / CWE-538 file/dir info
     // exposure): never echo the bootstrap password to stdout.  Mirror the
     // server-init path -- when neither `GEODE_ADMIN_PASSWORD` nor
@@ -236,6 +244,22 @@ fn printAuthResealUsage() void {
             "\n" ++
             "Options:\n" ++
             "  --data-dir <path>    Data directory (default: GEODE_DATA_DIR, else the server's default: $XDG_STATE_HOME/geode or ~/.local/state/geode)\n" ++
+            "  --accept-unverified  Sign the records, although the chain does not verify.\n" ++
+            "                       A user the old seal does not confirm comes back disabled,\n" ++
+            "                       a grant not in force. Without it the command lists them\n" ++
+            "                       and every user, role and grant, and changes nothing\n" ++
+            "  --confirm <entry>    Keep this record in force: user:<name>,\n" ++
+            "                       grant:<READ|WRITE|SCHEMA>:<graph>:<user>,\n" ++
+            "                       fle-role:<role>:<user>, policy:<name> or role:<name>,\n" ++
+            "                       as listed (repeat)\n" ++
+            "  --confirm-all        Keep every listed record in force. A deleted user can be\n" ++
+            "                       among them\n" ++
+            "  --drop <entry>       Delete this policy:<name>, or this role:<name> that is not\n" ++
+            "                       as it was signed: its users have no role then (repeat)\n" ++
+            "  --admin <name>       Keep this admin in force, who proves it with\n" ++
+            "  --password-file <path>  the password (0600, or /dev/stdin)\n" ++
+            "  --new-key            With --accept-unverified, when the HMAC key is lost: make a\n" ++
+            "                       new one (no record can be checked then)\n" ++
             "  --accept-legacy-policy <id>\n" ++
             "                       Sign this policy record although it has no kind and\n" ++
             "                       its HMAC does not verify (repeat for each record)\n" ++
@@ -244,14 +268,19 @@ fn printAuthResealUsage() void {
             "                       HMAC does not verify (repeat for each record)\n" ++
             "  -h, --help           Show this help\n" ++
             "\n" ++
-            "Recomputes all per-record HMACs and the chain root hash.\n" ++
-            "Use after legitimate manual intervention (e.g. direct graph edits).\n" ++
+            "Recomputes all per-record HMACs and the chain root hash of a store whose chain\n" ++
+            "does not verify, once you have checked its records. The server must be stopped.\n" ++
+            "It adds and removes no record, except those --drop and --drop-legacy-policy name,\n" ++
+            "and is recorded in the audit log (GEODE_AUDIT_LOG_PATH, else\n" ++
+            "<data dir>/audit.jsonl).\n" ++
             "A policy record written before record kinds existed, whose HMAC does not\n" ++
             "verify, is refused: it may have been planted, and GPS would load it by its\n" ++
             "shape. Check each one, then drop it or accept it by id.\n" ++
             "\n" ++
             "Examples:\n" ++
             "  geode auth reseal --data-dir /var/lib/geode\n" ++
+            "  geode auth reseal --data-dir /var/lib/geode --accept-unverified \\\n" ++
+            "      --admin geode --password-file /dev/stdin --confirm user:alice\n" ++
             "\n",
         .{},
     );
@@ -272,12 +301,95 @@ pub fn cmdAuthReseal(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: us
     };
     defer cli_auth.deinitAndSaveCliAuth(allocator, &mgr);
 
-    // Resolve HMAC key
-    const kr = auth_graph_manager.AuthGraphManager.resolveHmacKey(allocator, resolvedDir(data_dir)) catch |err| {
-        std.debug.print("Error: Failed to resolve HMAC key: {s}\n", .{@errorName(err)});
-        std.debug.print("Set GEODE_AUTH_HMAC_KEY or GEODE_TDE_KEY, or create .geode_hmac_key in the data directory.\n", .{});
+    const accepted = hasFlag(argv, start_idx, "--accept-unverified");
+    const new_key = hasFlag(argv, start_idx, "--new-key");
+    const existing = auth_graph_manager.AuthGraphManager.resolveExistingHmacKey(allocator, resolvedDir(data_dir));
+    const kr = existing catch |err| {
+        if (err != error.NoHmacKeyAvailable) {
+            std.debug.print("Error: Failed to resolve HMAC key: {s}; nothing was changed.\n", .{@errorName(err)});
+            std.process.exit(@intFromEnum(ExitCode.general_error));
+        }
+        if (!accepted or !new_key) {
+            std.debug.print(
+                "Error: no HMAC key, so no record can be checked; nothing was changed. Set GEODE_AUTH_HMAC_KEY or GEODE_TDE_KEY as the server had it,\n" ++
+                    "or put its .geode_hmac_key in the data directory. If the key is lost, check the {d} records yourself ('geode user list',\n" ++
+                    "'geode policy list'), then sign them with a new key: --accept-unverified --new-key.\n",
+                .{mgr.countAuthRecords()},
+            );
+            std.process.exit(@intFromEnum(ExitCode.general_error));
+        }
+        return resealWith(allocator, &mgr, argv, start_idx, null);
+    };
+    return resealWith(allocator, &mgr, argv, start_idx, kr.key);
+}
+
+fn hasFlag(argv: [][:0]u8, start_idx: usize, name: []const u8) bool {
+    for (argv[@min(start_idx, argv.len)..]) |arg| if (std.mem.eql(u8, arg, name)) return true;
+    return false;
+}
+
+const reseal_plan = auth_graph_manager.reseal_plan;
+const ResealAudit = geode.security.reseal_audit.ResealAudit;
+
+const meaning_text =
+    "This means that records were changed, added or removed without the chain being sealed. A server stopped in the middle\n" ++
+    "of a security change, or an older version that logged \"could not be undone\", leaves this; so does somebody who writes the\n" ++
+    "data files. This command cannot tell which. Compare the records with the server's log and its audit log: a record\n" ++
+    "that no logged change explains was not left by an interrupted change. If every record fails, the key is probably another one.\n";
+
+// CANARY: REQ=REQ-AUDIT-SECWC-RESEAL-CONFIRMED; FEATURE="AuthInitCLI"; ASPECT=ResealShowsAndAsks; STATUS=TESTED; TEST=tests/test_audit_security_ddl_concurrency.zig; OWNER=cli; UPDATED=2026-12-23
+/// Shows what does not verify under `known_key` and, only with
+/// --accept-unverified, signs the records, those the old seal does not
+/// confirm out of force (`reseal_plan`); both are audited. It signed
+/// whatever was there, without a word. `known_key` null: the key is lost and a new one is made.
+fn resealWith(allocator: std.mem.Allocator, mgr: *AuthGraphManager, argv: [][:0]u8, start_idx: usize, known_key: ?[32]u8) !void {
+    // It would sign the version that happened to load.
+    mgr.refuseRecordCopies() catch |err| {
+        if (err == error.DuplicateAuthRecord)
+            std.debug.print("Error: a security record is stored in versions that differ, and a reseal does not choose between them; nothing was changed.\nSee 'geode auth duplicates'.\n", .{})
+        else
+            std.debug.print("Error: the records could not be read ({s}); nothing was changed.\n", .{@errorName(err)});
         std.process.exit(@intFromEnum(ExitCode.general_error));
     };
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    defer text.deinit();
+    if (known_key) |*key| {
+        var d = mgr.diagnoseChain(key) catch |err| {
+            std.debug.print("Error: the chain could not be checked ({s}); nothing was changed.\n", .{@errorName(err)});
+            std.process.exit(@intFromEnum(ExitCode.general_error));
+        };
+        defer d.deinit(allocator);
+        if (d.verdict == null) {
+            std.debug.print("HMAC chain verifies ({d} records); nothing to reseal.\n", .{d.stored});
+            return;
+        }
+        try d.write(&text.writer);
+    } else try text.writer.print("no HMAC key: none of the {d} records could be checked; signed with a new key\n", .{mgr.countAuthRecords()});
+    std.debug.print("{s}", .{text.written()});
+    if (known_key != null) std.debug.print("{s}", .{meaning_text});
+    {
+        var list: std.Io.Writer.Allocating = .init(allocator);
+        defer list.deinit();
+        record_list.write(allocator, mgr, &list.writer) catch |err| {
+            std.debug.print("Error: the records could not be listed ({s}); nothing was changed.\n", .{@errorName(err)});
+            std.process.exit(@intFromEnum(ExitCode.general_error));
+        };
+        std.debug.print("What a reseal signs, right or wrong:\n{s}", .{list.written()});
+    }
+    var plan: reseal_plan.Plan = undefined;
+    plan.init(allocator, mgr, if (known_key) |*k| k else null) catch |err| fail("the records could not be compared with the old seal ({s})", .{@errorName(err)});
+    defer plan.deinit();
+    decide(allocator, &plan, argv, start_idx);
+    {
+        const from = text.written().len;
+        try plan.write(&text.writer);
+        std.debug.print("{s}", .{text.written()[from..]});
+    }
+    if (!hasFlag(argv, start_idx, "--accept-unverified")) {
+        std.debug.print("Nothing was changed. Once you have checked the records ('geode user list', 'geode policy list'), sign them with --accept-unverified. What the old seal does not confirm stays out of force unless you name it with --confirm ('geode auth reseal --help').\n", .{});
+        std.process.exit(@intFromEnum(ExitCode.general_error));
+    }
+    if (plan.undecided()) fail("a policy can allow or deny, and a role record gives its users the right it names, so none is signed or left out unasked: name each one listed above as 'must be confirmed or dropped first' with --confirm or --drop", .{});
 
     // SONNY-2791: the operator's decisions for the policy records that have no
     // kind and whose HMAC does not verify: sign (accept) or delete (drop).
@@ -305,8 +417,25 @@ pub fn cmdAuthReseal(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: us
         ai += 1;
     }
 
+    // Recorded before anything is signed; without that record it is refused.
+    const record = ResealAudit.open(allocator, resolvedDir(null) orelse ".") catch |err| {
+        std.debug.print("Error: the audit log cannot be opened ({s}), so the reseal cannot be recorded; nothing was changed.\n", .{@errorName(err)});
+        std.process.exit(@intFromEnum(ExitCode.general_error));
+    };
+    defer record.close(allocator);
+    record.accepted(allocator, text.written()) catch {
+        std.debug.print("Error: the reseal could not be recorded in the audit log; nothing was changed.\n", .{});
+        std.process.exit(@intFromEnum(ExitCode.general_error));
+    };
+    const key = known_key orelse (auth_graph_manager.AuthGraphManager.resolveHmacKey(allocator, resolvedDir(null)) catch |err| {
+        std.debug.print("Error: Failed to make a new HMAC key: {s}; nothing was signed.\n", .{@errorName(err)});
+        std.process.exit(@intFromEnum(ExitCode.general_error));
+    }).key;
+
+    const before = mgr.countAuthRecords();
     // Seal chain (SONNY-2791: refusing unsigned legacy policy records)
-    mgr.resealChain(&kr.key, .{ .accept = accept.items, .drop = drop.items }) catch |err| {
+    plan.reseal(&key, .{ .accept = accept.items, .drop = drop.items }) catch |err| {
+        record.ended(allocator, text.written(), err);
         if (err == error.UnsignedLegacyPolicyRecord) {
             std.debug.print("Error: refusing to reseal: policy records without a kind do not verify and may have been planted (their ids are in the log). Check each one, then re-run with --drop-legacy-policy <id> (delete it) or --accept-legacy-policy <id> (sign it).\n", .{});
         } else if (err == error.ConflictingLegacyPolicyDecision) {
@@ -316,9 +445,73 @@ pub fn cmdAuthReseal(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: us
         }
         std.process.exit(@intFromEnum(ExitCode.general_error));
     };
+    mgr.verifyChain(&key) catch |err| {
+        record.ended(allocator, text.written(), err);
+        std.debug.print("Error: the resealed chain does not verify: {s}\n", .{@errorName(err)});
+        std.process.exit(@intFromEnum(ExitCode.general_error));
+    };
+    record.ended(allocator, text.written(), null);
 
     const record_count = mgr.countAuthRecords();
     std.debug.print("HMAC chain resealed successfully ({d} records).\n", .{record_count});
+    if (record_count != before) std.debug.print("Records dropped as asked: {d}.\n", .{before - record_count});
+    if (plan.held() > 0) std.debug.print("{d} records listed above are out of force. After checking each one, enable the user ('geode user enable <name>') and repeat the GRANT.\n", .{plan.held()});
+    if (plan.heldGrants()) std.debug.print("geode 0.8.27 and earlier do not know a grant that is not in force: it would count there again. Revoke such grants before you go back to one.\n", .{});
+    if (!plan.leavesAnAdmin()) std.debug.print("No admin can log in now: 'geode user enable <name>' enables one.\n", .{});
+}
+
+fn fail(comptime format: []const u8, args: anytype) noreturn {
+    std.debug.print("Error: " ++ format ++ "; nothing was changed.\n", args);
+    std.process.exit(@intFromEnum(ExitCode.general_error));
+}
+
+// CANARY: REQ=REQ-AUDIT-SECWC-RESEAL-UNCONFIRMED; FEATURE="AuthInitCLI"; ASPECT=ResealConfirmByName; STATUS=TESTED; TEST=tests/test_audit_reseal_unconfirmed.zig; OWNER=cli; UPDATED=2026-12-24
+/// The operator's --confirm, --confirm-all, --drop and --admin.
+fn decide(allocator: std.mem.Allocator, plan: *reseal_plan.Plan, argv: [][:0]u8, start_idx: usize) void {
+    var admin: ?[]const u8 = null;
+    var password_file: ?[]const u8 = null;
+    var i = start_idx;
+    while (i + 1 < argv.len) : (i += 1) {
+        const value = argv[i + 1];
+        if (std.mem.eql(u8, argv[i], "--confirm")) {
+            if (!plan.confirm(value)) fail("--confirm {s} names no record the old seal leaves open, or one that is to be dropped", .{value});
+        } else if (std.mem.eql(u8, argv[i], "--drop")) {
+            if (!plan.drop(value)) fail("--drop {s} names no policy or role record that must be decided, or one that is confirmed", .{value});
+        } else if (std.mem.eql(u8, argv[i], "--admin")) {
+            admin = value;
+        } else if (std.mem.eql(u8, argv[i], "--password-file")) {
+            password_file = value;
+        } else continue;
+        i += 1;
+    }
+    if (admin) |name| {
+        const path = password_file orelse fail("--admin needs --password-file", .{});
+        var buf: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buf);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| fail("the password file cannot be opened ({s})", .{@errorName(err)});
+        defer file.close(io);
+        const st = file.stat(io) catch |err| fail("the password file cannot be read ({s})", .{@errorName(err)});
+        if (@import("builtin").os.tag != .windows and st.kind == .file and st.permissions.toMode() & 0o077 != 0)
+            fail("others can read the password file (mode {o}); make it 0600", .{st.permissions.toMode() & 0o777});
+        var n: usize = 0;
+        while (n < buf.len) {
+            const got = file.readStreaming(io, &.{buf[n..]}) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => fail("the password file cannot be read ({s})", .{@errorName(err)}),
+            };
+            if (got == 0) break;
+            n += got;
+        }
+        const password = std.mem.trimEnd(u8, buf[0..n], "\r\n");
+        plan.confirmAdmin(allocator, name, password) catch |err| switch (err) {
+            error.NotAnAdmin => fail("'{s}' is not an admin who can log in", .{name}),
+            error.RecordNotAsSigned => fail("the record of '{s}' is not as it was signed, so its password proves nothing; check it, then name it with --confirm", .{name}),
+            error.WrongPassword => fail("wrong password for '{s}'", .{name}),
+            else => fail("the password could not be checked ({s})", .{@errorName(err)}),
+        };
+    }
+    if (hasFlag(argv, start_idx, "--confirm-all")) plan.confirmAll();
 }
 
 // -- geode auth verify --
@@ -390,6 +583,11 @@ pub fn cmdAuthVerify(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: us
     // no key; otherwise the key is looked up, never generated: a key made up
     // now cannot verify an existing chain, and verifying wrote it.
     if (mgr.countAuthRecords() == 0 and (try mgr.storage.loadChainRoot()) == null) {
+        const missing = auth_graph_manager.AuthGraphManager.missingRecords();
+        if (missing) |why| {
+            std.debug.print("HMAC chain NOT verified: 0 records, but {s}. Compare with a backup.\n", .{why});
+            std.process.exit(@intFromEnum(ExitCode.general_error));
+        }
         std.debug.print("HMAC chain verified: 0 records, integrity OK.\n", .{});
         return;
     }
@@ -402,6 +600,7 @@ pub fn cmdAuthVerify(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: us
     // Verify chain
     mgr.verifyChain(&kr.key) catch |err| {
         std.debug.print("HMAC chain verification FAILED: {s}\n", .{@errorName(err)});
+        if (err == error.DuplicateAuthRecord) std.debug.print("The same security record is stored in versions that differ: see 'geode auth duplicates'.\n", .{});
         std.process.exit(@intFromEnum(ExitCode.general_error));
     };
 

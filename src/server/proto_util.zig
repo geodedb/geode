@@ -12,7 +12,8 @@ const eval = @import("../eval.zig");
 const property_codec = @import("../property_value_codec.zig");
 const unique_constraints = @import("../execution/unique_constraints.zig");
 const storage_dispatch = @import("../execution/storage_dispatch.zig");
-const fle_integration = @import("../fle_integration.zig");
+const fle_values = @import("../fle_values.zig");
+const unicode_tables = @import("../unicode/unicode_tables.zig");
 
 pub const ParamBindings = struct {
     names: []const []const u8,
@@ -23,6 +24,87 @@ pub const ErrorInfo = struct {
     code: []const u8,
     message: []const u8,
 };
+
+// CANARY: REQ=REQ-AUDIT-R3-8-STORED-CHANGE-TOLD; FEATURE="WireProtocol"; ASPECT=ErrorAfterCommit; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=transport; UPDATED=2026-12-22
+// CANARY: REQ=REQ-AUDIT-M2-STORED-NOT-REPEATED; FEATURE="WireProtocol"; ASPECT=NoAdviceToRepeat; STATUS=TESTED; TEST=tests/test_audit_read_snapshot.zig; OWNER=transport; UPDATED=2026-12-23
+/// What an error answer says when a change of the request is stored all the
+/// same.
+pub const change_stored_note = "A change of this request is stored: do not repeat it";
+
+/// The request this thread serves, or the one whose result it fetches, has
+/// stored a change that no longer is undone.
+pub threadlocal var change_stored: bool = false;
+
+/// Called when a request begins: what the thread served before is no concern
+/// of its answers.
+pub fn beginRequest() void {
+    change_stored = false;
+    execution.program_stored = .{};
+}
+
+/// `message` as the client of this thread's request is told it: after a stored
+/// change without the advice to repeat the request. Always UTF-8, with `?` for
+/// other bytes: it may quote a name or a value, and a client whose protobuf
+/// library checks strings would not see the error at all. Owned by the caller.
+pub fn dupeErrorMessage(allocator: std.mem.Allocator, message: []const u8) ![]u8 {
+    const told = try dupeAdvised(allocator, message);
+    unicode_tables.replaceOutsideUtf8(told);
+    return told;
+}
+
+fn dupeAdvised(allocator: std.mem.Allocator, message: []const u8) ![]u8 {
+    if (!change_stored) return allocator.dupe(u8, message);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var sentences = std.mem.splitSequence(u8, std.mem.trimEnd(u8, message, "."), ". ");
+    while (sentences.next()) |sentence| {
+        const kept = withoutRepeatAdvice(sentence);
+        if (kept.len == 0) continue;
+        try out.appendSlice(allocator, kept);
+        try out.appendSlice(allocator, ". ");
+    }
+    try out.appendSlice(allocator, change_stored_note);
+    return out.toOwnedSlice(allocator);
+}
+
+/// `sentence` up to the clause that advises to repeat the statement, or that
+/// says nothing has changed.
+fn withoutRepeatAdvice(sentence: []const u8) []const u8 {
+    const dropped = [_][]const u8{ "retry", "run it again", "run the read again", "run the statement again", "no data was modified", "nothing was applied" };
+    var clause: usize = 0;
+    var end: usize = 0;
+    while (true) {
+        for (dropped) |phrase| {
+            const rest = sentence[clause..];
+            if (!std.ascii.startsWithIgnoreCase(rest, phrase)) continue;
+            if (rest.len == phrase.len or !std.ascii.isAlphanumeric(rest[phrase.len])) return sentence[0..end];
+        }
+        var next: ?usize = null;
+        for ([_][]const u8{ ": ", "; ", ", ", " — " }) |mark| {
+            const at = std.mem.indexOfPos(u8, sentence, clause, mark) orelse continue;
+            if (next != null and at >= end) continue;
+            end = at;
+            next = at + mark.len;
+        }
+        clause = next orelse return sentence;
+    }
+}
+
+/// The SQLSTATE the client is told. Drivers repeat a 40001 by themselves;
+/// 40003 is the class's code for one that must not be.
+pub fn toldCode(code: []const u8) []const u8 {
+    return if (change_stored and std.mem.eql(u8, code, "40001")) "40003" else code;
+}
+
+/// Whether the program that just ran on this thread has stored a change.
+/// `earlier_change`: the transaction open before it had changed something.
+pub fn programStored(earlier_change: bool) bool {
+    const stored = execution.program_stored;
+    return stored.own or (stored.earlier_txn and earlier_change);
+}
+
+/// gRPC sends one result as at most 1000 pages of 128 rows.
+pub const max_grpc_result_rows: usize = 128_000;
 
 pub fn parseParams(allocator: std.mem.Allocator, params: []const schema.Param) !ParamBindings {
     if (params.len == 0) {
@@ -196,6 +278,9 @@ pub fn passwordInterceptApplies(authenticated_user: ?[]const u8, target: []const
 pub const auth_unavailable_message = "Authentication temporarily unavailable";
 pub const auth_credential_invalid_message = "Authentication unavailable: the stored credential of this account cannot be used (server-side error; contact the administrator)";
 
+/// A program that waited in vain for its graph.
+pub const write_lock_timeout_message = "Write lock acquisition timed out: no statement of the request ran, and an open transaction was rolled back; run it again from its start";
+
 pub fn mapError(err: anyerror) ErrorInfo {
     return switch (err) {
         // SONNY-2675: grouping_error (42803), the class every other grouping
@@ -214,21 +299,29 @@ pub fn mapError(err: anyerror) ErrorInfo {
         error.TransactionAlreadyActive => .{ .code = "25001", .message = "Transaction already active" },
         // GAP-0917: statement failed mid-transaction; everything until
         // ROLLBACK is rejected and COMMIT aborts. 25P02 = in_failed_sql_transaction.
+        error.ResultTooLarge => .{ .code = "54000", .message = std.fmt.comptimePrint("gRPC sends at most {d} rows of one result; the statement that answers more is undone", .{max_grpc_result_rows}) },
+        error.TransactionBeingUndone => .{ .code = "25P02", .message = "The session's last transaction was rolled back, and its changes are still being undone because the graph is busy; send ROLLBACK, then begin again" },
+        error.LastTransactionNotUndone => .{ .code = "40001", .message = "Nothing of this request ran: the session's last transaction, which was rolled back, is still being undone because its graph is busy. No transaction is open; send the request again" },
         error.TransactionAborted => .{ .code = "25P02", .message = "Current transaction is aborted; statements are rejected until ROLLBACK or COMMIT ends it (COMMIT fails with 40000)" },
         // SONNY-3348 (round 19, m3): a failed statement's undo could not undo
         // every change it made: the statement is partly applied. 40003 =
         // statement_completion_unknown; do not retry it blindly.
-        error.StatementUndoIncomplete => .{ .code = "40003", .message = "The statement failed and its changes could not all be undone; it may be partly applied. Check the data before retrying" },
+        error.StatementUndoIncomplete => .{ .code = "40003", .message = "The statement failed and its changes could not all be undone; it may be partly applied. Check the data" },
         // SONNY-3348 (round 19, m3): ROLLBACK could not undo every change of
         // the transaction; it is over, and may be partly applied.
         error.RollbackIncomplete => .{ .code = "40003", .message = "ROLLBACK could not undo every change of the transaction; it ended, and may be partly applied" },
         // SONNY-3031: the storage engine could not commit the transaction's
         // changes; the transaction is rolled back.
-        error.SessionCommitFailed => .{ .code = "40000", .message = "The transaction's changes could not be committed to storage; the transaction was rolled back" },
+        error.SessionCommitFailed => .{ .code = "40000", .message = "The transaction's changes could not be committed to storage; the transaction was rolled back. If its graph now answers 58000, restart the server: the restart completes the rollback" },
         // SONNY-6658: an auto-commit statement's undo could not be written
         // to the durable undo log before a change; the statement was undone.
-        error.StatementUndoNotDurable => .{ .code = "40000", .message = "The statement's undo could not be written to the durable undo log; its changes were rolled back" },
-        error.StatementCommitFailed => .{ .code = "40000", .message = "The statement's changes could not be committed to storage; it was rolled back" },
+        // An earlier rollback's end is not in that log yet; the change can
+        // succeed once the log can be written.
+        error.RollbackNotRecorded => .{ .code = "40000", .message = "The end of an earlier rollback could not be written to the durable undo log, and changes are refused until it is; the statement's changes were rolled back. Check the data directory's free space" },
+        error.StatementUndoNotDurable => .{ .code = "40000", .message = "The statement's undo could not be written to the durable undo log; the statement's changes were rolled back. Check the data directory's free space" },
+        error.StatementCommitFailed => .{ .code = "40000", .message = "The statement's changes could not be committed to storage; it was rolled back. Its graph answers 58000 until the server is restarted, which completes the rollback" },
+        // A connection of a cluster peer carries several users' requests.
+        error.TransactionOfAnotherUser => .{ .code = "25000", .message = "Another user's transaction is open on this connection; only they can use or end it" },
         error.NoActiveTransaction => .{ .code = "25000", .message = "No active transaction" },
         // SONNY-3348 (round 18, I2): COMMIT of a transaction a failed
         // statement aborted: it was rolled back, and it is over.
@@ -253,6 +346,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // SONNY-3191 (N-7): CREATE or DROP GRAPH of a current- or home-graph name.
         error.ReservedGraphName => .{ .code = "42939", .message = "CURRENT_GRAPH, CURRENT_PROPERTY_GRAPH, HOME_GRAPH and HOME_PROPERTY_GRAPH name the session's current and home graphs: no graph can be created or dropped by these names" },
         error.DuplicateGraph => .{ .code = "42P07", .message = "Duplicate graph name" },
+        error.AuditLogNotKept => .{ .code = "58030", .message = "The graph's audit log could not be moved to dropped_audit, so the graph was not dropped (see the server log)" },
         error.GraphNotFound => .{ .code = "3F000", .message = "Graph does not exist" },
         // SONNY-3038: geode.auth.revoke could not save the revoke.
         // SONNY-1333: the privilege is taken away in memory first.
@@ -272,13 +366,21 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // SONNY-6688: geode.fle.migrateEncrypt.
         error.FieldNotEncrypted => .{ .code = "22023", .message = "The field is not configured for field-level encryption: configure it (CALL geode.fle.configureField) before migrating its values" },
         error.MigrationInTransaction => .{ .code = "25000", .message = "geode.fle.migrateEncrypt commits batch by batch and cannot run inside an explicit transaction" },
-        error.CorruptFleMigrationJournal => .{ .code = "XX001", .message = "fle_migration.journal is damaged: the FLE migration batch it records cannot be finished" },
         error.MigrationNeedsDurableCommits => .{ .code = "55000", .message = "geode.fle.migrateEncrypt needs durable commits; the store runs with GEODE_WAL_SYNC=deferred" },
         // SONNY-6692: the post-migration scrub.
         error.TransactionsOpen => .{ .code = "55006", .message = "A transaction is open on the graph, so its dead space cannot be overwritten now: the values are migrated; run geode.fle.migrateEncrypt again when it has ended" },
-        error.GraphLockOrder => .{ .code = "0A000", .message = "geode.fle.migrateEncrypt of another graph than the session's: USE GRAPH <graph> first" },
+        error.GraphLockOrder => .{ .code = "0A000", .message = "geode.fle.migrateEncrypt works only on the graph the request runs on (without a graph argument it means the graph default); nothing was written. Send USE GRAPH <graph> first" },
+        error.MigrationTransactionOpen => .{ .code = "55006", .message = "Another session has an open transaction that changed the graph; its undo log may hold values of the field in plaintext. Nothing was migrated: run geode.fle.migrateEncrypt again when it has ended" },
+        error.MigrationCancelled => .{ .code = "57014", .message = "The FLE migration was canceled; the batches done are kept. Run it again to finish" },
+        error.FleUndoLogNotCleared => .{ .code = "58030", .message = "The values are encrypted, but old ones could not be removed from the transaction undo log (see the server log). Run geode.fle.migrateEncrypt again" },
         error.MigrationInterrupted => .{ .code = "58030", .message = "The FLE migration stopped part way; the batches done are kept. Run it again to finish" },
+        error.FleIndexRebuildFailed => .{ .code = "58030", .message = "The values are encrypted, but an index of the graph could not be rebuilt, or the files of a dropped one not deleted (the server log names it), and may still hold values in plaintext. Remove the cause named there and run geode.fle.migrateEncrypt again" },
         error.MergeOnEncryptedField => .{ .code = "0A000", .message = "MERGE on an FLE-encrypted property is not supported: the stored value is randomized ciphertext, so a pattern value never matches it and MERGE would create a duplicate. MERGE on an unencrypted key and set the encrypted property with ON CREATE SET / SET" },
+        error.EncryptedFieldNotReplicable => .{ .code = "0A000", .message = "In cluster mode a CREATE or MERGE cannot set an FLE-encrypted property: the Raft log would hold its plaintext. Nothing was written; create the node without it, then set it with MATCH ... SET (not available for a relationship)" },
+        error.FleValueNotEncodable => .{ .code = "0A000", .message = "A value of this type cannot be stored in an FLE-encrypted property; nothing was written" },
+        error.FieldAnnotationNotSupported => .{ .code = "0A000", .message = "Field annotations (@encrypted, @searchable, @visible, ...) are not supported and would protect nothing; the graph type was not created. To encrypt a property: CALL geode.fle.configureField('<label>', '<property>', {visibility: ['<role>']})" },
+        error.FleRemovalNotPermitted => .{ .code = "42501", .message = "Removing an FLE-encrypted property value needs an FLE role on the visibility list of the property (an Admin too); removing a label that encrypts properties needs an Admin acting under a role on the list of each of them; nothing was written" },
+        error.FleValueTooLarge => .{ .code = "22001", .message = "The value is too large for an FLE-encrypted property, which holds at most 64 KiB (65536 bytes); nothing was written" },
         error.IndexOnEncryptedField => .{ .code = "0A000", .message = "The field is FLE-encrypted: an index or UNIQUE / NODE KEY constraint over it would hold ciphertext (or plaintext); none can be created. Equality search over an encrypted field is not available; index or constrain an unencrypted property instead" },
         error.EncryptedFieldIndexed => .{ .code = "0A000", .message = "The field has an index or a UNIQUE / NODE KEY constraint over it; drop it before encrypting the field" },
         // SONNY-6341: CALL geode.fle.grantRole / revokeRole.
@@ -286,18 +388,21 @@ pub fn mapError(err: anyerror) ErrorInfo {
         error.FleRoleRevokeNotPersisted => .{ .code = "58030", .message = "The FLE role revoke is in effect but could not be saved to the security graph; the role may return at the next start. Retry it" },
         error.FleRoleUserNotFound => .{ .code = "42002", .message = "User does not exist" },
         error.InvalidFleRole => .{ .code = "22023", .message = "An FLE role name is non-empty and uses only letters, digits, '_' and '-'" },
-        error.FleCatalogUnavailable => .{ .code = "58030", .message = "The FLE catalog could not be loaded, so which fields are encrypted is unknown; string property writes and reads are refused until it is restored (see the server log)" },
+        error.FleCatalogUnavailable => .{ .code = "58030", .message = "The FLE catalog could not be loaded, so which fields are encrypted is unknown; property writes and property reads, of any type, are refused until it is restored (see the server log)" },
         // SONNY-6327: an encrypted value the principal may read does not
         // decrypt (damaged, or written under another key or identity).
         error.FleDecryptionFailed => .{ .code = "58030", .message = "An encrypted property value could not be decrypted (damaged, or written under another FLE key); the read is refused (see the server log)" },
         error.EncryptionRequired => .{ .code = "58030", .message = "The value must be stored encrypted and could not be encrypted (FLE catalog or keys unavailable); nothing was written" },
         // SONNY-1333: geode.auth.grant could not save the grant.
+        error.TenantAccessNotRemoved => .{ .code = "58030", .message = "The policies that name the tenant could not all be changed, so it is not dropped. Call geode.tenant.drop again" },
+        error.GraphAccessNotRemoved => .{ .code = "58030", .message = "The graph was dropped, but its grants and policies could not all be removed from the security graph and would apply to a new graph of the name. Until they are, no graph of the name is created: CREATE GRAPH tries again first, as DROP GRAPH IF EXISTS <name> does" },
         error.GrantNotPersisted => .{ .code = "58030", .message = "The grant could not be saved to the security graph; nothing was granted. Retry it" },
         // SONNY-3038: DROP USER, ALTER USER (password, role, ENABLE/DISABLE),
         // geode.auth.user_import could not save the change. The stored user
         // is unchanged; a delete, a disable, a password change or a role
         // downgrade locks the user out until a change to it is saved or the
         // next start.
+        error.SecurityCheckNotInstalled => .{ .code = "58000", .message = "This process was started without the check that keeps a security change apart from other writers of the security graph; nothing was changed. Report this as a defect" },
         error.UserNotPersisted => .{ .code = "58030", .message = "The change to the user could not be saved to the security graph and was not made; a delete, disable, password change or role downgrade locks the user out until a change to it is saved. Retry it" },
         // SONNY-3038: CREATE ROLE (not created) or DROP ROLE (removed now,
         // but its stored record returns at the next start).
@@ -337,6 +442,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // SONNY-6294: a missing index or constraint is undefined_object
         // (42704); both reached clients as 58000 (system error).
         error.IndexNotFound => .{ .code = "42002", .message = "Index does not exist" },
+        error.FulltextFilesNotDeleted => .{ .code = "58030", .message = "The index is dropped, but its files could not be deleted and still hold the indexed text (the server log names it). Remove the cause, then create an index of the same name and drop it again; geode.fle.migrateEncrypt on the graph deletes them too" },
         error.ConstraintNotFound => .{ .code = "42002", .message = "Constraint does not exist in the session's graph" },
         error.FulltextIndexInDefaultGraph => .{ .code = "0A000", .message = "This fulltext index is engine-wide (written before indexes belonged to a graph) and lives in the default graph: drop it from the default graph (USE GRAPH default; DROP INDEX <name>)" },
         // SONNY-1319: the name is held in another graph by an index whose
@@ -360,11 +466,17 @@ pub fn mapError(err: anyerror) ErrorInfo {
         error.NotNullConstraintViolation => .{ .code = "23502", .message = unique_constraints.notNullMessage() },
         // SONNY-6281: CREATE UNIQUE INDEX built a plain index and ignored
         // UNIQUE; it is refused, and uniqueness is a constraint.
+        error.FulltextPlaintextUnderTde => .{ .code = "0A000", .message = "A fulltext index is refused while GEODE_TDE_KEY is set: its write-ahead log (fts.wal) holds the indexed words in plaintext. To accept that, restart the server with GEODE_TDE_ALLOW_PLAINTEXT_FULLTEXT=1 (docs/TDE_FILE_LEVEL_ENCRYPTION.md); nothing was created" },
+        error.FulltextIndexDamaged => .{ .code = "58000", .message = "FulltextIndexDamaged: a file of this fulltext index is damaged, so a search could miss matches and is refused; the graph's data is not affected. CALL geode.fts.rebuild('<index>') writes the index again from the graph" },
+        error.FulltextIndexEncrypted => .{ .code = "58000", .message = "FulltextIndexEncrypted: this fulltext index is encrypted and the server runs without GEODE_TDE_KEY" },
+        error.FulltextIndexKeyMismatch => .{ .code = "58000", .message = "FulltextIndexKeyMismatch: this fulltext index was written under another GEODE_TDE_KEY, or its files belong to another index. CALL geode.fts.rebuild('<index>') writes it again from the graph" },
         error.UniqueIndexNotSupported => .{ .code = "0A000", .message = "CREATE UNIQUE INDEX is not supported: declare uniqueness with CREATE CONSTRAINT <name> FOR (n:Label) REQUIRE n.prop IS UNIQUE (enforced), or create a plain index with CREATE INDEX" },
         // SONNY-2846: a bulk fast-path write that reached a graph a UNIQUE
         // constraint was just created in; a retry runs through the executor,
         // which checks it.
         error.UniqueConstraintFastPathConflict => .{ .code = "40001", .message = "UniqueConstraintFastPathConflict: a constraint (UNIQUE, NODE KEY, NOT NULL or EXISTS) now applies in this graph; the write was not applied, retry it" },
+        // GAP-0959: a write that waited for the reads or writes of its graph.
+        error.GraphWriteLockTimeout => .{ .code = "40001", .message = "GraphWriteLockTimeout: this write waited longer than GEODE_GRAPH_WRITE_LOCK_TIMEOUT_MS (default 120000) for the statements running on its graph and was not applied. Run it again" },
         // CANARY: REQ=REQ-SONNY-6659-SINGLE-WRITER; FEATURE="TransactionManagement"; ASPECT=WriteConflictSqlstate; STATUS=TESTED; TEST=tests/test_sonny6659_geode_single_writer.zig; OWNER=storage; UPDATED=2026-11-16
         // SONNY-6659: graph-storage (from v0.4.25) refused a write to a page
         // another open engine transaction had written: a concurrent writer
@@ -372,11 +484,20 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // statement undone; 40001 = serialization_failure, retry it. Matched
         // by name, so it compiles against engines without the error.
         error.WriteConflict => .{ .code = "40001", .message = "WriteConflict: another open transaction was writing the same storage page; the write was not applied, retry it" },
+        // First writer wins (`undo_conflicts`). Any failed statement of an
+        // explicit transaction rolls it back (SONNY-2799).
+        error.TransactionConflict => .{ .code = "40001", .message = "TransactionConflict: another open transaction has changed the same data, and holds it until it ends. Nothing was applied: retry the statement, or, if it was in a transaction, which was rolled back, the whole transaction" },
+        error.TooManyTransactionTenants => .{ .code = "54000", .message = "One transaction may change at most 64 tenants; it was rolled back" },
+        error.TransactionTooLarge => .{ .code = "53200", .message = "TransactionTooLarge: the transaction has changed more data than one transaction may hold (the transaction's limit); it was rolled back. Commit in smaller transactions" },
+        error.UserTransactionsTooLarge => .{ .code = "53200", .message = "UserTransactionsTooLarge: this user's open transactions together have changed more data than one user's may hold (the user's limit); this transaction was rolled back. Retry it once the user's others have ended, or in smaller transactions" },
+        error.OpenTransactionsTooLarge => .{ .code = "53200", .message = "OpenTransactionsTooLarge: the open transactions together have changed more data than the server tracks (the server's limit); this transaction was rolled back. Retry it once others have ended, or in smaller transactions" },
+        error.ConstraintAfterOwnChange => .{ .code = "25001", .message = "CREATE CONSTRAINT cannot follow changes of its label or properties in the same transaction: ROLLBACK would undo them, but not the constraint. Commit them first" },
         // GAP-0923: ABAC policy DDL validation (duplicate name rejected).
         error.PolicyAlreadyExists => .{ .code = "42710", .message = "Duplicate policy name" },
         error.IncompatibleIndexDataType => .{ .code = "42804", .message = "Incompatible index data type" },
         // GAP-0922: fulltext index requires a text (string) property.
         error.FulltextRequiresTextProperty => .{ .code = "42804", .message = "Fulltext index requires a text (string) property; the indexed property holds only non-string values" },
+        error.InvalidIndexName => .{ .code = "22023", .message = "Invalid fulltext index name: it, or idx_<label>_<property>... for an index without one, has more than 255 bytes" },
         // GAP-0918: vector index validation.
         error.InvalidIndexDimension => .{ .code = "22023", .message = "Invalid vector index dimension: WITH (dimension = N) takes an integer from 1 to 8192, on a vector index only" },
         error.InvalidIndexMetric => .{ .code = "42704", .message = "Unknown vector distance metric (supported: l2, euclidean, cosine, dot_product, inner_product)" },
@@ -560,6 +681,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // (`write_shape.Names.max`), named instead of the generic 0A000.
         error.TooManyWriteVariables => .{ .code = "54000", .message = "A statement that writes may name at most 4096 distinct variables and parameters" },
         error.TooManyWriteClauses => .{ .code = "54000", .message = "A query part may carry at most 1024 SET, REMOVE, CREATE and MERGE clauses" },
+        error.TooManyLetDefinitions => .{ .code = "54000", .message = "A LET whose definitions read each other or contain a subquery may hold at most 4096 definitions" },
         // SONNY-3244: the parser's limits (gql/parser.zig `max_*`).
         error.TooManyStatements => .{ .code = "54000", .message = "A request may carry at most 1024 statements" },
         error.ParseMemoryLimit => .{ .code = "54000", .message = "Parsing the request needs more than 64 MiB" },
@@ -612,6 +734,16 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // (ISO/IEC 39075:2024 4.7.3 step 4).
         error.WrongArgumentCount => .{ .code = "42000", .message = "Wrong number of arguments: the function does not take that many operands" },
         error.Unauthenticated => .{ .code = "28000", .message = "Authentication required" },
+        error.SessionInvalidated => .{ .code = "28000", .message = "Session invalidated due to credential or role change; no change of the statement was kept, and an open transaction was rolled back" },
+        error.CommitLockTimeout => .{ .code = "40001", .message = "COMMIT could not lock the graph in time: the transaction was rolled back and nothing of it was committed; run it again from its start" },
+        error.SessionInvalidatedPartway => .{ .code = "28000", .message = "Session invalidated due to credential or role change while the program ran: what its earlier statements changed is stored, nothing of this one or a later one is; do not send the whole program again" },
+        error.AccessLostPartway => .{ .code = "42501", .message = "Permission denied: access was taken away while the program ran; what its earlier statements changed is stored, nothing of this one or a later one is; do not send the whole program again" },
+        error.SessionInvalidatedNotAllUndone => .{ .code = "28000", .message = "Session invalidated due to credential or role change: the changes to graph data were undone; what was changed besides them (time-series points, indexes, constraints, accounts, policies) was not undone; look before sending it again" },
+        error.AccessLostNotAllUndone => .{ .code = "42501", .message = "Permission denied: access was taken away. The changes to graph data were undone; what was changed besides them (time-series points, indexes, constraints, accounts, policies) was not undone; look before sending it again" },
+        error.EdgeBackfillStopped => .{ .code = "42501", .message = graph_store.backfill_done.message() },
+        error.AccessNotChecked => .{ .code = "58000", .message = "It could not be checked whether the request may still make its change; no change of the statement was kept" },
+        error.FleMigrationStopped => .{ .code = "42501", .message = "Access was taken away while the field was encrypted: the batches done so far are kept, the other values are still in plain text; an administrator finishes it by running the migration again" },
+        error.TenantDropStopped => .{ .code = "42501", .message = "Access was taken away while the tenant was dropped: rows deleted so far stay deleted, the tenant stays marked as being dropped; an administrator finishes it with geode.tenant.drop and cascade" },
         // CANARY: REQ=REQ-SONNY-6600-AUTH-ERROR-GQLSTATUS; FEATURE="AuthOutcomeClassification"; ASPECT=ProcedureGqlstatus; STATUS=TESTED; TEST=tests/test_sonny6600_auth_outcomes.zig; OWNER=security; UPDATED=2026-11-15
         // SONNY-6600: a credential check that could not run, reaching a
         // procedure (geode.auth.user_change_password's old-password check),
@@ -623,9 +755,12 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // hash being unusable, which a retry does not cure: 58000, the class
         // of the other damaged-stored-data errors (DataCorruption, ...).
         // Neither is 28000: the credential was not checked.
-        error.AuthUnavailable => .{ .code = "53000", .message = auth_unavailable_message },
+        // SecurityStoreUnavailable: a read of the stored security records
+        // waited too long for their graph.
+        error.AuthUnavailable, error.SecurityStoreUnavailable => .{ .code = "53000", .message = auth_unavailable_message },
         error.AuthCredentialInvalid => .{ .code = "58000", .message = auth_credential_invalid_message },
         error.Unauthorized => .{ .code = "42501", .message = "Permission denied" },
+        error.TransactionNotPermitted => .{ .code = "42501", .message = "Permission denied: the user may no longer change the graph this transaction changed; the transaction was rolled back" },
         // GAP-0840: strict-tenancy rejected a tenant-scoped operation with no
         // concrete tenant scope (unset/empty/"default"). Surface as a
         // permission-denied class error rather than the generic internal fallback.
@@ -697,7 +832,9 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // change capture is not implemented (the message names it and why),
         // and start / stop / reset_guardrails with no CDC engine.
         error.CdcNotImplemented => .{ .code = "0A000", .message = storage_dispatch.cdcNotImplementedMessage() },
-        error.CdcNotEnabled => .{ .code = "55000", .message = "CDC is not enabled: there is no CDC engine to start, stop or reset; CALL cdc.enable() starts it" },
+        error.CdcUnavailableInCluster => .{ .code = "0A000", .message = "CdcUnavailableInCluster: change data capture is not available in cluster mode: changes replicated through the Raft log are not captured, so a stream here would silently miss them. Run CDC on a standalone server" },
+        error.CdcResumeGap => .{ .code = "55000", .message = "CdcResumeGap: the change stream cannot continue from this position: changes after it are no longer retained (GEODE_CDC_STREAM_RETAIN), or it is from before a server restart or a pause in capture. Re-read the data, then resume from a new CALL cdc.subscribe() token (CALL cdc.get_events(0) reads the events still retained)" },
+        error.CdcNotEnabled => .{ .code = "55000", .message = "CDC is not enabled: there is no CDC engine to start, stop or reset. On a standalone server CALL cdc.enable() starts it; a cluster member has none" },
         // GAP-0856: distributed EXPLAIN/PROFILE is intentionally node-local only.
         error.DistributedExplainUnsupported => .{ .code = "0A000", .message = @import("../distributed/distributed_explain.zig").unsupported_message },
         // GAP-0871: GQL BACKUP/RESTORE statements are intentionally unsupported;
@@ -733,6 +870,9 @@ pub fn mapError(err: anyerror) ErrorInfo {
         error.Timeout => .{ .code = "08006", .message = "Timeout: cluster write outcome unknown — the entry may have committed but local apply could not be confirmed in time; retry ONLY with an idempotency key" },
         error.ClusterNotLeader => .{ .code = "40001", .message = "ClusterNotLeader: cluster write not applied here — this node is not the leader; retry against the current leader" },
         error.ClusterWriteNotReplicable => .{ .code = "40001", .message = "ClusterWriteNotReplicable: cluster write not applied here — the leader could not replicate this write shape; retry against the current leader" },
+        // Audit GD-2: another write changed the node's labels or protected
+        // values meanwhile, or the leader's store is behind its log.
+        error.ClusterFleStateNotCurrent => .{ .code = "40001", .message = "ClusterFleStateNotCurrent: cluster write not applied: the labels or FLE-encrypted values of a node it writes changed meanwhile, or this leader has not applied its log yet; retry" },
         // SONNY-3348 (round 19): the leader could not propose a statement's
         // entry (nothing was proposed; nothing applied).
         error.ClusterProposeFailed => .{ .code = "40001", .message = "ClusterProposeFailed: cluster write not applied — the leader could not propose the statement's entry; retry against the current leader" },
@@ -740,17 +880,28 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // executor aborted because its materialization working set crossed the
         // configured budget — a loud, clean refusal instead of the OOM killer.
         // 53200 = SQLSTATE out_of_memory (class 53, insufficient resources).
-        error.WriteQueryBudgetExceeded => .{ .code = "53200", .message = "WriteQueryBudgetExceeded: this write query's working set exceeded GEODE_WRITE_EXECUTOR_BUDGET_MB (default 8192; 0 disables) and was aborted before exhausting server memory. The statement's changes were undone (its undo record counts against the same budget). Narrow the MATCH (single-node indexed-equality point writes run engine-direct) or raise the budget" },
+        error.WriteQueryBudgetExceeded => .{ .code = "53200", .message = "WriteQueryBudgetExceeded: this write query's working set exceeded GEODE_WRITE_EXECUTOR_BUDGET_MB (default 8192; 0 disables) and was aborted before exhausting server memory. The statement's changes were undone (its undo record counts against the same budget, and so does what the open transactions of all sessions need to undo their changes: end those you can; a transaction whose changes need no more than 1 MiB to undo is not refused for the others). Narrow the MATCH (single-node indexed-equality point writes run engine-direct) or raise the budget" },
         // GAP-ENT-0044 (T5, 2026-07-05 live OOM): the read executor's
         // materialization working set crossed the configured budget — a loud,
         // clean refusal instead of the OOM killer taking the server.
         // 53200 = SQLSTATE out_of_memory (class 53, insufficient resources).
         error.ReadQueryBudgetExceeded => .{ .code = "53200", .message = "ReadQueryBudgetExceeded: this read query's working set exceeded GEODE_READ_EXECUTOR_BUDGET_MB (default 8192; 0 disables) and was aborted before exhausting server memory. No data was modified. Narrow the query (indexed GROUP BY/DISTINCT/count shapes are served O(distinct) from the index), add a LIMIT, or raise the budget" },
+        // GAP-0959: a node scan reads one version of the data, and could no
+        // longer. Both are safe to run again.
+        error.ReadSnapshotTooOld => .{ .code = "53200", .message = "ReadSnapshotTooOld: more data changed while this read was running than GEODE_SCAN_SNAPSHOT_MAX_BYTES (default 64 MiB per read; four times that for all reads together, where the user whose reads keep the most gives way first) keeps for it. No data was modified. Run the read again, fetch its pages sooner, narrow it, or raise the limit" },
+        error.ReadSnapshotLost => .{ .code = "40001", .message = "ReadSnapshotLost: this read could not finish on one version of the data: the graph was dropped, restored or rolled back while it ran, or replicated writes kept changing it. No data was modified. Run the read again, or narrow it" },
+        // 24000 = SQLSTATE invalid_cursor_state.
+        error.ReadCursorExpired => .{ .code = "24000", .message = "ReadCursorExpired: the next page of this result was not fetched within GEODE_SCAN_CURSOR_IDLE_SECONDS (default 60), or its user or graph had more open results than GEODE_SCAN_CURSORS_PER_USER (default 256) or GEODE_SCAN_CURSORS_PER_GRAPH (default 1024). No data was modified. Run the read again and fetch its pages sooner, or raise the limit" },
+        // SEC-011: the rows left were read under the old rights.
+        error.CursorAuthorizationChanged => .{ .code = "42501", .message = "CursorAuthorizationChanged: a policy, grant or field encryption right changed while this result was being fetched, so its remaining rows are withheld. Run the statement again" },
         // GAP-ENT-0045 (T5): the client's connection closed / timed out (or the
         // stall watchdog aborted a wedged handler) while the read was running;
         // the executor stopped at the next row/batch boundary instead of
         // burning CPU+RSS for an abandoned result.
         // 57014 = SQLSTATE query_canceled (class 57, operator intervention).
+        // GAP-0959: a read past its deadline (`NodeScanStream.checkStopped`,
+        // `read_regime.ReadHold`).
+        error.ReadQueryTimeout => .{ .code = "57014", .message = "ReadQueryTimeout: this read did not finish, its waits and pages included, within GEODE_SCAN_QUERY_TIMEOUT_MS (default 300000; 0 disables), so any rows already returned are not the whole result. No data was modified. Narrow the read, fetch its pages sooner, or raise the limit" },
         error.ReadQueryCancelled => .{ .code = "57014", .message = "ReadQueryCancelled: the client disconnected or the server canceled this read (stall watchdog); execution aborted at a row/batch boundary. No data was modified" },
         // SONNY-1841: a per-stream QUIC CANCEL (or connection close / stall
         // watchdog) reached the write executor; the write-carrying mutation
@@ -791,7 +942,7 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // quarantined; reads and writes of it fail closed until the server
         // reopens it. A storage corruption error from the build is reported
         // as itself (58000 ChecksumMismatch / DataCorruption / InvalidData).
-        error.GraphQuarantined => .{ .code = "58000", .message = "GraphQuarantined: the graph's indexes could not be loaded from storage, so it is quarantined and refuses reads and writes; see the server log, then restart the server to retry" },
+        error.GraphQuarantined => .{ .code = "58000", .message = "GraphQuarantined: the graph's indexes could not be loaded from storage, so it is quarantined and refuses reads and writes; see the server log, then restart the server" },
         // SONNY-6517 item 1: an allocation failure (a parse's included, which
         // was answered as a syntax error) is SQLSTATE 53200 out_of_memory
         // (class 53, insufficient resources), as the read and write budgets
@@ -818,6 +969,8 @@ pub fn mapError(err: anyerror) ErrorInfo {
         // tenancy is the process-wide surface, and a session with no tenant.
         error.CdcRefusedStrictTenancy => .{ .code = "42501", .message = "CdcRefusedStrictTenancy: under strict tenancy a CDC consumer must be bound to a tenant (this session has none), and the process-wide CDC control and diagnostics (every tenant's) are refused. A tenant-bound session reads its own change events with CALL cdc.subscribe() / CALL cdc.get_events() (SONNY-7111)" },
         error.CdcCrossTenant => .{ .code = "42501", .message = "CdcCrossTenant: a CDC consumer reads only its own session's tenant's change events; the call named another tenant's stream (SONNY-7111)" },
+        error.UnknownRole => .{ .code = "22023", .message = "UnknownRole: no such role. The built-in roles are admin, readwrite, user and readonly" },
+        error.TenantNotFound => .{ .code = "42704", .message = "TenantNotFound: no such tenant is registered. CALL geode.tenant.list() names the registered ones" },
         error.TenantNotRegistered => .{ .code = "42501", .message = "TenantNotRegistered: this session's tenant is not in the tenant registry, so its statements are refused. Register it (CALL geode.tenant.create) or connect with a registered tenant" },
         error.TenantRegistryOrphanParent => .{ .code = "58000", .message = "TenantRegistryOrphanParent: the tenant registry holds a tenant whose parent tenant is not registered, so the tenant hierarchy cannot be rebuilt and the server refuses to start. Restore the registry from a backup, or re-parent or remove the tenant; the server log names it" },
         error.DataCorruption => .{ .code = "58000", .message = "DataCorruption: the graph's stored data is damaged (records the storage engine counts are missing or inconsistent). The statement was refused and returned no partial result; a graph found damaged when it was loaded is quarantined and refuses every read and write. Restore the graph from a backup, or remove it with DROP GRAPH; the server log names the graph and the check that failed" },
@@ -901,6 +1054,10 @@ pub fn statementErrorInfo(err: anyerror) ?ErrorInfo {
         error.DeviceBusy,
         // SONNY-6659: retryable (40001), not an internal error.
         error.WriteConflict,
+        error.GraphWriteLockTimeout,
+        // The statement's user could not be checked: retryable (53000).
+        error.AuthUnavailable,
+        error.SecurityStoreUnavailable,
         => mapError(err),
         else => null,
     };
@@ -1146,9 +1303,9 @@ fn nodeToProto(allocator: std.mem.Allocator, node: graph_store.Node) !schema.Nod
     var it = node.properties.iterator();
     while (it.next()) |entry| {
         const key = try allocator.dupe(u8, entry.key_ptr.*);
-        // SONNY-6327: a string through the FLE read policy (RETURN n sent
-        // the stored bytes: ciphertext, to every principal).
-        const val = try entityPropertyToProto(allocator, .node, if (node.labels.len > 0) node.labels[0] else "Unknown", node.id, node.tenant_id, entry.key_ptr.*, entry.value_ptr.*);
+        // SONNY-6327: through the FLE read policy (RETURN n sent the stored
+        // bytes: ciphertext, to every principal).
+        const val = try entityPropertyToProto(allocator, fle_values.nodeOwner(&node), entry.key_ptr.*, entry.value_ptr.*);
         try props.append(allocator, .{ .key = key, .value = val });
     }
     return .{
@@ -1163,7 +1320,7 @@ fn edgeToProto(allocator: std.mem.Allocator, edge: graph_store.Edge) !schema.Edg
     var it = edge.properties.iterator();
     while (it.next()) |entry| {
         const key = try allocator.dupe(u8, entry.key_ptr.*);
-        const val = try entityPropertyToProto(allocator, .edge, edge.label, edge.id, edge.tenant_id, entry.key_ptr.*, entry.value_ptr.*);
+        const val = try entityPropertyToProto(allocator, fle_values.edgeOwner(&edge), entry.key_ptr.*, entry.value_ptr.*);
         try props.append(allocator, .{ .key = key, .value = val });
     }
     return .{
@@ -1176,23 +1333,17 @@ fn edgeToProto(allocator: std.mem.Allocator, edge: graph_store.Edge) !schema.Edg
 }
 
 // CANARY: REQ=REQ-SONNY-6327-FLE-READ-POLICY; FEATURE="FieldLevelEncryption"; ASPECT=WireEncoding; STATUS=TESTED; TEST=tests/test_sonny6327_fle_read_gaps.zig; OWNER=security; UPDATED=2026-11-11
-/// SONNY-6327: a property of a whole node, edge or path on the wire. A
-/// string goes through the shared FLE read policy for a whole entity
-/// (`fle_integration.readStoredStringForEntity`).
+/// SONNY-6327: a property of a whole node, edge or path on the wire, through
+/// the shared FLE read policy for a whole entity (`fle_values.readForEntity`).
 fn entityPropertyToProto(
     allocator: std.mem.Allocator,
-    kind: fle_integration.EntityKind,
-    type_name: []const u8,
-    id: u64,
-    record_tenant: []const u8,
+    owner: fle_values.Owner,
     key: []const u8,
     value: graph_store.PropertyValue,
 ) !schema.Value {
-    if (value == .String) {
-        const shown = try fle_integration.readStoredStringForEntity(allocator, kind, type_name, key, value.String, id, record_tenant);
-        return .{ .kind = .{ .string_val = .{ .value = shown, .kind = .STRING } } };
-    }
-    return propertyValueToProto(allocator, value);
+    const shown = try fle_values.readForEntity(allocator, owner, key, value);
+    defer shown.deinit(allocator);
+    return propertyValueToProto(allocator, shown.value);
 }
 
 fn propertyValueToProto(allocator: std.mem.Allocator, value: graph_store.PropertyValue) !schema.Value {

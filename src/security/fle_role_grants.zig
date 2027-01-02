@@ -15,15 +15,27 @@
 //! Locking: `map_mutex` is a leaf (it guards the map only and nothing is
 //! acquired under it). `change_mutex` serializes grant/revoke so memory and
 //! the store agree; it is held while the persistence writes the security
-//! graph, and nothing that holds a graph or catalog lock ever takes it.
+//! graph. `auth_ddl_lock` is taken before it: a grant and a revoke are
+//! security changes like the others, one at a time.
 
 const std = @import("std");
+const auth_ddl_lock = @import("auth_ddl_lock.zig");
 
 const alloc: std.mem.Allocator = std.heap.c_allocator;
 
 const RoleSet = std.StringHashMapUnmanaged(void);
 var grants: std.StringHashMapUnmanaged(RoleSet) = .empty;
 var map_mutex: std.Io.Mutex = std.Io.Mutex.init;
+/// SEC-011: counts every change to `grants`
+/// (`security/authorization_epoch.zig`).
+pub var changes: std.atomic.Value(u64) = .init(0);
+/// How many of them this thread made (`authorization_epoch.ofRequest`).
+pub threadlocal var own_changes: u64 = 0;
+
+fn changed() void {
+    own_changes +%= 1;
+    _ = changes.fetchAdd(1, .acq_rel);
+}
 var change_mutex: std.Io.Mutex = std.Io.Mutex.init;
 
 fn io() std.Io {
@@ -38,6 +50,9 @@ pub const Persistence = struct {
     ctx: ?*anyopaque,
     grant_fn: *const fn (ctx: ?*anyopaque, username: []const u8, role: []const u8) anyerror!void,
     revoke_fn: *const fn (ctx: ?*anyopaque, username: []const u8, role: []const u8) anyerror!bool,
+    /// Refuses a change while another writer has the security graph
+    /// (`auth_ddl_lock.refuseBusy`: null refuses every change, but in tests).
+    refuse_busy_fn: ?*const fn () anyerror!void = null,
 };
 
 var persistence: ?Persistence = null;
@@ -60,6 +75,7 @@ pub fn holds(username: []const u8, role: []const u8) bool {
 pub fn load(username: []const u8, role: []const u8) !void {
     map_mutex.lockUncancelable(io());
     defer map_mutex.unlock(io());
+    defer changed();
     const entry = try grants.getOrPut(alloc, username);
     if (!entry.found_existing) {
         entry.key_ptr.* = alloc.dupe(u8, username) catch |err| {
@@ -80,6 +96,7 @@ pub fn load(username: []const u8, role: []const u8) !void {
 fn unload(username: []const u8, role: []const u8) bool {
     map_mutex.lockUncancelable(io());
     defer map_mutex.unlock(io());
+    defer changed();
     const set = grants.getPtr(username) orelse return false;
     const kv = set.fetchRemove(role) orelse return false;
     alloc.free(kv.key);
@@ -89,8 +106,11 @@ fn unload(username: []const u8, role: []const u8) bool {
 /// Grant: stored first (when the server installed persistence), then in
 /// memory; a store failure is the caller's error and nothing changes.
 pub fn grant(username: []const u8, role: []const u8) !void {
+    const ddl_guard = auth_ddl_lock.acquire();
+    defer ddl_guard.release();
     change_mutex.lockUncancelable(io());
     defer change_mutex.unlock(io());
+    try auth_ddl_lock.refuseBusy(if (persistence) |p| p.refuse_busy_fn else null);
     if (persistence) |p| try p.grant_fn(p.ctx, username, role);
     try load(username, role);
 }
@@ -100,8 +120,11 @@ pub fn grant(username: []const u8, role: []const u8) !void {
 /// failure leaves the revoke in force in this process and is returned
 /// (`FleRoleRevokeNotPersisted`): the caller must report it.
 pub fn revoke(username: []const u8, role: []const u8) !bool {
+    const ddl_guard = auth_ddl_lock.acquire();
+    defer ddl_guard.release();
     change_mutex.lockUncancelable(io());
     defer change_mutex.unlock(io());
+    try auth_ddl_lock.refuseBusy(if (persistence) |p| p.refuse_busy_fn else null);
     const in_memory = unload(username, role);
     var stored = false;
     if (persistence) |p| {
@@ -115,6 +138,7 @@ pub fn revoke(username: []const u8, role: []const u8) !bool {
 pub fn forgetUser(username: []const u8) void {
     map_mutex.lockUncancelable(io());
     defer map_mutex.unlock(io());
+    defer changed();
     var kv = grants.fetchRemove(username) orelse return;
     freeSet(&kv.value);
     alloc.free(kv.key);
@@ -133,6 +157,7 @@ pub fn resetForTesting() void {
     persistence = null;
     map_mutex.lockUncancelable(io());
     defer map_mutex.unlock(io());
+    defer changed();
     var it = grants.iterator();
     while (it.next()) |e| {
         freeSet(e.value_ptr);

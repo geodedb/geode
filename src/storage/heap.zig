@@ -774,7 +774,7 @@ pub fn decodeValue(allocator: std.mem.Allocator, bytes: []const u8) !Value {
             const len = std.mem.readInt(u32, bytes[1..5][0..4], .little);
             if (bytes.len < 5 + @as(usize, len)) return error.Underflow;
             const data = try allocator.dupe(u8, bytes[5 .. 5 + @as(usize, len)]);
-            return .{ .Jsonb = jsonb.JsonbDocument{ .data = data, .allocator = allocator } };
+            return .{ .Jsonb = jsonb.JsonbDocument{ .data = data } };
         },
         0x31 => { // Xml
             if (bytes.len < 5) return error.Underflow;
@@ -820,7 +820,7 @@ pub fn decodeValue(allocator: std.mem.Allocator, bytes: []const u8) !Value {
             const data_start = 7;
             const data_len = bytes.len - data_start;
             const data = try allocator.dupe(u8, bytes[data_start .. data_start + data_len]);
-            return .{ .Array = arrays.DynamicArray{ .elem_type = elem_type, .data = data, .allocator = allocator } };
+            return .{ .Array = arrays.DynamicArray{ .elem_type = elem_type, .data = data } };
         },
         0x37 => { // BitString
             if (bytes.len < 5) return error.Underflow;

@@ -25,11 +25,16 @@ pub const ServerFixture = struct {
 };
 
 pub fn startServer(allocator: std.mem.Allocator) !ServerFixture {
+    return startServerWith(allocator, "GEODE_INLINE_RESULTS=1");
+}
+
+/// `setting`: one environment variable of the server, NAME=value.
+pub fn startServerWith(allocator: std.mem.Allocator, setting: []const u8) !ServerFixture {
     const port = nextPort();
     const addr = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{port});
     const handle = try proto_util.spawnServer(
         allocator,
-        &.{ geode_test_bin.geode_exe, "serve", "--listen", addr },
+        &.{ "/usr/bin/env", setting, geode_test_bin.geode_exe, "serve", "--listen", addr },
         null,
     );
     return .{ .allocator = allocator, .addr = addr, .handle = handle };

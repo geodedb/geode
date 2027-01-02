@@ -33,6 +33,7 @@ const query_arena = @import("../server/query_arena.zig");
 
 // Import helper functions used by statement handlers
 const getCatalog = execution.getCatalog;
+const checkBudgets = execution.checkBudgets;
 const executeMatchQueryWithParams = execution.executeMatchQueryWithParams;
 const executeStatementWithContext = execution.executeStatementWithContext;
 
@@ -865,6 +866,8 @@ fn expandForTable(allocator: std.mem.Allocator, header: ast.ForLoop, table: ForT
         rows.deinit(allocator);
     }
     for (table.rows) |row| {
+        // A row whose list is empty polls too.
+        try checkBudgets();
         // The request params ride along so a `$param` list resolves.
         const env = Env{
             .names = table.columns,
@@ -876,10 +879,13 @@ fn expandForTable(allocator: std.mem.Allocator, header: ast.ForLoop, table: ForT
         // SONNY-6449: a list the header computes is the statement's (its
         // scratch arena): the rows borrow its elements, and it leaked.
         const collection_value = try eval.evalExpr(value_utilities.lentAllocator(allocator), header.collection, env);
+        // Computing one list can take long.
+        try checkBudgets();
         const items = try forElements(allocator, collection_value);
         defer if (items.owned) allocator.free(items.values);
         try rows.ensureUnusedCapacity(allocator, items.values.len);
         for (items.values, 0..) |item, idx| {
+            try checkBudgets();
             const new_row = try allocator.alloc(Value, extra + row.len);
             var v: usize = 0;
             new_row[v] = item;
@@ -1638,7 +1644,13 @@ pub fn executeExplainPolicy(allocator: std.mem.Allocator, ep: ast.ExplainPolicyS
     if (!store_free) {
         const graphs = try query_traits.programReadGraphList(allocator, &program, start_graph, home_graph);
         defer allocator.free(graphs);
-        for (graphs) |g| try addPolicyAsk(allocator, &asks, .match_, g);
+        for (graphs) |g| {
+            // CANARY: REQ=REQ-AUDIT-ACCESS-EXPLAIN-BIND; FEATURE="GPS EXPLAIN POLICY"; ASPECT=BindGate; STATUS=TESTED; TEST=tests/test_sonny6313_explain_policy_gates.zig; OWNER=security; UPDATED=2026-12-22
+            // The session's own graph must still be one it may bind
+            // (`session_graph.programReadPermitted`).
+            if (std.mem.eql(u8, g, start_graph) and !std.mem.eql(u8, g, graph_store.DEFAULT_GRAPH_NAME)) try addPolicyAsk(allocator, &asks, .bind_graph, g);
+            try addPolicyAsk(allocator, &asks, .match_, g);
+        }
     }
 
     // The write gate.

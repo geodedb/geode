@@ -72,6 +72,8 @@ pub const IntrospectionContext = struct {
     /// (`session_graph.mayBind`, `gps.graphReadPermitted`). False (tests,
     /// the `--no-auth` developer path) keeps the `auth_mgr` rule.
     authenticated: bool = false,
+    /// The account that logged in (0: not known).
+    account_id: u64 = 0,
 };
 
 /// Free a slice of allocator-owned strings produced by one of the
@@ -106,6 +108,7 @@ fn principalReadsGraph(ctx: IntrospectionContext) bool {
         .tenant_id = ctx.tenant_id,
         .active_graph = ctx.graph_name,
         .auth_version = 0,
+        .account_id = ctx.account_id,
         .auth_method = .password,
         .source = .internal_service,
     });

@@ -12,28 +12,10 @@ echo
 echo "Building Geode..."
 make build > /dev/null 2>&1
 
-SERVER_PORT=8457
-ADMIN_USER="${GEODE_ADMIN_USERNAME:-geode}"
-ADMIN_PASS="${GEODE_DEFAULT_PASSWORD:-Geode Test Admin Passphrase}"
-DATA_DIR=$(mktemp -d /tmp/geode_regression_basic_XXXXXX)
-GEODE_ADMIN_USERNAME="${ADMIN_USER}" GEODE_DEFAULT_PASSWORD="${ADMIN_PASS}" \
-    ./zig-out/bin/geode serve --listen 127.0.0.1:${SERVER_PORT} --data-dir "${DATA_DIR}" > /tmp/geode_regression_basic.log 2>&1 &
-SERVER_PID=$!
-sleep 2
-
-cleanup() {
-    rm -rf "${GEODE_CLI_WRAPPER_DIR:-}"
-    kill $SERVER_PID 2>/dev/null || true
-    wait $SERVER_PID 2>/dev/null || true
-    rm -rf "${DATA_DIR}"
-    rm -f /tmp/geode_regression_basic.log
-}
-trap cleanup EXIT
-
-# SONNY-6359: the admin password is a passphrase; the wrapper keeps it one argument.
-# shellcheck source=lib/geode_cli_wrapper.sh
-. "$(dirname "${BASH_SOURCE[0]}")/lib/geode_cli_wrapper.sh"
-QUERY_CMD="$(geode_cli_wrapper ./zig-out/bin/geode query --server 127.0.0.1:${SERVER_PORT} --insecure --user "${ADMIN_USER}" --password "${ADMIN_PASS}")"
+# Queries go to a server of this script's own.
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/lib/throwaway_server.sh"
+start_throwaway_server
+QUERY_CMD=gq
 
 # Test 1: Basic CREATE statements (node ID collision fix)
 echo "1. Testing CREATE statement execution..."

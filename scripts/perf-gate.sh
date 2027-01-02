@@ -18,7 +18,7 @@
 # Env knobs (all optional):
 #   ZIG                 : zig binary (default: "zig")
 #   HARNESS_DIR         : path to ../geode-test-harness (default)
-#   LOADTEST_DSN        : Go loadtest DSN
+#   LOADTEST_DSN        : Go loadtest DSN (required; the run writes and deletes there)
 #   LOADTEST_LEVELS     : concurrency matrix (default: 1,2,4,8,16,32)
 #   LOADTEST_DURATION   : per-level duration (default: 5s)
 #   LOADTEST_SCENARIOS  : space-separated scenario list (default: ping point_read one_hop two_hop fan_out)
@@ -34,7 +34,8 @@ STEP="${1:?step name required (e.g. step-1-point-read-view)}"
 PHASE="${2:?phase required: before | after}"
 ART_DIR="${ART_DIR:-docs/performance/2026-04-19-qps-closure}"
 HARNESS_DIR="${HARNESS_DIR:-../geode-test-harness}"
-LOADTEST_DSN="${LOADTEST_DSN:-127.0.0.1:3141?insecure=true&user=geode&pass=Geode%20Test%20Admin%20Passphrase}"
+# The load test writes to this server and deletes by label: there is no default.
+LOADTEST_DSN="${LOADTEST_DSN:?set LOADTEST_DSN to a server this run may write to and delete from}"
 LOADTEST_LEVELS="${LOADTEST_LEVELS:-1,2,4,8,16,32}"
 LOADTEST_DURATION="${LOADTEST_DURATION:-5s}"
 LOADTEST_SCENARIOS="${LOADTEST_SCENARIOS:-ping point_read one_hop two_hop fan_out}"

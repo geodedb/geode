@@ -780,7 +780,7 @@ pub fn applyDeletePayload(allocator: std.mem.Allocator, store: *GraphStore, data
     var ni: usize = 0;
     while (ni < node_count) : (ni += 1) {
         const node_id = try r.readU64();
-        if (store.getNodePtr(node_id) != null) {
+        if ((try store.getNodePtrHydratedChecked(node_id)) != null) {
             // FTS symmetry: fired BEFORE the store delete (mirroring
             // crud_operations.zig:4161) so the wrapper can still resolve the
             // node's labels to find its covering indexes.

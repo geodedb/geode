@@ -73,6 +73,9 @@ test "SONNY-2781: DENY READ on g1 stops every read of g1 (subqueries, UNION arms
     try w.init();
     defer w.deinit();
     try w.policy("no_reads_g1", "g1", &read, .deny);
+    // A readonly user binds a graph by a grant on it; the deny goes before it.
+    try w.grant("otto", "g1", wd.READ);
+    try w.grant("otto", "g2", wd.READ);
     for ([_]struct { []const u8, Role }{ .{ "otto", .ReadOnly }, .{ "rita", .ReadWrite }, .{ "ada", .Admin } }) |u| {
         const rw = u[1] != .ReadOnly;
         for (reads) |q| {

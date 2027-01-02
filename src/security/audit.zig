@@ -36,7 +36,7 @@ fn compat_microTimestamp() i64 {
 }
 
 // Zig 0.16 compat: std.process.getEnvVarOwned was removed.
-fn getEnvVarOwned(allocator: std.mem.Allocator, name: []const u8) error{ EnvironmentVariableNotFound, OutOfMemory }![]u8 {
+pub fn getEnvVarOwned(allocator: std.mem.Allocator, name: []const u8) error{ EnvironmentVariableNotFound, OutOfMemory }![]u8 {
     const name_z = allocator.dupeZ(u8, name) catch return error.OutOfMemory;
     defer allocator.free(name_z);
     const ptr = std.c.getenv(name_z) orelse return error.EnvironmentVariableNotFound;
@@ -59,6 +59,8 @@ const json_lib = @import("json");
 // write funnel (appendEventLocked); recordAuditDropped fires where a producer
 // swallows an append error. Both take only bounded enum tag names.
 const otel_metrics = @import("otel_metrics");
+const audit_refusals = @import("audit_refusals.zig");
+const live_file = @import("audit_live_file.zig");
 
 /// Map the audit Result enum onto the OTel Outcome enum. Both are bounded.
 fn auditResultToOutcome(r: AuditEvent.Result) otel_metrics.Outcome {
@@ -109,6 +111,12 @@ pub const SecurityGraphEvent = struct {
     // (the actor): recorded as the `target_user` detail.
     target_username: []const u8 = "",
     details: ?[]const u8 = null,
+    // CANARY: REQ=REQ-AUDIT-M-1-AUDIT-FIELDS; FEATURE="AuditDurability"; ASPECT=SeparateDetailKeys; STATUS=TESTED; TEST=tests/test_audit_access_review.zig; OWNER=security; UPDATED=2026-12-22
+    // M-1: further `details` keys, each its own JSON string, so a name a
+    // user chose cannot pass for another field, as it could in the text of
+    // `details`. The event hash covers whatever keys a record has, so
+    // records written before still verify. An empty value is left out.
+    fields: []const Field = &.{},
     // GAP-0919: denials are audited too — a failure result raises severity to
     // warning and records result=failure instead of the success default.
     result_failure: bool = false,
@@ -118,6 +126,12 @@ pub const SecurityGraphEvent = struct {
     // SONNY-2728: the graph the event is about, when it is a user graph (a
     // statement refused on it) rather than the security graph.
     resource_graph: ?[]const u8 = null,
+    /// Refusals like this one that were counted and not recorded.
+    suppressed: u64 = 0,
+    /// The client's address; "": the one of the request this thread serves.
+    peer: []const u8 = "",
+
+    pub const Field = struct { []const u8, []const u8 };
 };
 
 pub var global_audit_logger: ?*AuditLogger = null;
@@ -202,7 +216,39 @@ pub fn setGlobalAuditLogger(logger: ?*AuditLogger) void {
     global_audit_logger = logger;
 }
 
-pub fn logSecurityGraphEvent(allocator: Allocator, event: SecurityGraphEvent) void {
+// CANARY: REQ=REQ-AUDIT-R4-I1-REFUSAL-FLOOD; FEATURE="Audit"; ASPECT=ProcessLogDenialsLimited; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=security; UPDATED=2026-12-23
+/// A denial, or a login the server could not check, is limited per client and
+/// counted (`audit_refusals.zig`): whoever is refused can be refused again.
+pub fn logSecurityGraphEvent(allocator: Allocator, asked: SecurityGraphEvent) void {
+    if (!globalLoggerEnabled()) return;
+    var event = asked;
+    const unchecked_login = std.mem.eql(u8, event.action, "AUTH_ERROR");
+    if (event.event_type == .access_denied or unchecked_login) {
+        var buf: [48]u8 = undefined;
+        switch (audit_refusals.limiter.admit(.{
+            .sink = .process,
+            // Not the name an unauthenticated client chose.
+            .user = if (unchecked_login) "" else event.username,
+            .peer = audit_refusals.peerOf(&buf, audit_refusals.request_peer),
+            .graph = event.resource_graph orelse "",
+            .what = event.action,
+        }, audit_refusals.monotonicMs())) {
+            .record => {},
+            .notice => event.suppressed = 1,
+            .counted => return,
+        }
+    }
+    appendSecurityGraphEvent(allocator, event) catch {};
+}
+
+fn globalLoggerEnabled() bool {
+    global_audit_logger_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    defer global_audit_logger_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+    return if (global_audit_logger) |l| l.enabled else false;
+}
+
+/// Record `event` in the server's own log, past the limit on refusals.
+pub fn appendSecurityGraphEvent(allocator: Allocator, event: SecurityGraphEvent) !void {
     global_audit_logger_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     const logger = global_audit_logger;
     global_audit_logger_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -216,14 +262,24 @@ pub fn logSecurityGraphEvent(allocator: Allocator, event: SecurityGraphEvent) vo
     }
 
     if (event.username.len != 0) {
-        detail_map.put("username", allocator.dupe(u8, event.username) catch return) catch return;
+        try putOwned(allocator, &detail_map, "username", event.username);
     }
     if (event.target_username.len != 0) {
-        detail_map.put("target_user", allocator.dupe(u8, event.target_username) catch return) catch return;
+        try putOwned(allocator, &detail_map, "target_user", event.target_username);
     }
     if (event.details) |details| {
-        detail_map.put("details", allocator.dupe(u8, details) catch return) catch return;
+        try putOwned(allocator, &detail_map, "details", details);
     }
+    for (event.fields) |f| {
+        if (f[1].len == 0 or detail_map.contains(f[0])) continue;
+        detail_map.put(f[0], allocator.dupe(u8, f[1][0..@min(f[1].len, 256)]) catch return) catch return;
+    }
+
+    if (event.suppressed > 0) {
+        var n: [20]u8 = undefined;
+        try putOwned(allocator, &detail_map, "suppressed", try std.fmt.bufPrint(&n, "{d}", .{event.suppressed}));
+    }
+    const peer = if (event.peer.len > 0) event.peer else audit_refusals.request_peer;
 
     // GAP-0282: Populate tenant_id from per-thread audit context
     var audit_event = AuditEvent{
@@ -241,6 +297,7 @@ pub fn logSecurityGraphEvent(allocator: Allocator, event: SecurityGraphEvent) vo
             .table = null,
         },
         .action = event.action,
+        .ip_address = if (peer.len > 0) peer else null,
         .result = if (event.result_error) .error_ else if (event.result_failure) .failure else .success,
         .details = detail_map,
     };
@@ -253,7 +310,28 @@ pub fn logSecurityGraphEvent(allocator: Allocator, event: SecurityGraphEvent) vo
         // failed and is being swallowed here — a genuine drop. The reason is a
         // bounded constant (the append error type, not user content).
         otel_metrics.recordAuditDropped(.append_error);
+        return err;
     };
+}
+
+fn putOwned(allocator: Allocator, map: *std.StringHashMap([]const u8), key: []const u8, value: []const u8) !void {
+    const own = try allocator.dupe(u8, value);
+    errdefer allocator.free(own);
+    try map.put(key, own);
+}
+
+/// AZ-07: a user's own password change (`ALTER USER <self> SET PASSWORD`,
+/// answered by the transports before the parser), under the action its
+/// procedure form has. `failure` names why it was refused.
+pub fn logSelfPasswordChange(allocator: Allocator, username: []const u8, transport: []const u8, failure: ?[]const u8) void {
+    logSecurityGraphEvent(allocator, .{
+        .action = "geode.auth.user_change_password",
+        .username = username,
+        .target_username = username,
+        .details = "own password change",
+        .fields = &.{ .{ "transport", transport }, .{ "error", failure orelse "" } },
+        .result_failure = failure != null,
+    });
 }
 
 // CANARY: REQ=REQ-SONNY-6598-AUTH-ERROR-AUDIT; FEATURE="AuthOutcomeClassification"; ASPECT=LoginRefusalAudit; STATUS=TESTED; TEST=tests/test_sonny6598_kdf_error_hello.zig; OWNER=security; UPDATED=2026-11-15
@@ -315,6 +393,10 @@ pub const AuditLogger = struct {
     // When non-null, freed in `deinit`. Avoids @constCast on Config.file_path.
     owned_path: ?[]u8 = null,
 
+    /// Holders of a heap logger (`retain`, `release`): the graph it belongs
+    /// to, and each statement being recorded.
+    refs: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
+
     // SONNY-6322: the signing key's epoch (0 = `F.pub`, n = `F.pub.<n>`), the
     // KEY_EPOCH record still to append once the chain tail is loaded, and
     // whether the record being appended is that internal record (the only
@@ -322,6 +404,21 @@ pub const AuditLogger = struct {
     key_epoch: u32 = 0,
     pending_epoch: ?PendingEpoch = null,
     appending_epoch_record: bool = false,
+
+    live_bytes: u64 = 0,
+    rotated_bytes: u64 = 0,
+    rotate_retry_at: u64 = 0,
+    rotating: bool = false,
+    rotated_at_limit: bool = false,
+    moved: bool = false,
+    scanned_ms: i64 = 0,
+    /// `file` was opened at `config.file_path`: missing there, it was moved.
+    opened: bool = false,
+    /// When `noticeMovedLocked` last looked.
+    looked_ms: i64 = 0,
+    /// When a file the log cannot go on in was last reported.
+    objected_ms: ?i64 = null,
+    warned_near_limit: bool = false,
 
     // Config fields from original file (preserved/extended)
     retention_days: u32,
@@ -355,10 +452,237 @@ pub const AuditLogger = struct {
 
     /// GAP-0920: positionally append one serialized record line. Extracted
     /// so the write funnel can catch its failure in one place.
-    fn writeChain(f: std.Io.File, line: []const u8) !void {
+    /// Returns the file's new size. A line cut short (a full disk) is taken
+    /// off again: the next one would be glued to it.
+    fn writeChain(f: std.Io.File, line: []const u8) !u64 {
         const io_aw = std.Io.Threaded.global_single_threaded.io();
         const st = try f.stat(io_aw);
-        try f.writePositionalAll(io_aw, line, st.size);
+        f.writePositionalAll(io_aw, line, st.size) catch |err| {
+            f.setLength(io_aw, st.size) catch {};
+            return err;
+        };
+        return st.size + line.len;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-SI2-LOG-ROTATION; FEATURE="AuditDurability"; ASPECT=RotationAndSizeLimit; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=security; UPDATED=2026-12-22
+    pub const rotate_env = "GEODE_AUDIT_ROTATE_BYTES";
+    pub const max_env = "GEODE_AUDIT_MAX_BYTES";
+    pub const default_rotate_bytes: u64 = 100 << 20;
+
+    pub const Sizes = struct {
+        /// Of the server's own log and the security graph's, which have no limit.
+        rotate: u64,
+        /// Of a graph's log.
+        graph_rotate: u64,
+        max: u64,
+    };
+
+    // CANARY: REQ=REQ-AUDIT-R4-I3-LIMIT-WAY-OUT; FEATURE="AuditDurability"; ASPECT=SettingsAgree; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=security; UPDATED=2026-12-23
+    /// The two settings. What frees a graph at its limit is archiving its
+    /// rotated files, so a limit needs a rotation size it can hold.
+    pub fn sizesFromEnv() error{AuditSettingInvalid}!Sizes {
+        const max = try bytesFromEnv(max_env) orelse 0;
+        const asked = try bytesFromEnv(rotate_env);
+        const rotate = asked orelse default_rotate_bytes;
+        if (max == 0) return .{ .rotate = rotate, .graph_rotate = rotate, .max = 0 };
+        if (asked) |r| if (r == 0 or r > max) {
+            log.err(rotate_env ++ " must be from 1 to " ++ max_env ++ ": at the limit a graph is served again once its rotated files are archived. Unset it to rotate at a quarter of the limit", &.{
+                Attr.int(rotate_env, @intCast(@min(r, std.math.maxInt(i64)))),
+                Attr.int(max_env, @intCast(@min(max, std.math.maxInt(i64)))),
+            });
+            return error.AuditSettingInvalid;
+        };
+        return .{ .rotate = rotate, .graph_rotate = asked orelse @max(1, @min(rotate, max / 4)), .max = max };
+    }
+
+    /// A byte count from the environment; null when unset or empty.
+    fn bytesFromEnv(name: [:0]const u8) error{AuditSettingInvalid}!?u64 {
+        const text = std.mem.span(std.c.getenv(name) orelse return null);
+        if (text.len == 0) return null;
+        return std.fmt.parseInt(u64, text, 10) catch {
+            log.err("the value is not a number of bytes", &.{ Attr.string("variable", name), Attr.string("value", text) });
+            return error.AuditSettingInvalid;
+        };
+    }
+
+    fn mayRotateLocked(self: *AuditLogger) void {
+        if (self.config.rotate_bytes == 0 or self.live_bytes < self.config.rotate_bytes) return;
+        self.rotateNowLocked();
+    }
+
+    fn rotateNowLocked(self: *AuditLogger) void {
+        if (self.rotating or self.moved or self.live_bytes < self.rotate_retry_at) return;
+        const at_path = self.resumeIfArchivedLocked();
+        if (self.live_bytes == 0) return;
+        if (!at_path) {
+            // Another file has the name that would be rotated.
+            self.rotate_retry_at = self.live_bytes + self.config.rotate_bytes / 8 + 1;
+            return;
+        }
+        self.rotating = true;
+        defer self.rotating = false;
+        self.rotateLocked() catch |err| {
+            // The log goes on in the same file: no record is lost.
+            self.rotate_retry_at = self.live_bytes + self.config.rotate_bytes / 8 + 1;
+            log.warn("cannot rotate the audit log; it goes on in the same file", &.{ Attr.string("path", self.config.file_path), Attr.string("error", @errorName(err)) });
+        };
+    }
+
+    /// `F` becomes `F.<ms>` and a new `F` goes on with its chain and its
+    /// numbers. A crash between the two is a missing `F` at the next open,
+    /// which then goes on from the newest `F.<ms>`.
+    fn rotateLocked(self: *AuditLogger) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const cwd = std.Io.Dir.cwd();
+        if (self.digest_buf.items.len > 0) try self.emitDigestLocked();
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        // CANARY: REQ=REQ-AUDIT-R4-M2-ROTATION-ORDER; FEATURE="AuditDurability"; ASPECT=ClockSetBack; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=security; UPDATED=2026-12-23
+        // Later than the files before it, though the clock was set back.
+        const newest = (try self.scanRotated()).newest_ms orelse 0;
+        var ms: u64 = @max(@as(u64, @intCast(@max(compat_milliTimestamp(), 0))), newest +| 1);
+        const rotated = while (true) : (ms += 1) {
+            const path = try std.fmt.bufPrint(&buf, "{s}.{d}", .{ self.config.file_path, ms });
+            cwd.renamePreserve(self.config.file_path, cwd, path, io) catch |err| switch (err) {
+                error.PathAlreadyExists => continue,
+                else => return err,
+            };
+            break path;
+        };
+        const fresh = cwd.createFile(io, self.config.file_path, .{
+            .truncate = false,
+            .read = true,
+            .exclusive = true,
+            .permissions = std.Io.File.Permissions.fromMode(0o600),
+        }) catch |err| {
+            cwd.renamePreserve(rotated, cwd, self.config.file_path, io) catch {};
+            return err;
+        };
+        if (self.file) |old| old.close(io);
+        self.file = fresh;
+        self.rotated_bytes += self.live_bytes;
+        self.live_bytes = 0;
+        self.rotate_retry_at = 0;
+        log.warn("audit log rotated; archive the rotated files, the server does not delete them", &.{
+            Attr.string("rotated", rotated),
+            Attr.int("rotated_bytes_kept", @intCast(self.rotated_bytes)),
+        });
+    }
+
+    const Rotated = struct { bytes: u64 = 0, newest_ms: ?u64 = null };
+
+    /// The files `F.<ms>` beside the log.
+    fn scanRotated(self: *const AuditLogger) !Rotated {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(self.config.file_path) orelse ".", .{ .iterate = true });
+        defer dir.close(io);
+        const base = std.fs.path.basename(self.config.file_path);
+        var out: Rotated = .{};
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            const ms = rotationStamp(base, entry.name) orelse continue;
+            const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            out.bytes += stat.size;
+            out.newest_ms = @max(out.newest_ms orelse 0, ms);
+        }
+        return out;
+    }
+
+    /// Whether the log and its rotated files have reached `max_bytes`: no
+    /// further statement on the graph is to begin. Files archived meanwhile
+    /// are noticed within a second.
+    pub fn atSizeLimit(self: *AuditLogger) bool {
+        if (self.config.max_bytes == 0) return false;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const at_limit = self.pastLocked(self.config.max_bytes);
+        // Once, so that what is in the live file can be archived too.
+        if (at_limit and !self.rotated_at_limit and self.live_bytes > 0) self.rotateNowLocked();
+        self.rotated_at_limit = at_limit;
+        return at_limit;
+    }
+
+    /// The log was moved with the graph it belongs to, or is about to be: it
+    /// goes on in the file it has open.
+    pub fn setMoved(self: *AuditLogger, moved: bool) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.moved = moved;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-R5-MA-MOVED-LIVE-LOG; FEATURE="AuditDurability"; ASPECT=NoticedWithoutLimit; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=security; UPDATED=2026-12-23
+    /// Before a record is written, once a second, limit or not.
+    fn noticeMovedLocked(self: *AuditLogger) void {
+        const now = compat_milliTimestamp();
+        if (now - self.looked_ms < 1000 and now >= self.looked_ms) return;
+        self.looked_ms = now;
+        _ = self.resumeIfArchivedLocked();
+    }
+
+    // CANARY: REQ=REQ-AUDIT-R5-MA-REPLACED-LIVE-LOG; FEATURE="AuditDurability"; ASPECT=FileFoundInItsPlace; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=security; UPDATED=2026-12-23
+    /// If the live file was moved away, go on with the chain and the numbers in
+    /// a new one, or in the empty file that was put in its place. A file there
+    /// that is not for the log is left alone, and the log goes on in the moved
+    /// one. False: the open file is not the one at the log's path.
+    fn resumeIfArchivedLocked(self: *AuditLogger) bool {
+        if (self.moved or self.rotating or !self.opened) return true;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const path = self.config.file_path;
+        const open_id = live_file.ofFile(self.file orelse return true) catch return true;
+        // Followed: the operator may have made the path a link before the start.
+        const missing = if (live_file.ofPath(path, true)) |id| missing: {
+            // A log that is no regular file (a device) was not moved.
+            if (live_file.same(id, open_id) or !live_file.isRegular(open_id)) {
+                self.objected_ms = null;
+                return true;
+            }
+            break :missing false;
+        } else |err| if (err == error.FileNotFound) true else return false;
+        var why: []const u8 = "";
+        const opened = if (missing) std.Io.Dir.cwd().createFile(io, path, .{
+            .truncate = false,
+            .read = true,
+            .exclusive = true,
+            .permissions = std.Io.File.Permissions.fromMode(0o600),
+        }) else live_file.adopt(io, path, &why);
+        const fresh = opened catch |err| {
+            const now = compat_milliTimestamp();
+            if (self.objected_ms) |last| if (now - last < 60_000 and now >= last) return false;
+            self.objected_ms = now;
+            log.err("the audit log was moved away and the file at its path cannot be used; the log goes on in the moved file and does not rotate until that one is removed", &.{ Attr.string("path", path), Attr.string("reason", if (why.len > 0) why else @errorName(err)) });
+            return false;
+        };
+        self.objected_ms = null;
+        if (self.file) |old| old.close(io);
+        self.file = fresh;
+        self.live_bytes = 0;
+        self.rotate_retry_at = 0;
+        // It may have been given a rotated file's name.
+        if (self.scanRotated()) |rotated| self.rotated_bytes = rotated.bytes else |_| {}
+        log.warn("the audit log was moved away; it goes on in a new file", &.{Attr.string("path", self.config.file_path)});
+        return true;
+    }
+
+    fn pastLocked(self: *AuditLogger, bytes: u64) bool {
+        if (self.live_bytes + self.rotated_bytes >= bytes / 10 * 8) {
+            const now = compat_milliTimestamp();
+            if (now - self.scanned_ms >= 1000 or now < self.scanned_ms) {
+                self.scanned_ms = now;
+                _ = self.resumeIfArchivedLocked();
+                if (self.scanRotated()) |r| self.rotated_bytes = r.bytes else |_| {}
+            }
+        }
+        const total = self.live_bytes + self.rotated_bytes;
+        const near = total >= self.config.max_bytes / 10 * 8;
+        if (near and !self.warned_near_limit) log.warn("the audit log is near " ++ max_env ++ ": at the limit its graph serves no statement until rotated files are archived", &.{
+            Attr.string("path", self.config.file_path),
+            Attr.int("bytes", @intCast(total)),
+            Attr.int("limit", @intCast(self.config.max_bytes)),
+        });
+        self.warned_near_limit = near;
+        return total >= bytes;
     }
 
     pub const Config = struct {
@@ -366,7 +690,10 @@ pub const AuditLogger = struct {
         file_path: []const u8 = "audit.jsonl",
         redact_pii: bool = true,
         log_denies_only: bool = false,
-        rotation_size_mb: u32 = 100,
+        /// Begin a new file when the log has reached this size; 0: never.
+        rotate_bytes: u64 = 0,
+        /// The limit of the log and its rotated files together; 0: none.
+        max_bytes: u64 = 0,
         retention_days: u32 = 90,
         tamper_protected: bool = false,
         encrypted: bool = false,
@@ -406,6 +733,7 @@ pub const AuditLogger = struct {
             };
             // Ensure file is closed on subsequent errors
             errdefer if (logger.file) |f| f.close(std.Io.Threaded.global_single_threaded.io());
+            logger.opened = true;
 
             // 2. Load Keys
             try logger.loadKeys();
@@ -462,10 +790,27 @@ pub const AuditLogger = struct {
             cfg.redact_pii = std.mem.eql(u8, v, "1");
             allocator.free(v);
         } else |_| {}
+        const sizes = try sizesFromEnv();
+        cfg.rotate_bytes = sizes.graph_rotate;
+        cfg.max_bytes = sizes.max;
 
         var logger = try init(allocator, cfg);
         logger.owned_path = file_path;
         return logger;
+    }
+
+    /// Hold a heap logger: it stays until the matching `release`.
+    pub fn retain(self: *AuditLogger) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    /// Drop a hold on a logger allocated with its own allocator; the last one
+    /// closes the log and frees it.
+    pub fn release(self: *AuditLogger) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        const allocator = self.allocator;
+        self.deinit();
+        allocator.destroy(self);
     }
 
     pub fn deinit(self: *AuditLogger) void {
@@ -703,27 +1048,16 @@ pub const AuditLogger = struct {
     fn initFromTail(self: *AuditLogger) !void {
         const f = self.file orelse return;
         const io_tail = std.Io.Threaded.global_single_threaded.io();
-        const stat = try f.stat(io_tail);
-        if (stat.size == 0) return;
-
-        const read_size = @min(stat.size, 4096);
-        const start_pos = stat.size - read_size;
-
-        const buf = try self.allocator.alloc(u8, read_size);
-        defer self.allocator.free(buf);
-        const n = try f.readPositionalAll(io_tail, buf, start_pos);
-        const data = buf[0..n];
-
-        var last_line: []const u8 = "";
-        var it = std.mem.splitBackwardsScalar(u8, data, '\n');
-
-        while (it.next()) |line| {
-            if (line.len > 0) {
-                last_line = line;
-                break;
-            }
-        }
-
+        self.live_bytes = (try f.stat(io_tail)).size;
+        const rotated = try self.scanRotated();
+        self.rotated_bytes = rotated.bytes;
+        const last_line = if (self.live_bytes > 0)
+            try self.lastLine(f, self.live_bytes)
+        else blk: {
+            // Rotated, and nothing written since: go on from that file.
+            break :blk try self.lastRotatedLine() orelse return;
+        };
+        defer self.allocator.free(last_line);
         if (last_line.len == 0) return;
 
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, last_line, .{}) catch |err| {
@@ -760,14 +1094,68 @@ pub const AuditLogger = struct {
         // writePositionalAll with explicit stat().size offsets instead.
     }
 
+    /// The record with the highest number in the rotated files, whose names an
+    /// earlier server took from a clock that may have been set back.
+    fn lastRotatedLine(self: *AuditLogger) !?[]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(self.config.file_path) orelse ".", .{ .iterate = true });
+        defer dir.close(io);
+        const base = std.fs.path.basename(self.config.file_path);
+        var best: ?[]u8 = null;
+        errdefer if (best) |b| self.allocator.free(b);
+        var best_seq: u64 = 0;
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file or rotationStamp(base, entry.name) == null) continue;
+            const f = try dir.openFile(io, entry.name, .{});
+            defer f.close(io);
+            const line = try self.lastLine(f, (try f.stat(io)).size);
+            const seq = seqOfRecord(self.allocator, line) orelse 0;
+            if (best != null and seq <= best_seq) {
+                self.allocator.free(line);
+                continue;
+            }
+            if (best) |b| self.allocator.free(b);
+            best = line;
+            best_seq = seq;
+        }
+        return best;
+    }
+
+    /// The `<ms>` of a file `F.<ms>`; null for any other file.
+    fn rotationStamp(base: []const u8, name: []const u8) ?u64 {
+        if (name.len <= base.len + 1 or !std.mem.startsWith(u8, name, base) or name[base.len] != '.') return null;
+        return std.fmt.parseInt(u64, name[base.len + 1 ..], 10) catch null;
+    }
+
+    /// The `seq_no` of a record's line; null when it is not one.
+    fn seqOfRecord(allocator: Allocator, line: []const u8) ?u64 {
+        const Numbered = struct { seq_no: u64 };
+        const parsed = std.json.parseFromSlice(Numbered, allocator, line, .{ .ignore_unknown_fields = true }) catch return null;
+        defer parsed.deinit();
+        return parsed.value.seq_no;
+    }
+
+    /// The last line of `f` that is not empty, whatever its length.
+    fn lastLine(self: *AuditLogger, f: std.Io.File, size: u64) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var want: u64 = 4096;
+        while (true) : (want *= 4) {
+            const len = @min(want, size);
+            const buf = try self.allocator.alloc(u8, @intCast(len));
+            defer self.allocator.free(buf);
+            const data = std.mem.trimEnd(u8, buf[0..try f.readPositionalAll(io, buf, size - len)], "\n");
+            const nl = std.mem.lastIndexOfScalar(u8, data, '\n');
+            if (nl == null and len < size) continue;
+            return self.allocator.dupe(u8, if (nl) |n| data[n + 1 ..] else data);
+        }
+    }
+
     pub fn appendAuditEvent(self: *AuditLogger, ev: *AuditEvent) !void {
         // Defense-in-depth: short-circuit when auditing is disabled so no
         // mutex acquire, no hash chain work, no fsync happen on a logger
         // whose init skipped file creation anyway.  Matches the gate in
-        // `logEvent` (line 544).  Callers already check
-        // `resolveAuditLogger` (`src/server/quic_connection_handler.zig:
-        // 2140-2163`) which returns null for non-security graphs in the
-        // default config, but this gate makes the invariant local.
+        // `logEvent`.
         if (!self.config.enabled) return;
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -782,6 +1170,16 @@ pub const AuditLogger = struct {
         // SONNY-6322: only the logger writes (and signs) a key-epoch record.
         const is_epoch_record = std.mem.eql(u8, ev.resource.type, key_epoch_resource_type);
         if (is_epoch_record and !self.appending_epoch_record) return error.ReservedAuditRecord;
+        self.noticeMovedLocked();
+        self.mayRotateLocked();
+        // An eighth more than the limit is for the ends of what has begun.
+        if (self.config.max_bytes > 0 and !self.rotating and self.pastLocked(self.config.max_bytes +| self.config.max_bytes / 8)) {
+            self.write_degraded.store(true, .release);
+            _ = self.write_failure_count.fetchAdd(1, .monotonic);
+            log.err("AUDIT WRITE FAILED: the log has reached " ++ max_env ++ "; archive its rotated files", &.{Attr.string("sink", self.config.file_path)});
+            otel_metrics.recordAuditDropped(.write_error);
+            return error.AuditLogFull;
+        }
 
         // GAP-0282: Enrich event with per-thread tenant_id if not already set
         if (ev.tenant_id == null) {
@@ -849,7 +1247,7 @@ pub const AuditLogger = struct {
             // gap. Emit a LOUD diagnostic at the single write funnel (so no
             // swallowing caller can hide it), flag the logger degraded, roll
             // the chain state back to keep it consistent, and re-raise.
-            writeChain(f, aw.written()) catch |err| {
+            self.live_bytes = writeChain(f, aw.written()) catch |err| {
                 self.last_seq = prev_seq_snapshot;
                 self.last_hash = prev_hash_snapshot;
                 self.write_degraded.store(true, .release);

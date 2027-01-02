@@ -103,13 +103,14 @@ mis-wired or reused provider degrades to the static, tenant-independent language
 metadata instead of leaking another tenant's labels/properties. Pinned by
 `test-gap0818`.
 
-> **Honest residual (GAP-0818 / GAP-0848):** on the embedded-TCP path the
-> session `AuthState.tenant_id` is currently **client-asserted** (taken from the
-> HELLO frame), not yet independently re-derived server-side from the
-> authenticated principal. The auth-layer refactor that makes the tenant
-> server-authoritative is tracked separately and is out of scope for the LSP
-> providers themselves; the providers correctly *enforce* whatever tenant the
-> session carries. Single-tenant stdio is unaffected (no tenant, no assertion).
+On the embedded-TCP path the tenant is the server's decision, the one HELLO
+makes (`tenant_binding.bindSessionTenant`): under strict tenancy a user binds
+only a tenant it holds a grant for, no claim binds its one granted tenant, and
+any other claim is refused at `initialize` (-32002). The login and the tenant
+are checked again when an auth change was made since the last message: a user
+dropped, disabled or given another password or role, or whose binding was
+revoked, gets -32002 and the session ends. Pinned by `test-audit-access`.
+Single-tenant stdio is unaffected (no tenant, no claim).
 
 ### Explicit non-support (capability-trimmed, tested)
 
@@ -427,11 +428,6 @@ tolerated.
 - ✗ Save lifecycle (`willSave` / `willSaveWaitUntil` / `didSave`) — GAP-0824
 - ✗ Workspace family (`workspace/*`) — GAP-0820
 - ✗ Call hierarchy / type hierarchy — not implemented, not advertised
-
-### Known residual
-
-- The tenant carried on the embedded-TCP session is currently client-asserted —
-  see the [GAP-0818 honest residual](#authentication--caller-identity-posture-gap-0818).
 
 ## API Compatibility Notes
 

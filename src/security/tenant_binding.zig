@@ -150,6 +150,9 @@ pub const BindArgs = struct {
     is_admin: bool = false,
     trusted_peer: bool = false,
     claimed: ?[]const u8,
+    /// Binds nothing: a session or request bound before is asked about again.
+    /// Only a refusal is audited.
+    asks_again: bool = false,
 };
 
 /// Decide the tenant a new session is bound to (see `decide`) with the live
@@ -192,12 +195,32 @@ pub fn bindSessionTenant(allocator: std.mem.Allocator, args: BindArgs) (BindingE
         return err;
     };
 
-    switch (decision.reason) {
+    if (!args.asks_again) switch (decision.reason) {
         .granted_any, .admin_registered, .home_tenant => auditBind(allocator, args.principal orelse "", decision),
         .not_enforced, .trusted_peer, .unscoped, .granted => {},
-    }
+    };
     const t = decision.tenant orelse return null;
     return try allocator.dupe(u8, t);
+}
+
+// CANARY: REQ=REQ-AUDIT-AZ-03-LIVE-TENANT; FEATURE="TenantBinding"; ASPECT=LiveSessionRecheck; STATUS=TESTED; TEST=tests/test_audit_access.zig; OWNER=security; UPDATED=2026-12-22
+/// AZ-03: may a live session of `principal` keep the tenant it is bound to?
+/// A binding was decided at HELLO only, so a revoked grant, or strict
+/// tenancy turning on, left the session where it was. The transports ask
+/// when the auth invalidation epoch has moved (a revoke and a tenant create
+/// move it), not for every statement. An unscoped session keeps its (lack
+/// of) scope, which strict tenancy refuses per statement; an Admin may
+/// select any tenant, and `tenancy.refuseDroppingTenant` answers for one
+/// that is not registered. A refusal is audited.
+pub fn sessionMayKeepTenant(allocator: std.mem.Allocator, principal: []const u8, is_admin: bool, tenant: ?[]const u8) error{OutOfMemory}!bool {
+    const bound = concrete(tenant) orelse return true;
+    if (is_admin or !tenancy.isStrictTenancy()) return true;
+    const reg = tenant_registry.getGlobalRegistry();
+    const grants: []const []const u8 = if (reg) |r| try r.bindingsFor(allocator, principal) else &.{};
+    defer if (reg != null) tenant_registry.TenantRegistry.freeScopes(allocator, grants);
+    if (holds(grants, bound) or holds(grants, ANY_TENANT)) return true;
+    auditRefusal(allocator, .{ .principal = principal, .claimed = bound }, error.TenantBindingRefused);
+    return false;
 }
 
 fn auditRefusal(allocator: std.mem.Allocator, args: BindArgs, err: BindingError) void {
@@ -206,9 +229,6 @@ fn auditRefusal(allocator: std.mem.Allocator, args: BindArgs, err: BindingError)
         error.TenantBindingRefused => "the principal holds no tenant-binding grant for the tenant it named",
         error.TenantBindingUnverified => "a tenant was named with no authenticated principal to verify it",
     };
-    var buf: [512]u8 = undefined;
-    const claimed = args.claimed orelse "";
-    const details = std.fmt.bufPrint(&buf, "tenant binding refused: {s}; tenant={s}", .{ why, claimed[0..@min(claimed.len, 256)] }) catch why;
     log.warn("tenant binding refused", &.{
         Attr.string("user", user[0..@min(user.len, 256)]),
         Attr.string("error", @errorName(err)),
@@ -217,19 +237,18 @@ fn auditRefusal(allocator: std.mem.Allocator, args: BindArgs, err: BindingError)
         .event_type = .access_denied,
         .action = "TENANT_BIND",
         .username = user[0..@min(user.len, 256)],
-        .details = details,
+        .details = why,
+        .fields = &.{ .{ "tenant", args.claimed orelse "" }, .{ "error", @errorName(err) } },
         .result_failure = true,
     });
 }
 
 fn auditBind(allocator: std.mem.Allocator, user: []const u8, decision: Decision) void {
-    var buf: [384]u8 = undefined;
-    const t = decision.tenant orelse "";
-    const details = std.fmt.bufPrint(&buf, "tenant bound: tenant={s} reason={s}", .{ t[0..@min(t.len, 256)], @tagName(decision.reason) }) catch "tenant bound";
     audit.logSecurityGraphEvent(allocator, .{
         .event_type = .access_granted,
         .action = "TENANT_BIND",
         .username = user[0..@min(user.len, 256)],
-        .details = details,
+        .details = "tenant bound",
+        .fields = &.{ .{ "tenant", decision.tenant orelse "" }, .{ "reason", @tagName(decision.reason) } },
     });
 }

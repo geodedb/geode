@@ -7,6 +7,7 @@ const key_manager_mod = @import("fle_key_manager");
 const master_key_check = @import("keys/master_key_check.zig");
 const key_types = @import("fle_key_types");
 const blind_index_mod = @import("fle_blind_index");
+const fle_values = @import("fle_values.zig");
 
 // Field-Level Encryption Integration Layer
 // CANARY: REQ=REQ-FLE-INTEGRATION-001; FEATURE="FieldLevelEncryption"; ASPECT=INTEGRATION; STATUS=TESTED; TEST=test-gap0852; OWNER=security; UPDATED=2026-11-12
@@ -610,13 +611,20 @@ pub fn indexFieldReservedLocked(type_name: []const u8, field_name: []const u8) b
 }
 
 /// SONNY-6362: is `field_name` FLE-encrypted in any type? A stored value is
-/// encrypted under the first label of its node (or its edge type), so a
-/// pattern naming another label, or none, can still meet one. Fail-secure:
+/// encrypted under one label of its node (`fle_values`; or its edge type), so
+/// a pattern naming another label, or none, can still meet one. Fail-secure:
 /// true when the catalog cannot be read.
 pub fn fieldEncryptedInAnyType(field_name: []const u8) bool {
     if (!hasEncryptedFields()) return false;
     const catalog = fle_catalog.globalCatalog(std.heap.c_allocator) catch return true;
     return catalog.isFieldEncryptedInAnyType(field_name);
+}
+
+/// Does `type_name` encrypt a field? Fail-secure, as `fieldEncryptedInAnyType`.
+pub fn typeEncryptsAnyField(type_name: []const u8) bool {
+    if (!hasEncryptedFields()) return false;
+    const catalog = fle_catalog.globalCatalog(std.heap.c_allocator) catch return true;
+    return catalog.typeEncryptsAnyField(type_name);
 }
 
 /// Check if a field requires encryption according to the FLE catalog
@@ -641,6 +649,60 @@ pub fn fieldRequiresEncryption(type_name: []const u8, field_name: []const u8) bo
     // SONNY-6327: answered under the catalog mutex (a type or field not in
     // the catalog is not configured for encryption).
     return catalog.isFieldEncrypted(type_name, field_name);
+}
+
+/// Can the FLE catalog be read? While it cannot, which fields are encrypted
+/// is unknown (SONNY-6324) and `fle_values.read` refuses.
+pub fn catalogReadable() bool {
+    _ = fle_catalog.globalCatalog(std.heap.c_allocator) catch return false;
+    return true;
+}
+
+/// May the requesting principal read `type_name`.`field_name` in plaintext:
+/// the role list (SONNY-6327), then GPS decrypt_field (SONNY-6334)?
+pub fn mayReadPlaintext(type_name: []const u8, field_name: []const u8) bool {
+    return canReadPlaintext(.{
+        .tenant_id = "",
+        .schema_name = type_name,
+        .allocator = std.heap.c_allocator,
+        .current_user_role = rolePreferringActiveContext(),
+        .plaintext_gate = currentPlaintextGate(),
+    }, type_name, field_name);
+}
+
+/// Is the requesting principal's FLE role on the visibility list of
+/// `type_name`.`field_name` (true when the field is not encrypted)? The first
+/// half of `mayReadPlaintext`: enough to remove a value, not to read one.
+pub fn roleListed(type_name: []const u8, field_name: []const u8) bool {
+    const catalog = fle_catalog.globalCatalog(std.heap.c_allocator) catch return false;
+    return catalog.canReadPlaintext(type_name, field_name, rolePreferringActiveContext());
+}
+
+/// `mayReadPlaintext` for every encrypted field of `type_name`; true when it
+/// encrypts none.
+pub fn mayReadType(type_name: []const u8) bool {
+    const catalog = fle_catalog.globalCatalog(std.heap.c_allocator) catch return false;
+    if (!catalog.typeEncryptsAnyField(type_name)) return true;
+    if (!catalog.roleListedForType(type_name, rolePreferringActiveContext())) return false;
+    const gate = currentPlaintextGate() orelse return true;
+    return gate.allows(gate.ctx);
+}
+
+pub fn fieldSearchable(type_name: []const u8, field_name: []const u8) bool {
+    const catalog = fle_catalog.globalCatalog(std.heap.c_allocator) catch return false;
+    return catalog.isFieldSearchable(type_name, field_name);
+}
+
+/// Moves whenever the catalog's types or fields change.
+pub fn catalogGeneration() u64 {
+    return fle_catalog.currentGeneration();
+}
+
+/// The names of the types that encrypt `field_name`; the caller frees each
+/// and the list.
+pub fn typesEncryptingField(allocator: std.mem.Allocator, field_name: []const u8) error{ OutOfMemory, FleCatalogUnavailable }![][]u8 {
+    const catalog = fle_catalog.globalCatalog(std.heap.c_allocator) catch return error.FleCatalogUnavailable;
+    return catalog.typesEncryptingField(allocator, field_name);
 }
 
 /// Encrypt a field value if encryption is enabled for this field
@@ -888,16 +950,16 @@ fn canReadPlaintext(
 pub const FleReadError = error{ SearchNotPermitted, FleCatalogUnavailable, FleDecryptionFailed, OutOfMemory };
 
 /// Whose property a stored string is: the record identity in the AAD the
-/// executor's FLE hooks encrypt with (`fle_hooks.encryptPropertyIfNeeded`:
-/// "<id>", `encryptEdgePropertyIfNeeded`: "edge_<id>").
+/// executor encrypts with (`fle_hooks.sealProperty`, node:
+/// "<id>", edge: "edge_<id>").
 pub const EntityKind = enum { node, edge };
 
 // CANARY: REQ=REQ-SONNY-6335-FLE-ONE-IDENTITY; FEATURE="FieldLevelEncryption"; ASPECT=OneEncryptionIdentity; STATUS=TESTED; TEST=tests/test_sonny6335_fle_identity_and_indexes.zig; OWNER=security; UPDATED=2026-11-12
 // CANARY: REQ=REQ-SONNY-6347-FLE-RECORD-TENANT; FEATURE="FieldLevelEncryption"; ASPECT=RecordTenantIdentity; STATUS=TESTED; TEST=tests/test_sonny6347_fle_envelope_identity.zig; OWNER=security; UPDATED=2026-11-13
 /// SONNY-6335: the ONE encryption identity of a stored string property (what
 /// goes into the key ids and the AAD): the record's stored tenant
-/// (SONNY-6347), the node's first label or the edge's type as the schema,
-/// and the record id "<id>" for a node, "edge_<id>" for an edge. Every
+/// (SONNY-6347), the node's governing label (`fle_values`) or the edge's type
+/// as the schema, and the record id "<id>" for a node, "edge_<id>" for an edge. Every
 /// writer (the executor hook and the graph-store primitives, which encrypt a
 /// value that reaches them in plaintext: raft apply, internal callers) and
 /// every reader uses it. SONNY-6347: the tenant was the request's (the
@@ -979,6 +1041,9 @@ pub fn encryptStoredString(
 /// shape reaching one outside the executor (a raft payload, an internal
 /// caller) was stored in the clear. Memory from `allocator` when the result
 /// differs from `value`.
+///
+/// The value policy itself (every type, every label) is `fle_values.seal`,
+/// which this asks for a string of a record with the one label `type_name`.
 pub fn sealStoredString(
     allocator: std.mem.Allocator,
     kind: EntityKind,
@@ -988,80 +1053,17 @@ pub fn sealStoredString(
     id: u64,
     record_tenant: []const u8,
 ) ![]const u8 {
-    if (try isStoredEnvelopeOf(allocator, kind, type_name, field_name, value, id, record_tenant)) return value;
-    return encryptStoredString(allocator, kind, type_name, field_name, value, id, record_tenant);
-}
-
-/// SONNY-6688: is `value` already this record's sealed `field_name` value
-/// (`isStoredEnvelopeOf`: authenticated, not judged by shape)? For the
-/// migration of a field's existing plaintext.
-pub fn storedStringIsEnvelope(
-    allocator: std.mem.Allocator,
-    kind: EntityKind,
-    type_name: []const u8,
-    field_name: []const u8,
-    value: []const u8,
-    id: u64,
-    record_tenant: []const u8,
-) error{OutOfMemory}!bool {
-    return isStoredEnvelopeOf(allocator, kind, type_name, field_name, value, id, record_tenant);
-}
-
-/// SONNY-6347: does `data` decrypt as this record's `field_name` envelope
-/// under an identity a reader tries (`recordIdentity`, the request tenant's,
-/// `legacyStoreIdentity`)? No role check: this is the writer's question, and
-/// the plaintext is wiped and freed at once.
-fn isStoredEnvelopeOf(
-    allocator: std.mem.Allocator,
-    kind: EntityKind,
-    type_name: []const u8,
-    field_name: []const u8,
-    data: []const u8,
-    id: u64,
-    record_tenant: []const u8,
-) error{OutOfMemory}!bool {
-    var bufs: [3][32]u8 = undefined;
-    var idents: [3]Identity = undefined;
-    var n: usize = 0;
-    idents[n] = recordIdentity(&bufs[n], kind, type_name, id, record_tenant);
-    n += 1;
-    if (requestTenantIdentity(&bufs[n], kind, type_name, id, record_tenant)) |ident| {
-        idents[n] = ident;
-        n += 1;
-    }
-    idents[n] = legacyStoreIdentity(&bufs[n], kind, id);
-    n += 1;
-    for (idents[0..n]) |ident| {
-        const ctx = EncryptionContext{ .tenant_id = ident.tenant_id, .schema_name = ident.schema_name, .allocator = allocator };
-        const plain = decryptFieldIfNeeded(ctx, type_name, field_name, data, ident.record_id, false) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
-        };
-        // Not an envelope at all (too short, or not one by its encoding).
-        if (plain.ptr == data.ptr and plain.len == data.len) return false;
-        std.crypto.secureZero(u8, @constCast(plain));
-        allocator.free(plain);
-        return true;
-    }
-    return false;
+    const owner = fle_values.Owner{ .kind = kind, .labels = &.{type_name}, .id = id, .tenant = record_tenant };
+    const sealed = try fle_values.seal(allocator, owner, field_name, .{ .String = value });
+    return sealed.value.String;
 }
 
 // CANARY: REQ=REQ-SONNY-6327-FLE-READ-POLICY; FEATURE="FieldLevelEncryption"; ASPECT=OneReadPolicyForNodesAndEdges; STATUS=TESTED; TEST=tests/test_sonny6327_fle_read_gaps.zig; OWNER=security; UPDATED=2026-11-11
-/// SONNY-6327: the ONE read policy for a stored string property of a node
-/// (`type_name` its first label) or an edge (`type_name` its type). Every
-/// read surface (member access, `properties()`, map projection, the JSON
-/// and wire encodings of a whole node, edge or path) calls this:
-///   * no FLE field configured anywhere: the stored bytes, lock-free;
-///   * a field that is not encrypted: the stored bytes;
-///   * encrypted, and the principal's role may read plaintext: the
-///     decrypted value; bytes that do not decrypt are
-///     `error.FleDecryptionFailed`, never the stored bytes;
-///   * encrypted, and it may not: "[REDACTED]" for a field without a blind
-///     index, `error.SearchNotPermitted` (42501) for a searchable one;
-///   * the FLE catalog cannot be loaded: `error.FleCatalogUnavailable`.
-/// The role is the active request context's, else the thread's (GAP-0852);
-/// `record_tenant` is the record's stored tenant (SONNY-6347). Returns
-/// `stored` itself or memory from `allocator`.
+/// SONNY-6327: the read policy (`fle_values.read`) for a stored string of a
+/// record with the one label (or edge type) `type_name`. The role is the
+/// active request context's, else the thread's (GAP-0852); `record_tenant` is
+/// the record's stored tenant (SONNY-6347). Returns `stored` itself or memory
+/// from `allocator`.
 pub fn readStoredString(
     allocator: std.mem.Allocator,
     kind: EntityKind,
@@ -1071,43 +1073,14 @@ pub fn readStoredString(
     id: u64,
     record_tenant: []const u8,
 ) FleReadError![]const u8 {
-    if (!hasEncryptedFields()) return stored;
-
-    // SONNY-6335: the one identity (`recordIdentity`), then (SONNY-6347) the
-    // writer's request tenant's, then the legacy graph-store one.
-    var id_buf: [32]u8 = undefined;
-    const ident = recordIdentity(&id_buf, kind, type_name, id, record_tenant);
-    const ctx = EncryptionContext{
-        .tenant_id = ident.tenant_id,
-        .schema_name = ident.schema_name,
-        .allocator = allocator,
-        .current_user_role = rolePreferringActiveContext(),
-        .plaintext_gate = currentPlaintextGate(),
-    };
-
-    return decryptFieldIfNeeded(ctx, type_name, field_name, stored, ident.record_id, true) catch |err| switch (err) {
-        error.SearchNotPermitted => error.SearchNotPermitted,
-        error.FleCatalogUnavailable => error.FleCatalogUnavailable,
-        error.OutOfMemory => error.OutOfMemory,
-        else => {
-            // The principal may read it (the RBAC check passed before any
-            // decrypt): try the identities values were written under before.
-            var request_buf: [32]u8 = undefined;
-            if (requestTenantIdentity(&request_buf, kind, type_name, id, record_tenant)) |request| {
-                var request_ctx = ctx;
-                request_ctx.tenant_id = request.tenant_id;
-                if (decryptFieldIfNeeded(request_ctx, type_name, field_name, stored, request.record_id, true)) |v| return v else |_| {}
-            }
-            var legacy_buf: [32]u8 = undefined;
-            const legacy = legacyStoreIdentity(&legacy_buf, kind, id);
-            var legacy_ctx = ctx;
-            legacy_ctx.tenant_id = legacy.tenant_id;
-            legacy_ctx.schema_name = legacy.schema_name;
-            if (decryptFieldIfNeeded(legacy_ctx, type_name, field_name, stored, legacy.record_id, true)) |v| return v else |_| {}
-            std.log.warn("SECURITY: FLE field {s}.{s} could not be decrypted ({s}); the read is refused", .{ type_name, field_name, @errorName(err) });
-            return error.FleDecryptionFailed;
-        },
-    };
+    const owner = fle_values.Owner{ .kind = kind, .labels = &.{type_name}, .id = id, .tenant = record_tenant };
+    const r = try fle_values.read(allocator, owner, field_name, .{ .String = stored });
+    // A value of another type sealed in this string is not its bytes.
+    if (r.value != .String) {
+        r.deinit(allocator);
+        return error.FleDecryptionFailed;
+    }
+    return r.value.String;
 }
 
 /// SONNY-6327: `readStoredString`, always as a copy `allocator` owns.

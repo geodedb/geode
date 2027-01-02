@@ -315,6 +315,33 @@ pub const GraphRBACPolicy = struct {
         return removed;
     }
 
+    /// Remove every live grant of `user_id` (DROP USER).
+    pub fn forgetUser(self: *Self, user_id: u64) void {
+        {
+            self.lockGrants();
+            defer self.unlockGrants();
+            var it = self.graph_user_grants.keyIterator();
+            while (it.next()) |key| if (key.user_id == user_id) {
+                self.graph_user_grants.removeByPtr(key);
+            };
+        }
+        _ = policy_version.incrementPolicyVersion();
+    }
+
+    /// Remove every live grant on `graph_name` (DROP GRAPH).
+    pub fn forgetGraph(self: *Self, graph_name: []const u8) void {
+        const hash = GraphGrantKey.init(0, graph_name, 0).graph_hash;
+        {
+            self.lockGrants();
+            defer self.unlockGrants();
+            var it = self.graph_user_grants.keyIterator();
+            while (it.next()) |key| if (key.graph_hash == hash) {
+                self.graph_user_grants.removeByPtr(key);
+            };
+        }
+        _ = policy_version.incrementPolicyVersion();
+    }
+
     // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-041; FEATURE="AuthDDLPersistence"; ASPECT=HasGraphGrant; STATUS=IMPL; OWNER=security; UPDATED=2026-05-12
     /// Return true if the user has an explicit per-graph privilege grant.
     /// action: 0=read, 1=write, 2=schema
@@ -423,7 +450,6 @@ pub const GraphSchemaCatalog = struct {
         errdefer self.allocator.free(key);
 
         if (self.schemas.contains(key)) {
-            self.allocator.free(key);
             return error.TypeAlreadyExists;
         }
 

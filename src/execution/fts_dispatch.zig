@@ -131,7 +131,6 @@ fn handleFtsSearch(
 
     const index_name = try literalString(args[0]);
     const graph = ftsGraph(context); // SONNY-7103
-    try refuseEncryptedFulltext(allocator, context, graph, index_name); // SONNY-6335
     const query_text = try literalString(args[1]);
 
     var max_results: usize = DEFAULT_MAX_RESULTS;
@@ -154,7 +153,7 @@ fn handleFtsSearch(
     // in another graph is another index and is never read here. A missing
     // adapter, graph, or index is a hard failure so the client gets a clear
     // error, not a silent empty set.
-    const facade = try resolveFacade(graph, index_name);
+    const facade = try resolveFacade(allocator, context, graph, index_name);
 
     // FullTextIndex.search(query, max) → []SearchResult{ doc_id, score }.
     // OWNERSHIP: the facade allocates the returned slice with its OWN stored
@@ -229,7 +228,6 @@ fn handleFtsPhrase(
 
     const index_name = try literalString(args[0]);
     const graph = ftsGraph(context); // SONNY-7103
-    try refuseEncryptedFulltext(allocator, context, graph, index_name); // SONNY-6335
     const phrase_text = try literalString(args[1]);
 
     var max_results: usize = DEFAULT_MAX_RESULTS;
@@ -243,7 +241,7 @@ fn handleFtsPhrase(
     // SONNY-1318 review m-3: refuse before the index read (see handleFtsSearch).
     const filter_tenant = try resolveHandlerScope(context);
 
-    const facade = try resolveFacade(graph, index_name);
+    const facade = try resolveFacade(allocator, context, graph, index_name);
     const hits = facade.phraseSearch(phrase_text, max_results) catch return error.Unsupported;
     defer facade.allocator.free(hits);
 
@@ -281,7 +279,6 @@ fn handleFtsProximity(
 
     const index_name = try literalString(args[0]);
     const graph = ftsGraph(context); // SONNY-7103
-    try refuseEncryptedFulltext(allocator, context, graph, index_name); // SONNY-6335
     const query_text = try literalString(args[1]);
 
     if (args[2].* != .Int) return error.TypeMismatch;
@@ -300,7 +297,7 @@ fn handleFtsProximity(
     // SONNY-1318 review m-3: refuse before the index read (see handleFtsSearch).
     const filter_tenant = try resolveHandlerScope(context);
 
-    const facade = try resolveFacade(graph, index_name);
+    const facade = try resolveFacade(allocator, context, graph, index_name);
     const hits = facade.proximitySearch(query_text, distance, max_results) catch |err| switch (err) {
         error.TooFewTerms => return error.InvalidArgs,
         else => return error.Unsupported,
@@ -345,13 +342,33 @@ fn ftsGraph(context: ExecutionContext) []const u8 {
     return session_graph.current(context);
 }
 
-/// Resolve the named fulltext facade on `graph` (same resolver and failure
-/// contract as `handleFtsSearch`). Each graph's fulltext engines live in its
-/// own `ManagedGraph`, so a same-named index of another graph is never found.
-fn resolveFacade(graph: []const u8, index_name: []const u8) !*fulltext.FullTextIndex {
+// CANARY: REQ=REQ-AUDIT-FTS-INDEX-NAME-IS-NO-PATH; FEATURE="FullText"; ASPECT=CatalogIndexesOnly; STATUS=TESTED; TEST=tests/test_audit_fts_index_names.zig; OWNER=fts; UPDATED=2026-12-24
+/// The named fulltext facade on `graph`. The name comes from the query and is
+/// the name of a directory to open, so only one the catalog has for a
+/// full-text index of `graph` gets there. Any other name (unknown, another
+/// graph's index, an index of another kind, files left without an index) is
+/// `Unsupported`, as is an index that cannot be opened.
+fn resolveFacade(allocator: std.mem.Allocator, context: ExecutionContext, graph: []const u8, index_name: []const u8) !*fulltext.FullTextIndex {
+    if (!fulltextIndexInCatalog(context, graph, index_name)) return error.Unsupported;
+    try refuseEncryptedFulltext(allocator, context, graph, index_name); // SONNY-6335
     const adapter = graph_store.getGlobalAdapter() orelse return error.Unsupported;
-    return adapter.getFulltextIndexNamed(graph, index_name) orelse
-        error.Unsupported;
+    return adapter.getFulltextIndexNamed(graph, index_name) orelse {
+        // I-3: an index that is there and cannot be read says so.
+        try adapter.refuseUnreadableFulltext(graph, index_name);
+        return error.Unsupported;
+    };
+}
+
+fn fulltextIndexInCatalog(context: ExecutionContext, graph: []const u8, index_name: []const u8) bool {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    context.catalog.rwlock.lockSharedUncancelable(io);
+    defer context.catalog.rwlock.unlockShared(io);
+    var it = context.catalog.indexes.valueIterator();
+    while (it.next()) |row| {
+        if (std.mem.eql(u8, row.name, index_name) and std.mem.startsWith(u8, row.index_type, "fulltext") and
+            fts_index_ops.fulltextRowInGraph(row.graph, graph)) return true;
+    }
+    return false;
 }
 
 /// `geode.fts.rebuild(index_name)` → one row of `(index, nodes_indexed)`.

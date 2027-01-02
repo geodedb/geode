@@ -19,13 +19,12 @@
 // `findUserByUsernameInGraph`) went through the SAME quarantined in-memory
 // path and returned null, so the persisted credential could never load.
 //
-// Fix under test: `UserStorageBackend.findUserByUsernameInGraph` /
-// `hasUserRecordsInGraph` / `listUsersFromGraph` fall back to an engine-direct
-// (slot-space, IdMap-independent) read when the in-memory hydration is
-// quarantined/empty — the exact reads the bootstrap guard already proves
-// succeed post-crash. The persisted-credential-wins policy is unchanged; the
-// fix only makes that credential reliably LOADABLE after a crash/degraded
-// hydration.
+// The fix then was an engine-direct read of the user, past the quarantine. The
+// audit of 2026-12-22 (SEC-WC) took it back: such a server ran without its
+// grants and policies and trusted a record no chain check had seen. A damaged
+// security graph now refuses the start and names the way out
+// (tests/test_audit_auth_unreadable.zig); what stays is that a healthy reopen
+// after a crash loads the credential.
 //
 // The quarantine is reproduced deterministically via
 // `store.forceHydrationQuarantineForTest` (a test-only hook that puts the
@@ -34,9 +33,6 @@
 // that triggers it). Both tests persist the credential DURABLY (clean close /
 // per-graph sync_each_commit) first, matching the real store, so the reopen
 // exercises recovery — not a never-checkpointed fresh-graph open.
-//
-// RED at HEAD (pre-fix): `findUserByUsernameInGraph` returns null under the
-// quarantine and the tests fail with `AdminCredentialLostAfterCrashQuarantine`.
 
 const std = @import("std");
 const testing = std.testing;
@@ -81,46 +77,41 @@ fn walGrowthSince(mg: anytype, base_end: []const u64) u64 {
     return growth;
 }
 
-/// Assert every observable the server login resolver + bootstrap guard rely on
-/// still resolve the admin from `store` under a quarantined security graph.
-fn expectAdminLoadsUnderQuarantine(store: *graph_store.GraphStore, expect_hash: []const u8) !void {
-    // Reproduce the streaming-hydration DataCorruption quarantine.
-    try testing.expect(store.forceHydrationQuarantineForTest(graph_store.SECURITY_GRAPH_NAME));
-
-    // Precondition: the in-memory label path is now null/empty — the exact
-    // condition that locked admins out (getNodesByLabel returns null while the
-    // engine still holds the record).
-    const in_mem = store.getNodesByLabel(graph_store.SECURITY_GRAPH_NAME, user_storage.USER_LABEL);
-    try testing.expect(in_mem == null or in_mem.?.len == 0);
-
-    // The persisted admin credential MUST still load (engine-direct fallback).
-    // This is the login resolver's call site (lookupPersistentAuthUser).
-    const reloaded = user_storage.UserStorageBackend.findUserByUsernameInGraph(store, "geode") orelse
-        return error.AdminCredentialLostAfterCrashQuarantine;
+/// The admin's stored credential loads from the reopened store, all of it. Once
+/// the security graph is quarantined it is refused, with the graph's error:
+/// never "no such user", never a record no chain check has seen (audit
+/// 2026-12-22, SEC-WC; GAP-0061 logged in from the raw record here, on a
+/// server that had started without its grants and policies).
+fn expectAdminLoadsThenRefusedUnderQuarantine(store: *graph_store.GraphStore, expect_hash: []const u8) !void {
+    const Backend = user_storage.UserStorageBackend;
+    const reloaded = (try Backend.findUserByUsernameInGraphChecked(store, "geode")) orelse
+        return error.AdminCredentialLostAfterCrash;
     try testing.expectEqualStrings(expect_hash, reloaded.password_hash[0..reloaded.password_hash_len]);
     // is_superuser must round-trip (role_resolver maps superuser -> Admin).
     try testing.expect(reloaded.is_superuser);
     try testing.expectEqualStrings("geode", reloaded.username[0..reloaded.username_len]);
+    var backend = try Backend.init(testing.allocator, store);
+    defer backend.deinit();
 
-    // hasUserRecordsInGraph (persistentAuthUsersExist) must also see it, so the
-    // server keeps persistent-auth enabled instead of falling back.
-    try testing.expect(user_storage.UserStorageBackend.hasUserRecordsInGraph(store));
-
-    // listUsersFromGraph must enumerate the admin engine-direct too.
-    const listed = try user_storage.UserStorageBackend.listUsersFromGraph(testing.allocator, store);
-    defer testing.allocator.free(listed);
-    var found = false;
-    for (listed) |u| {
-        if (std.mem.eql(u8, u.username[0..u.username_len], "geode")) found = true;
-    }
-    try testing.expect(found);
+    // The terminal state a hydration that meets damage leaves.
+    try testing.expect(store.forceHydrationQuarantineForTest(graph_store.SECURITY_GRAPH_NAME));
+    const why = store.graphQuarantineError(graph_store.SECURITY_GRAPH_NAME) orelse return error.NotQuarantined;
+    try testing.expectError(why, Backend.findUserByUsernameInGraphChecked(store, "geode"));
+    try testing.expectError(why, Backend.findUserAuthVersionByUsernameInGraph(store, "geode"));
+    try testing.expectError(why, Backend.hasUserRecordsInGraph(store));
+    try testing.expectError(why, Backend.listUsersFromGraph(testing.allocator, store));
+    try testing.expectError(why, Backend.init(testing.allocator, store));
+    // The records loaded before do not turn into "none" either.
+    try testing.expectError(why, backend.listGraphGrants(testing.allocator));
+    try testing.expectError(why, backend.revokeGraphGrant(1, "g", 0));
+    try testing.expectError(why, backend.loadChainRoot());
 }
 
 // ---------------------------------------------------------------------------
 // Test 1 — clean-persisted admin (durable, like the real 14.27M store) must
 // still LOAD after a reopen whose security-graph hydration is quarantined.
 // ---------------------------------------------------------------------------
-test "gap0061: durable admin credential loads after reopen when security-graph hydration is quarantined" {
+test "gap0061: durable admin credential loads after reopen, and is refused by name of the damage once quarantined" {
     const ta = testing.allocator;
 
     var tmp = testing.tmpDir(.{});
@@ -156,7 +147,7 @@ test "gap0061: durable admin credential loads after reopen when security-graph h
     {
         const store = try graph_store.initGlobalStore(ta, data_dir);
         defer graph_store.deinitGlobalStore();
-        try expectAdminLoadsUnderQuarantine(store, admin_hash);
+        try expectAdminLoadsThenRefusedUnderQuarantine(store, admin_hash);
     }
 }
 
@@ -166,7 +157,7 @@ test "gap0061: durable admin credential loads after reopen when security-graph h
 // sync_each_commit carve-out keeps it durable), and STILL loads after a reopen
 // whose hydration is quarantined.
 // ---------------------------------------------------------------------------
-test "gap0061: rotated credential survives hard crash + quarantined reopen (deferred WAL)" {
+test "gap0061: rotated credential survives a hard crash (deferred WAL), and is refused once quarantined" {
     const ta = testing.allocator;
     const pa = std.heap.page_allocator;
 
@@ -234,7 +225,7 @@ test "gap0061: rotated credential survives hard crash + quarantined reopen (defe
     {
         const store = try graph_store.initGlobalStore(ta, data_dir);
         defer graph_store.deinitGlobalStore();
-        try expectAdminLoadsUnderQuarantine(store, rotated_hash);
+        try expectAdminLoadsThenRefusedUnderQuarantine(store, rotated_hash);
     }
 }
 

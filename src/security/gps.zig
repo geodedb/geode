@@ -286,15 +286,35 @@ pub fn decide(allocator: std.mem.Allocator, req: *const DecisionRequest) !Policy
             // cannot run together.
             const principal_hash: u64 = blk: {
                 var h = std.hash.Wyhash.init(0);
-                if (req.principal.username) |u| h.update(u);
-                if (req.principal.user_id) |uid| h.update(std.mem.asBytes(&uid));
-                for ([_]?[]const u8{ req.principal.tenant_id, req.principal.active_graph }) |field| {
-                    if (field) |v| {
+                const mix = struct {
+                    fn field(hasher: *std.hash.Wyhash, v: []const u8) void {
                         const len: u64 = v.len;
-                        h.update(std.mem.asBytes(&len));
-                        h.update(v);
-                    } else h.update("\x00null");
+                        hasher.update(std.mem.asBytes(&len));
+                        hasher.update(v);
+                    }
+                }.field;
+                for ([_]?[]const u8{ req.principal.username, req.principal.tenant_id, req.principal.active_graph }) |field| {
+                    if (field) |v| mix(&h, v) else h.update("\x00null");
                 }
+                const uid = req.principal.user_id orelse 0;
+                h.update(std.mem.asBytes(&uid));
+                // CANARY: REQ=REQ-AUDIT-AZ-02-DECISION-KEY; FEATURE="GPS Decision Cache"; ASPECT=EveryInputInKey; STATUS=TESTED; TEST=tests/test_audit_access_unit.zig; OWNER=security; UPDATED=2026-12-22
+                // AZ-02: the other inputs of a decision: the roles, strict
+                // tenancy (bind_graph), and the attributes: the principal's
+                // own, or the attribute store's by its generation.
+                const role_count: u64 = req.principal.roles.len;
+                h.update(std.mem.asBytes(&role_count));
+                for (req.principal.roles) |role_name| mix(&h, role_name);
+                h.update(&.{@intFromBool(tenancy.isStrictTenancy())});
+                const own_attributes = req.principal.attributes.entries;
+                const attribute_count: u64 = own_attributes.len;
+                h.update(std.mem.asBytes(&attribute_count));
+                for (own_attributes) |e| {
+                    mix(&h, e.key);
+                    mix(&h, e.value);
+                }
+                const attribute_generation = @import("user_attr_store").generation();
+                h.update(std.mem.asBytes(&attribute_generation));
                 break :blk h.final();
             };
             const key = decision_cache.Key{

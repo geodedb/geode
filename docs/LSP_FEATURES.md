@@ -110,6 +110,8 @@ non-`initialize` request is honored. The handshake is:
    A check that could not run (e.g. out of memory) is not a wrong
    credential: `initialize` is answered JSON-RPC `-32603` "authentication
    temporarily unavailable ..." and the session stays unbound (SONNY-6600).
+   The tenant is decided as a HELLO's: under strict tenancy one the user
+   holds no grant for is refused.
 4. On success the Server caches a per-session `AuthState` (the user and
    their role), builds a `SchemaProvider` and `ExecutionContext`, and opens
    the request gate.
@@ -249,6 +251,15 @@ Without a notifier the TTL alone bounds staleness to ≤5 seconds.
 
 ## Limitations
 
+- **A message is worked on to its end.** The session reads the next message
+  only after it has answered the last, so `$/cancelRequest` ends no work that has
+  begun, and the statement timeout does not cover it. The work for a text grows
+  with its length (at most 16 MiB a message), not with its square
+  (`zig build test-lsp-one-pass`).
+- **Hints are bounded, warnings are not.** Each unknown name is compared with
+  every known one, and each label used once with every label used more often, up to
+  1,000,000 comparisons a text for each of the two. After that the warning comes
+  without "Did you mean", and no more "possible typo" is reported.
 - **Tokens are refused.** The embedded listener still checks an
   `authToken` against its own `AuthProvider` (`verifierFromAuthProvider`),
   which holds no API keys or session tokens: log in with a user name and
@@ -331,6 +342,25 @@ zig build test-lsp-embedded-e2e     # 1 test
 # wins over the variable. GEODE_LSP_PORT=0 disables the listener (the test
 # build sets it for every test that spawns geode, SONNY-6332).
 ```
+
+The embedded listener closes a connection that has not logged in after 30
+seconds, a session that sends nothing for 8 hours, and connections above 32
+without a login or 256 sessions, of which one user may hold 64. It checks 8
+passwords at a time, in turn by address; a login that is being checked is not
+closed to make room, and one that finds no free session is refused (-32603).
+
+Known limit: clients behind one address (loopback by default) share the 32
+places before a login. While something floods the listener from that same
+address with connections that also send passwords, a user there may be closed
+before the password's turn comes and have to log in again, more than once; a
+password that is being checked is never cut off. Users at other addresses are
+not affected beyond waiting for a turn. Stop the program that floods; raising
+`GEODE_LSP_MAX_LOGINS` makes repeats rarer, not impossible.
+
+Until it has logged in, a client may send
+messages of up to 1 MiB (16 MiB afterwards). Settings: `GEODE_LSP_LOGIN_TIMEOUT_MS`,
+`GEODE_LSP_IDLE_TIMEOUT_MS`, `GEODE_LSP_MAX_LOGINS`, `GEODE_LSP_MAX_SESSIONS`,
+`GEODE_LSP_MAX_SESSIONS_PER_USER` ([SERVER_FEATURES.md](SERVER_FEATURES.md), "Number Variables").
 
 geode-ui side (browser/Monaco client):
 

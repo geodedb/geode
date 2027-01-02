@@ -395,9 +395,10 @@ test "SONNY-6352: the offline user / role / policy removals report a failed node
     _ = try cli_auth.createRlsPolicyRecord(&mgr, "orders6352", "orders", "true");
     try mgr.sealChain(&kr.key);
 
+    var note: ?[]u8 = null;
     // A removal whose node delete fails is an error, and changes nothing.
     Faults.set(1);
-    try testing.expectError(error.SecurityRecordDeleteFailed, cli_auth.removeUserByName(&mgr, "zed6352"));
+    try testing.expectError(error.SecurityRecordDeleteFailed, cli_auth.removeUserByName(pa, &mgr, &kr.key, "zed6352", &note));
     Faults.set(1);
     try testing.expectError(error.SecurityRecordDeleteFailed, cli_auth.removeRoleByName(&mgr, "auditor6352"));
     Faults.set(1);
@@ -409,12 +410,12 @@ test "SONNY-6352: the offline user / role / policy removals report a failed node
     try mgr.verifyChain(&kr.key);
 
     // A name with no record is reported as such.
-    try testing.expectEqual(cli_auth.RemoveOutcome.not_found, try cli_auth.removeUserByName(&mgr, "nobody6352"));
+    try testing.expectEqual(cli_auth.RemoveOutcome.not_found, try cli_auth.removeUserByName(pa, &mgr, &kr.key, "nobody6352", &note));
     try testing.expectEqual(cli_auth.RemoveOutcome.not_found, try cli_auth.removeRoleByName(&mgr, "nobody6352"));
     try testing.expectEqual(cli_auth.RemoveOutcome.not_found, try cli_auth.removeRlsPolicyByName(&mgr, "nobody6352"));
 
     // The retries remove them.
-    try testing.expectEqual(cli_auth.RemoveOutcome.removed, try cli_auth.removeUserByName(&mgr, "zed6352"));
+    try testing.expectEqual(cli_auth.RemoveOutcome.removed, try cli_auth.removeUserByName(pa, &mgr, &kr.key, "zed6352", &note));
     try testing.expectEqual(cli_auth.RemoveOutcome.removed, try cli_auth.removeRoleByName(&mgr, "auditor6352"));
     try testing.expectEqual(cli_auth.RemoveOutcome.removed, try cli_auth.removeRlsPolicyByName(&mgr, "orders6352"));
     try testing.expect(mgr.storage.getUserByUsername("zed6352") == null);

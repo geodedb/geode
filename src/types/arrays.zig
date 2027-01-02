@@ -44,10 +44,11 @@ pub fn Array(comptime T: type) type {
     };
 }
 
+/// Freed with the allocator it was made with, which it does not keep (as
+/// `jsonb.JsonbDocument`).
 pub const DynamicArray = struct {
     elem_type: ElemType,
     data: []const u8,
-    allocator: std.mem.Allocator,
 
     pub const ElemType = enum(u16) {
         int = 0x20,
@@ -75,7 +76,6 @@ pub const DynamicArray = struct {
         return DynamicArray{
             .elem_type = .int,
             .data = try data.toOwnedSlice(allocator),
-            .allocator = allocator,
         };
     }
 
@@ -120,15 +120,15 @@ pub const DynamicArray = struct {
         return false;
     }
 
-    pub fn deinit(self: DynamicArray) void {
-        self.allocator.free(self.data);
+    pub fn deinit(self: DynamicArray, allocator: std.mem.Allocator) void {
+        allocator.free(self.data);
     }
 };
 
 test "array operations" {
     const allocator = std.testing.allocator;
     const arr = try DynamicArray.fromInts(allocator, &[_]i64{ 1, 2, 3 });
-    defer arr.deinit();
+    defer arr.deinit(allocator);
 
     std.testing.expect(arr.length() == 3) catch unreachable;
     std.testing.expect(arr.contains(@as(i64, 2))) catch unreachable;

@@ -71,6 +71,7 @@ const server_flags = geode.server_flags;
 const diagnostics = geode.diagnostics;
 const execution = geode.execution;
 const graph_store = geode.graph_store;
+const read_regime = geode.read_regime;
 const read_budget = geode.read_budget;
 const server_state = geode.server_state;
 const query_runner = geode.query_runner;
@@ -82,10 +83,13 @@ const profile_payload = geode.profile_payload;
 const txn_undo_log = geode.txn_undo_log;
 const index_manager = geode.index_manager;
 const user_mgmt = geode.user_management;
+const request_check = geode.security.request_check;
 const gql_ast = geode.gql.ast;
 const gql_print = geode.printer;
 const planned_read_runtime = geode.planned_read_runtime;
 const node_scan_stream = geode.node_scan_stream;
+const authorization_epoch = geode.security.authorization_epoch;
+const acting_identity = geode.acting_identity;
 // GAP-0756: SharedQueryOptimizer cross-connection plan cache (parity with QUIC handler).
 const query_plan_cache = geode.query_plan_cache;
 const geode_auth = @import("geode_auth");
@@ -95,12 +99,15 @@ const grpc_cancel_watch = @import("grpc_cancel_watch.zig");
 const grpc_service_methods = geode.grpc_service_methods;
 // Issue #515: Backup types for new gRPC handlers
 const backup_mgr = geode.backup_manager;
+const AdminAccess = geode.admin_access.AdminAccess;
 const SimplifiedBackupManager = backup_mgr.SimplifiedBackupManager;
 
 // GAP-0281: FLE integration for per-tenant encryption namespace setup.
 const fle_integration = geode.fle_integration;
 // GAP-0282: Import audit module for per-thread tenant_id enrichment
 const audit_mod = geode.security.audit;
+const query_audit = geode.query_audit;
+const audit_refusals = geode.security.audit_refusals;
 // S1: RLS post-result filtering (parity with QUIC handler).
 const rls_filter = @import("../server/rls_filter.zig");
 // S6: Auth rate limiter (parity with QUIC handler).
@@ -129,9 +136,19 @@ pub const GrpcConfig = struct {
     // `idle_in_transaction_timeout`, `grpc_session_idle_timeout` and
     // `grpc_max_sessions_per_principal`). 0 turns each off.
     idle_in_transaction_timeout_ms: u64 = default_idle_in_transaction_timeout_ms,
+    /// `--transaction-timeout`: how long a transaction may be open, however
+    /// busy its client is. 0 (the default): no limit.
+    transaction_timeout_ms: u64 = 0,
     session_idle_timeout_ms: u64 = default_session_idle_timeout_ms,
     max_sessions_per_principal: u32 = default_max_sessions_per_principal,
+    /// GEODE_SCAN_QUERY_TIMEOUT_MS, as on QUIC. 0 turns it off.
+    scan_query_timeout_ms: u64 = 300_000,
+    /// How long a statement waits for a graph's write lock, as on QUIC
+    /// (`GEODE_GRAPH_WRITE_LOCK_TIMEOUT_MS`).
+    graph_write_lock_timeout_ms: u64 = default_graph_write_lock_timeout_ms,
 };
+
+pub const default_graph_write_lock_timeout_ms: u64 = 120_000;
 
 /// SONNY-1560: made `pub` so the flow-control regression suite can drive
 /// `pushResultPages` against a hand-built session without standing up the
@@ -164,17 +181,15 @@ pub const SessionEntry = struct {
     last_active_ms: std.atomic.Value(i64) = .init(0),
 };
 
-const SessionAuthStatus = enum {
-    ok,
-    missing,
-    invalidated,
-};
+const SessionAuthStatus = server_state.ServerState.SessionAuth;
 
 const AdminSessionStatus = enum {
     ok,
     missing,
     invalidated,
     forbidden,
+    /// SI-4: the user must change their password before anything else.
+    password_reset,
 };
 
 fn envFlagEnabled(allocator: std.mem.Allocator, name: []const u8) bool {
@@ -248,13 +263,6 @@ fn throttleInvalidSessionProbe() void {
     std.Io.Threaded.global_single_threaded.io().sleep(.fromNanoseconds(@as(i96, req.sec) * std.time.ns_per_s + req.nsec), .awake) catch {};
 }
 
-/// SONNY-6607 (3): the flagger finding a statement's result carries when an
-/// index backfill run after it failed. The statement has committed (its
-/// catalog row is written) before the backfill runs, so it is not failed;
-/// the client is told instead. A literal, so a result that does not own its
-/// flags can carry it.
-pub const index_backfill_failed_flag = "IndexBackfillFailed: an index this statement created or changed could not be built (its backfill failed; see the server log). The index is not in use until it is rebuilt: the next query that needs it rebuilds it, or run the statement again";
-
 fn rebuildPendingIndexes(
     allocator: std.mem.Allocator,
     graph_name: []const u8,
@@ -270,13 +278,10 @@ fn rebuildPendingIndexes(
     // `quic_connection_handler.rebuildPendingIndexes`.
     var iter = pending_index_rebuilds.keyIterator();
     while (iter.next()) |k| {
-        const indexed = manager.rebuildAdvancedVectorIndexNonBlocking(allocator, graph_name, k.*) catch |err| {
-            log.warn("Advanced index backfill failed", &.{
-                Attr.string("index", k.*),
-                Attr.string("graph", graph_name),
-                Attr.string("error", @errorName(err)),
-            });
-            if (warn_into) |r| appendFlagToResult(allocator, r, index_backfill_failed_flag) catch {};
+        txn_undo_log.takeOwedRebuild(k.*);
+        const indexed = manager.rebuildAdvancedIndexUnlocked(allocator, graph_name, k.*) catch |err| {
+            const finding = txn_undo_log.keepFailedAdvancedIndexRebuild(allocator, k.*, err);
+            if (warn_into) |r| appendFlagToResult(allocator, r, finding) catch {};
             continue;
         };
         log.info("Advanced index backfill complete", &.{
@@ -392,6 +397,35 @@ pub const SessionStore = struct {
     reaper_stop: std.atomic.Value(bool) = .init(false),
     /// SONNY-3032: sessions the reaper closed, for tests and diagnostics.
     reaped_total: std.atomic.Value(u64) = .init(0),
+    /// The last sessions a timeout closed (under `rwlock`), so that a later
+    /// request with such an id is told why.
+    timed_out: [1024]TimedOut = @splat(.{}),
+    timed_out_next: usize = 0,
+
+    const Timeout = enum { none, idle_in_transaction, transaction, session_idle };
+    const TimedOut = struct { id_hash: u64 = 0, why: Timeout = .none };
+
+    fn noteTimedOutLocked(self: *SessionStore, session_id: []const u8, why: Timeout) void {
+        self.timed_out[self.timed_out_next % self.timed_out.len] = .{ .id_hash = std.hash.Wyhash.hash(0, session_id), .why = why };
+        self.timed_out_next +%= 1;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-2026-12-22-TIMEOUT-NAMED; FEATURE="GrpcSessionLifetime"; ASPECT=ClosedSessionReason; STATUS=TESTED; TEST=tests/test_sonny3032_grpc_session_expiry.zig; OWNER=transport; UPDATED=2026-12-23
+    /// What a request with an id of no session is told (28000).
+    pub fn unknownSession(self: *SessionStore, session_id: []const u8) []const u8 {
+        const id_hash = std.hash.Wyhash.hash(0, session_id);
+        self.rwlock.lockSharedUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.rwlock.unlockShared(std.Io.Threaded.global_single_threaded.io());
+        const why = for (self.timed_out) |t| {
+            if (t.why != .none and t.id_hash == id_hash) break t.why;
+        } else .none;
+        return switch (why) {
+            .none => "Unknown session",
+            .idle_in_transaction => "The session was closed and its transaction rolled back: it was idle in the transaction past --idle-in-transaction-timeout",
+            .transaction => "The session was closed and its transaction rolled back: the transaction was open past --transaction-timeout",
+            .session_idle => "The session was closed: it was idle past --grpc-session-idle-timeout",
+        };
+    }
 
     pub fn init(allocator: std.mem.Allocator, config: GrpcConfig) SessionStore {
         execution.initEvaluator();
@@ -513,6 +547,17 @@ pub const SessionStore = struct {
         entry.state.auditUnheldFleRole();
     }
 
+    /// AZ-01: the account a new session logged in to, and the auth epoch read
+    /// before its credentials were (`AuthResult`).
+    fn setSessionAccount(self: *SessionStore, session_id: []const u8, account_id: u64, auth_epoch: u64) !void {
+        const entry = self.acquire(session_id) orelse return error.SessionNotFound;
+        defer self.release(entry);
+        entry.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer entry.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        entry.state.authenticated_account_id = account_id;
+        entry.state.authenticated_auth_validation_epoch = auth_epoch;
+    }
+
     /// SONNY-3252: a session for `username`, counted against `principal`.
     pub fn createSessionAs(
         self: *SessionStore,
@@ -547,6 +592,7 @@ pub const SessionStore = struct {
             }
             state.authenticated_auth_version = auth_version;
             state.authenticated_auth_validation_epoch = user_mgmt.authInvalidationEpoch();
+            state.audit_session = query_audit.sessionTag(session_id);
             // GAP-0284: Persist password_reset_required flag so execute handler can enforce it.
             state.password_reset_required = pwd_reset_required;
             if (tenant_id) |tenant| {
@@ -707,13 +753,42 @@ pub const SessionStore = struct {
     }
 
     /// SONNY-3032: the session's entry, held for a request until `release`:
-    /// the reaper does not close a held session.
+    /// the reaper does not close a held session. Null too for one whose
+    /// transaction is past its time: it is closed first, before a COMMIT too.
     pub fn acquire(self: *SessionStore, session_id: []const u8) ?*SessionEntry {
+        if (self.config.transaction_timeout_ms > 0) self.closeIfPastLimit(session_id);
+        return self.acquireRunning(session_id);
+    }
+
+    /// `acquire` for the pages an Execute streams: its statement still runs.
+    fn acquireRunning(self: *SessionStore, session_id: []const u8) ?*SessionEntry {
         self.rwlock.lockSharedUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.rwlock.unlockShared(std.Io.Threaded.global_single_threaded.io());
         const entry = self.sessions.get(session_id) orelse return null;
         _ = entry.refs.fetchAdd(1, .acq_rel);
         return entry;
+    }
+
+    fn closeIfPastLimit(self: *SessionStore, session_id: []const u8) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const kv = blk: {
+            self.rwlock.lockUncancelable(io);
+            defer self.rwlock.unlock(io);
+            const e = self.sessions.get(session_id) orelse return;
+            // Another request runs in it.
+            if (e.refs.load(.acquire) != 0) return;
+            if (!e.state.txnPastLimit(self.config.transaction_timeout_ms)) return;
+            // A forwarded user's: the request ends it, and the session stays.
+            if (e.state.forwarded.txn_holder != null) return;
+            const kv = self.sessions.fetchRemove(session_id).?;
+            self.noteTimedOutLocked(kv.key, .transaction);
+            self.untrackLocked(kv.value.principal, kv.key);
+            break :blk kv;
+        };
+        log.info("closing a gRPC session whose transaction is open too long", &.{Attr.uint("open_ms", kv.value.state.txnAgeMs())});
+        kv.value.state.noteAbortReason("session_timeout");
+        self.destroyEntry(kv.key, kv.value);
+        _ = self.reaped_total.fetchAdd(1, .monotonic);
     }
 
     /// SONNY-3032: the request is done with the session; it has been idle
@@ -727,15 +802,19 @@ pub const SessionStore = struct {
     /// SONNY-3032: one pass of the reaper at `now_ms` (the monotonic clock of
     /// `monoMillis`): close every session no request holds that has been
     /// idle in an open transaction for `idle_in_transaction_timeout_ms`, or
-    /// idle for `session_idle_timeout_ms` (0 turns either off). The sessions
+    /// idle for `session_idle_timeout_ms`, or whose transaction has been open
+    /// for `transaction_timeout_ms`, whatever its client has yet to pull
+    /// (0 turns each off). The sessions
     /// leave the map under its lock, where no request can take them, and are
     /// torn down after it. Returns how many it closed.
     pub fn reap(self: *SessionStore, now_ms: i64) usize {
-        const txn_ms: i64 = @intCast(@min(self.config.idle_in_transaction_timeout_ms, std.math.maxInt(i64)));
+        const txn_ms = self.config.idle_in_transaction_timeout_ms;
         const idle_ms: i64 = @intCast(@min(self.config.session_idle_timeout_ms, std.math.maxInt(i64)));
         // SONNY-3252: the sessions the cap closed first.
         if (self.pending_teardown_count.load(.acquire) > 0) self.drainTeardown();
-        if (txn_ms == 0 and idle_ms == 0) return 0;
+        self.endLeftTransactions();
+        const total_ms = self.config.transaction_timeout_ms;
+        if (txn_ms == 0 and idle_ms == 0 and total_ms == 0) return 0;
         var sfa = std.heap.stackFallback(16 * @sizeOf(std.StringHashMap(*SessionEntry).KV), std.heap.smp_allocator);
         const la = sfa.get();
         var closed: std.ArrayList(std.StringHashMap(*SessionEntry).KV) = .empty;
@@ -743,7 +822,7 @@ pub const SessionStore = struct {
         {
             self.rwlock.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
             defer self.rwlock.unlock(std.Io.Threaded.global_single_threaded.io());
-            var ids: std.ArrayList([]const u8) = .empty;
+            var ids: std.ArrayList(struct { []const u8, Timeout }) = .empty;
             defer ids.deinit(la);
             var it = self.sessions.iterator();
             while (it.next()) |kv| {
@@ -752,17 +831,20 @@ pub const SessionStore = struct {
                 // state while this lock is held.
                 if (e.refs.load(.acquire) != 0) continue;
                 const idle = now_ms - e.last_active_ms.load(.acquire);
-                const in_txn = e.state.in_txn or e.state.session_engine_txn.open;
-                const expired = (in_txn and txn_ms > 0 and idle >= txn_ms) or (idle_ms > 0 and idle >= idle_ms);
-                if (expired) ids.append(la, kv.key_ptr.*) catch break;
+                // A forwarded user's transaction ends without the session.
+                const own = e.state.forwarded.txn_holder == null;
+                const why: Timeout = if (own and (e.state.txnIdleFor(txn_ms) or (e.state.session_engine_txn.open and txn_ms > 0 and idle >= txn_ms))) .idle_in_transaction else if (own and e.state.txnPastLimit(total_ms)) .transaction else if (idle_ms > 0 and idle >= idle_ms) .session_idle else continue;
+                ids.append(la, .{ kv.key_ptr.*, why }) catch break;
             }
-            for (ids.items) |id| {
+            for (ids.items) |expired| {
+                const id, const why = expired;
                 const kv = self.sessions.fetchRemove(id) orelse continue;
                 closed.append(la, kv) catch {
                     // No room to list it: put it back for the next pass.
                     self.sessions.putAssumeCapacity(kv.key, kv.value);
                     break;
                 };
+                self.noteTimedOutLocked(kv.key, why);
                 // SONNY-3252: out of its principal's list.
                 self.untrackLocked(kv.value.principal, kv.key);
             }
@@ -773,10 +855,49 @@ pub const SessionStore = struct {
                 Attr.boolean("in_transaction", in_txn),
                 Attr.int("idle_ms", now_ms - kv.value.last_active_ms.load(.acquire)),
             });
+            kv.value.state.noteAbortReason("session_timeout");
             self.destroyEntry(kv.key, kv.value);
         }
         _ = self.reaped_total.fetchAdd(closed.items.len, .monotonic);
         return closed.items.len;
+    }
+
+    /// An open transaction whose user was dropped or changed since is rolled
+    /// back now, not at the session's next request: it makes other sessions'
+    /// writes fail. So is one past a time limit that a forwarded user left.
+    fn endLeftTransactions(self: *SessionStore) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const epoch = user_mgmt.authInvalidationEpoch();
+        var held: std.ArrayList(*SessionEntry) = .empty;
+        defer held.deinit(self.allocator);
+        {
+            self.rwlock.lockUncancelable(io);
+            defer self.rwlock.unlock(io);
+            var it = self.sessions.valueIterator();
+            while (it.next()) |e| {
+                // A request that holds it validates it itself.
+                if (e.*.refs.load(.acquire) != 0 or !e.*.state.txnHeld()) continue;
+                if (e.*.state.forwarded.txn_holder == null and e.*.state.authenticated_auth_validation_epoch == epoch) continue;
+                held.append(self.allocator, e.*) catch break; // the next pass
+                _ = e.*.refs.fetchAdd(1, .acq_rel);
+            }
+        }
+        for (held.items) |e| {
+            {
+                e.mutex.lockUncancelable(io);
+                defer e.mutex.unlock(io);
+                e.state.gate.lockUncancelable(io);
+                defer e.state.gate.unlock(io);
+                defer geode.open_txns.note(e.state);
+                _ = validateSessionAuth(self.allocator, e.state) catch |err|
+                    log.warn("could not check the user of an idle transaction", &.{Attr.string("error", @errorName(err))});
+                acting_identity.endRevokedTransaction(e.state);
+                e.state.endAbandonedTransaction(self.config.idle_in_transaction_timeout_ms);
+                if (e.state.forwarded.txn_holder != null and e.state.txnPastLimit(self.config.transaction_timeout_ms)) e.state.abortExpiredTransaction();
+            }
+            // Not `release`: the session was idle all along.
+            _ = e.refs.fetchSub(1, .acq_rel);
+        }
     }
 
     /// SONNY-3032: how often the reaper runs: a quarter of the shorter
@@ -785,19 +906,22 @@ pub const SessionStore = struct {
         var shortest: u64 = std.math.maxInt(u64);
         if (self.config.idle_in_transaction_timeout_ms > 0) shortest = @min(shortest, self.config.idle_in_transaction_timeout_ms);
         if (self.config.session_idle_timeout_ms > 0) shortest = @min(shortest, self.config.session_idle_timeout_ms);
+        if (self.config.transaction_timeout_ms > 0) shortest = @min(shortest, self.config.transaction_timeout_ms);
         if (shortest == std.math.maxInt(u64)) return 30 * std.time.ms_per_s;
         return std.math.clamp(shortest / 4, 25, 30 * std.time.ms_per_s);
     }
 
     fn reaperMain(self: *SessionStore) void {
         const interval = self.reaperIntervalMs();
+        var auth_epoch = user_mgmt.authInvalidationEpoch();
         while (!self.reaper_stop.load(.acquire)) {
             var waited: u64 = 0;
-            while (waited < interval and !self.reaper_stop.load(.acquire) and self.pending_teardown_count.load(.acquire) == 0) : (waited += 25) {
+            while (waited < interval and user_mgmt.authInvalidationEpoch() == auth_epoch and !self.reaper_stop.load(.acquire) and self.pending_teardown_count.load(.acquire) == 0) : (waited += 25) {
                 const req = std.os.linux.timespec{ .sec = 0, .nsec = 25 * std.time.ns_per_ms };
                 std.Io.Threaded.global_single_threaded.io().sleep(.fromNanoseconds(@as(i96, req.sec) * std.time.ns_per_s + req.nsec), .awake) catch {};
             }
             if (self.reaper_stop.load(.acquire)) break;
+            auth_epoch = user_mgmt.authInvalidationEpoch();
             // A pass counts as a handler for the shutdown drain
             // (`waitForGrpcInflightZero`): the teardown touches the store.
             _ = g_grpc_inflight.fetchAdd(1, .acq_rel);
@@ -812,7 +936,7 @@ pub const SessionStore = struct {
     pub fn startReaper(self: *SessionStore) !void {
         if (self.reaper != null) return;
         // SONNY-3252: the cap's teardowns run on the reaper as well.
-        if (self.config.idle_in_transaction_timeout_ms == 0 and self.config.session_idle_timeout_ms == 0 and self.config.max_sessions_per_principal == 0) return;
+        if (self.config.idle_in_transaction_timeout_ms == 0 and self.config.session_idle_timeout_ms == 0 and self.config.transaction_timeout_ms == 0 and self.config.max_sessions_per_principal == 0) return;
         self.reaper_stop.store(false, .release);
         self.reaper = try std.Thread.spawn(.{}, reaperMain, .{self});
     }
@@ -914,6 +1038,7 @@ fn initServerState(allocator: std.mem.Allocator, config: GrpcConfig) !*server_st
 }
 
 fn deinitServerState(state: *server_state.ServerState) void {
+    geode.open_txns.forget(state);
     const alloc = state.allocator;
     // GAP-0285: Clear per-thread FLE state (tenant_id and role) to prevent stale
     // state from leaking into a subsequent request that reuses this thread.
@@ -932,9 +1057,11 @@ fn deinitServerState(state: *server_state.ServerState) void {
     // undo entries stayed in the log, and its engine transaction on a
     // worker thread.
     if (state.in_txn or state.session_engine_txn.open) state.rollBackTransaction(state.sessionGraph());
+    state.endAuditTxn();
     state.resetResult();
     state.clearTxnGraph(); // SONNY-2776
     if (state.exec_session) |*sess| sess.deinit();
+    state.forwarded.deinit(alloc);
     // GAP-0289: Release per-tenant connection quota before freeing session config.
     if (state.session_config) |cfg| {
         if (cfg.tenant_id) |tid| {
@@ -964,6 +1091,10 @@ fn deinitServerState(state: *server_state.ServerState) void {
 }
 
 fn invalidateAuthenticatedSession(allocator: std.mem.Allocator, state: *server_state.ServerState) void {
+    // While it acts as a user a peer forwarded, only that user is over: the
+    // peer's own login is checked again at its next request.
+    if (state.acting != null) return state.undoTransactionAndResult("access_lost");
+    state.noteAbortReason("access_lost");
     state.resetResult();
     // SONNY-2776: under the write lock of the graph the transaction changed
     // (`current_graph` is never set on gRPC, so this used to lock `default`).
@@ -971,6 +1102,7 @@ fn invalidateAuthenticatedSession(allocator: std.mem.Allocator, state: *server_s
     // SONNY-2823: and its engine transaction.
     if (state.in_txn or state.session_engine_txn.open) state.rollBackTransaction(state.sessionGraph());
     state.endTransaction();
+    state.forwarded.deinit(allocator);
     state.current_user_id = null;
     if (state.authenticated_user) |u| {
         allocator.free(u);
@@ -983,22 +1115,66 @@ fn invalidateAuthenticatedSession(allocator: std.mem.Allocator, state: *server_s
     }
     state.authenticated_role = null;
     state.authenticated_auth_version = 0;
+    state.authenticated_account_id = 0;
     state.authenticated_auth_validation_epoch = 0;
     state.password_reset_required = false;
 }
 
+// CANARY: REQ=REQ-AUDIT-SI3-GRPC-ADMISSION; FEATURE="GrpcTransport"; ASPECT=LoginDeadline; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=transport; UPDATED=2026-12-22
+/// The connection whose request this thread is serving (`handlePacket`).
+threadlocal var t_serving: ?*GrpcTransport = null;
+
+/// The connection being served has shown a login: a Handshake that made a
+/// session, or a call with a session that still stands. The second counts
+/// because a session is not bound to the connection that opened it: a client
+/// that reconnects goes on with the one it has.
+fn connectionLoggedIn() void {
+    if (t_serving) |trans| grpc_tls.loggedIn(trans.tls_io);
+}
+
 fn validateSessionAuth(allocator: std.mem.Allocator, state: *server_state.ServerState) !SessionAuthStatus {
-    if (!user_mgmt.isAuthEnabled()) return .ok;
-    const username = state.authenticated_user orelse return .missing;
-    if (state.authenticated_auth_version == 0) return .ok;
-    if (try user_mgmt.isSessionAuthCurrentCached(username, state.authenticated_auth_version, &state.authenticated_auth_validation_epoch)) {
-        return .ok;
+    const status = try state.sessionAuth(allocator, &state.authenticated_auth_validation_epoch);
+    if (status == .invalidated) invalidateAuthenticatedSession(allocator, state);
+    if (status == .ok) connectionLoggedIn();
+    return status;
+}
+
+/// I-4: as the QUIC handler's `resultRefusal`. Call with the session's
+/// transaction entered (`enterSessionTxn`).
+fn resultRefusal(allocator: std.mem.Allocator, state: *server_state.ServerState) !?server_state.ServerState.Refusal {
+    const change = state.result_change;
+    if (change == .access) return null;
+    geode.security.request_check.testPause("result-check");
+    const checked = validateSessionAuth(allocator, state) catch |err| {
+        if (change != .stored) return err;
+        return server_state.ServerState.accessLost(change, "58000", "The session could not be checked, so no rows are sent");
+    };
+    switch (checked) {
+        .ok => {},
+        .missing => return server_state.ServerState.accessLost(change, "28000", "Authentication required"),
+        .invalidated => return server_state.ServerState.accessLost(change, "28000", "Session invalidated due to credential or role change"),
     }
-    invalidateAuthenticatedSession(allocator, state);
-    return .invalidated;
+    if (state.mayReadResult()) return null;
+    state.resetResult();
+    abortTxnAfterPullFailure(state);
+    return server_state.ServerState.accessLost(change, "42501", "Permission denied: no grant on the graph");
+}
+
+/// `resultRefusal`'s answer in place of a statement's, encoded, or null. The
+/// caller holds no graph lock.
+fn lostAccessResponse(allocator: std.mem.Allocator, state: *server_state.ServerState) !?[]u8 {
+    const r = (try resultRefusal(allocator, state)) orelse return null;
+    var resp = try buildErrorResponse(allocator, r.code, r.message, &.{}, &.{});
+    defer resp.deinit(allocator);
+    return try encodeMessage(allocator, resp);
 }
 
 fn authorizeAdminSession(session_id: []const u8, allocator: std.mem.Allocator) !AdminSessionStatus {
+    return authorizeAdminRequest(session_id, allocator, null);
+}
+
+/// `access` (empty): the administrator, for a request that asks again.
+fn authorizeAdminRequest(session_id: []const u8, allocator: std.mem.Allocator, access: ?*AdminAccess) !AdminSessionStatus {
     if (!user_mgmt.isAuthEnabled()) return .ok;
     if (session_id.len == 0) return .missing;
     const store = getSessionStore() orelse return .missing;
@@ -1014,19 +1190,21 @@ fn authorizeAdminSession(session_id: []const u8, allocator: std.mem.Allocator) !
     const state = entry.state;
     // SONNY-2799, SONNY-2823: the session's undo-log and engine transactions
     // are this thread's for the request, whichever worker thread serves it.
-    const txn_scope = state.enterSessionTxn();
-    defer state.leaveSessionTxn(txn_scope);
+    const txn_scope = state.enterRequest();
+    defer state.leaveRequest(txn_scope);
 
     switch (try validateSessionAuth(allocator, state)) {
         .ok => {},
         .missing => return .missing,
         .invalidated => return .invalidated,
     }
+    if (state.password_reset_required) return .password_reset;
 
     const role_raw = state.authenticated_role orelse return .forbidden;
     const role = @as(user_mgmt.Role, @enumFromInt(role_raw));
     if (role != .Admin) return .forbidden;
     if (state.authenticated_user == null) return .missing;
+    if (access) |admin| admin.* = try AdminAccess.init(state);
     return .ok;
 }
 
@@ -1041,18 +1219,20 @@ fn postFilterErrorResponse(allocator: std.mem.Allocator, err: anyerror) ![]u8 {
 
 fn buildErrorResponse(
     allocator: std.mem.Allocator,
-    status_class: []const u8,
+    sqlstate: []const u8,
     message: []const u8,
     additional_statuses: []const []const u8,
     flagger_findings: []const []const u8,
 ) !schema.ExecutionResponse {
+    const status_class = proto_util.toldCode(sqlstate);
+    query_audit.noteError(status_class);
     const status = try proto_util.buildStatusFull(allocator, status_class, additional_statuses, flagger_findings);
     return .{
         .status = status,
         .payload = .{
             .@"error" = .{
                 .code = try allocator.dupe(u8, status_class),
-                .message = try allocator.dupe(u8, message),
+                .message = try proto_util.dupeErrorMessage(allocator, message),
                 .type = try allocator.dupe(u8, "ERROR"),
                 .anchor = try allocator.dupe(u8, ""),
             },
@@ -1103,46 +1283,6 @@ fn buildOrderKeys(
     return keys;
 }
 
-// CANARY: REQ=REQ-SONNY-2805-TXN-PROGRAM-ORDER; FEATURE="TransactionManagement"; ASPECT=GrpcHandler; STATUS=TESTED; TEST=tests/test_sonny2805_txn_sessions.zig; OWNER=engine; UPDATED=2026-09-26
-/// Track the session's transaction after `program` ran. SONNY-2776:
-/// `write_graph` is the graph the program changed (null if it changed none);
-/// the first graph an open transaction changes becomes its graph.
-///
-/// SONNY-2805: the statements are followed in program order, as the executor
-/// ran them. A COMMIT or ROLLBACK used to end the transaction whatever came
-/// after it: after `COMMIT; START TRANSACTION; ...` the handler had no
-/// transaction and the executor had begun one, so the next change of another
-/// graph escaped the one-graph rule, and the client's ROLLBACK did nothing.
-/// The transaction's id is the undo log's (`ServerState.leaveSessionTxn`). A
-/// transaction the handler holds and the undo log does not is begun, so its
-/// changes are recorded.
-fn updateTxnStateFromProgram(state: *server_state.ServerState, program: *const gql_ast.Program, write_graph: ?[]const u8) void {
-    for (program.statements) |*stmt| noteTxnStatement(state, stmt, write_graph);
-    if (state.in_txn and txn_undo_log.currentThreadTxnId() == 0) txn_undo_log.getGlobalUndoLog(state.allocator).begin();
-}
-
-fn noteTxnStatement(state: *server_state.ServerState, stmt: *const gql_ast.Statement, write_graph: ?[]const u8) void {
-    switch (stmt.*) {
-        .StartTransaction => |st| {
-            if (st.body == null and !state.in_txn) {
-                state.clearTxnGraph();
-                state.in_txn = true;
-            }
-        },
-        .Commit, .Rollback => state.endTransaction(),
-        // SONNY-3026: a PROFILE ran the statement it wraps (the handler
-        // refuses one of transaction control; this keeps the bookkeeping
-        // honest anyway). An EXPLAIN ran nothing.
-        .Profile => |p| noteTxnStatement(state, p.query, write_graph),
-        .Explain => {},
-        else => if (state.in_txn and query_traits.isMutatingStatement(stmt)) {
-            // A failed allocation leaves the transaction without a graph; its
-            // end then locks the session's graph, as before SONNY-2776.
-            if (write_graph) |g| state.noteTxnWrite(g) catch {};
-        },
-    }
-}
-
 // CANARY: REQ=REQ-SONNY-2799-FAILED-TXN-ROLLBACK; FEATURE="TransactionManagement"; ASPECT=GrpcHandler; STATUS=TESTED; TEST=tests/test_sonny2805_txn_sessions.zig; OWNER=engine; UPDATED=2026-09-26
 /// SONNY-2799: after a request whose execution failed. If the undo log's
 /// transaction is still open on this thread, the executor failed it
@@ -1155,15 +1295,33 @@ fn abortFailedTransaction(state: *server_state.ServerState, request_graph: []con
     const open = txn_undo_log.currentThreadTxnId();
     if (open != 0) {
         state.txn_id = open;
+        state.noteAbortReason("statement_failed");
         state.rollBackTransaction(request_graph);
         // SONNY-3348 (round 18, I2): and the session stays in the aborted
         // transaction until the client ends it (`query_traits.abortedTxnVerdict`),
         // unless the program itself ended it last (`ended_txn`: a COMMIT that
-        // failed, which rolls back).
-        state.txn_aborted = !ended_txn;
+        // failed, which rolls back). It stays then too when a change could
+        // not be undone: the program's error is answered already, and the
+        // client's next ROLLBACK or COMMIT says so (40003).
+        state.txn_aborted = !ended_txn or state.txn_rollback_incomplete;
     } else if (state.in_txn) {
         state.endTransaction();
     }
+}
+
+/// C-1: the answer to a request refused once its wait was over
+/// (`request_check`). Its lock is released; an open transaction is rolled back
+/// when the session is over, or when the request was to commit it.
+fn accessLost(gpa: std.mem.Allocator, state: *server_state.ServerState, err: anyerror, lock_graph: []const u8) proto_util.ErrorInfo {
+    switch (err) {
+        error.Unauthenticated, error.SessionInvalidated => invalidateAuthenticatedSession(gpa, state),
+        error.TransactionNotPermitted => {
+            abortFailedTransaction(state, lock_graph, true);
+            if (state.takeRollbackIncomplete()) return proto_util.mapError(error.RollbackIncomplete);
+        },
+        else => {},
+    }
+    return proto_util.mapError(err);
 }
 
 /// SONNY-3348 (round 19, m5): the error a failed COMMIT or ROLLBACK message
@@ -1218,6 +1376,8 @@ pub const GeodeGrpcServer = struct {
         key_path: ?[]const u8,
         config: GrpcConfig,
     ) !GeodeGrpcServer {
+        grpc_tls.setLimits(try grpc_tls.Limits.fromEnv(GrpcServer.maxConnsFromEnv(allocator) catch GrpcServer.DEFAULT_MAX_CONNS));
+
         // GAP-0518: Generate a random session key per startup instead of a
         // hardcoded literal.  The 32-byte key is hex-encoded (64 chars) and
         // heap-allocated so it lives as long as the server.
@@ -1394,6 +1554,12 @@ fn handlePacket(request_bytes: []const u8, method: []const u8, trans: *GrpcTrans
         defer allocator.free(err_resp);
         return sendUnaryResponse(trans, err_resp);
     }
+    t_serving = trans;
+    defer t_serving = null;
+    const peer_buf = getPeerIp(trans);
+    audit_refusals.request_peer = peerIpSlice(&peer_buf);
+    defer audit_refusals.request_peer = "";
+    proto_util.beginRequest();
     // SONNY-6753: the shutdown flag is this handler's statement cancel source,
     // the gRPC counterpart of the QUIC handler's `stream.shutdown_requested`.
     // The read and write executors capture it when their budget scope opens
@@ -1494,7 +1660,8 @@ fn handlePacket(request_bytes: []const u8, method: []const u8, trans: *GrpcTrans
 
 /// Build a data page ExecutionResponse directly (avoids decode+re-encode cycle).
 /// Returns encoded ExecutionResponse bytes and whether this is the final page.
-const PageResult = struct { bytes: []u8, is_final: bool };
+/// `failure` instead of a page: the stream ends with it, whatever was sent.
+const PageResult = struct { bytes: []u8 = &.{}, is_final: bool = false, failure: ?proto_util.ErrorInfo = null };
 const grpc_stream_page_size: usize = query_runner.default_page_size;
 
 /// Issue #514: Lock-free variant that operates on an already-locked state pointer.
@@ -1503,20 +1670,29 @@ fn buildStreamDataPageLocked(state: *server_state.ServerState, allocator: std.me
     // SONNY-6334: the page encodes FLE fields as the session may read them.
     state.installRequestThreadState();
     defer server_state.ServerState.clearRequestThreadState();
+    const txn_scope = state.enterRequest();
+    defer state.leaveRequest(txn_scope);
+    var acting = acting_identity.beginPage(state) catch |err| {
+        const no = acting_identity.refusal(err) orelse return err;
+        var resp = try buildErrorResponse(allocator, no.code, no.message, &.{}, &.{});
+        defer resp.deinit(allocator);
+        return .{ .bytes = try encodeMessage(allocator, resp), .is_final = true };
+    };
+    defer acting.end();
+    if (try resultRefusal(allocator, state)) |r| {
+        var resp = try buildErrorResponse(allocator, r.code, r.message, &.{}, &.{});
+        defer resp.deinit(allocator);
+        return .{ .bytes = try encodeMessage(allocator, resp), .is_final = true };
+    }
     // SONNY-2465: a statement the node-scan fast path served holds a stream,
     // not an executor result; page it as Pull does (it used to end the
     // streamed Execute after the schema frame with zero rows).
     if (state.active_node_scan_stream) |*active_stream| {
         // The scan reads storage as it pages: in the session's transaction.
-        const txn_scope = state.enterSessionTxn();
-        defer state.leaveSessionTxn(txn_scope);
         return buildNodeScanStreamPage(state, active_stream, allocator);
     }
-    const result_ptr = if (state.active_result_values) |*res| res else {
-        var resp = try buildErrorResponse(allocator, "02000", "No active result set", &.{}, &.{});
-        defer resp.deinit(allocator);
-        return .{ .bytes = try encodeMessage(allocator, resp), .is_final = true };
-    };
+    const result_ptr = if (state.active_result_values) |*res| res else return .{ .failure = .{ .code = "02000", .message = "No active result set" } };
+    authorization_epoch.check(state.active_result_epoch) catch |err| return err;
 
     const start = state.result_page_index;
 
@@ -1545,26 +1721,30 @@ fn buildStreamDataPageLocked(state: *server_state.ServerState, allocator: std.me
     return .{ .bytes = encoded, .is_final = is_final };
 }
 
+/// SEC-011: a policy or grant changed since the materialised result was
+/// authorized: release it, fail its transaction as any later page's failure
+/// does, and answer `err`.
+fn endStaleResult(state: *server_state.ServerState, allocator: std.mem.Allocator, err: anyerror) !schema.ExecutionResponse {
+    state.resetResult();
+    abortTxnAfterPullFailure(state);
+    const info = proto_util.mapError(err);
+    return buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+}
+
 // CANARY: REQ=REQ-SONNY-2465-GRPC-STREAM-NODE-SCAN; FEATURE="GrpcStreaming"; ASPECT=NodeScanPushedPages; STATUS=TESTED; TEST=tests/test_sonny2465_grpc_stream_node_scan.zig; OWNER=transport; UPDATED=2026-11-13
 /// SONNY-2465: the next pushed page of a node-scan stream (the streamed twin
-/// of handlePull's node-scan branch). A limit a page's WHERE runs into ends
-/// the stream with its SQLSTATE and fails the statement's transaction; the
-/// final page releases the stream. Caller holds `entry.mutex`.
+/// of handlePull's node-scan branch). Any error a page fails with ends the
+/// stream with its SQLSTATE and fails the statement's transaction; the final
+/// page releases the stream. Caller holds `entry.mutex`.
 fn buildNodeScanStreamPage(
     state: *server_state.ServerState,
     active_stream: *node_scan_stream.NodeScanStream,
     allocator: std.mem.Allocator,
 ) !PageResult {
-    var page_result = active_stream.buildNextPage(allocator, grpc_stream_page_size) catch |err| {
-        if (!geode.eval.isResourceLimitError(err)) return err;
-        state.resetResult();
-        abortTxnAfterPullFailure(state);
-        const info = proto_util.mapError(err);
-        var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
-        defer resp.deinit(allocator);
-        return .{ .bytes = try encodeMessage(allocator, resp), .is_final = true };
-    };
+    var page_result = try active_stream.buildNextPage(allocator, grpc_stream_page_size);
     defer page_result.result.deinit(allocator);
+    // The page's scan can take long.
+    if (try lostAccessResponse(allocator, state)) |refused| return .{ .bytes = refused, .is_final = true };
 
     var page_arena = std.heap.ArenaAllocator.init(allocator);
     defer page_arena.deinit();
@@ -1614,7 +1794,11 @@ fn buildNodeScanStreamPage(
 
 /// gRPC status code (https://grpc.io/docs/guides/status-codes/) used when the
 /// peer's flow-control window cannot accept the next page.
+const grpc_status_permission_denied: u8 = 7;
 const grpc_status_resource_exhausted: u8 = 8;
+const grpc_status_aborted: u8 = 10;
+const grpc_status_internal: u8 = 13;
+const grpc_status_unauthenticated: u8 = 16;
 
 /// Static, identifier-free trailer text for a stream abandoned mid-push.
 /// MUST stay under 128 bytes: `Transport.endStreamWithStatus`
@@ -1624,6 +1808,13 @@ const stream_window_exhausted_message: []const u8 =
 
 /// Safety bound on pages pushed for one Execute (pre-existing limit, kept).
 const max_pushed_pages: usize = 1000;
+const page_limit_message = std.fmt.comptimePrint(
+    "gRPC sends at most {d} rows of one result; narrow the query with LIMIT and OFFSET",
+    .{max_pushed_pages * grpc_stream_page_size},
+);
+comptime {
+    std.debug.assert(max_pushed_pages * grpc_stream_page_size == proto_util.max_grpc_result_rows);
+}
 
 /// Per-message gRPC length-prefix width that `Transport.writeStreamMessage`
 /// (grpc_zig/src/transport.zig:2192) adds before reserving send credit.
@@ -1711,14 +1902,15 @@ pub const PushOutcome = enum {
     superseded,
     /// The session had no active result set to push.
     no_result,
-    /// Page materialisation failed.
+    /// Page materialisation failed. The stream was ended with a status.
     build_failed,
     /// The peer's stream write failed (client gone, connection broken).
     write_failed,
     /// The peer's flow-control window cannot accept the next page. Classified
     /// to the caller as RESOURCE_EXHAUSTED rather than waited out.
     window_exhausted,
-    /// The per-Execute page bound was hit before the result drained.
+    /// The per-Execute page bound was hit before the result drained. The
+    /// stream was ended with a status.
     page_limit,
 };
 
@@ -1749,22 +1941,132 @@ pub const PageSink = struct {
 
     fn fail(self: PageSink, code: u8, message: []const u8) void {
         const f = self.failFn orelse return;
-        f(self.ctx, code, message);
+        var buf: [max_trailer_message]u8 = undefined;
+        if (!proto_util.change_stored) return f(self.ctx, code, trailerMessage(&buf, message));
+        // ABORTED asks the client to repeat the call.
+        f(self.ctx, if (code == grpc_status_aborted) grpc_status_internal else code, stored_trailer_message);
     }
 };
 
-/// Release a session's result set, but only while this stream still owns it.
+/// The transport cuts a longer trailer message, wherever that falls.
+const max_trailer_message = 127;
+
+// CANARY: REQ=REQ-AUDIT-QUERY-BYTES; FEATURE="GrpcStreaming"; ASPECT=TrailerMessageText; STATUS=TESTED; TEST=tests/test_audit_read_snapshot.zig; OWNER=transport; UPDATED=2026-12-24
+/// `message` as a `grpc-message` trailer holds it (gRPC over HTTP/2,
+/// "Percent-Encoded"): `%` and every byte outside printable ASCII as `%XX`,
+/// which a client decodes to UTF-8. A byte that is part of no character (a
+/// message can quote a name or a text of any bytes) is `?`, a control
+/// character a space, and the cut never splits a character.
+fn trailerMessage(buf: *[max_trailer_message]u8, message: []const u8) []const u8 {
+    var len: usize = 0;
+    var rest = message;
+    while (rest.len > 0) {
+        const n = std.unicode.utf8ByteSequenceLength(rest[0]) catch 1;
+        const whole = n <= rest.len and std.unicode.utf8ValidateSlice(rest[0..n]);
+        const char = rest[0..if (whole) n else 1];
+        var one: [12]u8 = undefined;
+        const encoded = if (!whole)
+            "?"
+        else if (std.ascii.isControl(char[0]))
+            " "
+        else if (char[0] == '%' or char.len > 1)
+            percentEncoded(&one, char)
+        else
+            char;
+        if (len + encoded.len > buf.len) break;
+        @memcpy(buf[len..][0..encoded.len], encoded);
+        len += encoded.len;
+        rest = rest[char.len..];
+    }
+    return buf[0..len];
+}
+
+fn percentEncoded(buf: *[12]u8, char: []const u8) []const u8 {
+    for (char, 0..) |c, i| {
+        const hex = std.fmt.hex(c);
+        buf[3 * i ..][0..3].* = .{ '%', std.ascii.toUpper(hex[0]), std.ascii.toUpper(hex[1]) };
+    }
+    return buf[0 .. 3 * char.len];
+}
+
+/// The trailer after a stored change. Whole: the error page may not have
+/// fitted the window.
+const stored_trailer_message = "the result is incomplete; a change of this request is stored: do not repeat it";
+comptime {
+    std.debug.assert(stored_trailer_message.len <= max_trailer_message);
+}
+
+/// The session's side of a result that could not be sent whole: the result is
+/// released and the transaction it was read in fails, but only while this
+/// stream still owns them.
 ///
 /// Bumping the epoch makes the release visible to any other claimant and makes
 /// a second release by the same stream a no-op. A stream that was superseded
-/// leaves the newer result completely alone.
-fn releaseClaimedResult(entry: *SessionEntry, claimed_epoch: u64) void {
+/// leaves the newer result, and its transaction, completely alone.
+fn failClaimedResult(entry: *SessionEntry, claimed_epoch: u64) void {
     const io = std.Io.Threaded.global_single_threaded.io();
     entry.mutex.lockUncancelable(io);
     defer entry.mutex.unlock(io);
     if (entry.result_epoch != claimed_epoch) return;
+    const txn_scope = entry.state.enterSessionTxn();
+    defer entry.state.leaveSessionTxn(txn_scope);
     entry.state.resetResult();
+    abortTxnAfterPullFailure(entry.state);
     entry.result_epoch +%= 1;
+}
+
+/// `failClaimedResult` for the session `request_bytes` (an Execute) names.
+fn failRequestSession(request_bytes: []const u8, claimed_epoch: u64, allocator: std.mem.Allocator) void {
+    var reader: std.Io.Reader = .fixed(request_bytes);
+    // Not decodable: it opened no session either.
+    var req = protobuf.decode(schema.ExecuteRequest, &reader, allocator) catch return;
+    defer req.deinit(allocator);
+    const store = getSessionStore() orelse return;
+    const entry = store.acquire(req.session_id) orelse return;
+    defer store.release(entry);
+    failClaimedResult(entry, claimed_epoch);
+}
+
+// CANARY: REQ=REQ-AUDIT-T6-SCAN-PAGE-ERROR; FEATURE="GrpcStreaming"; ASPECT=TruncatedPushFails; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=transport; UPDATED=2026-12-22
+/// The one way a stream whose result could not be sent whole ends: its
+/// transaction failed, an error page (no page of it is `final`) where the
+/// peer's window takes one, and a status that is not OK.
+fn failPush(entry: *SessionEntry, claimed_epoch: u64, sink: PageSink, allocator: std.mem.Allocator, info: proto_util.ErrorInfo) void {
+    failClaimedResult(entry, claimed_epoch);
+    failStream(sink, allocator, info);
+}
+
+/// `failPush` for a stream that has no claimed result (any more).
+/// `pub` as a test seam only.
+pub fn failStream(sink: PageSink, allocator: std.mem.Allocator, info: proto_util.ErrorInfo) void {
+    // The status alone still says that the result is not whole.
+    if (encodeError(allocator, info)) |bytes| {
+        defer allocator.free(bytes);
+        const fits = if (sink.window()) |avail| avail >= framedMessageLen(bytes.len) else true;
+        if (fits) sink.write(bytes) catch {};
+    } else |_| {}
+    sink.fail(grpcStatusOf(proto_util.toldCode(info.code)), info.message);
+}
+
+/// The gRPC status of a stream that ends with SQLSTATE `code`; never 0.
+fn grpcStatusOf(code: []const u8) u8 {
+    const classes = [_]struct { []const u8, u8 }{
+        .{ "42501", grpc_status_permission_denied },
+        .{ "28", grpc_status_unauthenticated },
+        .{ "53", grpc_status_resource_exhausted },
+        .{ "54", grpc_status_resource_exhausted },
+        // Its outcome is not known, or a change is stored: not to be repeated.
+        .{ "40003", grpc_status_internal },
+        .{ "40", grpc_status_aborted },
+    };
+    for (classes) |c| if (std.mem.startsWith(u8, code, c[0])) return c[1];
+    return grpc_status_internal;
+}
+
+fn encodeError(allocator: std.mem.Allocator, info: proto_util.ErrorInfo) ![]u8 {
+    var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+    defer resp.deinit(allocator);
+    return encodeMessage(allocator, resp);
 }
 
 /// SONNY-1560: drain `entry`'s active result set to `sink`, one page at a time.
@@ -1805,7 +2107,11 @@ pub fn pushResultPages(
             return .superseded;
         }
         if (entry.state.active_result_values == null and entry.state.active_node_scan_stream == null) {
+            const aborted = entry.state.txn_aborted or entry.state.result_undone;
             entry.mutex.unlock(io);
+            // Ended by a timeout between two pages, or lost.
+            const info: proto_util.ErrorInfo = if (aborted) proto_util.mapError(error.TransactionAborted) else .{ .code = "58000", .message = "the session has no result to send" };
+            failPush(entry, claimed_epoch, sink, allocator, info);
             return .no_result;
         }
 
@@ -1815,11 +2121,15 @@ pub fn pushResultPages(
                 Attr.string("error", @errorName(err)),
                 Attr.uint("page", page_count),
             });
-            releaseClaimedResult(entry, claimed_epoch);
+            failPush(entry, claimed_epoch, sink, allocator, proto_util.mapError(err));
             return .build_failed;
         };
 
         entry.mutex.unlock(io);
+        if (page.failure) |info| {
+            failPush(entry, claimed_epoch, sink, allocator, info);
+            return .build_failed;
+        }
         // ── hand the page to the peer: NO session lock held ─────────────────
         defer allocator.free(page.bytes);
 
@@ -1833,8 +2143,7 @@ pub fn pushResultPages(
                     Attr.uint("page", page_count),
                     Attr.uint("page_bytes", page.bytes.len),
                 });
-                sink.fail(grpc_status_resource_exhausted, stream_window_exhausted_message);
-                releaseClaimedResult(entry, claimed_epoch);
+                failPush(entry, claimed_epoch, sink, allocator, .{ .code = "54000", .message = stream_window_exhausted_message });
                 return .window_exhausted;
             }
         }
@@ -1844,7 +2153,7 @@ pub fn pushResultPages(
                 Attr.string("error", @errorName(err)),
                 Attr.uint("page", page_count),
             });
-            releaseClaimedResult(entry, claimed_epoch);
+            failClaimedResult(entry, claimed_epoch);
             // Typed, not a name compare: the seam pin above asserts at COMPILE
             // time that the library still signals this error, so a rename in
             // grpc-zig fails the build rather than silently downgrading this
@@ -1861,7 +2170,10 @@ pub fn pushResultPages(
                 // (Contrast the pre-write probe above, which sends no RST and
                 // therefore MUST supply the trailer itself.)
                 error.FlowControlTimeout => .window_exhausted,
-                else => .write_failed,
+                else => {
+                    sink.fail(grpc_status_internal, "the result could not be sent");
+                    return .write_failed;
+                },
             };
         };
 
@@ -1871,7 +2183,7 @@ pub fn pushResultPages(
     log.err("gRPC streaming: page bound reached before the result drained", &.{
         Attr.uint("pages", max_pushed_pages),
     });
-    releaseClaimedResult(entry, claimed_epoch);
+    failPush(entry, claimed_epoch, sink, allocator, .{ .code = "54000", .message = page_limit_message });
     return .page_limit;
 }
 
@@ -1912,7 +2224,8 @@ const TransportSink = struct {
 /// Handle Execute as a server-streaming RPC: send schema, then all data pages.
 /// Issue #479: Added error recovery to prevent leaving HTTP/2 streams in an
 /// inconsistent state when writes fail (e.g. client disconnect, partial write).
-fn handleExecuteStreaming(request_bytes: []const u8, trans: *GrpcTransport, allocator: std.mem.Allocator) !void {
+/// `pub` as a test seam only; production dispatch goes through `handlePacket`.
+pub fn handleExecuteStreaming(request_bytes: []const u8, trans: *GrpcTransport, allocator: std.mem.Allocator) !void {
     // Get the schema/first response from handleExecute. `claimed_epoch` is the
     // session result generation this Execute installed (SONNY-1560); the push
     // loop below re-validates it after every unlocked write.
@@ -1923,6 +2236,7 @@ fn handleExecuteStreaming(request_bytes: []const u8, trans: *GrpcTransport, allo
     // failed the call.
     const exec_resp = handleExecute(request_bytes, allocator, &claimed_epoch) catch |err| blk: {
         log.err("gRPC Execute failed", &.{Attr.string("error", @errorName(err))});
+        failRequestSession(request_bytes, claimed_epoch, allocator);
         const info = proto_util.unhandledErrorInfo(err);
         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
         defer resp.deinit(allocator);
@@ -1945,16 +2259,14 @@ fn handleExecuteStreaming(request_bytes: []const u8, trans: *GrpcTransport, allo
         });
         // No RST has been emitted on this path (nothing was written), so this
         // handler owes the peer the terminal status.
-        trans.endStreamWithStatus(
-            trans.last_stream_id,
-            grpc_status_resource_exhausted,
-            stream_window_exhausted_message,
-        ) catch {};
-        // The session's result set is deliberately left installed, matching the
-        // pre-existing initial-write-failure path below: not one page was
-        // pushed, so a follow-up Pull can still retrieve the whole result.
+        var refused = TransportSink{ .trans = trans };
+        refused.sink().fail(grpc_status_resource_exhausted, stream_window_exhausted_message);
+        // gRPC serves no Pull, so nothing could fetch the result later.
+        failRequestSession(request_bytes, claimed_epoch, allocator);
         return;
     }
+    // Every exit from here on that does not send the whole result.
+    errdefer failRequestSession(request_bytes, claimed_epoch, allocator);
 
     // Send first streaming message (with HEADERS).
     // If this fails, the connection is broken — propagate the error so the
@@ -1966,41 +2278,31 @@ fn handleExecuteStreaming(request_bytes: []const u8, trans: *GrpcTransport, allo
         return err;
     };
 
-    // Check if the response is EXPLAIN, PROFILE, or error — these have no data pages to pull
-    var skip_pages = false;
-    blk: {
+    // EXPLAIN, PROFILE, an error and a status-only answer have no data pages.
+    // An error returned from here on ends the call with a status that is not
+    // OK (grpc-zig's dispatch), so no early exit reads as a whole result.
+    const skip_pages = blk: {
         var resp_reader: std.Io.Reader = .fixed(exec_resp);
-        var resp = protobuf.decode(schema.ExecutionResponse, &resp_reader, allocator) catch {
-            skip_pages = true;
-            break :blk;
-        };
+        var resp = try protobuf.decode(schema.ExecutionResponse, &resp_reader, allocator);
         defer resp.deinit(allocator);
-        if (resp.payload) |payload| {
-            switch (payload) {
-                .explain, .profile, .@"error" => {
-                    skip_pages = true;
-                },
-                else => {},
-            }
-        }
-    }
+        const payload = resp.payload orelse break :blk true;
+        break :blk switch (payload) {
+            .explain, .profile, .@"error" => true,
+            else => false,
+        };
+    };
 
     if (!skip_pages) {
         // Extract session_id from the request for data pages
         var reader: std.Io.Reader = .fixed(request_bytes);
-        var req = protobuf.decode(schema.ExecuteRequest, &reader, allocator) catch {
-            trans.endStream() catch {};
-            return;
-        };
+        var req = try protobuf.decode(schema.ExecuteRequest, &reader, allocator);
         defer req.deinit(allocator);
 
-        const store = getSessionStore() orelse {
-            trans.endStream() catch {};
-            return;
-        };
-        const entry = store.acquire(req.session_id) orelse {
+        const store = getSessionStore() orelse return error.ServerNotInitialized;
+        var sink_ctx = TransportSink{ .trans = trans };
+        const entry = store.acquireRunning(req.session_id) orelse {
             throttleInvalidSessionProbe();
-            trans.endStream() catch {};
+            failStream(sink_ctx.sink(), allocator, .{ .code = "28000", .message = store.unknownSession(req.session_id) });
             return;
         };
         // SONNY-3032: held for the request; the reaper closes only an unheld session.
@@ -2011,19 +2313,15 @@ fn handleExecuteStreaming(request_bytes: []const u8, trans: *GrpcTransport, allo
         // claim re-validated inside `pushResultPages`, not by a whole-loop lock,
         // so a stalled or abandoned stream can no longer block the next Execute
         // on this session for the library's 30 s flow-credit timeout.
-        var sink_ctx = TransportSink{ .trans = trans };
         switch (pushResultPages(entry, claimed_epoch, sink_ctx.sink(), allocator)) {
             .complete => {},
-            // The stream is already terminated: either by our own classified
-            // RESOURCE_EXHAUSTED trailer (pre-write probe) or by the library's
-            // RST_STREAM(FLOW_CONTROL_ERROR) (write-time `FlowControlTimeout`).
-            // Emitting another END_STREAM would be a protocol error either way.
-            .window_exhausted => return,
-            else => {
-                // Try to end the stream gracefully so the client gets a clean
-                // close. If this also fails the connection is broken and the
-                // connection loop will detect it on the next readMessage.
-                trans.endStream() catch {};
+            // The stream is already terminated: by our own classified trailer,
+            // or by the library's RST_STREAM(FLOW_CONTROL_ERROR) (write-time
+            // `FlowControlTimeout`). Emitting another END_STREAM would be a
+            // protocol error either way.
+            .window_exhausted, .build_failed, .page_limit, .no_result, .write_failed => return,
+            .superseded => {
+                sink_ctx.sink().fail(grpc_status_aborted, "a newer statement of the session replaced this result");
                 return;
             },
         }
@@ -2552,6 +2850,9 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
         };
         defer if (fed_tenant) |t| allocator.free(t);
         const session_id = store.createSessionAs(fed_principal, req.username, "", .ReadWrite, fed_tenant, null, false, 0) catch |err| return helloSessionRefused(allocator, caps, err);
+        // As QUIC: it counts for a forwarded user who holds it.
+        store.setSessionFleRole(session_id, req.role) catch |err| return helloSessionRefused(allocator, caps, err);
+        connectionLoggedIn();
         const resp = schema.HelloResponse{
             .success = true,
             .session_id = session_id,
@@ -2602,6 +2903,14 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
         if (auth_rate_limiter_mod.getGlobalRateLimiter()) |limiter| {
             limiter.recordSuccessForPrincipal(peer_ip, req.username);
         }
+        // T8: the tenant is decided before the graph, which is checked (and
+        // created) as the bound tenant, not the claimed one, as on QUIC.
+        const auth_bind = try bindGrpcTenant(allocator, caps, req.username, auth_result.role == .Admin, false, req.tenant_id);
+        const auth_tenant = switch (auth_bind) {
+            .refused => |bytes| return bytes,
+            .tenant => |t| t,
+        };
+        defer if (auth_tenant) |t| allocator.free(t);
         // CANARY: REQ=REQ-DSN-GRAPH-BIND-005; FEATURE="DSNGraphBinding"; ASPECT=GrpcGraphResolution; STATUS=IMPL; OWNER=transport; UPDATED=2026-03-25
         // Resolve graph from HELLO request — validate, auto-create, bind session
         var resolved_graph: ?[]const u8 = null;
@@ -2613,10 +2922,11 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
                 const hello_principal = geode.security.principal_derive.derivePrincipal(.{
                     .username = req.username,
                     .role_names = &role_names_hello,
-                    .tenant_id = req.tenant_id,
+                    .tenant_id = auth_tenant,
                     // active_graph = requested_graph so graph_grant_check_fn can widen access.
                     .active_graph = requested_graph,
                     .auth_version = auth_result.auth_version,
+                    .account_id = auth_result.user_id,
                     .auth_method = .password,
                     .source = .grpc_handler,
                 });
@@ -2687,8 +2997,16 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
                         };
                         return encodeMessage(allocator, resp);
                     },
+                    .lost => return encodeMessage(allocator, schema.HelloResponse{
+                        .success = false,
+                        .session_id = "",
+                        .error_message = execution.session_graph.lost_graph_message,
+                        .capabilities = caps,
+                    }),
                     .bind => resolved_graph = requested_graph,
                     .create => {
+                        const layout = geode.graph_layout_lock.changing();
+                        defer layout.release();
                         var auto_create_succeeded = false;
                         if (gstore.createGraph(requested_graph)) {
                             auto_create_succeeded = true;
@@ -2734,7 +3052,8 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
                                 // Race-safe — same shape as the QUIC handler.
                                 error.GraphAlreadyExists => {},
                                 else => {
-                                    gstore.dropGraph(requested_graph) catch {};
+                                    // error-policy: B — HELLO reports the first error; the graph stays, in no catalog.
+                                    gstore.dropGraph(requested_graph) catch |e| log.err("The graph just created could not be dropped again", &.{ Attr.string("graph", requested_graph), Attr.string("error", @errorName(e)) });
                                     log.err("Failed to persist graph metadata", &.{
                                         Attr.string("graph", requested_graph),
                                         Attr.string("error", @errorName(err)),
@@ -2755,13 +3074,9 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
             }
         }
 
-        const auth_bind = try bindGrpcTenant(allocator, caps, req.username, auth_result.role == .Admin, false, req.tenant_id);
-        const auth_tenant = switch (auth_bind) {
-            .refused => |bytes| return bytes,
-            .tenant => |t| t,
-        };
-        defer if (auth_tenant) |t| allocator.free(t);
         const session_id = store.createSession(req.username, req.password, auth_result.role, auth_tenant, resolved_graph, auth_result.password_reset_required, auth_result.auth_version) catch |err| return helloSessionRefused(allocator, caps, err);
+        store.setSessionAccount(session_id, auth_result.user_id, auth_result.auth_epoch) catch |err| return helloSessionRefused(allocator, caps, err);
+        connectionLoggedIn();
         // GAP-0284, SONNY-6334: the FLE role the HELLO named, validated as
         // QUIC does, kept on the session (its requests install it), never
         // on the Handshake's thread.
@@ -2820,6 +3135,8 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
             const in_catalog = cat.hasGraph(requested_graph);
 
             if (!in_store and !in_catalog) {
+                const layout = geode.graph_layout_lock.changing();
+                defer layout.release();
                 // No auth = always allow auto-create
                 _ = gstore.createGraph(requested_graph) catch |err| {
                     log.err("Graph auto-creation failed (no-auth)", &.{
@@ -2844,7 +3161,8 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
                     return encodeMessage(allocator, resp);
                 };
                 cat.addGraphWithUuid(requested_graph, uuid) catch |err| {
-                    gstore.dropGraph(requested_graph) catch {};
+                    // error-policy: B — HELLO reports the first error; the graph stays, in no catalog.
+                    gstore.dropGraph(requested_graph) catch |e| log.err("The graph just created could not be dropped again", &.{ Attr.string("graph", requested_graph), Attr.string("error", @errorName(e)) });
                     log.err("Failed to persist graph metadata (no-auth)", &.{
                         Attr.string("graph", requested_graph),
                         Attr.string("error", @errorName(err)),
@@ -2873,6 +3191,7 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
     };
     defer if (anon_tenant) |t| allocator.free(t);
     const session_id = store.createSessionAs(anon_principal, "", "", null, anon_tenant, noauth_resolved_graph, false, 0) catch |err| return helloSessionRefused(allocator, caps, err);
+    connectionLoggedIn();
     store.setSessionFleRole(session_id, req.role) catch |err| return helloSessionRefused(allocator, caps, err);
     const resp = schema.HelloResponse{
         .success = true,
@@ -2974,12 +3293,23 @@ fn readServedEngineDirect(state: *const server_state.ServerState, analysis: *con
         planned_read_runtime.isStorageNativeReadShape(&target.Query);
 }
 
+/// SONNY-1560: a new statement invalidates any in-flight pushed stream on the
+/// session. Bumped under `entry.mutex`, which the Execute holds to its end, so
+/// the generation reported to the caller is the generation of whatever result
+/// it goes on to install. One that was refused before it touched the session
+/// leaves the stream alone.
+fn supersedeResult(entry: *SessionEntry, epoch_out: ?*u64) void {
+    entry.result_epoch +%= 1;
+    if (epoch_out) |out| out.* = entry.result_epoch;
+}
+
 /// SONNY-1560: `epoch_out`, when supplied, receives the session result
 /// generation this Execute installs. The streaming push loop claims it and
 /// aborts if a later Execute supersedes it mid-push.
 /// `pub` as a SONNY-1221 test seam only; production dispatch must go through
 /// `handlePacket` (see SessionStore).
 pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, epoch_out: ?*u64) ![]u8 {
+    proto_util.beginRequest();
     var reader: std.Io.Reader = .fixed(request_bytes);
     var req = protobuf.decode(schema.ExecuteRequest, &reader, allocator) catch |err| {
         log.err("Failed to decode Execute request", &.{Attr.string("error", @errorName(err))});
@@ -3003,7 +3333,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
 
     const entry = store.acquire(req.session_id) orelse {
         throttleInvalidSessionProbe();
-        var resp = try buildErrorResponse(allocator, "28000", "Unknown session", &.{}, &.{});
+        var resp = try buildErrorResponse(allocator, "28000", store.unknownSession(req.session_id), &.{}, &.{});
         defer resp.deinit(allocator);
         return encodeMessage(allocator, resp);
     };
@@ -3015,34 +3345,68 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
     const state = entry.state;
     // SONNY-2799, SONNY-2823: the session's undo-log and engine transactions
     // are this thread's for the request, whichever worker thread serves it.
-    const txn_scope = state.enterSessionTxn();
-    defer state.leaveSessionTxn(txn_scope);
+    const txn_scope = state.enterRequest();
+    defer state.leaveRequest(txn_scope);
+    // `acquire` leaves a session that another request held then.
+    if (state.txnPastLimit(store.config.transaction_timeout_ms)) state.abortExpiredTransaction();
+    state.endAbandonedTransaction(store.config.idle_in_transaction_timeout_ms);
     // SONNY-6334: the session's request context (tenant, FLE role,
     // decrypt_field gate) on this thread for the request, as QUIC does.
     state.installRequestThreadState();
     defer server_state.ServerState.clearRequestThreadState();
 
-    state.resetResult();
-    // SONNY-1560: a new statement invalidates any in-flight pushed stream on
-    // this session. Bumped under `entry.mutex`, which is held from here until
-    // this function returns, so the generation reported to the caller is the
-    // generation of whatever result this Execute goes on to install.
-    entry.result_epoch +%= 1;
-    if (epoch_out) |out| out.* = entry.result_epoch;
+    // Its record is written last, with no lock but the session's held.
+    var audited: query_audit.Statement = undefined;
+    audited.begin(allocator, state, sessionGraphName(state));
+    defer audited.end();
+    errdefer audited.failUnanswered();
 
     switch (try validateSessionAuth(allocator, state)) {
         .ok => {},
         .missing => {
+            state.resetResult();
+            supersedeResult(entry, epoch_out);
             var resp = try buildErrorResponse(allocator, "28000", "Authentication required", &.{}, &.{});
             defer resp.deinit(allocator);
             return encodeMessage(allocator, resp);
         },
         .invalidated => {
+            state.resetResult();
+            supersedeResult(entry, epoch_out);
             var resp = try buildErrorResponse(allocator, "28000", "Session invalidated due to credential or role change", &.{}, &.{});
             defer resp.deinit(allocator);
             return encodeMessage(allocator, resp);
         },
     }
+
+    // C-1: what this request is let in for, asked again after a wait.
+    var access = server_state.ServerState.RequestAccess.init(state);
+    const prev_check = request_check.install(&access.check);
+    defer request_check.restore(prev_check);
+
+    // As the QUIC handler, before anything of the request runs.
+    var forwarded_roles: geode.distributed.principal_envelope.RoleBuffer = undefined;
+    var forwarded_principal = geode.distributed.principal_envelope.forwardedPrincipal(state.authenticated_user, req.principal_envelope_bytes, &forwarded_roles) catch |err| {
+        geode.distributed.principal_envelope.auditRefusal(allocator, state.authenticated_user, err);
+        state.request_refused = true;
+        var resp = try buildErrorResponse(allocator, geode.distributed.principal_envelope.refused_code, geode.distributed.principal_envelope.refused_message, &.{}, &.{});
+        defer resp.deinit(allocator);
+        return encodeMessage(allocator, resp);
+    };
+
+    // From here to the end of the request the session, its user, role and
+    // tenant are the forwarded user's.
+    if (forwarded_principal) |*p| audited.forwardedFor(p.username.?);
+    var acting = acting_identity.begin(state, if (forwarded_principal) |*p| p else null) catch |err| {
+        const no = acting_identity.refusal(err) orelse return err;
+        var resp = try buildErrorResponse(allocator, no.code, no.message, &.{}, &.{});
+        defer resp.deinit(allocator);
+        return encodeMessage(allocator, resp);
+    };
+    defer acting.end();
+    if (forwarded_principal != null) audited.acting(sessionGraphName(state));
+    defer audited.decideAccess();
+    supersedeResult(entry, epoch_out);
 
     // GAP-0284: Handle ALTER USER SET PASSWORD — intercept before GQL parser since
     // ALTER USER is not part of GQL syntax. Works both during forced
@@ -3056,11 +3420,17 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
         const intercepted = if (parsed_password) |p| proto_util.passwordInterceptApplies(state.authenticated_user, p.username) else false;
         if (intercepted) {
             const parsed = parsed_password.?;
+            audited.passwordChange();
             // SONNY-2751: a read-only request refuses a password change, as
             // the read-only floor refuses the rest of the security DDL (see
             // the QUIC handler).
             if (req.read_only) {
                 var resp = try buildErrorResponse(allocator, "42501", "Read-only request: data modification rejected", &.{}, &.{});
+                defer resp.deinit(allocator);
+                return encodeMessage(allocator, resp);
+            }
+            if (state.txn_read_only) {
+                var resp = try buildErrorResponse(allocator, query_traits.read_only_txn_code, query_traits.read_only_txn_message, &.{}, &.{});
                 defer resp.deinit(allocator);
                 return encodeMessage(allocator, resp);
             }
@@ -3077,9 +3447,16 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                 return encodeMessage(allocator, resp);
             }
 
+            audited.start() catch {
+                var resp = try buildErrorResponse(allocator, query_audit.Statement.refusal_code, audited.refusal(), &.{}, &.{});
+                defer resp.deinit(allocator);
+                return encodeMessage(allocator, resp);
+            };
+
             // SONNY-1332: refused in cluster mode (no Raft slice for
             // __geode_security); see the QUIC handler's twin.
             geode.distributed.cluster.gateUnreplicatedWrite() catch |err| {
+                audit_mod.logSelfPasswordChange(allocator, parsed.username, "gRPC", @errorName(err));
                 const info = proto_util.mapError(err);
                 var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                 defer resp.deinit(allocator);
@@ -3089,6 +3466,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             // Validate password against SecurityManager policy BEFORE updating
             if (state.security_manager) |sm| {
                 sm.validatePassword(parsed.new_password) catch |err| {
+                    audit_mod.logSelfPasswordChange(allocator, parsed.username, "gRPC", @errorName(err));
                     // SONNY-6331: the rule that failed, with the configured limit.
                     const msg = if (geode_auth.PasswordPolicy.violationOf(err)) |v| sm.password_policy.message(v) else "Password does not meet security policy requirements";
                     var resp = try buildErrorResponse(allocator, "28P01", msg, &.{}, &.{});
@@ -3098,15 +3476,26 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             } else {
                 // Fallback policy enforcement when SecurityManager is null
                 if (validatePasswordFallback(parsed.new_password)) |msg| {
+                    audit_mod.logSelfPasswordChange(allocator, parsed.username, "gRPC", "PasswordPolicy");
                     var resp = try buildErrorResponse(allocator, "28P01", msg, &.{}, &.{});
                     defer resp.deinit(allocator);
                     return encodeMessage(allocator, resp);
                 }
             }
 
+            // C-1: see the QUIC handler's twin.
+            const ddl_guard = request_check.beginSecurityChange() catch |err| {
+                audit_mod.logSelfPasswordChange(allocator, parsed.username, "gRPC", @errorName(err));
+                const info = proto_util.mapError(err);
+                var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+                defer resp.deinit(allocator);
+                return encodeMessage(allocator, resp);
+            };
+            defer ddl_guard.release();
             user_mgmt.updateUserPassword(allocator, parsed.username, parsed.new_password) catch |err| {
+                audit_mod.logSelfPasswordChange(allocator, parsed.username, "gRPC", @errorName(err));
                 // SONNY-3038: not saved (58030); the user is locked out.
-                const info: proto_util.ErrorInfo = if (err == error.UserNotPersisted) proto_util.mapError(err) else .{ .code = "28P01", .message = switch (err) {
+                const info: proto_util.ErrorInfo = if (err == error.UserNotPersisted or err == error.WriteConflict or err == error.SecurityCheckNotInstalled) proto_util.mapError(err) else .{ .code = "28P01", .message = switch (err) {
                     error.PasswordReuse => "New password must not match the current password",
                     else => if (geode_auth.PasswordPolicy.violationOf(err)) |v| geode_auth.PasswordPolicy.geodeSecure().message(v) else "Failed to update password",
                 } };
@@ -3135,6 +3524,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             }
 
             state.password_reset_required = false;
+            audit_mod.logSelfPasswordChange(allocator, parsed.username, "gRPC", null);
 
             // Send success response as a status-only execution result
             const status = try proto_util.buildStatus(allocator, "00000", &.{});
@@ -3199,14 +3589,33 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
 
             // SONNY-3348 (round 18, I2): a session whose transaction a failed
             // statement aborted runs nothing until it ends the transaction.
-            if (state.txn_aborted) {
-                const verdict = query_traits.abortedTxnVerdict(&parse_result.program);
-                if (verdict != .refuse) state.txn_aborted = false;
+            if (state.txn_aborted or state.txn_undo_owed) gate: {
+                const verdict = state.abortedTxnVerdict(&parse_result.program);
+                if (verdict == .refuse) {
+                    state.settleEnded(graph_store.monoNanosNowPub() +| store.config.graph_write_lock_timeout_ms *| std.time.ns_per_ms) catch |err| {
+                        const info = proto_util.mapError(err);
+                        var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+                        defer resp.deinit(allocator);
+                        return encodeMessage(allocator, resp);
+                    };
+                    if (!state.txn_aborted) break :gate;
+                }
+                if (verdict != .refuse) {
+                    // Its graph was busy when it failed, and may still be.
+                    if (!state.undoAbandoned(graph_store.monoNanosNowPub() +| store.config.graph_write_lock_timeout_ms *| std.time.ns_per_ms)) {
+                        state.txn_aborted = false;
+                        const info = proto_util.mapError(error.CommitLockTimeout);
+                        var resp = try buildErrorResponse(allocator, info.code, if (verdict == .commit) info.message else proto_util.write_lock_timeout_message, &.{}, &.{});
+                        defer resp.deinit(allocator);
+                        return encodeMessage(allocator, resp);
+                    }
+                    state.txn_aborted = false;
+                }
                 // SONNY-3348 (round 19, m3): the ROLLBACK or COMMIT that ends
                 // it reports a rollback that could not undo every change.
                 const incomplete = verdict != .refuse and state.takeRollbackIncomplete();
                 if (verdict != .rollback or incomplete) {
-                    const info = proto_util.mapError(if (incomplete) error.RollbackIncomplete else if (verdict == .commit) error.TransactionRolledBack else error.TransactionAborted);
+                    const info = proto_util.mapError(if (incomplete) error.RollbackIncomplete else if (verdict == .commit) error.TransactionRolledBack else if (state.txn_undo_owed) error.TransactionBeingUndone else error.TransactionAborted);
                     var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                     defer resp.deinit(allocator);
                     return encodeMessage(allocator, resp);
@@ -3269,7 +3678,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             // the same field-population logic. source=.grpc_handler lets GPS Phase 6
             // distinguish transport origin even when QUIC and gRPC share the same
             // execution path.
-            const principal_for_request = blk: {
+            const principal_for_request = forwarded_principal orelse blk: {
                 const role_names: []const []const u8 = if (role) |r|
                     &[_][]const u8{@tagName(r)}
                 else
@@ -3280,6 +3689,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     .tenant_id = if (state.session_config) |cfg| cfg.tenant_id else null,
                     .active_graph = if (state.exec_session) |s| s.graph else null,
                     .auth_version = state.authenticated_auth_version,
+                    .account_id = state.authenticated_account_id,
                     .auth_method = .password,
                     .source = .grpc_handler,
                 });
@@ -3289,12 +3699,15 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             // handler decides the same way).
             const request_principal = execution.session_graph.requestPrincipal(&principal_for_request);
 
+            access.principal = request_principal;
+
             var exec_context = execution.ExecutionContext{
                 .catalog = catalog,
                 .user = state.authenticated_user,
                 .role = role,
                 .token = null,
                 .strict_offset_validation = false,
+                .max_result_rows = proto_util.max_grpc_result_rows,
                 .session_state = if (state.exec_session) |*s| s else null,
                 .transaction_state = if (state.in_txn) .Active else .None,
                 .query_param_names = bindings.names,
@@ -3397,6 +3810,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             // SONNY-2749: every lock below is on the graph the program's
             // statements run on, which a USE GRAPH in it moves.
             const lock_graph = txn_end_graph orelse stmt_plan.lock_graph;
+            audited.parsed(&parse_result.program, &stmt_plan, lock_graph, query_graph_name, homeGraphName(state));
             const self_locking = stmt_plan.self_locking;
             const needs_store_lock = stmt_plan.needs_store_lock or txn_end_graph != null;
             const is_mutation = stmt_plan.is_mutation;
@@ -3418,6 +3832,13 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                 return encodeMessage(allocator, resp);
             }
 
+            // CANARY: REQ=REQ-AUDIT-QR8-READ-ONLY-TXN; FEATURE="TransactionManagement"; ASPECT=GrpcReadOnlyTransactionGate; STATUS=TESTED; TEST=tests/test_audit_txn_functions.zig; OWNER=engine; UPDATED=2026-12-22
+            if (query_traits.changesStateInReadOnlyTxn(&parse_result.program, state.txn_read_only)) {
+                var resp = try buildErrorResponse(allocator, query_traits.read_only_txn_code, query_traits.read_only_txn_message, &.{}, &.{});
+                defer resp.deinit(allocator);
+                return encodeMessage(allocator, resp);
+            }
+
             // GAP-0526: Enforce write-permission check before mutation execution.
             // ReadOnly and User roles lack Write permission and must be denied.
             // CANARY: REQ=REQ-GPS-PDP-005; FEATURE="GPS Decision Engine"; ASPECT=GrpcEnforcement; STATUS=TESTED; TEST=tests/test_gps_decide.zig; OWNER=security; UPDATED=2026-05-20
@@ -3434,6 +3855,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             // is refused, as on QUIC. It refused every change (42501:
             // decide answered unauthenticated) unless --insecure-allow-all.
             if (is_mutation) {
+                access.change = .{ .graph = lock_graph, .self_locking = self_locking, .actions = stmt_plan.actions };
                 if (!execution.session_graph.requestChangePermitted(std.heap.smp_allocator, request_principal, stmt_plan.self_locking, lock_graph, stmt_plan.actions)) {
                     var resp = try buildErrorResponse(allocator, "42501", "Permission denied: insufficient privileges for data modification", &.{}, &.{});
                     defer resp.deinit(allocator);
@@ -3445,8 +3867,19 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             // reads only graphs it holds a READ grant on, the default graph
             // included. SONNY-2782: the shared gate, as on QUIC: every
             // session with authentication enabled, none with it disabled.
+            access.read = .{ .program = &parse_result.program, .analysis = &analysis, .start_graph = query_graph_name, .home_graph = homeGraphName(state) };
             if (!try execution.session_graph.requestReadPermitted(allocator, request_principal, &parse_result.program, &analysis, query_graph_name, homeGraphName(state))) {
                 var resp = try buildErrorResponse(allocator, "42501", "Permission denied: no grant on the graph", &.{}, &.{});
+                defer resp.deinit(allocator);
+                return encodeMessage(allocator, resp);
+            }
+            state.setResultGraphs(try execution.session_graph.resultGraphs(state.allocator, &parse_result.program, &analysis, query_graph_name, homeGraphName(state)));
+            if (stmt_plan.changes_state or txn_end_graph != null) state.result_change = query_traits.programChange(&parse_result.program, state.in_txn, state.txn_graph != null);
+            access.commits = txn_end_graph != null and query_traits.commits(&parse_result.program);
+            if (access.commits and !state.mayCommitTransaction()) {
+                abortFailedTransaction(state, lock_graph, true);
+                const info = proto_util.mapError(if (state.takeRollbackIncomplete()) error.RollbackIncomplete else error.TransactionNotPermitted);
+                var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                 defer resp.deinit(allocator);
                 return encodeMessage(allocator, resp);
             }
@@ -3521,6 +3954,13 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                 }
             } else graph_store.clearQuarantinedReadError();
 
+            // Past every gate, before the statement runs.
+            audited.start() catch {
+                var resp = try buildErrorResponse(allocator, query_audit.Statement.refusal_code, audited.refusal(), &.{}, &.{});
+                defer resp.deinit(allocator);
+                return encodeMessage(allocator, resp);
+            };
+
             // SONNY-2799: a failed statement's transaction is rolled back
             // after the request's lock is released: this defer is registered
             // before the lock's, so it runs after it.
@@ -3528,31 +3968,53 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             defer if (failed_in_txn) abortFailedTransaction(state, lock_graph, query_traits.endsTransactionLast(&parse_result.program));
 
             var graph_lock_handle: ?graph_store.GraphLockHandle = null;
-            // GAP-0753: Read path takes the shared graph lock only long
-            // enough to capture a QueryReadSession snapshot; downstream
-            // parse + plan + execute + row materialization runs against the
-            // snapshot without holding the graph lock. Mutations still take
-            // the exclusive writer lock for their full duration.
-            //
-            // GAP-0805 (M1.3): Simple point-reads bypass the deep-clone
-            // snapshot path and use a zero-copy `PointReadView` while
-            // holding the shared read lock across the short execute window.
-            // Falls back cleanly to the snapshot path on init failure or
-            // when the plan isn't flagged as a point read.
-            var read_session: ?graph_store.QueryReadSession = null;
-            var point_read_view: ?graph_store.PointReadView = null;
-            var prev_active_read_store: ?*graph_store.GraphStore = null;
+            // GAP-0959: a read holds its graphs while its whole result is built
+            // (`read_regime`), and lets go before anything is sent. GAP-0753
+            // let go once a copy was taken, but not everything reads the copy.
+            // Mutations take the exclusive writer lock for their full duration.
+            var read_hold_store: read_regime.ReadHold = undefined;
+            var read_hold: ?*read_regime.ReadHold = null;
+            // Set for a node scan that may be streamed, on a snapshot of its
+            // own: begun below when it is not.
+            var read_hold_deferred = false;
+            // A statement may let go of the lock before it reads (audit GD-2).
+            var request_lock: graph_store.RequestWriteLock = .{
+                .handle = &graph_lock_handle,
+                .lock_graph = lock_graph,
+                .session_graph = query_graph_name,
+                .timeout_ns = store.config.graph_write_lock_timeout_ms *| std.time.ns_per_ms,
+            };
+            defer graph_store.setRequestWriteLock(null);
             if (needs_store_lock) {
                 if (write_locked) {
+                    graph_store.setRequestWriteLock(&request_lock);
                     // Mutations: exclusive writer lock held across execute to
                     // prevent HashMap rehash races (GAP-0001, CWE-362/CWE-416).
-                    // SONNY-2749: the graph the program writes; no deadline.
+                    // SONNY-2749: the graph the program writes.
                     // SONNY-2799: or the graph whose transaction it ends.
-                    graph_lock_handle = graph_store.acquireProgramWriteLockCancelable(lock_graph, query_graph_name, std.math.maxInt(u64)) catch |err| blk: {
+                    // C-1: with QUIC's deadline (it had none).
+                    const write_lock_timeout_ms = store.config.graph_write_lock_timeout_ms;
+                    const deadline = graph_store.monoNanosNowPub() +| write_lock_timeout_ms *| std.time.ns_per_ms;
+                    graph_lock_handle = graph_store.acquireProgramWriteLockCancelable(lock_graph, query_graph_name, deadline) catch |err| blk: {
+                        if (err == error.Deadline) {
+                            log.warn("Write lock acquisition timed out", &.{ Attr.string("graph", lock_graph), Attr.uint("timeout_ms", write_lock_timeout_ms) });
+                            state.abandonTransaction(query_traits.endsTransactionLast(&parse_result.program));
+                            var resp = try buildErrorResponse(allocator, "40001", proto_util.write_lock_timeout_message, &.{}, &.{});
+                            defer resp.deinit(allocator);
+                            return encodeMessage(allocator, resp);
+                        }
                         // SONNY-3028: CREATE GRAPH of a new graph, or DROP
                         // GRAPH IF EXISTS of a missing one: no lock to take.
                         if (err == error.GraphNotFound and stmt_plan.lock_graph_may_be_missing) break :blk null;
-                        const info = proto_util.mapError(err);
+                        const info = proto_util.mapError(if (err == error.Deadline) error.GraphWriteLockTimeout else err);
+                        var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+                        defer resp.deinit(allocator);
+                        return encodeMessage(allocator, resp);
+                    };
+                    request_check.again() catch |err| {
+                        if (graph_lock_handle) |h| graph_store.releaseGraphLock(h);
+                        graph_lock_handle = null;
+                        const info = accessLost(allocator, state, err, lock_graph);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
@@ -3566,72 +4028,33 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     // No live fallback: it would hold one graph's lock.
                     const read_graphs = try query_traits.programDataGraphList(allocator, &parse_result.program, query_graph_name, homeGraphName(state));
                     defer allocator.free(read_graphs);
-                    if (graph_store.snapshotUnderReadLocks(allocator, read_graphs, &exec_context)) |session| {
-                        read_session = session;
-                        prev_active_read_store = graph_store.pushActiveQueryReadStore(
-                            read_session.?.store(),
-                        );
-                    } else |err| {
+                    read_hold_store.beginSeveral(allocator, read_graphs, &exec_context) catch |err| {
                         const info = proto_util.mapError(err);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
-                    }
-                } else if (stmt_plan.point_read and !execution.wouldEvaluateRLS()) {
-                    // GAP-0805: zero-copy point-read view scoped by the
-                    // shared read lock (handle kept alive until defer).
-                    // NOTE: RLS-evaluating reads bypass this path (wouldEvaluateRLS()
-                    // returns true) and fall through to the snapshot path below, so
-                    // the SHARED rwlock is released before per-node row construction.
-                    graph_lock_handle = graph_store.acquireGraphReadLockTagged(lock_graph, .point_read);
-                    const store_ref = graph_store.getWritableGlobalStore(allocator);
-                    if (graph_store.PointReadView.init(store_ref)) |view| {
-                        point_read_view = view;
-                        prev_active_read_store = graph_store.pushActiveQueryReadStore(
-                            point_read_view.?.store(),
-                        );
-                    } else |_| {
-                        if (graph_lock_handle) |h| graph_store.releaseGraphLock(h);
-                        graph_lock_handle = null;
-                        if (graph_store.snapshotUnderReadLock(allocator, lock_graph)) |session| {
-                            read_session = session;
-                            prev_active_read_store = graph_store.pushActiveQueryReadStore(
-                                read_session.?.store(),
-                            );
-                        } else |_| {
-                            graph_lock_handle = graph_store.acquireGraphReadLockTagged(lock_graph, .fallback);
-                        }
-                    }
-                } else if (readServedEngineDirect(state, &analysis)) {
-                    // GAP-0900 / GAP-0902 (scan/analytical no-clone): the read is
-                    // served ENGINE-DIRECT in the `.rows` arm below — by
-                    // `node_scan_stream` (bounded scan / projection / WHERE /
-                    // count) OR, for single-chain ORDER BY / DISTINCT / aggregate
-                    // / WHERE-count, by the storage-native planned-read + fast
-                    // paths. All read only the needed properties straight from the
-                    // storage adapter (never the cache map) and never consume the
-                    // active read store. Skip the O(all-nodes) QueryReadSession
-                    // deep-clone — under the bounded node cache it materialized
-                    // every evicted node into an O(N)-resident snapshot (the RSS
-                    // balloon). See the same fix + rationale in
-                    // src/server/quic_connection_handler.zig. Snapshot isolation,
-                    // FLE decrypt-on-read, and tenant filtering are preserved; RLS
-                    // reads stay on the snapshot path (excluded by the predicate).
+                    };
+                    read_hold = &read_hold_store;
+                } else if (readServedEngineDirect(state, &analysis) and
+                    analysis.target.?.* == .Query and node_scan_stream.isEligible(&analysis.target.?.Query, sessionTenantId(state)))
+                {
+                    // GAP-0900: `node_scan_stream` reads the engine.
+                    read_hold_deferred = true;
                 } else {
-                    // Reads: snapshot under the shared reader lock, then
-                    // release immediately. Executor reads from the thread-
-                    // local active-snapshot store installed below.
-                    if (graph_store.snapshotUnderReadLock(allocator, lock_graph)) |session| {
-                        read_session = session;
-                        prev_active_read_store = graph_store.pushActiveQueryReadStore(
-                            read_session.?.store(),
-                        );
-                    } else |_| {
-                        // Snapshot path unavailable (e.g. legacy no-adapter
-                        // test path): fall back to the wide-scope shared
-                        // reader lock, same semantics as GAP-0752.
-                        graph_lock_handle = graph_store.acquireGraphReadLockTagged(lock_graph, .fallback);
-                    }
+                    // The graph the program reads (`lock_graph`, SONNY-2749).
+                    // No O(graph) copy for a point read (GAP-0805) nor for a
+                    // read served from the engine (GAP-0900, GAP-0902): with
+                    // the node cache bounded, the copy brought every evicted
+                    // node into memory.
+                    const live = (stmt_plan.point_read and !execution.wouldEvaluateRLS()) or
+                        readServedEngineDirect(state, &analysis);
+                    read_hold_store.begin(allocator, lock_graph, if (live) .live else .copy, if (stmt_plan.point_read) .point_read else .snapshot) catch |err| {
+                        const info = proto_util.mapError(err);
+                        var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+                        defer resp.deinit(allocator);
+                        return encodeMessage(allocator, resp);
+                    };
+                    read_hold = &read_hold_store;
                 }
             }
             var lock_released = false;
@@ -3676,21 +4099,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         rebuildPendingIndexes(allocator, lock_graph, &pending_index_rebuilds, null);
                     }
                 }
-                // GAP-0753: Always pop the active-store thread-local and
-                // deinit the session on every exit path, including early
-                // returns on error.
-                if (read_session) |*session| {
-                    graph_store.popActiveQueryReadStore(prev_active_read_store);
-                    session.deinit();
-                }
-                // GAP-0805 (M1.3): mirror cleanup for the zero-copy point-read
-                // view. The graph_lock_handle above scopes the read lock that
-                // guarantees snapshot consistency; PointReadView.deinit is a
-                // no-op (doesn't own the lock).
-                if (point_read_view) |*view| {
-                    graph_store.popActiveQueryReadStore(prev_active_read_store);
-                    view.deinit();
-                }
+                if (read_hold) |h| h.deinit();
                 // GAP-0755: Always pop scratch allocator + return arena to
                 // pool on every exit path.
                 if (scratch_installed) {
@@ -3728,12 +4137,16 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         );
                     };
 
+                    if (graph_lock_handle) |h| graph_store.releaseGraphLock(h);
+                    lock_released = true;
+
                     const status = try proto_util.buildStatus(allocator, "00000", flags.items);
                     var resp = schema.ExecutionResponse{
                         .status = status,
                         .payload = .{ .explain = explain_msg },
                     };
                     defer resp.deinit(allocator);
+                    if (try lostAccessResponse(allocator, state)) |refused| return refused;
                     return encodeMessage(allocator, resp);
                 },
                 .profile => {
@@ -3758,14 +4171,9 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
 
                     if (target_stmt.* == .Query) {
                         var planned_query = target_stmt.Query;
-                        if (planned_read_runtime.executeProfiledIfSupported(
-                            allocator,
-                            &planned_query,
-                            exec_context,
-                            bindings.names,
-                            bindings.values,
-                            true,
-                        ) catch |err| {
+                        const job: read_regime.ProfileJob = .{ .allocator = allocator, .query = &planned_query, .source = target_stmt.Query, .context = exec_context, .param_names = bindings.names, .param_values = bindings.values, .reads = read_hold != null };
+                        const profiled = if (read_hold) |h| h.run(job, true) else job.run();
+                        if (profiled catch |err| {
                             failed_in_txn = true;
                             const info = proto_util.mapError(err);
                             var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
@@ -3779,19 +4187,18 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                             // SONNY-3027: the session engine transaction the
                             // program's changes opened commits here, while the
                             // request still holds its write lock.
-                            geode.graph_storage_adapter.settleThreadSessionTxn() catch |err| {
+                            // CANARY: REQ=REQ-SONNY-2802-PROFILE-REGIME; FEATURE="StatementAuthorization"; ASPECT=GrpcProfileTxn; STATUS=TESTED; TEST=tests/test_sonny2802_profile_regime.zig; OWNER=security; UPDATED=2026-09-26
+                            // SONNY-2802: a PROFILE'd change is its transaction's,
+                            // recorded as soon as it ran, as the .rows arm does.
+                            // The arm never recorded it: the transaction then
+                            // changed a second graph, and its end locked another.
+                            state.settleProgram(&parse_result.program, if (stmt_plan.is_mutation) lock_graph else null) catch |err| {
                                 failed_in_txn = true;
                                 const info = proto_util.mapError(err);
                                 var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                                 defer resp.deinit(allocator);
                                 return encodeMessage(allocator, resp);
                             };
-                            // CANARY: REQ=REQ-SONNY-2802-PROFILE-REGIME; FEATURE="StatementAuthorization"; ASPECT=GrpcProfileTxn; STATUS=TESTED; TEST=tests/test_sonny2802_profile_regime.zig; OWNER=security; UPDATED=2026-09-26
-                            // SONNY-2802: a PROFILE'd change is its transaction's,
-                            // recorded as soon as it ran, as the .rows arm does.
-                            // The arm never recorded it: the transaction then
-                            // changed a second graph, and its end locked another.
-                            updateTxnStateFromProgram(state, &parse_result.program, if (stmt_plan.is_mutation) lock_graph else null);
 
                             for (flags.items) |flag| {
                                 try appendFlagToResult(allocator, &owned_planned.result, flag);
@@ -3803,6 +4210,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                             const profile_is_dirty = store_ptr.isDirty();
 
                             if (needs_store_lock) {
+                                if (read_hold) |h| h.releaseLocks();
                                 if (graph_lock_handle) |h| {
                                     // GAP-0511: Release lock before index rebuild
                                     graph_store.releaseGraphLock(h);
@@ -3818,6 +4226,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                                 }
                             }
 
+                            if (try lostAccessResponse(allocator, state)) |refused| return refused;
                             const profile_msg = try profile_payload.buildProfilePayloadFromTrace(allocator, owned_planned.plan, owned_planned.trace, .{
                                 .compact = store.config.compact_profile,
                                 .include_mem_curve = store.config.memcurve_profile,
@@ -3843,7 +4252,9 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     // SONNY-6596: the version-1 PROFILE reports this measured time.
                     const legacy_start_ns = profile_payload.monotonicNs();
                     _ = execution.takeExactSeek();
-                    var exec_result = execution.executeStatementWithContext(allocator, target_stmt.*, exec_context) catch |err| {
+                    const legacy_job: read_regime.StatementJob = .{ .allocator = allocator, .statement = target_stmt, .context = exec_context, .reads = read_hold != null };
+                    const legacy_run = if (read_hold) |h| h.run(legacy_job, true) else legacy_job.run();
+                    var exec_result = legacy_run catch |err| {
                         failed_in_txn = true;
                         const info = proto_util.mapError(err);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
@@ -3860,15 +4271,14 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         break :blk try planned_read_runtime.equalityIndexName(allocator, exec_context, seek.label, seek.key);
                     } else null;
                     defer if (point_seek_index) |name| allocator.free(name);
-                    geode.graph_storage_adapter.settleThreadSessionTxn() catch |err| {
+                    // SONNY-2802: see the planned path above.
+                    state.settleProgram(&parse_result.program, if (stmt_plan.is_mutation) lock_graph else null) catch |err| {
                         failed_in_txn = true;
                         const info = proto_util.mapError(err);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
                     };
-                    // SONNY-2802: see the planned path above.
-                    updateTxnStateFromProgram(state, &parse_result.program, if (stmt_plan.is_mutation) lock_graph else null);
 
                     // CANARY: REQ=REQ-SEC-RLS-ALGO-001; FEATURE="RLS Algorithm Filtering"; ASPECT=gRPCProfileWire; STATUS=IMPL; OWNER=security; UPDATED=2026-04-01
                     // Algorithm RLS filter BEFORE lock release — requires store access.
@@ -3882,6 +4292,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
 
                     // #564: Release lock after execution, before serialization/network I/O
                     if (needs_store_lock) {
+                        if (read_hold) |h| h.releaseLocks();
                         if (graph_lock_handle) |h| {
                             // GAP-0511: Release lock before index rebuild
                             graph_store.releaseGraphLock(h);
@@ -3901,6 +4312,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                             _ = rls_filter.applyRLSFilter(allocator, &exec_result, rls_engine, auth_user, rls_graph) catch |err| return postFilterErrorResponse(allocator, err);
                         }
                     }
+                    if (try lostAccessResponse(allocator, state)) |refused| return refused;
                     const profile_msg = try profile_payload.buildProfilePayload(allocator, traits, exec_result.rows.len, .{
                         .compact = store.config.compact_profile,
                         .include_mem_curve = store.config.memcurve_profile,
@@ -3956,11 +4368,12 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                                     // deadline backstop so a gRPC node scan can
                                     // never linger unboundedly (holding the
                                     // SHARED read lock / burning CPU) if its
-                                    // client goes away. 300 s default mirrors the
-                                    // QUIC path's scan_query_timeout_ms default.
-                                    active_stream.deadline_mono_ns = node_scan_stream.monoNanosNowForDeadline() + 300_000 * std.time.ns_per_ms;
+                                    // client goes away, as on the QUIC path.
+                                    const timeout_ms = store.config.scan_query_timeout_ms;
+                                    active_stream.deadline_mono_ns = if (timeout_ms == 0) 0 else node_scan_stream.monoNanosNowForDeadline() +| timeout_ms *| std.time.ns_per_ms;
 
                                     if (needs_store_lock) {
+                                        if (read_hold) |h| h.releaseLocks();
                                         if (graph_lock_handle) |h| {
                                             // GAP-0511: Release lock before index rebuild
                                             graph_store.releaseGraphLock(h);
@@ -3987,6 +4400,10 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                                         active_stream.deinit();
                                         return encoded;
                                     };
+                                    if (try lostAccessResponse(allocator, state)) |refused| {
+                                        active_stream.deinit();
+                                        return refused;
+                                    }
                                     const status = try proto_util.buildStatus(allocator, "00000", active_stream.flags);
                                     const schema_def = try active_stream.buildSchema(allocator);
                                     var schema_resp = schema.ExecutionResponse{
@@ -4001,15 +4418,31 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                                     state.result_ordered = false;
                                     state.result_order_keys = &.{};
 
-                                    updateTxnStateFromProgram(state, &parse_result.program, if (stmt_plan.is_mutation) lock_graph else null);
+                                    try state.noteProgram(&parse_result.program, if (stmt_plan.is_mutation) lock_graph else null);
                                     return encodeMessage(allocator, schema_resp);
                                 }
                             }
                         }
                     }
 
-                    var exec_result = execution.executeProgramWithContext(allocator, &parse_result.program, exec_context) catch |err| {
+                    if (read_hold_deferred) {
+                        read_hold_store.begin(allocator, lock_graph, .live, .snapshot) catch |err| {
+                            const info = proto_util.mapError(err);
+                            var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+                            defer resp.deinit(allocator);
+                            return encodeMessage(allocator, resp);
+                        };
+                        read_hold = &read_hold_store;
+                    }
+                    const txn_had_changes = state.txn_graph != null;
+                    const job: read_regime.ProgramJob = .{ .allocator = allocator, .program = &parse_result.program, .context = exec_context, .reads = read_hold != null };
+                    // GAP-0959: a program of one statement reads and does
+                    // nothing else, so it can run again.
+                    const executed = if (read_hold) |h| h.run(job, parse_result.program.statements.len == 1) else job.run();
+                    var exec_result = executed catch |err| {
                         failed_in_txn = true;
+                        // What its earlier statements stored stays.
+                        proto_util.change_stored = proto_util.programStored(txn_had_changes);
                         const info = proto_util.mapError(err);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                         defer resp.deinit(allocator);
@@ -4018,17 +4451,18 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     var store_result = false;
                     defer if (!store_result) exec_result.deinit(allocator);
                     // SONNY-3027: see the .profile arm.
-                    geode.graph_storage_adapter.settleThreadSessionTxn() catch |err| {
+                    // SONNY-2805: the session's transaction as the program left
+                    // it, recorded before anything below (the post-filter, the
+                    // response) can fail the request.
+                    state.settleProgram(&parse_result.program, if (stmt_plan.is_mutation) lock_graph else null) catch |err| {
                         failed_in_txn = true;
                         const info = proto_util.mapError(err);
                         var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
                         defer resp.deinit(allocator);
                         return encodeMessage(allocator, resp);
                     };
-                    // SONNY-2805: the session's transaction as the program left
-                    // it, recorded before anything below (the post-filter, the
-                    // response) can fail the request.
-                    updateTxnStateFromProgram(state, &parse_result.program, if (stmt_plan.is_mutation) lock_graph else null);
+                    proto_util.change_stored = proto_util.programStored(txn_had_changes);
+                    query_audit.noteRows(exec_result.rows.len);
 
                     // CANARY: REQ=REQ-SEC-RLS-ALGO-001; FEATURE="RLS Algorithm Filtering"; ASPECT=gRPCRowsWire; STATUS=IMPL; OWNER=security; UPDATED=2026-04-01
                     // Algorithm RLS filter BEFORE lock release — requires store access.
@@ -4046,6 +4480,7 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
 
                     // #564: Release lock after execution, before serialization/network I/O
                     if (needs_store_lock) {
+                        if (read_hold) |h| h.releaseLocks();
                         if (graph_lock_handle) |h| {
                             // GAP-0511: Release lock before index rebuild
                             graph_store.releaseGraphLock(h);
@@ -4066,6 +4501,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                         }
                     }
 
+                    if (try lostAccessResponse(allocator, state)) |refused| return refused;
+
                     var order_keys: []const []const u8 = &.{};
                     defer if (!store_result) {
                         for (order_keys) |key| allocator.free(key);
@@ -4078,7 +4515,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     }
 
                     const status = try proto_util.buildStatus(allocator, "00000", exec_result.flags.items);
-                    const schema_def = try proto_util.buildSchemaDefinition(allocator, &exec_result);
+                    var schema_def = try proto_util.buildSchemaDefinition(allocator, &exec_result);
+                    try node_scan_stream.declareEmptyNodeColumn(allocator, &schema_def, &exec_result, analysis.target);
                     var schema_resp = schema.ExecutionResponse{
                         .status = status,
                         .payload = .{ .schema = schema_def },
@@ -4107,6 +4545,8 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
                     exec_result.deinit(allocator);
                     store_result = true;
                     state.active_result_values = duped;
+                    state.active_result_epoch = authorization_epoch.ofRequest(); // SEC-011
+                    state.result_change_stored = proto_util.change_stored;
                     state.active_result = true;
                     state.result_page_index = 0;
                     state.result_ordered = ordered;
@@ -4148,7 +4588,7 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
 
     const entry = store.acquire(req.session_id) orelse {
         throttleInvalidSessionProbe();
-        var resp = try buildErrorResponse(allocator, "28000", "Unknown session", &.{}, &.{});
+        var resp = try buildErrorResponse(allocator, "28000", store.unknownSession(req.session_id), &.{}, &.{});
         defer resp.deinit(allocator);
         const pull_resp = schema.PullResponse{ .response = resp };
         return encodeMessage(allocator, pull_resp);
@@ -4159,10 +4599,13 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
     entry.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer entry.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     const state = entry.state;
+    proto_util.change_stored = state.result_change_stored;
     // SONNY-2799, SONNY-2823: the session's undo-log and engine transactions
     // are this thread's for the request, whichever worker thread serves it.
-    const txn_scope = state.enterSessionTxn();
-    defer state.leaveSessionTxn(txn_scope);
+    const txn_scope = state.enterRequest();
+    defer state.leaveRequest(txn_scope);
+    if (state.txnPastLimit(store.config.transaction_timeout_ms)) state.abortExpiredTransaction();
+    state.endAbandonedTransaction(store.config.idle_in_transaction_timeout_ms);
     // SONNY-6334: the session's request context (tenant, FLE role,
     // decrypt_field gate) on this thread for the request, as QUIC does.
     state.installRequestThreadState();
@@ -4184,6 +4627,40 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
         },
     }
 
+    // `acquire` leaves a session that another request held then. An ended
+    // transaction's rows would now show what it undid.
+    if (state.txn_aborted or state.result_undone) {
+        state.resetResult();
+        const info = proto_util.mapError(error.TransactionAborted);
+        var resp = try buildErrorResponse(allocator, info.code, info.message, &.{}, &.{});
+        defer resp.deinit(allocator);
+        const pull_resp = schema.PullResponse{ .response = resp };
+        return encodeMessage(allocator, pull_resp);
+    }
+
+    // The page is its statement's user's, whom a peer may have forwarded.
+    var acting = acting_identity.beginPage(state) catch |err| {
+        const no = acting_identity.refusal(err) orelse return err;
+        var resp = try buildErrorResponse(allocator, no.code, no.message, &.{}, &.{});
+        defer resp.deinit(allocator);
+        return encodeMessage(allocator, schema.PullResponse{ .response = resp });
+    };
+    defer acting.end();
+
+    // A page that cannot be encoded ends the result as one that cannot be built.
+    errdefer {
+        state.resetResult();
+        abortTxnAfterPullFailure(state);
+    }
+
+    if (state.active_node_scan_stream != null or state.active_result_values != null) {
+        if (try resultRefusal(allocator, state)) |r| {
+            var resp = try buildErrorResponse(allocator, r.code, r.message, &.{}, &.{});
+            defer resp.deinit(allocator);
+            return encodeMessage(allocator, schema.PullResponse{ .response = resp });
+        }
+    }
+
     // Arena allocator for pull page serialization (Issue #446)
     var pull_arena = std.heap.ArenaAllocator.init(allocator);
     defer pull_arena.deinit();
@@ -4193,7 +4670,6 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
         // SONNY-3251 (round 15, F6): a limit a page's WHERE ran into ends
         // the stream with its SQLSTATE.
         var page_result = active_stream.buildNextPage(allocator, req.page_size) catch |err| {
-            if (!geode.eval.isResourceLimitError(err)) return err;
             state.resetResult();
             // SONNY-3348 (round 19, m2): a later page's failure fails the
             // transaction the statement ran in, as its first page's would.
@@ -4205,6 +4681,11 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
             return encodeMessage(allocator, pull_resp);
         };
         defer page_result.result.deinit(allocator);
+        if (try resultRefusal(allocator, state)) |r| {
+            var resp = try buildErrorResponse(allocator, r.code, r.message, &.{}, &.{});
+            defer resp.deinit(allocator);
+            return encodeMessage(allocator, schema.PullResponse{ .response = resp });
+        }
 
         const page = try proto_util.buildDataPageFromRows(pa, page_result.result.rows, page_result.final, false, &.{});
         const status = try proto_util.buildStatus(pa, "00000", active_stream.flags);
@@ -4229,6 +4710,11 @@ pub fn handlePull(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
         defer resp.deinit(allocator);
         const pull_resp = schema.PullResponse{ .response = resp };
         return encodeMessage(allocator, pull_resp);
+    };
+    authorization_epoch.check(state.active_result_epoch) catch |err| {
+        var resp = try endStaleResult(state, allocator, err);
+        defer resp.deinit(allocator);
+        return encodeMessage(allocator, schema.PullResponse{ .response = resp });
     };
 
     const start = state.result_page_index;
@@ -4286,30 +4772,33 @@ pub fn handleBegin(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u
     const state = entry.state;
     // SONNY-2799, SONNY-2823: the session's undo-log and engine transactions
     // are this thread's for the request, whichever worker thread serves it.
-    const txn_scope = state.enterSessionTxn();
-    defer state.leaveSessionTxn(txn_scope);
+    const txn_scope = state.enterRequest();
+    defer state.leaveRequest(txn_scope);
 
     switch (try validateSessionAuth(allocator, state)) {
         .ok => {},
-        else => {
-            const resp = schema.BeginResponse{ .session_id = "", .tx_id = "" };
+        else => |gone| {
+            const resp = schema.BeginResponse{ .session_id = "", .tx_id = "", .@"error" = txnEndError(if (gone == .missing) error.Unauthenticated else error.SessionInvalidated) };
             return encodeMessage(allocator, resp);
         },
     }
 
     // SONNY-3348 (round 18, I2): nor while its last transaction is aborted.
-    if (state.in_txn or state.txn_aborted) {
-        const resp = schema.BeginResponse{ .session_id = "", .tx_id = "" };
+    if (state.refuseBegin(graph_store.monoNanosNowPub() +| store.config.graph_write_lock_timeout_ms *| std.time.ns_per_ms)) |why| {
+        const resp = schema.BeginResponse{ .session_id = "", .tx_id = "", .@"error" = txnEndError(why) };
         return encodeMessage(allocator, resp);
     }
 
     state.clearTxnGraph();
     state.in_txn = true;
+    acting_identity.ownTxnBegan(state);
+    state.txn_read_only = req.read_only;
     state.session_snapshot_ts = state.global_commit_ts;
     // SONNY-2799: the transaction's id is its undo-log transaction's, which
     // the session keeps across requests (`leaveSessionTxn`).
     txn_undo_log.getGlobalUndoLog(allocator).begin();
     state.txn_id = txn_undo_log.currentThreadTxnId();
+    query_audit.Transaction.begin(state, state.sessionGraph());
 
     const tx_id_str = try std.fmt.allocPrint(allocator, "{d}", .{state.txn_id});
     const resp = schema.BeginResponse{
@@ -4340,7 +4829,7 @@ pub fn handleCommit(request_bytes: []const u8, allocator: std.mem.Allocator) ![]
     };
     const entry = store.acquire(req.session_id) orelse {
         throttleInvalidSessionProbe();
-        const resp = schema.CommitResponse{ .success = false };
+        const resp = schema.CommitResponse{ .success = false, .@"error" = .{ .code = "28000", .message = store.unknownSession(req.session_id) } };
         return encodeMessage(allocator, resp);
     };
     // SONNY-3032: held for the request; the reaper closes only an unheld session.
@@ -4351,20 +4840,30 @@ pub fn handleCommit(request_bytes: []const u8, allocator: std.mem.Allocator) ![]
     const state = entry.state;
     // SONNY-2799, SONNY-2823: the session's undo-log and engine transactions
     // are this thread's for the request, whichever worker thread serves it.
-    const txn_scope = state.enterSessionTxn();
-    defer state.leaveSessionTxn(txn_scope);
+    const txn_scope = state.enterRequest();
+    defer state.leaveRequest(txn_scope);
+    // `acquire` leaves a session that another request held then.
+    if (state.txnPastLimit(store.config.transaction_timeout_ms)) state.abortExpiredTransaction();
+    state.endAbandonedTransaction(store.config.idle_in_transaction_timeout_ms);
 
     switch (try validateSessionAuth(allocator, state)) {
         .ok => {},
-        else => {
-            const resp = schema.CommitResponse{ .success = false };
+        else => |gone| {
+            const resp = schema.CommitResponse{ .success = false, .@"error" = txnEndError(if (gone == .missing) error.Unauthenticated else error.SessionInvalidated) };
             return encodeMessage(allocator, resp);
         },
     }
+    var access = server_state.ServerState.RequestAccess.init(state);
+    access.commits = true;
+
+    acting_identity.requireOwnTxn(state, null) catch |err| {
+        return encodeMessage(allocator, schema.CommitResponse{ .success = false, .@"error" = txnEndError(err) });
+    };
 
     // SONNY-3348 (round 18, I2): COMMIT of an aborted transaction ends it,
     // and fails: it was rolled back.
-    if (state.txn_aborted) {
+    if (state.txn_aborted or state.txn_undo_owed) {
+        _ = state.undoAbandoned(graph_store.monoNanosNowPub() +| store.config.graph_write_lock_timeout_ms *| std.time.ns_per_ms);
         state.txn_aborted = false;
         // SONNY-3348 (round 19, m5): with the code a COMMIT statement answers
         // (40000), or 40003 when the rollback could not undo every change.
@@ -4375,34 +4874,52 @@ pub fn handleCommit(request_bytes: []const u8, allocator: std.mem.Allocator) ![]
     if (state.in_txn) {
         // SONNY-2776: the graph the transaction changed (it used to be
         // `current_graph`, never set on gRPC: always `default`).
+        if (state.refuseUnrecordedCommit()) {
+            const resp = schema.CommitResponse{ .success = false, .@"error" = .{ .code = query_audit.Statement.refusal_code, .message = query_audit.Statement.commit_refusal } };
+            return encodeMessage(allocator, resp);
+        }
         const commit_graph = state.txnLockGraph(state.sessionGraph());
-        const commit_lock = graph_store.acquireGraphWriteLock(commit_graph);
-        defer graph_store.releaseGraphLock(commit_lock);
+        {
+            const wait_ns = store.config.graph_write_lock_timeout_ms *| std.time.ns_per_ms;
+            const commit_lock = state.lockForTxnEnd(commit_graph, graph_store.monoNanosNowPub() +| wait_ns) catch {
+                state.abandonTransaction(true);
+                const resp = schema.CommitResponse{ .success = false, .@"error" = txnEndError(error.CommitLockTimeout) };
+                return encodeMessage(allocator, resp);
+            };
+            defer graph_store.releaseGraphLock(commit_lock);
 
-        // CANARY: REQ=REQ-SONNY-2823-SESSION-ENGINE-TXN; FEATURE="TransactionManagement"; ASPECT=GrpcCommit; STATUS=TESTED; TEST=tests/test_sonny2823_session_engine_txn.zig; OWNER=storage; UPDATED=2026-09-26
-        // SONNY-2823: and the session's engine transaction. gRPC never
-        // committed it: the transaction's writes on its shard had no COMMIT
-        // record, and were gone after a crash. SONNY-3031: first; if it
-        // cannot commit, the transaction is rolled back and COMMIT fails.
-        state.commitEngineTxn() catch {
-            txn_undo_log.getGlobalUndoLog(allocator).rollback(graph_store.getWritableGlobalStore(allocator)) catch |err| {
-                log.warn("transaction rollback after a failed commit failed", &.{Attr.string("error", @errorName(err))});
+            // CANARY: REQ=REQ-SONNY-2823-SESSION-ENGINE-TXN; FEATURE="TransactionManagement"; ASPECT=GrpcCommit; STATUS=TESTED; TEST=tests/test_sonny2823_session_engine_txn.zig; OWNER=storage; UPDATED=2026-09-26
+            // SONNY-2823: and the session's engine transaction. gRPC never
+            // committed it: the transaction's writes on its shard had no COMMIT
+            // record, and were gone after a crash. SONNY-3031: first; if it
+            // cannot commit, the transaction is rolled back and COMMIT fails.
+            state.commitEngineTxn() catch {
+                const failure = txn_undo_log.getGlobalUndoLog(allocator).rollbackFailedCommit(graph_store.getWritableGlobalStore(allocator), .engine_commit);
+                state.endTransaction();
+                const resp = schema.CommitResponse{ .success = false, .@"error" = txnEndError(failure) };
+                return encodeMessage(allocator, resp);
             };
-            state.endTransaction();
-            const resp = schema.CommitResponse{ .success = false, .@"error" = txnEndError(error.SessionCommitFailed) };
-            return encodeMessage(allocator, resp);
-        };
-        const store_ptr = graph_store.getGlobalStore(allocator);
-        // SONNY-2979: the durable undo log's COMMITTED record is the commit
-        // point; without it the transaction is rolled back and COMMIT fails.
-        txn_undo_log.getGlobalUndoLog(allocator).commit(store_ptr) catch {
-            txn_undo_log.getGlobalUndoLog(allocator).rollback(graph_store.getWritableGlobalStore(allocator)) catch |err| {
-                log.warn("transaction rollback after a failed commit failed", &.{Attr.string("error", @errorName(err))});
+            access.check.ask(.if_changed) catch |why| {
+                const refused = if (txn_undo_log.getGlobalUndoLog(allocator).rollback(graph_store.getWritableGlobalStore(allocator))) |_| why else |_| error.RollbackIncomplete;
+                state.endTransaction();
+                if (why == error.SessionInvalidated or why == error.Unauthenticated) invalidateAuthenticatedSession(allocator, state);
+                const resp = schema.CommitResponse{ .success = false, .@"error" = txnEndError(refused) };
+                return encodeMessage(allocator, resp);
             };
-            state.endTransaction();
-            const resp = schema.CommitResponse{ .success = false, .@"error" = txnEndError(error.SessionCommitFailed) };
-            return encodeMessage(allocator, resp);
-        };
+            // SONNY-2979: the durable undo log's COMMITTED record is the commit
+            // point; without it the transaction is rolled back and COMMIT fails.
+            txn_undo_log.getGlobalUndoLog(allocator).commitDeferRebuilds() catch {
+                const failure = txn_undo_log.getGlobalUndoLog(allocator).rollbackFailedCommit(graph_store.getWritableGlobalStore(allocator), .commit_record);
+                state.endTransaction();
+                const resp = schema.CommitResponse{ .success = false, .@"error" = txnEndError(failure) };
+                return encodeMessage(allocator, resp);
+            };
+        }
+        // Before the rebuilds, which can take minutes: a kill meanwhile would
+        // lose the record of a commit that stands.
+        state.endAuditTxnAs(.committed);
+        // The indexes build with no graph lock held.
+        txn_undo_log.getGlobalUndoLog(allocator).flushPendingRebuildsUnlocked(commit_graph);
 
         state.global_commit_ts += 1;
         state.endTransaction();
@@ -4446,8 +4963,8 @@ pub fn handleRollback(request_bytes: []const u8, allocator: std.mem.Allocator) !
     const state = entry.state;
     // SONNY-2799, SONNY-2823: the session's undo-log and engine transactions
     // are this thread's for the request, whichever worker thread serves it.
-    const txn_scope = state.enterSessionTxn();
-    defer state.leaveSessionTxn(txn_scope);
+    const txn_scope = state.enterRequest();
+    defer state.leaveRequest(txn_scope);
 
     switch (try validateSessionAuth(allocator, state)) {
         .ok => {},
@@ -4457,9 +4974,14 @@ pub fn handleRollback(request_bytes: []const u8, allocator: std.mem.Allocator) !
         },
     }
 
+    acting_identity.requireOwnTxn(state, null) catch |err| {
+        return encodeMessage(allocator, schema.RollbackResponse{ .success = false, .@"error" = txnEndError(err) });
+    };
+
     // SONNY-3348 (round 18, I2): ROLLBACK ends an aborted transaction (the
     // failed statement's handler already undid it).
-    if (state.txn_aborted) {
+    if (state.txn_aborted or state.txn_undo_owed) {
+        _ = state.undoAbandoned(null);
         state.txn_aborted = false;
         // SONNY-3348 (round 19, m3): a rollback that could not undo every
         // change is reported (40003), not answered as a success.
@@ -4472,6 +4994,7 @@ pub fn handleRollback(request_bytes: []const u8, allocator: std.mem.Allocator) !
         // It now holds the write lock of the graph the transaction changed.
         // SONNY-2823: `rollBackTransaction` aborts the session's engine
         // transaction first, which gRPC never did.
+        state.noteAbortReason(query_audit.Transaction.by_client);
         state.rollBackTransaction(state.sessionGraph());
         const resp = rollbackResponse(state.takeRollbackIncomplete());
         return encodeMessage(allocator, resp);
@@ -4487,7 +5010,7 @@ pub fn handleRollback(request_bytes: []const u8, allocator: std.mem.Allocator) !
 // ============================================================================
 
 // CANARY: REQ=REQ-TXN-SAVEPOINT-006; FEATURE="TransactionSavepoints"; ASPECT=GrpcSavepoint; STATUS=IMPL; OWNER=transport; UPDATED=2026-04-01
-fn handleSavepoint(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
+pub fn handleSavepoint(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
     var reader: std.Io.Reader = .fixed(request_bytes);
     var req = protobuf.decode(schema.SavepointRequest, &reader, allocator) catch {
         const resp = schema.SavepointResponse{ .success = false };
@@ -4517,8 +5040,11 @@ fn handleSavepoint(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u
     const state = entry.state;
     // SONNY-2799, SONNY-2823: the session's undo-log and engine transactions
     // are this thread's for the request, whichever worker thread serves it.
-    const txn_scope = state.enterSessionTxn();
-    defer state.leaveSessionTxn(txn_scope);
+    const txn_scope = state.enterRequest();
+    defer state.leaveRequest(txn_scope);
+    // `acquire` leaves a session that another request held then.
+    if (state.txnPastLimit(sess_store.config.transaction_timeout_ms)) state.abortExpiredTransaction();
+    state.endAbandonedTransaction(sess_store.config.idle_in_transaction_timeout_ms);
 
     switch (try validateSessionAuth(allocator, state)) {
         .ok => {},
@@ -4528,7 +5054,7 @@ fn handleSavepoint(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u
         },
     }
 
-    if (!state.in_txn) {
+    if (!state.txnOpen() or state.forwarded.txn_holder != null) {
         const resp = schema.SavepointResponse{ .success = false };
         return encodeMessage(allocator, resp);
     }
@@ -4538,12 +5064,13 @@ fn handleSavepoint(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u
         const resp = schema.SavepointResponse{ .success = false };
         return encodeMessage(allocator, resp);
     };
+    if (state.audit_txn) |txn| txn.savepoint(req.name);
     const resp = schema.SavepointResponse{ .success = true };
     return encodeMessage(allocator, resp);
 }
 
 // CANARY: REQ=REQ-TXN-SAVEPOINT-007; FEATURE="TransactionSavepoints"; ASPECT=GrpcRollbackTo; STATUS=IMPL; OWNER=transport; UPDATED=2026-04-01
-fn handleRollbackTo(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
+pub fn handleRollbackTo(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
     var reader: std.Io.Reader = .fixed(request_bytes);
     var req = protobuf.decode(schema.RollbackToRequest, &reader, allocator) catch {
         const resp = schema.RollbackToResponse{ .success = false };
@@ -4573,8 +5100,8 @@ fn handleRollbackTo(request_bytes: []const u8, allocator: std.mem.Allocator) ![]
     const state = entry.state;
     // SONNY-2799, SONNY-2823: the session's undo-log and engine transactions
     // are this thread's for the request, whichever worker thread serves it.
-    const txn_scope = state.enterSessionTxn();
-    defer state.leaveSessionTxn(txn_scope);
+    const txn_scope = state.enterRequest();
+    defer state.leaveRequest(txn_scope);
 
     switch (try validateSessionAuth(allocator, state)) {
         .ok => {},
@@ -4584,7 +5111,7 @@ fn handleRollbackTo(request_bytes: []const u8, allocator: std.mem.Allocator) ![]
         },
     }
 
-    if (!state.in_txn) {
+    if (!state.txnOpen() or state.forwarded.txn_holder != null) {
         const resp = schema.RollbackToResponse{ .success = false };
         return encodeMessage(allocator, resp);
     }
@@ -4599,6 +5126,7 @@ fn handleRollbackTo(request_bytes: []const u8, allocator: std.mem.Allocator) ![]
         const resp = schema.RollbackToResponse{ .success = false };
         return encodeMessage(allocator, resp);
     };
+    if (state.audit_txn) |txn| txn.rolledBackTo(req.name);
     const resp = schema.RollbackToResponse{ .success = true };
     return encodeMessage(allocator, resp);
 }
@@ -4624,6 +5152,7 @@ fn cdcRefusal(session_id: []const u8, allocator: std.mem.Allocator) !?execution.
         .ok => execution.cdcTenancyRefusal(),
         .missing, .invalidated => .unauthenticated,
         .forbidden => .not_admin,
+        .password_reset => .password_reset,
     };
 }
 
@@ -4647,6 +5176,7 @@ fn cdcRefusalGrpcStatus(refusal: execution.CdcRefusal) u8 {
         .unauthenticated => 16, // UNAUTHENTICATED
         .not_admin => 7, // PERMISSION_DENIED
         .strict_tenancy => 7, // PERMISSION_DENIED (42501, as QUIC)
+        .password_reset => 9, // FAILED_PRECONDITION
     };
 }
 
@@ -4723,7 +5253,9 @@ fn handleBackup(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
     };
     defer req.deinit(allocator);
 
-    switch (try authorizeAdminSession(req.session_id, allocator)) {
+    var access: AdminAccess = .{};
+    defer access.deinit();
+    switch (try authorizeAdminRequest(req.session_id, allocator, &access)) {
         .ok => {},
         .missing => {
             const resp = schema.BackupResponse{
@@ -4746,12 +5278,18 @@ fn handleBackup(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
             };
             return encodeMessage(allocator, resp);
         },
+        .password_reset => {
+            const resp = schema.BackupResponse{
+                .success = false,
+                .message = try allocator.dupe(u8, execution.PASSWORD_RESET_MESSAGE),
+            };
+            return encodeMessage(allocator, resp);
+        },
     }
+    const prev_check = geode.security.request_check.install(&access.check);
+    defer geode.security.request_check.restore(prev_check);
 
-    // GAP-0255: Acquire shared store lock for backup consistency (parity with QUIC handler).
-    // P1: Per-graph locking — back up with a read lock on the default graph.
-    const backup_lock_handle = graph_store.acquireGraphReadLockTagged(graph_store.DEFAULT_GRAPH_NAME, .misc);
-    defer graph_store.releaseGraphLock(backup_lock_handle);
+    // As on QUIC: no lock is held here, the backup takes what it needs itself.
 
     // SONNY-6299: under the data directory (or GEODE_BACKUP_DIR), not
     // ./server_backups of the working directory.
@@ -4759,6 +5297,7 @@ fn handleBackup(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
         // GAP-0880: gzip is the only compression codec with a real encoder;
         // never request zstd (no encoder — UnsupportedCompression).
         .compression = if (req.compress) .gzip else .none,
+        .allow_damaged = req.allow_damaged,
         // SONNY-6355: encrypted under GEODE_TDE_KEY when it is set.
         .encryption = backup_mgr.encryptionFromEnv(),
     }) catch |err| {
@@ -4775,14 +5314,14 @@ fn handleBackup(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 {
     }
 
     const metadata = mgr.createFullBackup() catch |err| {
-        const msg = try std.fmt.allocPrint(allocator, "Backup failed: {s}", .{@errorName(err)});
+        const msg = try backup_mgr.backupFailure(allocator, &mgr, err);
         const resp = schema.BackupResponse{ .success = false, .message = msg };
         return encodeMessage(allocator, resp);
     };
 
     const resp = schema.BackupResponse{
         .success = true,
-        .message = try allocator.dupe(u8, "Backup completed successfully"),
+        .message = try backup_mgr.backupDone(allocator, &mgr),
         .backup_id = try std.fmt.allocPrint(allocator, "{x}", .{metadata.backup_id}),
         .backup_type = try allocator.dupe(u8, @tagName(metadata.backup_type)),
         .size_bytes = metadata.size_bytes,
@@ -4818,7 +5357,9 @@ fn handleRestore(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 
     };
     defer req.deinit(allocator);
 
-    switch (try authorizeAdminSession(req.session_id, allocator)) {
+    var access: AdminAccess = .{};
+    defer access.deinit();
+    switch (try authorizeAdminRequest(req.session_id, allocator, &access)) {
         .ok => {},
         .missing => {
             const resp = schema.RestoreResponse{
@@ -4841,7 +5382,16 @@ fn handleRestore(request_bytes: []const u8, allocator: std.mem.Allocator) ![]u8 
             };
             return encodeMessage(allocator, resp);
         },
+        .password_reset => {
+            const resp = schema.RestoreResponse{
+                .success = false,
+                .message = try allocator.dupe(u8, execution.PASSWORD_RESET_MESSAGE),
+            };
+            return encodeMessage(allocator, resp);
+        },
     }
+    const prev_check = geode.security.request_check.install(&access.check);
+    defer geode.security.request_check.restore(prev_check);
 
     if (req.async_restore or req.job_id.len != 0) {
         var actor_buf: [256]u8 = undefined;
@@ -4893,7 +5443,9 @@ fn handleUploadBackup(request_bytes: []const u8, allocator: std.mem.Allocator) !
     };
     defer req.deinit(allocator);
 
-    switch (try authorizeAdminSession(req.session_id, allocator)) {
+    var access: AdminAccess = .{};
+    defer access.deinit();
+    switch (try authorizeAdminRequest(req.session_id, allocator, &access)) {
         .ok => {},
         .missing => {
             const resp = schema.UploadBackupResponse{
@@ -4916,7 +5468,16 @@ fn handleUploadBackup(request_bytes: []const u8, allocator: std.mem.Allocator) !
             };
             return encodeMessage(allocator, resp);
         },
+        .password_reset => {
+            const resp = schema.UploadBackupResponse{
+                .success = false,
+                .message = try allocator.dupe(u8, execution.PASSWORD_RESET_MESSAGE),
+            };
+            return encodeMessage(allocator, resp);
+        },
     }
+    const prev_check = geode.security.request_check.install(&access.check);
+    defer geode.security.request_check.restore(prev_check);
 
     // GAP-0880: real upload ingestion (mirror of the QUIC handler). The
     // request must carry the complete backup artifact bytes; the old
@@ -4962,7 +5523,7 @@ fn handleUploadBackup(request_bytes: []const u8, allocator: std.mem.Allocator) !
     const ingested = upload_mgr.ingestUploadedBackup(req.payload, expected_checksum) catch |err| {
         const resp = schema.UploadBackupResponse{
             .success = false,
-            .message = try std.fmt.allocPrint(allocator, "Upload rejected: {s}", .{@errorName(err)}),
+            .message = try backup_mgr.failureText(allocator, "Upload rejected", err),
         };
         return encodeMessage(allocator, resp);
     };

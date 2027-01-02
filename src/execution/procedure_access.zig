@@ -195,6 +195,17 @@ pub fn isSelfLockingProcedure(call_stmt: ast.CallProcedure) bool {
     return false;
 }
 
+/// Is the procedure one of `namespace` (`geode.auth` for `geode.auth.revoke`)?
+pub fn isInNamespace(call_stmt: ast.CallProcedure, namespace: []const u8) bool {
+    return switch (call_stmt.procedure) {
+        .Call => |call| switch (call.callee.*) {
+            .Member => |member| calleeMatchesName(member.target, namespace),
+            else => false,
+        },
+        else => false,
+    };
+}
+
 fn resolveProcedureCalleeName(allocator: std.mem.Allocator, callee: *const ast.Expr) !ResolvedProcedureName {
     return switch (callee.*) {
         .Ident => |ident| .{ .name = ident.orig },

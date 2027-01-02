@@ -324,6 +324,15 @@ dangling. The corrected semantics:
   when a storage adapter is wired, and it emits a summary `tenant_admin.drop`
   audit line with the deleted node/edge counts. The per-tenant scan filters
   strictly on `tenant_id`, so **other tenants' data is never touched**.
+- A drop removes the tenant's **user bindings** in the same registry change,
+  cascaded children included, and ends its sessions (42501
+  `TenantNotRegistered`), also when it was the last tenant. A tenant created
+  later under the same name starts without members. Bindings of unregistered
+  tenants are removed at startup once a tenant was created or dropped with
+  this version. In a registry an earlier version wrote they are kept, with a
+  warning per binding (`tenant_registry.unregistered_binding_kept`): register
+  the tenant or revoke the binding. A binding to `*`
+  covers every tenant and stays.
 - The reserved **`default`** tenant (`graph_store.DEFAULT_TENANT_ID`, the implicit
   scope of every untagged row) can **never** be dropped — `drop('default'[, …])`
   is refused with `error.TenantReserved` **before any data is scanned**, with or
@@ -347,7 +356,7 @@ dangling. The corrected semantics:
 > tenant and reported success with rows left behind.) A drop that removes a
 > parent's children first and then fails on the parent leaves those children
 > dropped.
-
+>
 > **Order and retry (SONNY-6567).** A cascade drop first **marks the tenant
 > as being dropped** (`active = false` in `geode.tenant.list` / `show`,
 > written to the registry file before anything is removed; no child tenant
@@ -364,6 +373,13 @@ dangling. The corrected semantics:
 > transaction** (`error.TenantDropInTransaction`). A tenant left marked by a
 > failed drop is still registered; re-run the drop (also after a restart,
 > which rebuilds the hierarchy from the registry) to finish it.
+>
+> **Text left in full-text files.** A drop deletes the tenant's nodes and
+> edges, and no search finds them any more. The words of their text stay on
+> disk in the files of every full-text index that covered them. To remove them,
+> run `CALL geode.fts.rebuild('<index>')` for each full-text index of each graph
+> the tenant wrote to, then `CALL geode.storage.scrub()` for the old copies in
+> the store itself. Backups made before the drop keep everything.
 
 `drop` returns a row with `tenant_id`, `dropped`, `nodes_deleted`,
 `edges_deleted`. Examples:

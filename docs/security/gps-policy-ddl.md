@@ -132,7 +132,7 @@ logs how many stored policies are invalid.
 GPS policies and RLS policies are stored as the same `:Policy` records in
 `__geode_security`. GPS policies come from `CREATE POLICY`, `ALTER POLICY`
 and the grant migration. RLS policies come from the `geode-auth` tool
-(`geode-auth policy create`) and from `geode auth policy create`. The two
+(`geode-auth policy create`) and from `geode policy create`. The two
 systems give some properties different meanings. For example, `operation`
 is a set of GPS actions in a GPS record, but the number of one RLS
 operation in an RLS record.
@@ -162,20 +162,20 @@ Records written before SONNY-2750 have no `kind`. GPS still loads one if it
 has the properties GPS wrote: a scope graph, an empty description and table,
 no CHECK clause, and a zero audit level and creator. Such a record stored no
 USING text for `true`. The RLS writers always stored a description or a
-table, and `geode auth policy create` also stored an empty graph. A record
+table, and `geode policy create` also stored an empty graph. A record
 without a `kind` that has any other shape, or that is missing a property
 this check reads, is not loaded. The HMAC of a record without a `kind` is
 computed as before, so a chain sealed before the upgrade still verifies. The
 next `ALTER POLICY` on such a record stores its kind and USING text.
 
-The `geode auth policy list`, `show` and `delete` commands see RLS records
+The `geode policy list`, `show` and `delete` commands see RLS records
 only. `CREATE`, `ALTER` and `DROP POLICY` see GPS records only, so an RLS
 policy with the same name as a GPS policy is left alone.
 
 The chain check at startup does not tell the two kinds apart. The RLS tools
 write their records without an HMAC and do not reseal, so the server refuses
-to start until an operator runs `geode auth reseal` (or sets
-`GEODE_AUTH_RESEAL_CHAIN=1`). The reseal signs every record as it is, RLS
+to start until an operator runs `geode auth reseal --accept-unverified` (or sets
+`GEODE_AUTH_RESEAL_CHAIN=1` and `GEODE_AUTH_RESEAL_ACCEPT_UNVERIFIED=1` for one start). The reseal signs every record as it is, RLS
 records included. The `kind` check is what keeps those records out of GPS.
 
 **Seals and records without a kind (SONNY-2791).** No seal signs a policy
@@ -192,9 +192,9 @@ not the seal after every auth change.
   fails at its seal.
 - The recovery reseal logs each such record's id and name, and signs
   nothing. Check each record, then decide it by id:
-  - drop it (delete it): `geode auth reseal --drop-legacy-policy <id>`, or
+  - drop it (delete it): `geode auth reseal --accept-unverified --drop-legacy-policy <id>`, or
     `GEODE_AUTH_RESEAL_DROP_LEGACY=<id>,<id>` for the startup reseal;
-  - accept it (sign it): `geode auth reseal --accept-legacy-policy <id>`, or
+  - accept it (sign it): `geode auth reseal --accept-unverified --accept-legacy-policy <id>`, or
     `GEODE_AUTH_RESEAL_ACCEPT_LEGACY=<id>,<id>`.
 
   Each flag can be repeated. An id given both decisions is refused.

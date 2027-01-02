@@ -66,7 +66,11 @@ const ExecutionContext = execution.ExecutionContext;
 const gps = @import("../security/gps.zig");
 const principal_mod = @import("../security/principal.zig");
 const user_mgmt = @import("../security/user_management.zig");
+const request_check = @import("../security/request_check.zig");
+const policy_version = @import("../security/policy_version.zig");
 const statement_undo = @import("../statement_undo.zig");
+const undo_conflicts = @import("../undo_conflicts.zig");
+const cdc_capture = @import("cdc_capture.zig");
 const result_utils = @import("result_utils.zig");
 const tenant_registry = @import("../security/tenant_registry.zig");
 const tenant_quota = @import("../security/tenant_quota.zig");
@@ -106,6 +110,12 @@ pub fn execute(
     const is_revoke = std.mem.eql(u8, proc_name, "geode.tenant.revoke");
     const is_grants = std.mem.eql(u8, proc_name, "geode.tenant.grants");
     if (!(is_create or is_list or is_show or is_drop or is_set_quota or is_backfill or is_grant or is_revoke or is_grants)) return null;
+
+    // The changes that take no other graph's lock run under `auth_ddl_lock`;
+    // a drop deletes rows, and the backfill locks every graph.
+    const ddl_guard = if (is_create or is_set_quota or is_grant or is_revoke) try request_check.beginSecurityChange() else null;
+    defer if (ddl_guard) |g| g.release();
+    if (is_drop or is_backfill) try request_check.confirmSecurityChange();
 
     // ── Authorization gate (fail-closed): admin_tenant on every op. ──────────
     try requireAdminTenant(allocator, context, proc_name);
@@ -360,6 +370,9 @@ fn handleCreate(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure) !Exe
     // tenancy turns on now (when the server armed it at startup), not at
     // the next restart.
     _ = tenancy.noteTenantCreated(tenant_id);
+    // AZ-03: strict tenancy may be on since, and a tenant dropped and made
+    // again is another tenant: live sessions check their binding again.
+    user_mgmt.notePersistentAuthMutation();
 
     const columns = try allocator.alloc([]const u8, 3);
     columns[0] = try allocator.dupe(u8, "tenant_id");
@@ -418,7 +431,11 @@ fn handleBindingChange(allocator: std.mem.Allocator, call_stmt: ast.CallProcedur
 
 fn bindingChange(allocator: std.mem.Allocator, username: []const u8, scope: []const u8, grant: bool) !bool {
     const reg = try resolveRegistry();
-    if (!grant) return reg.revokeBinding(username, scope);
+    if (!grant) {
+        // AZ-03: live sessions bound under the grant check it again.
+        defer user_mgmt.notePersistentAuthMutation();
+        return reg.revokeBinding(username, scope);
+    }
     // A grant names an existing user: a grant made for a name no user holds
     // yet would be inherited by whoever is created under it.
     const user = try user_mgmt.getUserSummary(allocator, username) orelse return error.UserNotFound;
@@ -428,19 +445,13 @@ fn bindingChange(allocator: std.mem.Allocator, username: []const u8, scope: []co
 
 fn auditBindingChange(allocator: std.mem.Allocator, action: []const u8, context: ExecutionContext, username: []const u8, scope: []const u8, failure: ?[]const u8) void {
     const audit_mod = @import("../security/audit.zig");
-    var buf: [512]u8 = undefined;
-    const shown = scope[0..@min(scope.len, 256)];
-    const details = if (failure) |f|
-        std.fmt.bufPrint(&buf, "scope={s} error={s}", .{ shown, f }) catch "scope=?"
-    else
-        std.fmt.bufPrint(&buf, "scope={s}", .{shown}) catch "scope=?";
     audit_mod.logSecurityGraphEvent(allocator, .{
         .event_type = .configuration_change,
         .action = action,
         .user_id = if (context.principal) |p| (p.user_id orelse 0) else 0,
         .username = context.user orelse "",
         .target_username = username[0..@min(username.len, 256)],
-        .details = details,
+        .fields = &.{ .{ "scope", scope }, .{ "error", failure orelse "" } },
         .result_failure = failure != null,
     });
 }
@@ -569,6 +580,7 @@ fn handleShow(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure) !Execu
 /// registered, marked, and a retry (also after a restart, which rebuilds
 /// the hierarchy from the registry) finishes the drop.
 fn handleDrop(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, context: ExecutionContext) !ExecutionResult {
+    var caller = DropCaller{ .allocator = allocator, .context = &context, .policies = policy_version.getPolicyVersion() };
     const a = try args(call_stmt);
     if (a.len != 1 and a.len != 2) return error.InvalidArgs;
     const tenant_id = try literalString(a[0]);
@@ -616,13 +628,19 @@ fn handleDrop(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, contex
     var result_handed = false;
     errdefer if (!result_handed) result.deinit(allocator);
 
-    if (cascade) try reg.markDropping(tenant_id);
+    // Whatever the drop removed, also one that failed after its children
+    // went: live sessions check their tenant and binding again.
+    defer user_mgmt.notePersistentAuthMutation();
+    if (cascade) {
+        if (graph_store.getCurrentGlobalStore()) |store| try refuseIfRowsClaimed(allocator, store, engine, tenant_id);
+        try reg.markDropping(tenant_id);
+    }
 
     statement_undo.suspendCapture();
     defer statement_undo.resumeCapture();
 
     if (cascade) if (engine) |e| {
-        if (e.hierarchy_manager.hasChildren(tenant_id)) try dropChildrenCascade(allocator, e, reg, tenant_id);
+        if (e.hierarchy_manager.hasChildren(tenant_id)) try dropChildrenCascade(allocator, e, reg, tenant_id, &caller);
     };
 
     // ── Data guard + cascade deletion. ───────────────────────────────────────
@@ -639,15 +657,17 @@ fn handleDrop(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, contex
         }
 
         if (cascade) {
-            const counts = try deleteTenantRows(store, tenant_id, edge_ids, node_ids);
+            const counts = try deleteTenantRows(store, tenant_id, edge_ids, node_ids, &caller);
             edges_deleted = counts.edges;
             nodes_deleted = counts.nodes;
         }
     }
 
     // ── Hierarchy, then the registry record (last). ──────────────────────────
+    if (cascade) try caller.mayGoOn() else try caller.ask();
     if (engine) |e| try removeFromHierarchy(e, tenant_id);
-    try reg.drop(tenant_id);
+    try @import("auth_dispatch.zig").forgetTenant(tenant_id);
+    try reg.dropThen(tenant_id, &cdc_capture.tenantDropped);
 
     // Summary audit: subject is logged by the authz gate; here we record the
     // destructive outcome (counts) so a cascade drop is attributable.
@@ -664,6 +684,31 @@ fn handleDrop(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure, contex
     result_handed = true;
     return try maybeYield(allocator, result, call_stmt);
 }
+
+/// Who drops the tenant. The rows may take long to delete: an administrator
+/// whose account or right to administer tenants ends meanwhile deletes no more.
+/// The session's own tenant is not asked: it may be the one that goes.
+const DropCaller = struct {
+    allocator: std.mem.Allocator,
+    context: *const ExecutionContext,
+    policies: u64,
+
+    fn mayGoOn(self: *DropCaller) error{TenantDropStopped}!void {
+        request_check.testPause("tenant-row");
+        self.ask() catch |err| {
+            log.warn("tenant_admin.drop stopped: its caller's access ended", &.{Attr.string("error", @errorName(err))});
+            return error.TenantDropStopped;
+        };
+    }
+
+    fn ask(self: *DropCaller) !void {
+        try request_check.accountAgain();
+        const now = policy_version.getPolicyVersion();
+        if (now == self.policies) return;
+        try requireAdminTenant(self.allocator, self.context.*, "geode.tenant.drop");
+        self.policies = now;
+    }
+};
 
 /// SONNY-6567 (4): remove `tenant_id` from the hierarchy. Absent is fine (a
 /// tenant the hierarchy never had, or a retry after the removal); any other
@@ -701,10 +746,13 @@ fn deleteTenantRows(
     tenant_id: []const u8,
     edge_ids: []const u64,
     node_ids: []const u64,
+    caller: *DropCaller,
 ) !struct { edges: usize, nodes: usize } {
     var edges: usize = 0;
     var nodes: usize = 0;
+    try checkRows(store, tenant_id, edge_ids, node_ids);
     for (edge_ids) |eid| {
+        try caller.mayGoOn();
         store.deleteEdgeChecked(eid) catch |err| {
             logDropDeleteFailed(tenant_id, err, edges, edge_ids.len, nodes, node_ids.len);
             return err;
@@ -712,6 +760,7 @@ fn deleteTenantRows(
         edges += 1;
     }
     for (node_ids) |nid| {
+        try caller.mayGoOn();
         store.deleteNodeChecked(nid) catch |err| {
             logDropDeleteFailed(tenant_id, err, edges, edge_ids.len, nodes, node_ids.len);
             return err;
@@ -719,6 +768,32 @@ fn deleteTenantRows(
         nodes += 1;
     }
     return .{ .edges = edges, .nodes = nodes };
+}
+
+/// Neither the drop nor what it removes is undone, so a row an open
+/// transaction has changed, or would give back, refuses it (40001).
+fn checkRows(store: *graph_store.GraphStore, tenant_id: []const u8, edge_ids: []const u64, node_ids: []const u64) !void {
+    if (undo_conflicts.live.openTxns() == 0) return;
+    try undo_conflicts.check(.{ .drop_tenant = tenant_id });
+    for (edge_ids) |id| {
+        const edge = (try store.getEdgeHydratedChecked(id)) orelse continue;
+        try undo_conflicts.check(.{ .delete_edge = .{ .id = id, .from = edge.from_id, .to = edge.to_id } });
+    }
+    for (node_ids) |id| try undo_conflicts.check(.{ .delete_node = id });
+}
+
+/// `checkRows` for the tenant and its descendants, before anything changes.
+fn refuseIfRowsClaimed(allocator: std.mem.Allocator, store: *graph_store.GraphStore, engine: ?*rls_core.RLSEngine, tenant_id: []const u8) !void {
+    if (undo_conflicts.live.openTxns() == 0) return;
+    const edge_ids = try store.getAllEdgesForTenant(allocator, tenant_id);
+    defer allocator.free(edge_ids);
+    const node_ids = try store.getAllNodesForTenant(allocator, tenant_id);
+    defer allocator.free(node_ids);
+    try checkRows(store, tenant_id, edge_ids, node_ids);
+    const e = engine orelse return;
+    const children = try e.hierarchy_manager.getChildrenAlloc(allocator, tenant_id);
+    defer rls_core.HierarchyManager.freeChildren(allocator, children);
+    for (children) |child| try refuseIfRowsClaimed(allocator, store, engine, child);
 }
 
 fn logDropDeleteFailed(tenant_id: []const u8, err: anyerror, edges_done: usize, edges_total: usize, nodes_done: usize, nodes_total: usize) void {
@@ -743,11 +818,13 @@ fn dropChildrenCascade(
     engine: *rls_core.RLSEngine,
     reg: *tenant_registry.TenantRegistry,
     tenant_id: []const u8,
+    caller: *DropCaller,
 ) !void {
     const children = try engine.hierarchy_manager.getChildrenAlloc(allocator, tenant_id);
     defer rls_core.HierarchyManager.freeChildren(allocator, children);
 
     for (children) |child| {
+        try caller.mayGoOn();
         // SONNY-6567 (4): marked first, as the tenant itself (a child the
         // registry does not know is in the hierarchy only).
         reg.markDropping(child) catch |err| switch (err) {
@@ -755,7 +832,7 @@ fn dropChildrenCascade(
             else => return err,
         };
         // Recurse first: grandchildren before this child.
-        try dropChildrenCascade(allocator, engine, reg, child);
+        try dropChildrenCascade(allocator, engine, reg, child, caller);
 
         // Delete the child's data rows (edges before nodes).
         var c_nodes: usize = 0;
@@ -765,20 +842,22 @@ fn dropChildrenCascade(
             defer allocator.free(edge_ids);
             const node_ids = try store.getAllNodesForTenant(allocator, child);
             defer allocator.free(node_ids);
-            const counts = try deleteTenantRows(store, child, edge_ids, node_ids);
+            const counts = try deleteTenantRows(store, child, edge_ids, node_ids, caller);
             c_edges = counts.edges;
             c_nodes = counts.nodes;
         }
 
         // SONNY-6567 (4): a child added under this one meanwhile
         // (`TenantHasChildren`) fails the drop; it was ignored (`catch {}`).
+        try caller.mayGoOn();
         try removeFromHierarchy(engine, child);
+        try @import("auth_dispatch.zig").forgetTenant(child);
 
         // Registry record for the child (a child in the hierarchy may not be
         // in the registry). The registry is the caller's; it was looked up
         // again here, and a failure to find it skipped the record.
-        reg.drop(child) catch |err| switch (err) {
-            tenant_registry.RegistryError.TenantNotFound => {},
+        reg.dropThen(child, &cdc_capture.tenantDropped) catch |err| switch (err) {
+            tenant_registry.RegistryError.TenantNotFound => cdc_capture.tenantDropped(child),
             else => return err,
         };
 

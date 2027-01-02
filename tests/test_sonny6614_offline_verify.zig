@@ -265,5 +265,6 @@ test "SONNY-6614 (4): ServerHandle.stopGracefully lets the server shut itself do
         var proc = try util.spawnServer(testing.allocator, &.{ binary_path, "serve", "--listen", addr, "--data-dir", dir }, util.TestEnv.standard());
         try util.waitForServerReady(testing.allocator, addr, 30000);
         try testing.expectEqual(util.ServerHandle.StopOutcome.exited, proc.stopGracefully(60_000));
+        proc.deinit(); // a second release does nothing
     }
 }

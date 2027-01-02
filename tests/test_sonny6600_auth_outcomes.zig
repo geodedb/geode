@@ -348,6 +348,7 @@ test "SONNY-6600 (7): user_change_password answers AuthUnavailable / AuthCredent
     // The mapping itself, as every procedure gets it.
     const pu = geode.proto_util;
     try testing.expectEqualStrings("53000", pu.mapError(error.AuthUnavailable).code);
+    try testing.expectEqualStrings("53000", pu.mapError(error.SecurityStoreUnavailable).code);
     try testing.expectEqualStrings(rl.hello_unavailable_message, pu.mapError(error.AuthUnavailable).message);
     try testing.expectEqualStrings("58000", pu.mapError(error.AuthCredentialInvalid).code);
     try testing.expectEqualStrings(rl.hello_credential_invalid_message, pu.mapError(error.AuthCredentialInvalid).message);

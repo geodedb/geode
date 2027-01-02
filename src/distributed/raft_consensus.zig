@@ -4,6 +4,7 @@
 // external raft package.
 
 const std = @import("std");
+const poll_lock = @import("../storage/poll_lock.zig");
 
 fn compat_sleep(ns: u64) void {
     std.Io.Threaded.global_single_threaded.io().sleep(.fromNanoseconds(ns), .awake) catch {};
@@ -68,6 +69,7 @@ fn posixGetenv(name: [*:0]const u8) ?[:0]const u8 {
 const Allocator = std.mem.Allocator;
 const txn_coordinator = @import("txn_coordinator.zig");
 const graph_storage_adapter = @import("../storage/graph_storage_adapter.zig");
+const fle_log_fence = @import("fle_log_fence.zig");
 const protobuf = @import("protobuf");
 const raft_schema = @import("raft_schema");
 const raft_lib = @import("raft");
@@ -3228,6 +3230,9 @@ pub const RaftNode = struct {
     /// without `inner_mutex` (`appliedIndex`).
     applied_index: u64 = 0,
 
+    /// Audit GD-2: the log's entries that touch protected fields.
+    fle_fence: fle_log_fence.Fence = .{},
+
     // CANARY: REQ=REQ-SONNY-6617-RAFT-PERSIST-RETRY; FEATURE="Raft Consensus Persistence"; ASPECT=PersistFailureRetried; STATUS=TESTED; TEST=tests/test_sonny6617_raft_persist_failure.zig; OWNER=distributed; UPDATED=2026-11-15
     /// SONNY-6617: the Ready whose `advancePersist()` failed, kept (with
     /// the inner node untouched) until a retry writes it; null otherwise.
@@ -3308,6 +3313,10 @@ pub const RaftNode = struct {
     /// entries are not applied but held (`held_entries`, in order), and
     /// applied after it, a bounded batch per tick. Under `inner_mutex`.
     applies_held: bool = false,
+    /// Backups holding the applies too (`pauseApplies`). Under `inner_mutex`.
+    applies_paused: u32 = 0,
+    /// An entry was applied during the pause for want of memory to hold it.
+    pause_broken: std.atomic.Value(bool) = .init(false),
     held_entries: std.ArrayList(HeldEntry) = .empty,
     held_start: usize = 0,
     /// The snapshot thread's copy and the restore thread's swap of the
@@ -3549,6 +3558,7 @@ pub const RaftNode = struct {
         if (self.snapshot_job_point) |*p| p.deinit();
         self.snapshot_job_point = null;
         self.snapshot_sends.deinit(self.allocator);
+        self.fle_fence.deinit(self.allocator);
         for (self.held_entries.items[self.held_start..]) |h| self.allocator.free(h.data);
         self.held_entries.deinit(self.allocator);
         self.inner.deinit();
@@ -3765,6 +3775,20 @@ pub const RaftNode = struct {
     /// entry, which commits. The entry is this one only while the log holds
     /// `term` at `index` (`entryTerm`).
     pub fn proposeCommandTracked(self: *RaftNode, cmd: Command) !Proposal {
+        return self.proposeCommandFenced(cmd, null);
+    }
+
+    /// Audit GD-2: the point a write to a protected field or label waits for
+    /// before it reads (`fle_log_fence`), or null when this request must not
+    /// wait for `inner_mutex`.
+    pub fn fleBasis(self: *RaftNode) ?fle_log_fence.Basis {
+        if (!self.lockInnerForRequest()) return null;
+        defer self.inner_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        return self.fle_fence.begin(self.inner.current_term, self.inner.log.lastIndex());
+    }
+
+    /// `proposeCommandTracked`, refused when `claim` no longer holds.
+    pub fn proposeCommandFenced(self: *RaftNode, cmd: Command, claim: ?fle_log_fence.Claim) !Proposal {
         // Serialize Command to bytes for the external raft library's propose().
         // Format: 1-byte tag | payload
         // Tags: 0=noop, 1=write, 2=graph_mutation, 3=schema_change,
@@ -3797,7 +3821,9 @@ pub const RaftNode = struct {
         // SONNY-6617: a node whose Raft storage write failed takes no write.
         if (self.stalled_ready != null) return error.RaftStoragePersistFailed;
         if (self.inner.role != .leader) return error.NotLeader;
+        if (claim) |c| try self.fle_fence.check(self.inner.current_term, self.inner.log.lastIndex(), c);
         try self.inner.propose(cmd_bytes);
+        if (claim) |c| self.fle_fence.note(self.allocator, c, self.inner.log.lastIndex());
         const proposal = Proposal{ .index = self.inner.log.lastIndex(), .term = self.inner.log.lastTerm() };
         self.drainReady();
         return proposal;
@@ -4334,7 +4360,7 @@ pub const RaftNode = struct {
         const apply_start = std.Io.Clock.awake.now(apply_io);
         // SONNY-6636 (b): while a snapshot copies the state machine, and
         // until what it held back is applied, entries are held in order.
-        if (self.applies_held or self.heldCount() > 0) {
+        if (self.appliesStopped() or self.heldCount() > 0) {
             self.holdEntries(rd.committed_entries);
         } else {
             for (rd.committed_entries) |entry| self.applyEntry(entry.index, entry.kind, entry.data);
@@ -4347,11 +4373,50 @@ pub const RaftNode = struct {
         self.inner.advanceApply() catch |err| {
             log.warn("raft advance error", &.{Attr.string("error", @errorName(err))});
         };
-        if (!self.applies_held and self.heldCount() == 0) self.sm_applied = @max(self.sm_applied, self.inner.log.applied);
+        if (!self.appliesStopped() and self.heldCount() == 0) self.sm_applied = @max(self.sm_applied, self.inner.log.applied);
         @atomicStore(u64, &self.applied_index, self.sm_applied, .release);
     }
 
     const HeldEntry = struct { index: u64, kind: raft_lib.EntryKind, data: []u8 };
+
+    fn appliesStopped(self: *const RaftNode) bool {
+        return self.applies_held or self.applies_paused > 0;
+    }
+
+    // CANARY: REQ=REQ-AUDIT-BACKUP-RAFT-PAUSE; FEATURE="Backup Restore"; ASPECT=AppliesHeldOffMutex; STATUS=TESTED; TEST=tests/test_audit_backup_consistency.zig; OWNER=distributed; UPDATED=2026-12-22
+    /// Hold committed entries back, as for a snapshot, while a backup copies
+    /// the store: an apply would wait for the copy under `inner_mutex`, and
+    /// with it the node's heartbeats. Also excludes a snapshot being taken or
+    /// restored. False when either is busy past `deadline_ns`
+    /// (`poll_lock.now`); otherwise `resumeApplies` ends it.
+    pub fn pauseApplies(self: *RaftNode, deadline_ns: u64) bool {
+        if (!poll_lock.mutex(&self.state_machine_io_mutex, deadline_ns)) return false;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (!poll_lock.mutex(&self.inner_mutex, deadline_ns)) {
+            self.state_machine_io_mutex.unlock(io);
+            return false;
+        }
+        self.applies_paused += 1;
+        self.pause_broken.store(false, .release);
+        self.inner_mutex.unlock(io);
+        return true;
+    }
+
+    /// Whether every entry committed since `pauseApplies` was held back. A
+    /// backup whose pause was broken is not used.
+    pub fn pauseHeld(self: *const RaftNode) bool {
+        return !self.pause_broken.load(.acquire);
+    }
+
+    /// The held entries are applied from the next tick on, a bounded batch
+    /// each.
+    pub fn resumeApplies(self: *RaftNode) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.inner_mutex.lockUncancelable(io);
+        self.applies_paused -= 1;
+        self.inner_mutex.unlock(io);
+        self.state_machine_io_mutex.unlock(io);
+    }
 
     fn heldCount(self: *const RaftNode) usize {
         return self.held_entries.items.len - self.held_start;
@@ -4403,8 +4468,9 @@ pub const RaftNode = struct {
                 break :blk true;
             };
             if (copied) continue;
-            log.err("raft: out of memory holding a committed entry during a snapshot; applying it now and dropping the snapshot", &.{Attr.uint("entry_index", entry.index)});
+            log.err("raft: out of memory holding a committed entry during a snapshot or a backup; applying it now and dropping the snapshot or backup", &.{Attr.uint("entry_index", entry.index)});
             self.snapshot_job_spoiled = true;
+            if (self.applies_paused > 0) self.pause_broken.store(true, .release);
             self.applyHeldUpTo(std.math.maxInt(u64));
             self.applyEntry(entry.index, entry.kind, entry.data);
         }
@@ -4414,7 +4480,7 @@ pub const RaftNode = struct {
     /// `SnapshotPolicy.apply_budget_ns` (at least one), once the snapshot no
     /// longer holds them. Under `inner_mutex`.
     fn applyHeld(self: *RaftNode) void {
-        if (self.applies_held or self.heldCount() == 0) return;
+        if (self.appliesStopped() or self.heldCount() == 0) return;
         self.applyHeldUpTo(self.snapshot_policy.apply_budget_ns);
     }
 
@@ -4492,7 +4558,7 @@ pub const RaftNode = struct {
     fn maybeStartSnapshot(self: *RaftNode) void {
         if (self.snapshot_create_callback == null or !self.snapshot_policy.enabled()) return;
         if (self.snapshotInProgress() or self.stalled_ready != null) return;
-        if (self.applies_held or self.heldCount() > 0 or self.snapshot_retry_wait > 0) return;
+        if (self.appliesStopped() or self.heldCount() > 0 or self.snapshot_retry_wait > 0) return;
         const index = self.sm_applied;
         if (index != self.inner.log.applied) return;
         const since = index -| self.inner.log.snapshot_index;

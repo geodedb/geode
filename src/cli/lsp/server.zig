@@ -11,6 +11,7 @@ const features = @import("features.zig");
 const json_helpers = @import("json_helpers.zig");
 const auth_mod = @import("auth.zig");
 const schema_provider_mod = @import("schema_provider.zig");
+pub const session_watch = @import("session_watch.zig");
 
 /// LSP-F-02/#770: per-document AST cache. `pub` so the out-of-tree
 /// regression (tests/test_lsp_ast_cache.zig, which roots an `lsp_server`
@@ -653,7 +654,7 @@ pub const AnsweredRing = struct {
 /// F-01: portable monotonic-ish nanos (Zig 0.16 removed
 /// `std.time.nanoTimestamp`). Returns ns since some unspecified
 /// reference; only deltas are meaningful.
-fn lspMonoNanos() i128 {
+pub fn lspMonoNanos() i128 {
     var ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
     if (comptime @import("builtin").os.tag == .linux) {
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
@@ -741,6 +742,9 @@ pub const Server = struct {
     /// In Task 12 this is wired to a `error.MissingToken` short-circuit
     /// because the `--no-auth` binding logic itself lands in Task 13.
     allow_unauth: bool = false,
+
+    /// SI-7: the listener's watch over this session (`geode serve` only).
+    watch: ?*session_watch.Watch = null,
 
     /// Verified-on-`initialize` session state. `null` until the client
     /// completes the auth handshake; non-null + `verified=true` is
@@ -834,6 +838,8 @@ pub const Server = struct {
 
     pub fn deinit(self: *Server) void {
         if (self.debounce_state_initialized) {
+            var keys = self.debounce_state.keyIterator();
+            while (keys.next()) |key| self.allocator.free(key.*);
             self.debounce_state.deinit();
         }
         // LSP-F-02: clear the thread's active-cache pointer if it still
@@ -874,10 +880,19 @@ pub const Server = struct {
     /// when to actually send.
     pub fn markDocumentDirty(self: *Server, uri: []const u8) void {
         const now = lspMonoNanos();
-        // Use the document's own URI slice as the key — it's stable
-        // for the document's lifetime.
-        const key = if (self.documents.get(uri)) |doc| doc.uri else uri;
-        self.debounce_state.put(key, .{ .last_change_at_ns = now, .pending = true }) catch {};
+        const state = DebounceState{ .last_change_at_ns = now, .pending = true };
+        if (self.debounce_state.getPtr(uri)) |existing| {
+            existing.* = state;
+            return;
+        }
+        // The map owns its keys: the document's URI is freed by didClose.
+        const key = self.allocator.dupe(u8, uri) catch return;
+        self.debounce_state.put(key, state) catch self.allocator.free(key);
+    }
+
+    fn forgetDebounce(self: *Server, uri: []const u8) void {
+        const removed = self.debounce_state.fetchRemove(uri) orelse return;
+        self.allocator.free(removed.key);
     }
 
     /// F-01: returns true if `uri` has unflushed diagnostics pending.
@@ -898,15 +913,19 @@ pub const Server = struct {
     /// didChange. `now_ns` is supplied by callers (tests, run-loop) to
     /// keep the function deterministic.
     pub fn flushPendingDiagnostics(self: *Server, now_ns: i128) !void {
+        // A removal ends the iteration, so each flush starts a new one.
+        while (self.nextDueDebounce(now_ns)) |uri| {
+            self.sendDiagnostics(uri) catch {};
+            self.forgetDebounce(uri);
+        }
+    }
+
+    fn nextDueDebounce(self: *Server, now_ns: i128) ?[]const u8 {
         var it = self.debounce_state.iterator();
         while (it.next()) |entry| {
-            const st = entry.value_ptr.*;
-            if (!st.pending) continue;
-            if (now_ns - st.last_change_at_ns < DEBOUNCE_NS) continue;
-            // Window elapsed — flush.
-            self.sendDiagnostics(entry.key_ptr.*) catch {};
-            entry.value_ptr.pending = false;
+            if (now_ns - entry.value_ptr.last_change_at_ns >= DEBOUNCE_NS) return entry.key_ptr.*;
         }
+        return null;
     }
 
     pub fn run(self: *Server) !void {
@@ -924,6 +943,7 @@ pub const Server = struct {
                     self.transport.logMessage("ERROR", "Connection lost");
                     break;
                 }
+                if (self.watch != null and self.auth == null) break; // SI-7
                 // Log other errors but don't spam
                 if (std.fmt.allocPrint(self.allocator, "Read error: {}", .{err})) |error_msg| {
                     defer self.allocator.free(error_msg);
@@ -941,6 +961,13 @@ pub const Server = struct {
                 defer self.allocator.free(error_msg);
                 self.transport.logMessage("ERROR", error_msg);
             };
+            // AZ-01: a session that ended publishes nothing more.
+            if (self.shutdown_requested) break;
+
+            if (self.watch) |w| {
+                w.messageDone(@intCast(@divTrunc(lspMonoNanos(), std.time.ns_per_ms)), self.auth != null);
+                if (self.auth != null and self.transport == .tcp) self.transport.tcp.max_message = transport.MAX_LSP_MESSAGE;
+            }
 
             // F-01: after handling each message, flush any pending
             // diagnostics whose debounce window has elapsed. Naturally
@@ -1009,8 +1036,7 @@ pub const Server = struct {
         const doc = self.documents.get(uri) orelse return byte_char;
         const line_u32 = std.math.cast(u32, line) orelse return byte_char;
         const byte_u32 = std.math.cast(u32, byte_char) orelse return byte_char;
-        const line_text = doc.getLineContent(line_u32) orelse return byte_char;
-        return document.byteColumnToCodeUnits(line_text, byte_u32, self.position_encoding);
+        return doc.codeUnitColumn(line_u32, byte_u32, self.position_encoding) orelse byte_char;
     }
 
     /// LSP-SEC-004: shared safe extractor for textDocument-only requests.
@@ -1164,6 +1190,7 @@ pub const Server = struct {
                 return;
             },
             .envelope => |env| {
+                if (try self.endStaleSession(env.id)) return;
                 if (env.id) |id| {
                     try self.handleRequest(env.method, id, env.params);
                 } else {
@@ -1171,6 +1198,24 @@ pub const Server = struct {
                 }
             },
         }
+    }
+
+    // CANARY: REQ=REQ-AUDIT-AZ-01-LSP-SESSION; FEATURE="Embedded LSP"; ASPECT=StaleLoginEnds; STATUS=TESTED; TEST=tests/test_audit_access.zig; OWNER=lsp; UPDATED=2026-12-22
+    /// AZ-01: whether this message was refused because the session's login is
+    /// not good any more (the session ends) or could not be checked (the
+    /// client may ask again). The login used to last as long as the socket.
+    fn endStaleSession(self: *Server, id: ?std.json.Value) !bool {
+        const auth = self.auth orelse return false;
+        const v = self.verifier orelse return false;
+        const check = v.sessionCurrentFn orelse return false;
+        const current = check(v.ctx, auth.tenant_id) catch {
+            if (id) |i| try self.sendError(i, -32603, "the session's login could not be checked");
+            return true;
+        };
+        if (current) return false;
+        self.shutdown_requested = true;
+        if (id) |i| try self.sendError(i, -32002, "session invalidated due to credential or role change");
+        return true;
     }
 
     /// Task 12: the four methods that are allowed before the LSP session
@@ -1427,10 +1472,26 @@ pub const Server = struct {
             return e;
         };
 
+        // CANARY: REQ=REQ-GAP-0818-LSP-TENANT-BINDING; FEATURE="TenantBinding"; ASPECT=LspInitialize; STATUS=TESTED; TEST=tests/test_audit_access.zig; OWNER=security; UPDATED=2026-12-22
+        // GAP-0818: the tenant is the server's decision, as at HELLO: the
+        // claim was taken as sent, so any login could list another tenant's
+        // labels and property names.
+        const bound = geode.tenant_binding.bindSessionTenant(self.allocator, .{
+            .principal = state.user,
+            .is_admin = state.role == .Admin,
+            .claimed = state.tenant_id,
+        }) catch |e| {
+            state.deinit(self.allocator);
+            return if (e == error.OutOfMemory) auth_mod.AuthError.OutOfMemory else auth_mod.AuthError.TenantRefused;
+        };
+        if (state.tenant_id) |claimed| self.allocator.free(claimed);
+        state.tenant_id = bound;
+
         // Ownership transfers to publishVerifiedState — it deinits on
         // its own error path. On success the state lives on as
         // Server.auth.
         try self.publishVerifiedState(state);
+        self.schema.?.ctx.account_id = state.account_id;
         // SONNY-6589 (3): an authenticated principal sees a graph's schema
         // only when it may bind and read the graph (schema_introspection).
         self.schema.?.ctx.authenticated = true;
@@ -1603,6 +1664,7 @@ pub const Server = struct {
             auth_mod.AuthError.ExpiredToken => "expired auth token",
             auth_mod.AuthError.BadFormat => "malformed initializationOptions.geode block",
             auth_mod.AuthError.OutOfMemory => "out of memory",
+            auth_mod.AuthError.TenantRefused => geode.tenant_binding.refusalMessage(error.TenantBindingRefused),
             auth_mod.AuthError.AuthUnavailable => "authentication temporarily unavailable: the token could not be checked (a server-side error, not an invalid token); retry",
         };
         // SONNY-6600: a check that could not run is a server-side error
@@ -1804,13 +1866,14 @@ pub const Server = struct {
         }
     }
 
-    fn handleDidClose(self: *Server, params: ?std.json.Value) !void {
+    pub fn handleDidClose(self: *Server, params: ?std.json.Value) !void {
         const p = params orelse return;
         // LSP-SEC-004: structured access, returns InvalidParams on bad shape.
         const text_document = try json_helpers.getObject(p, "textDocument");
         const uri = try json_helpers.getString(text_document, "uri");
 
         self.documents.close(uri);
+        self.forgetDebounce(uri);
         // LSP-F-02: free the closed document's cached AST.
         self.ast_cache.invalidate(uri);
     }

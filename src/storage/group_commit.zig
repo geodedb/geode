@@ -29,6 +29,8 @@ const fle_integration = @import("../fle_integration.zig");
 const graph_storage_adapter = @import("graph_storage_adapter.zig");
 const graph_storage = @import("graph_storage");
 const pooled = @import("transport/thread_pool");
+const request_check = @import("../security/request_check.zig");
+const write_fence = @import("../security/write_fence.zig");
 
 const StorageAdapter = graph_storage_adapter.StorageAdapter;
 const PropKV = StorageAdapter.PropKV;
@@ -373,6 +375,9 @@ test "edgeTupleShardKey distinct tuples spread across shards" {
 pub const ApplyResult = struct {
     node_or_edge_id: u64 = 0,
     err: ?anyerror = null,
+    /// C-1: the submitting request's check; it waits for `done`, so the check
+    /// outlives the apply.
+    check: ?*request_check.Check = null,
     /// Task 4 (geode-vectorization-and-reranking A4b §6, review Finding 1):
     /// true when the op actually changed data (fresh insert, or an on-match
     /// `SET` apply) — mirrors `graph_storage_adapter.StorageAdapter.MergeResult.wrote`
@@ -387,6 +392,9 @@ pub const ApplyResult = struct {
     created: bool = false,
     /// CLOCK_MONOTONIC timestamp set immediately before queue insertion.
     enqueued_ns: u64 = 0,
+    /// GAP-0959: the graph whose reads the submitter keeps out from
+    /// `submitNoWait` until `awaitOp`.
+    gated: ?*graph_storage_adapter.ManagedGraph = null,
     /// 0 = pending, 1 = done.  Waited on by submitter via `futexWait`.
     done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 };
@@ -541,6 +549,11 @@ pub const ShardedCoordinator = struct {
     /// On the SourceNodeNotFound early-out the op is completed in place
     /// (done=1, no error) exactly as the original `submit()` did; a later
     /// `awaitOp` on it returns 0 immediately.
+    ///
+    /// GAP-0959: the caller's thread waits here for the materialized reads
+    /// that run, once for all the ops it has under way, so a wait given up
+    /// (`GraphWriteLockTimeout`, `WriteQueryCancelled`) leaves none of them
+    /// written. The same thread calls `awaitOp`.
     pub fn submitNoWait(self: *ShardedCoordinator, op: *ApplyOp) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         const collect_phase_metrics = phaseMetricsEnabled();
@@ -553,6 +566,7 @@ pub const ShardedCoordinator = struct {
         // slice is borrowed (not duped): the caller blocks (via awaitOp) until
         // the worker wakes it, so the captured tenant outlives the apply —
         // identical ownership to the borrowed `labels`/`props` on the op.
+        op.resultPtr().check = request_check.current();
         const request_tenant = fle_integration.tenantPreferringActiveContext();
         switch (op.*) {
             .bulk_insert_node => |*p| p.tenant = request_tenant,
@@ -623,6 +637,10 @@ pub const ShardedCoordinator = struct {
         };
         const s = &self.shards[shard_idx];
 
+        const gated = try self.adapter.enterBulkWrite(self.graph_name);
+        errdefer if (gated) |mg| self.adapter.leaveBulkWrite(mg);
+        op.resultPtr().gated = gated;
+
         const enqueue_start_ns = if (collect_phase_metrics) monoNanosNow() else 0;
         s.queue_mutex.lockUncancelable(io);
         s.queue.pushBack(self.allocator, op) catch |err| {
@@ -654,6 +672,8 @@ pub const ShardedCoordinator = struct {
         while (result.done.load(.acquire) == 0) {
             std.Io.futexWaitUncancelable(io, u32, &result.done.raw, 0);
         }
+        if (result.gated) |mg| self.adapter.leaveBulkWrite(mg);
+        result.gated = null;
         if (collect_phase_metrics) {
             const wait_done_ns = monoNanosNow();
             recordDuration(&self.submit_wait_ns_total, &self.submit_wait_max_ns, wait_done_ns -| wait_start_ns);
@@ -689,7 +709,7 @@ pub const ShardedCoordinator = struct {
         // these counters for an existing coordinator appended duplicate registry
         // entries and allocated under the runtime-metrics mutex on every MERGE.
         if (self.metrics_registered.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) return;
-        // error-policy: A (whole block) — metric registration is best-effort
+        // error-policy: A (26 places) — metric registration is best-effort
         // observability; duplicate-name or OOM failures must never block the
         // commit pipeline.
         reg.register("coord_apply_batches_total", &self.apply_batches_total) catch {};
@@ -783,6 +803,16 @@ pub const ShardedCoordinator = struct {
         }
     }
 
+    /// May the request of `op` still make it? Its error says if not.
+    fn mayGoOn(op: *ApplyOp) bool {
+        const res = op.resultPtr();
+        if (res.check) |check| check.ask(.if_changed) catch |err| {
+            res.err = err;
+            return false;
+        };
+        return true;
+    }
+
     fn applyShardBatch(self: *ShardedCoordinator, shard_idx: usize, batch: []*ApplyOp) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         const collect_phase_metrics = phaseMetricsEnabled();
@@ -831,16 +861,20 @@ pub const ShardedCoordinator = struct {
         // (`StorageAdapter.enterBatchTxn`): the writer's engine transactions
         // would overlap it, and recovery could lose committed writes
         // (SONNY-2978). The batches of the 16 shard workers stay concurrent.
-        if (pinned_graph) |mg| self.adapter.enterBatchTxn(mg);
-        var in_batch_txn = pinned_graph != null;
+        const refused: ?anyerror = if (pinned_graph) |mg| (if (self.adapter.enterBatchTxn(mg)) |_| null else |err| err) else null;
+        var in_batch_txn = pinned_graph != null and refused == null;
         defer if (in_batch_txn) self.adapter.leaveBatchTxn(pinned_graph.?);
         // SONNY-3033: the graph is gone (never there, or dropped while this
         // batch waited): every op fails, and nothing is applied, since the
         // ops' own lookups would create it again. Inside the gate no DROP
         // GRAPH can complete until the batch is over.
-        const graph_gone = if (pinned_graph) |mg| mg.isDropped() else !is_default_graph;
+        if (shard_idx % 2 == 1) request_check.testPause("batch-shard");
+        // C-1: the ops ask below, each right before it is applied. A change of
+        // the account waits until this batch is stored.
+        const fence = write_fence.enter();
+        const graph_gone = if (pinned_graph) |mg| refused != null or mg.isDropped() else !is_default_graph;
         if (graph_gone) {
-            for (batch) |op| op.resultPtr().err = error.GraphNotFound;
+            for (batch) |op| op.resultPtr().err = refused orelse error.GraphNotFound;
         }
 
         // Task 7 (ShardedGraphEngine migration): open a statement txn pinned
@@ -876,8 +910,10 @@ pub const ShardedCoordinator = struct {
         var merge_edge_ops: [max_batch]*ApplyOp = undefined;
         var merge_edge_n: usize = 0;
         for (batch) |op| {
+            if (op.resultPtr().err != null) continue;
             switch (op.*) {
                 .bulk_merge_edge => |p| {
+                    if (!mayGoOn(op)) continue;
                     merge_edge_buf[merge_edge_n] = .{
                         .source_id = p.source_id,
                         .target_id = p.target_id,
@@ -913,6 +949,9 @@ pub const ShardedCoordinator = struct {
         const ops_loop_start_ns = if (collect_phase_metrics) monoNanosNow() else 0;
         for (if (graph_gone) batch[0..0] else batch) |op| {
             const res = op.resultPtr();
+            if (res.err != null) continue;
+            request_check.testPause("batch-op");
+            if (op.* != .bulk_merge_edge and !mayGoOn(op)) continue;
             switch (op.*) {
                 // PHASE 4: applied above in the batched merge-edge pass.
                 .bulk_merge_edge => {},
@@ -1026,6 +1065,11 @@ pub const ShardedCoordinator = struct {
         // entire batch for this shard.  On commit failure, propagate the error
         // to any ops that did not already carry a per-op error.
         const commit_start_ns = if (collect_phase_metrics) monoNanosNow() else 0;
+        if (comptime request_check.pause_hook_available) for (batch) |op| {
+            if (op.resultPtr().err != null) continue;
+            request_check.testPause("batch-commit");
+            break;
+        };
         if (have_txn) {
             if (stmt_txn.commit()) |_| {} else |e| {
                 for (batch) |op| {
@@ -1034,6 +1078,7 @@ pub const ShardedCoordinator = struct {
                 }
             }
         }
+        fence.leave();
         // SONNY-3029: the transaction is over; writers may take the lock.
         if (in_batch_txn) {
             self.adapter.leaveBatchTxn(pinned_graph.?);

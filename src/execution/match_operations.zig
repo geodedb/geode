@@ -108,7 +108,7 @@ pub fn resetReturnOverBindingsTotal() void {
     g_return_over_bindings_total.store(0, .monotonic);
 }
 
-const match_log = std.log.scoped(.match_ops);
+const scan_warning = @import("scan_warning.zig");
 // GAP (write-path OOM, 2026-07-04): working-set budget for write-carrying
 // legacy scans. `write_budget.check()` is a no-op unless the dispatcher
 // installed a scope (write-carrying MATCH shapes only), so read queries pay a
@@ -520,7 +520,7 @@ pub const HopScope = struct {
         return .{ .ctx = self, .allowFn = stepAllowedErased };
     }
 
-    fn stepAllowedErased(ctx: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) bool {
+    fn stepAllowedErased(ctx: *anyopaque, store: *graph_store.GraphStore, edge: *const graph_store.Edge, next_node_id: u64) anyerror!bool {
         const self: *HopScope = @ptrCast(@alignCast(ctx));
         return self.stepAllowed(store, edge, next_node_id);
     }
@@ -915,6 +915,8 @@ fn fastPathClause(comptime field: []const u8) FastPathClause {
         "detach_delete",
         // SONNY-2698: which stage `group_by` and `having` belong to.
         "return_grouping",
+        // A LET's own part, with no MATCH.
+            "let_definitions",
     };
     inline for (declines) |name| {
         if (comptime std.mem.eql(u8, name, field)) return .declines;
@@ -1185,7 +1187,7 @@ pub fn countNodesFastPath(
         break :blk fallback_read_view.getReadStore();
     };
     const n: usize = if (plan.label) |label|
-        store.countNodesByLabel(filter_graph, label, filter_tenant)
+        try store.countNodesByLabelForTenant(filter_graph, label, filter_tenant)
     else
         try store.countNodesForGraph(filter_graph, filter_tenant);
 
@@ -1195,16 +1197,16 @@ pub fn countNodesFastPath(
     return try buildCountFastPathResult(allocator, plan.column_name, n);
 }
 
-// CANARY: REQ=REQ-QUIC-HC-146; FEATURE="QUIC High-Concurrency Reads"; ASPECT=GraphLockFreeLabelCount; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=execution; UPDATED=2026-05-28
+// CANARY: REQ=REQ-QUIC-HC-146; FEATURE="QUIC High-Concurrency Reads"; ASPECT=LabelRefcountCount; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=execution; UPDATED=2026-05-28
 /// Narrow count-only fast path for the QUIC handler's hot read shape.
 ///
 /// The general `countNodesFastPath` must be prepared to scan unlabeled nodes or
 /// tenant-filtered label postings, so the transport handler historically took a
 /// graph SHARED lock before calling it. The common high-concurrency query,
 /// `MATCH (n:<Label>) RETURN count(n)`, can be answered from GraphStore's
-/// maintained graph+label refcount under its own short mutex. That avoids
-/// thousands of graph-rwlock acquisitions during mixed read/write fan-out while
-/// preserving the locked fallback for every broader shape.
+/// maintained graph+label refcount under its own short mutex. The counter moves
+/// while a statement runs, so the caller holds the graph (GAP-0959,
+/// `server/read_regime.zig`).
 pub fn countNodesLabelRefcountFastPath(
     allocator: std.mem.Allocator,
     q: ast.Query,
@@ -2345,7 +2347,7 @@ pub fn pointWriteFastPath(
     }
     for (q.remove_clauses) |rc| {
         const pa = rc.Property; // gated above
-        property_mutation.removeNodeProperty(store, node_ptr, pa.property);
+        try property_mutation.removeNodeProperty(store, node_ptr, pa.property);
     }
 
     // --- Build the result exactly like the legacy loop ---
@@ -4830,7 +4832,7 @@ pub fn executeMultiNodeMatch(allocator: std.mem.Allocator, q: ast.Query, param_n
             // No labels - graph-scoped scan (PERF-B, issue #811).
             // GAP-0522: Diagnostic warning for full-scan multi-node MATCH.
             _ = g_full_scan_count.fetchAdd(1, .monotonic);
-            match_log.warn("multi-node MATCH graph-scoped scan: no labels specified on node pattern", .{});
+            scan_warning.unlabelled(.multi_node);
             var node_iter = store.iterateNodesInGraph(filter_graph);
             while (try node_iter.next()) |node| {
                 if (!passesTenantFilter(node.*, filter_tenant)) continue;
@@ -6631,7 +6633,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
             // narrowing, but per-row graph_name eql is gone.
             // GAP-0522: Diagnostic warning for full-scan relationship MATCH.
             _ = g_full_scan_count.fetchAdd(1, .monotonic);
-            match_log.warn("relationship MATCH graph-scoped scan: no labels or relationship type specified", .{});
+            scan_warning.unlabelled(.relationship);
             var node_iter = store.iterateNodesInGraph(filter_graph);
             while (try node_iter.next()) |left_node| {
                 if (!passesTenantFilter(left_node.*, filter_tenant)) continue;
@@ -6711,7 +6713,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
             // PERF-B (issue #811): graph-scoped scan replaces full-store scan.
             // GAP-0522: Diagnostic warning for simple node-pattern MATCH.
             _ = g_full_scan_count.fetchAdd(1, .monotonic);
-            match_log.warn("simple node-pattern MATCH graph-scoped scan: no labels specified", .{});
+            scan_warning.unlabelled(.simple);
             var node_iter = store.iterateNodesInGraph(filter_graph);
             while (try node_iter.next()) |node| {
                 if (!passesTenantFilter(node.*, filter_tenant)) continue;
@@ -7032,7 +7034,7 @@ fn executeMultiChainRelationshipMatch(allocator: std.mem.Allocator, q_in: ast.Qu
             switch (remove_clause) {
                 .Property => |prop| {
                     if (binding.vars.get(prop.object)) |target_node| {
-                        property_mutation.removeNodeProperty(store, target_node, prop.property);
+                        try property_mutation.removeNodeProperty(store, target_node, prop.property);
                     } else if (binding.edge_vars.get(prop.object)) |target_edge| {
                         property_mutation.removeEdgeProperty(store, target_edge, prop.property);
                     }
@@ -7728,7 +7730,7 @@ fn applyPathEndWrites(
     for (remove_clauses) |rc| {
         switch (rc) {
             .Property => |prop| if (pathEnd(prop.object, left, right, left_var, right_var)) |node| {
-                property_mutation.removeNodeProperty(store, node, prop.property);
+                try property_mutation.removeNodeProperty(store, node, prop.property);
             },
             .Labels => |lr| if (pathEnd(lr.node, left, right, left_var, right_var)) |node| {
                 for (lr.labels) |label| try property_mutation.removeNodeLabel(store, node.id, label);
@@ -8071,11 +8073,11 @@ fn executeSingleHopEdgeTraversal(
                             property_mutation.removeEdgeProperty(store, edge_ptr, prop.property);
                         } else if (left_node_var != null and std.mem.eql(u8, prop.object, left_node_var.?)) {
                             if (try store.nodes.getOrHydratePtr(left_node.id)) |node_ptr| {
-                                property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                             }
                         } else if (right_node_var != null and std.mem.eql(u8, prop.object, right_node_var.?)) {
                             if (try store.nodes.getOrHydratePtr(right_node_ptr.id)) |node_ptr| {
-                                property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                             }
                         }
                     },
@@ -8784,6 +8786,7 @@ pub fn applySetRemoveOverRows(
     var written: WrittenElements = .{};
     defer written.deinit(allocator);
     const store = graph_store.getWritableGlobalStore(allocator);
+    for (set_clauses) |sc| try queueRebuildsForSet(allocator, store, sc, rows.*);
     // One clause's values, evaluated before any of its assignments.
     var values: std.ArrayList(Value) = .empty;
     defer values.deinit(allocator);
@@ -8842,7 +8845,7 @@ pub fn applySetRemoveOverRows(
                 .Node => |node| switch (rc) {
                     .Property => |prop| {
                         const node_ptr = (try store.nodes.getOrHydratePtr(node.id)) orelse return error.NodeNotFound;
-                        property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                        try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                     },
                     .Labels => |lr| for (lr.labels) |label| try property_mutation.removeNodeLabel(store, node.id, label),
                 },
@@ -8863,6 +8866,47 @@ pub fn applySetRemoveOverRows(
     for (rows.rows) |row| {
         for (row) |*cell| try written.refresh(allocator, rows, cell);
     }
+}
+
+/// `property_mutation.queueRebuildForOverwrites` for one SET clause: per label,
+/// the nodes that have the property it writes.
+fn queueRebuildsForSet(allocator: std.mem.Allocator, store: *graph_store.GraphStore, clause: ast.SetClause, rows: ExecutionResult) !void {
+    const manager = @import("../index/index_manager.zig").getGlobalIndexManager() orelse return;
+    const property: ?[]const u8 = switch (clause) {
+        .Property => |p| p.target.property,
+        .AllProperties => null,
+        .Labels => return,
+    };
+    const column = columnIndex(rows.columns, setTarget(clause)).?;
+    const Key = struct { graph: []const u8, label: []const u8 };
+    const Seen = std.AutoHashMapUnmanaged(u64, void);
+    var keys: std.ArrayList(Key) = .empty;
+    defer keys.deinit(allocator);
+    var nodes: std.ArrayList(Seen) = .empty;
+    defer {
+        for (nodes.items) |*n| n.deinit(allocator);
+        nodes.deinit(allocator);
+    }
+    for (rows.rows) |row| {
+        const node = switch (row[column]) {
+            .Node => |n| n,
+            else => continue,
+        };
+        if (property) |p| if (!node.properties.contains(p)) continue;
+        for (node.labels) |label| {
+            const i = for (keys.items, 0..) |k, i| {
+                if (std.mem.eql(u8, k.label, label) and std.mem.eql(u8, k.graph, node.graph_name)) break i;
+            } else blk: {
+                if (!manager.hasAdvancedIndexForLabel(label)) continue;
+                try nodes.ensureUnusedCapacity(allocator, 1);
+                try keys.append(allocator, .{ .graph = node.graph_name, .label = label });
+                nodes.appendAssumeCapacity(.empty);
+                break :blk keys.items.len - 1;
+            };
+            try nodes.items[i].put(allocator, node.id, {});
+        }
+    }
+    for (keys.items, nodes.items) |k, n| property_mutation.queueRebuildForOverwrites(store, k.graph, k.label, property, n.count());
 }
 
 /// SONNY-3039: the nodes and edges the write step has written, so the rows
@@ -10370,7 +10414,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                         .Property => |prop| {
                             if (std.mem.eql(u8, prop.object, match_variable orelse "")) {
                                 if (try store.nodes.getOrHydratePtr(node.id)) |node_ptr| {
-                                    property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                    try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                                 }
                             }
                         },
@@ -10901,7 +10945,7 @@ pub fn executeMatchQueryImpl(allocator: std.mem.Allocator, q: ast.Query, param_n
                                 // (post-warm-reopen) nodes. Safe: REMOVE runs on the
                                 // write path (per-graph EXCLUSIVE lock).
                                 if (try store.nodes.getOrHydratePtr(node.id)) |node_ptr| {
-                                    property_mutation.removeNodeProperty(store, node_ptr, prop.property);
+                                    try property_mutation.removeNodeProperty(store, node_ptr, prop.property);
                                 }
                             }
                         },

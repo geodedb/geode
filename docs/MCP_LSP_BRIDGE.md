@@ -159,10 +159,9 @@ tenant-scoped SchemaProvider, and `Server.publishVerifiedState()`
 refuses to build tenant-carrying session state for an unverified
 principal. Pinned by `zig build test-gap0818-gate`. The bridge tools
 themselves remain static (no SchemaProvider, no store) and the MCP
-Principal is derived with `tenant_id = null` always. The residual —
-verified tenant DERIVATION for authenticated principals (the LSP
-tenant is still client-asserted) — keeps the operator action above in
-force.
+Principal is derived with `tenant_id = null` always. The co-hosted TCP
+LSP binds an authenticated principal's tenant as HELLO does (see
+[LSP_IMPLEMENTATION.md](LSP_IMPLEMENTATION.md#authentication--caller-identity-posture-gap-0818)).
 
 ## Verification
 

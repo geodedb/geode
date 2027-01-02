@@ -143,6 +143,27 @@ test "SONNY-6313: EXPLAIN POLICY reports a graph-scoped DENY READ on the session
     try wd.expectRuns(ga, on_g2, "MATCH (n) RETURN n");
     try expectReported(ga, on_g2, "MATCH (n) RETURN n", "match_", "graph:g2", true);
     try expectAllAllowed(ga, on_g2, "MATCH (n) RETURN n");
+
+    // On the default graph, which every user may bind, the read gate alone
+    // decides.
+    const on_default = try w.session("rita", .ReadWrite, null);
+    try wd.expectRuns(ga, on_default, "MATCH (n) RETURN n");
+    try w.policy("no_reads_default", "default", &read, .deny);
+    try wd.expectDenied(ga, on_default, "MATCH (n) RETURN n");
+    try expectReported(ga, on_default, "MATCH (n) RETURN n", "match_", "graph:default", false);
+}
+
+test "EXPLAIN POLICY reports the bind check that refuses a statement on the session's graph" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const ga = w.ga();
+    // The policy lets nora read g1, not bind it.
+    try w.policy("reads_g1", "g1", &read, .allow);
+    const on_g1 = try w.session("nora", .None, "g1");
+    try wd.expectDenied(ga, on_g1, "MATCH (n) RETURN n");
+    try expectReported(ga, on_g1, "MATCH (n) RETURN n", "match_", "graph:g1", true);
+    try expectReported(ga, on_g1, "MATCH (n) RETURN n", "bind_graph", "graph:g1", false);
 }
 
 test "SONNY-6313: EXPLAIN POLICY reports the write gate's per-action decisions (a DENY DELETE refuses DELETE, not CREATE)" {
@@ -168,15 +189,17 @@ test "SONNY-6313: EXPLAIN POLICY reports a graph-scoped allow for a user with no
     try w.init();
     defer w.deinit();
     const ga = w.ga();
-    try w.policy("reads_g1", "g1", &read, .allow);
-
-    const on_g1 = try w.session("nora", .None, "g1");
-    try wd.expectRuns(ga, on_g1, "MATCH (n) RETURN n");
-    try expectReported(ga, on_g1, "MATCH (n) RETURN n", "match_", "graph:g1", true);
+    // On the default graph, which every user may bind: a policy does not let
+    // nora bind g1, so on g1 it would not be what decides.
+    try w.policy("reads_default", "default", &read, .allow);
 
     const on_default = try w.session("nora", .None, null);
-    try wd.expectDenied(ga, on_default, "MATCH (n) RETURN n");
-    try expectReported(ga, on_default, "MATCH (n) RETURN n", "match_", "graph:default", false);
+    try wd.expectRuns(ga, on_default, "MATCH (n) RETURN n");
+    try expectReported(ga, on_default, "MATCH (n) RETURN n", "match_", "graph:default", true);
+
+    const on_g1 = try w.session("nora", .None, "g1");
+    try wd.expectDenied(ga, on_g1, "MATCH (n) RETURN n");
+    try expectReported(ga, on_g1, "MATCH (n) RETURN n", "match_", "graph:g1", false);
 }
 
 /// Whether the write walk (the one derivation behind the lock, the write

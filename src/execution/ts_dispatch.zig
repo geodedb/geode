@@ -44,6 +44,7 @@ const ts = @import("../timeseries/timeseries.zig");
 
 const execution = @import("../execution.zig");
 const cluster_mod = @import("../distributed/cluster.zig");
+const request_check = @import("../security/request_check.zig");
 const execution_helpers = @import("execution_helpers.zig");
 const filterYieldColumns = execution_helpers.filterYieldColumns;
 const ExecutionResult = execution.ExecutionResult;
@@ -183,6 +184,7 @@ fn handleInsert(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure) !Exe
     const pt = ts.Point{ .ts = try literalInt(a[2]), .value = try literalInt(a[3]) };
     const store = try resolveStore();
     store.insertMany(key, &.{pt}) catch return error.Unsupported;
+    request_check.noteLasting();
     const result = try insertedTable(allocator, 1);
     return try maybeYield(allocator, result, call_stmt);
 }
@@ -217,6 +219,7 @@ fn handleInsertMany(allocator: std.mem.Allocator, call_stmt: ast.CallProcedure) 
 
     const store = try resolveStore();
     store.insertMany(key, pts) catch return error.Unsupported;
+    request_check.noteLasting();
 
     const result = try insertedTable(allocator, @intCast(points_list.len));
     return try maybeYield(allocator, result, call_stmt);

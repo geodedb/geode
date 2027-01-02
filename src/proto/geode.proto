@@ -487,6 +487,9 @@ message BeginRequest {
 message BeginResponse {
   string session_id = 1;
   string tx_id = 2;
+  // Why no transaction was begun, with an empty tx_id (25001: one is open;
+  // 25P02: the last one failed and is not ended or not undone yet).
+  Error error = 3;
 }
 message CommitRequest {
   string session_id = 1; // Required for gRPC; ignored for QUIC
@@ -594,6 +597,8 @@ message BackupRequest {
   string backup_type = 1; // "full"
   string session_id = 2;
   bool compress = 3;
+  // Back up damaged graphs too, as they are; the backup fails otherwise.
+  bool allow_damaged = 4;
 }
 message BackupResponse {
   bool success = 1;
@@ -650,7 +655,9 @@ message CancelRequest {
   string session_id = 2;
 }
 message CancelResponse {
-  // True when a matching in-flight stream was found and its cancel flag set.
+  // True when a statement was running on the target stream of the sender's
+  // connection and its cancellation was requested. A statement that never
+  // checks for cancellation still completes.
   bool cancelled = 1;
   string message = 2;
 }

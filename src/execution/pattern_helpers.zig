@@ -11,6 +11,7 @@ const value_types = @import("../value_types.zig");
 const distinct_set = @import("distinct_set.zig");
 const value_utilities = @import("value_utilities.zig");
 const fle_integration = @import("../fle_integration.zig");
+const fle_values = @import("../fle_values.zig");
 const valuesEqual = execution.valuesEqual;
 
 // Local type aliases
@@ -311,25 +312,14 @@ pub fn matchesLabels(node: *graph_store.Node, required_labels: []const []const u
 }
 
 /// SONNY-6335 (3): the record an inline property map is compared against,
-/// for the FLE read policy (`fle_integration.readStoredString`).
-pub const FleOwner = struct {
-    kind: fle_integration.EntityKind,
-    type_name: []const u8,
-    id: u64,
-    tenant: []const u8,
-};
-
-pub fn nodeOwner(node: anytype) FleOwner {
-    return .{ .kind = .node, .type_name = if (node.labels.len > 0) node.labels[0] else "Unknown", .id = node.id, .tenant = node.tenant_id };
-}
-
-pub fn edgeOwner(edge: anytype) FleOwner {
-    return .{ .kind = .edge, .type_name = edge.label, .id = edge.id, .tenant = edge.tenant_id };
-}
+/// for the FLE read policy (`fle_values.read`).
+pub const FleOwner = fle_values.Owner;
+pub const nodeOwner = fle_values.nodeOwner;
+pub const edgeOwner = fle_values.edgeOwner;
 
 // CANARY: REQ=REQ-SONNY-6335-INLINE-MAP-FLE; FEATURE="FieldLevelEncryption"; ASPECT=InlineMapReadsAsWhere; STATUS=TESTED; TEST=tests/test_sonny6335_fle_identity_and_indexes.zig; OWNER=security; UPDATED=2026-11-15
 /// SONNY-6335 (3): a stored property as an inline property map
-/// (`(n:L {p: v})`, `-[:R {p: v}]->`) compares it: a string through the same
+/// (`(n:L {p: v})`, `-[:R {p: v}]->`) compares it: through the same
 /// FLE read policy as `WHERE n.p = v` (`n.p`'s member read), so the two agree.
 /// They did not: the map compared the stored envelope, which matched for no
 /// one, while WHERE matched the plaintext for a role that may read it. A role
@@ -339,10 +329,9 @@ pub fn edgeOwner(edge: anytype) FleOwner {
 /// stored bytes, lock-free. What it decrypts is lent from the statement's
 /// scratch arena.
 pub fn storedValueForMatch(allocator: std.mem.Allocator, owner: FleOwner, key: []const u8, stored: graph_store.PropertyValue) !Value {
-    return switch (stored) {
-        .String => |s| .{ .Str = try fle_integration.readStoredString(value_utilities.lentAllocator(allocator), owner.kind, owner.type_name, key, s, owner.id, owner.tenant) },
-        else => propertyValueToValue(stored),
-    };
+    // Lock-free and copy-free without FLE fields.
+    if (!fle_integration.hasEncryptedFields()) return propertyValueToValue(stored);
+    return fle_values.readValueView(value_utilities.lentAllocator(allocator), owner, key, stored);
 }
 
 /// SONNY-6335 (3): does an inline property map anywhere in `pattern` name a

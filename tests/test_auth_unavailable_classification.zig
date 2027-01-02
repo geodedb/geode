@@ -389,6 +389,23 @@ test "user_storage: the legacy option-returning lookup still yields null for non
     try testing.expect(UserStorageBackend.findUserByUsernameInGraph(&store, "bob") != null);
 }
 
+test "session check: a security store that cannot be read does not end the session" {
+    try requireNoGlobalAdapter();
+    // No adapter and no :User posting: the store cannot say who exists.
+    um.setPersistentUserResolver(.{
+        .lookup_fn = &persistent_auth_resolver.lookupPersistentAuthUser,
+        .has_users_fn = &persistent_auth_resolver.persistentAuthUsersExist,
+        .identity_fn = &persistent_auth_resolver.lookupPersistentIdentity,
+    });
+    defer um.setPersistentUserResolver(null);
+    um.notePersistentAuthMutation();
+    var epoch: u64 = 0;
+    // An answer of `false` says the account is gone, and the handlers close
+    // the session on it.
+    try testing.expectError(error.SecurityStoreUnavailable, um.isSessionAuthCurrentCached("alice", 7, 1, &epoch));
+    try testing.expectEqual(@as(u64, 0), epoch);
+}
+
 // ── End-to-end composition: the storage verdict must reach authenticate() ──
 //
 // The glue below is the EXACT body of the production resolver
@@ -607,6 +624,26 @@ test "persistent resolver still fails closed while ANOTHER thread holds the stor
     );
 
     holder.release.store(true, .release);
+}
+
+// Audit 2026-12-22, SEC-WC review: the periodic chain verification holds the
+// store lock exclusively while it runs. A statement whose session was checked
+// meanwhile was refused with 58000.
+test "persistent resolver waits for a store lock that is let go" {
+    try requireNoGlobalAdapter();
+    try seedGlobalSecurityUser("brieflyheld");
+    var holder = ForeignExclusiveHolder{};
+    const thread = try std.Thread.spawn(.{}, ForeignExclusiveHolder.run, .{&holder});
+    defer thread.join();
+    while (!holder.acquired.load(.acquire)) compat_sleep(200 * std.time.ns_per_us);
+    const releaser = try std.Thread.spawn(.{}, struct {
+        fn run(h: *ForeignExclusiveHolder) void {
+            compat_sleep(300 * std.time.ns_per_ms);
+            h.release.store(true, .release);
+        }
+    }.run, .{&holder});
+    defer releaser.join();
+    try testing.expect((try persistent_auth_resolver.lookupPersistentAuthVersion(null, "brieflyheld")) != null);
 }
 
 test "store-lock hold accounting balances across both modes (ENG-3979)" {

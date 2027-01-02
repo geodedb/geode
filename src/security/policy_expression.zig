@@ -220,6 +220,96 @@ pub fn evaluateTruth(expr: *const CompiledExpression, ctx: PolicyEvalContext) Tr
     return evalPredicate(expr.root, ctx);
 }
 
+// CANARY: REQ=REQ-AUDIT-ACCESS-GONE-NAMES; FEATURE="GPS Expression Compilation"; ASPECT=WithoutName; STATUS=TESTED; TEST=tests/test_audit_access_records_unit.zig; OWNER=security; UPDATED=2026-12-22
+/// A user, graph or tenant that no longer exists. A later one of its name is
+/// not it.
+pub const Gone = union(enum) { user: []const u8, graph: []const u8, tenant: []const u8 };
+
+pub const WithoutName = union(enum) {
+    /// The expression does not compare with the name.
+    same,
+    /// Without it, the expression can never hold.
+    never,
+    /// The expression without it (the caller frees it).
+    source: []u8,
+};
+
+/// `source` with every `current_user() = '<name>'` (or `current_graph()`,
+/// `current_tenant()`) of
+/// `gone` taken as false. `error.InvalidExpression` when it does not compile.
+pub fn withoutName(allocator: std.mem.Allocator, source: []const u8, gone: Gone) !WithoutName {
+    var expr = try compileExpression(allocator, source);
+    defer expr.deinit();
+    if (!names(expr.root, gone)) return .same;
+    const rest = try simplify(expr.arena.allocator(), expr.root, gone) orelse return .never;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    print(&out.writer, rest, " ") catch return error.OutOfMemory;
+    if (out.written().len > source.len) {
+        // A stored expression has a length limit; the source kept to it.
+        out.clearRetainingCapacity();
+        print(&out.writer, rest, "") catch return error.OutOfMemory;
+    }
+    return .{ .source = try out.toOwnedSlice() };
+}
+
+fn names(p: *const Predicate, gone: Gone) bool {
+    return switch (p.*) {
+        .eq_current_user => |v| gone == .user and std.mem.eql(u8, v, gone.user),
+        .eq_current_graph => |v| gone == .graph and std.mem.eql(u8, v, gone.graph),
+        .eq_current_tenant => |v| gone == .tenant and std.mem.eql(u8, v, gone.tenant),
+        .and_ => |x| names(x.left, gone) or names(x.right, gone),
+        .or_ => |x| names(x.left, gone) or names(x.right, gone),
+        else => false,
+    };
+}
+
+/// Null: false.
+fn simplify(arena: std.mem.Allocator, p: *const Predicate, gone: Gone) std.mem.Allocator.Error!?*const Predicate {
+    switch (p.*) {
+        .and_ => |x| {
+            const left = try simplify(arena, x.left, gone) orelse return null;
+            const right = try simplify(arena, x.right, gone) orelse return null;
+            const node = try arena.create(Predicate);
+            node.* = .{ .and_ = .{ .left = left, .right = right } };
+            return node;
+        },
+        .or_ => |x| {
+            const left = try simplify(arena, x.left, gone) orelse return simplify(arena, x.right, gone);
+            const right = try simplify(arena, x.right, gone) orelse return left;
+            const node = try arena.create(Predicate);
+            node.* = .{ .or_ = .{ .left = left, .right = right } };
+            return node;
+        },
+        else => return if (names(p, gone)) null else p,
+    }
+}
+
+/// `p` as source text that compiles to it again, with `gap` around each
+/// comparison: " " is how SHOW GRANTS looks for a user's policies.
+fn print(w: *std.Io.Writer, p: *const Predicate, gap: []const u8) std.Io.Writer.Error!void {
+    switch (p.*) {
+        .literal_true => try w.writeAll("true"),
+        .eq_current_user => |v| try w.print("current_user(){s}={s}'{s}'", .{ gap, gap, v }),
+        .eq_current_tenant => |v| try w.print("current_tenant(){s}={s}'{s}'", .{ gap, gap, v }),
+        .eq_current_graph => |v| try w.print("current_graph(){s}={s}'{s}'", .{ gap, gap, v }),
+        .eq_resource_label => |v| try w.print("resource.label{s}={s}'{s}'", .{ gap, gap, v }),
+        .eq_principal_attr => |kv| try w.print("principal.attributes.{s}{s}={s}'{s}'", .{ kv.key, gap, gap, kv.value }),
+        .row_vs_session => |rc| try w.print("{s}{s}{s}{s}{s}", .{ rc.property, gap, if (rc.op == .eq) "=" else "<>", gap, rc.func.sourceName() }),
+        .and_ => |x| for ([_]*const Predicate{ x.left, x.right }, 0..) |side, i| {
+            if (i == 1) try w.writeAll(" AND ");
+            if (side.* == .or_) try w.writeByte('(');
+            try print(w, side, gap);
+            if (side.* == .or_) try w.writeByte(')');
+        },
+        .or_ => |x| {
+            try print(w, x.left, gap);
+            try w.writeAll(" OR ");
+            try print(w, x.right, gap);
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Evaluator (private)
 // ---------------------------------------------------------------------------

@@ -24,8 +24,12 @@ keys, an index, string and integer values and a time-series point through
 real servers with `GEODE_TDE_KEY` set (one server, and a 3-node cluster),
 and read every file under the data directories while running, after a
 SIGKILL, after a restart and after a clean stop: none of them is found.
+They create no full-text index; that is the exception below.
 What stays in clear:
 
+- **The words of a full-text index, in its write-ahead log**
+  (`<graph dir>/fts/<index>/wal/fts.wal`). The `fts-storage` library does not
+  encrypt that file. See [Full-text indexes](#full-text-indexes).
 - File names, sizes and modification times.
 - graph-storage files that hold ids, counts and checksums only (SONNY-6635
   reviewed each; graph-storage's docs/operations.md, "What the key covers"):
@@ -60,10 +64,57 @@ What stays in clear:
 - With the `GEODE_TS_TDE=0` opt-out, time-series data (see
   [Time-series](#time-series)).
 
+### Full-text indexes
+
+With `GEODE_TDE_KEY` set, `CREATE INDEX ... USING fulltext` is refused
+(0A000, nothing is created): the index's write-ahead log, `fts.wal`, would
+hold every indexed word in plaintext. To accept that, start the server with
+`GEODE_TDE_ALLOW_PLAINTEXT_FULLTEXT=1` (exactly `1`).
+
+What a full-text index then has on disk:
+
+| File | New index under a key | Index from an earlier release, or made without a key |
+|---|---|---|
+| `segments/` | AES-256-GCM | plaintext |
+| `wal/fts.wal` | **plaintext** | **plaintext** |
+| `geode.key-check` | magic and a value derived from the key, no key | absent |
+
+- The segment key is derived per index from `GEODE_TDE_KEY` (HKDF-SHA256, with
+  the graph uuid as salt and the index name as context). The TDE key itself is
+  not handed to the library. A segment moved to another index does not decrypt
+  there. A segment moved within one index still does: the library binds a
+  segment to its key only.
+- An existing index still opens, with or without the variable, and is still
+  maintained. The server logs a warning at each open that names the index and
+  what of it is in plaintext.
+- `CALL geode.fts.rebuild('<index>')` writes an old index again, with
+  encrypted segments. `DROP INDEX` removes its files. Neither scrubs the disk
+  blocks they were in.
+- An index with encrypted segments does not open under another key
+  (`FulltextIndexKeyMismatch`) or with none (`FulltextIndexEncrypted`). Nothing
+  in it is changed. A release before this one opens the index without the key
+  and fails on its segments: drop the full-text indexes before a downgrade.
+- An index with a segment that does not decrypt or cannot be read is refused:
+  `CALL geode.fts.search`, `phrase` and `proximity` answer 58000
+  `FulltextIndexDamaged`, also after a restart, until
+  `CALL geode.fts.rebuild('<index>')` builds it again from the graph. The rest
+  of the graph is not affected.
+
+Before this change every full-text index was written in plaintext, segments
+and log, whether or not `GEODE_TDE_KEY` was set, and this document did not say
+so.
+
+The other index kinds do not leak values this way. The exact-match index files
+(`prop_exact.idx`, `prop_rev.idx`) and the ordered property snapshots are
+encrypted; vector and spatial indexes are kept in memory and rebuilt from the
+encrypted store.
+
 ### Graph names (SONNY-6616)
 
 `graph_registry.dat` (every graph's name, uuid, node and edge counts) and
-`dropped_graphs.dat` (the names of dropped graphs) are sealed under
+`dropped_graphs.dat` (the names of dropped graphs), as well as
+`dropped_graph_access.dat` (the names of dropped graphs whose grants and
+policies are still to be removed), are sealed under
 `GEODE_TDE_KEY` with the same envelope (graph-storage's
 `GraphRegistry.saveToFileWith`; geode's consumer kind for the dropped
 list). Without the key, or under another key, the data directory is
@@ -636,9 +687,10 @@ GEODE_TDE_KEY=<key> geode storage repair --tde-page-tail --i-have-a-backup --dat
 Offline: it takes the data directory's lock, refuses without
 `--i-have-a-backup` (exit 2) or without the key (exit 1), checks first (the
 `before` report, printed before anything is written), then repairs and checks
-again (`after`). Exit 0 when the `after` report is clean. Keep its output: it
-is the only record of the nodes whose liveness was lost. Per shard, in the
-order graph_storage's operations guide requires, it restores:
+again (`after`). Exit 0 when the store can be used and nothing is left to
+decide; the last line on standard error says so, or what is left. Keep its
+output. Per shard, in the order graph_storage's operations guide requires, it
+restores:
 
 - damaged adjacency entries, first and before any other write
   (graph_storage 0.4.13 `repairAdjTailEntries`): every edge is stored twice,
@@ -649,31 +701,29 @@ order graph_storage's operations guide requires, it restores:
   after creating the edge, so before that the repair sets it from the edge
   index the old build wrote at its clean shutdown, where the index provably
   does not come from the damaged entry (`adjacency_mirrors_realigned`);
-- `label_count` of each slot-169 node, from the node's label block (stored
-  elsewhere, intact), and its creation stamp (geode always writes 1);
-- the shard's live-node count, lowered by the nodes in `nodes_lost`
-  (`node_count_corrected`): it still counted them, and geode refuses to load
-  a graph whose shard holds fewer live nodes than it counts;
+- the shard's live-node count, set to the nodes that are there
+  (`node_count_corrected`): geode refuses to load a graph whose shard holds
+  fewer live nodes than it counts;
 - the incoming-edge directory and chains of every shard with old directory
   pages, rebuilt from that shard's outgoing edges, after the adjacency repair
   (graph_storage's `migrateColocateInEdges`).
 
 It rewrites those pages in the new format; a page holding only a lost node
 is moved to the new format by rewriting another live node on it unchanged.
-The `repaired` summary counts each step (`nodes_repaired`,
+The `repaired` summary counts each step (`lost_pages_rewritten`,
 `adjacency_entries_repaired`, `adjacency_entries_unrepaired`,
 `in_dir_rebuilt_shards`, `in_dir_blocked_shards`, ...) and lists each
 adjacency entry it left, with graph_storage's reason, in
 `adjacency_unrepaired`. A second run finds nothing to do.
 
+**Refused where a deleted node could come back.** The mark of a deleted node
+was in the lost bytes too, so a deleted node, a dropped user among them, reads
+as a live one. This release cannot tell them apart yet: when the check lists
+nodes under `nodes_liveness_unknown` or `foreign_nodes`, the repair changes
+nothing and exits 1. Keep the store and its backup for a release that can.
+
 **Not recoverable:**
 
-- Whether a slot-169 node had been deleted. Nothing else records it: label
-  index postings keep deleted nodes, a delete keeps the node's labels,
-  properties and edge heads, the WAL is truncated at every checkpoint, and the
-  shard's node count is a best-effort statistic. These nodes stay present and
-  are listed in `nodes_liveness_unknown`; check them against your own data and
-  delete the ones that should be gone.
 - A slot-169 node with no labels, properties or edges: its whole record was
   the lost bytes. It stays absent and is listed in `nodes_lost`.
 - An adjacency entry whose other copy cannot supply the lost bytes, listed

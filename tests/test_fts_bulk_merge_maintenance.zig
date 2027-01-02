@@ -86,6 +86,13 @@ const Harness = struct {
         defer parsed.deinit();
         return execution.executeStatementWithContext(aa, parsed.program.statements[0], self.ctx);
     }
+
+    /// The index and its catalog row, without which no `geode.fts.*` call
+    /// opens an index.
+    pub fn createIndex(self: *Harness, comptime name: []const u8, comptime label: []const u8) !void {
+        var res = try self.runQuery("CREATE INDEX " ++ name ++ " FOR (n:" ++ label ++ ") ON (n.body) USING fulltext");
+        res.deinit(self.arena.allocator());
+    }
 };
 
 test "bulk-merged nodes become searchable without rebuild (maintenance contract)" {
@@ -94,13 +101,7 @@ test "bulk-merged nodes become searchable without rebuild (maintenance contract)
     const aa = h.arena.allocator();
 
     // 1. Bootstrap the fulltext index on an empty label (no nodes exist yet).
-    try execution.fts_index_ops.createFulltextIndex(
-        h.allocator,
-        graph_store.DEFAULT_GRAPH_NAME,
-        "bulk_doc_idx",
-        "BulkDoc",
-        &.{"body"},
-    );
+    try h.createIndex("bulk_doc_idx", "BulkDoc");
 
     const adapter = graph_store.getGlobalAdapter() orelse return error.TestUnexpectedResult;
     const store = graph_store.getGlobalStore(h.allocator);
@@ -192,13 +193,7 @@ test "idempotent multi-prop MERGE re-merge reports wrote=false and does not dupl
     defer h.deinit();
     const aa = h.arena.allocator();
 
-    try execution.fts_index_ops.createFulltextIndex(
-        h.allocator,
-        graph_store.DEFAULT_GRAPH_NAME,
-        "idem_doc_idx",
-        "IdemDoc",
-        &.{"body"},
-    );
+    try h.createIndex("idem_doc_idx", "IdemDoc");
 
     const adapter = graph_store.getGlobalAdapter() orelse return error.TestUnexpectedResult;
     const store = graph_store.getGlobalStore(h.allocator);
@@ -341,13 +336,7 @@ test "maintainFulltextOnWrite hydrates a node evicted from the bounded cache bef
     defer h.deinit();
     const aa = h.arena.allocator();
 
-    try execution.fts_index_ops.createFulltextIndex(
-        h.allocator,
-        graph_store.DEFAULT_GRAPH_NAME,
-        "cold_doc_idx",
-        "ColdDoc",
-        &.{"body"},
-    );
+    try h.createIndex("cold_doc_idx", "ColdDoc");
 
     const adapter = graph_store.getGlobalAdapter() orelse return error.TestUnexpectedResult;
     const store = graph_store.getGlobalStore(h.allocator);
@@ -420,13 +409,7 @@ test "maintainFulltextOnWrite for a nonexistent node id stays a clean no-op" {
     defer h.deinit();
     const aa = h.arena.allocator();
 
-    try execution.fts_index_ops.createFulltextIndex(
-        h.allocator,
-        graph_store.DEFAULT_GRAPH_NAME,
-        "ghost_doc_idx",
-        "GhostDoc",
-        &.{"body"},
-    );
+    try h.createIndex("ghost_doc_idx", "GhostDoc");
 
     const ghost_id: u64 = 999_999_999;
     try execution.fts_index_ops.maintainFulltextOnWrite(

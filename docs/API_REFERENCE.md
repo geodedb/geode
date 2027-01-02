@@ -334,8 +334,9 @@ DROP CONSTRAINT IF EXISTS person_email;  -- no error
 > `--local`, which needs `--data-dir` or `GEODE_DATA_DIR`; it is written
 > once, at `--output` (until SONNY-6323 it also left `full_<id>.backup` and
 > `metadata.json` beside it). The CLI waits up to 300 s for the server's
-> answer to a backup or a server restore; `--timeout <seconds>` changes
-> that (SONNY-6300; it was a fixed 30 s), and the QUIC handshake counts
+> answer to a server restore and up to an hour for a backup to be made, and
+> then for as long as its bytes arrive; `--timeout <seconds>` sets a limit for
+> all of it (SONNY-6300; it was a fixed 30 s), and the QUIC handshake counts
 > against it, up to an hour (SONNY-6606). A server restore cannot replace a
 > running server's live store: there is no in-place restore.
 >
@@ -345,7 +346,12 @@ DROP CONSTRAINT IF EXISTS person_email;  -- no error
 > and `gzip`.** `--compress` / the wire `compress` flag applies a real gzip
 > (DEFLATE) encoder and the backup header/metadata record the codec actually
 > applied; requesting `zstd`/`lz4` fails with `UnsupportedCompression`
-> (decode-only zstd support is retained for old artifacts). Restore
+> (decode-only zstd support is retained for old artifacts). A backup, of any
+> kind, is unpacked to at most `GEODE_BACKUP_MAX_UNPACKED_BYTES` bytes and at
+> most the size its gzip trailer records; past that it is refused with
+> `BackupUnpackedTooLarge` and nothing is restored. Without the variable the
+> limit is half of the free space where it is restored to (`RestoreNoSpace`);
+> the memory of a restore does not depend on the size of the backup. Restore
 > data-integrity (node/edge counts + property round-trip + checksum
 > rejection) is regression-tested by `zig build test-gap0862`; the gzip
 > round-trip + magic-byte verification by `zig build test-gap0880`. The GQL
@@ -379,6 +385,28 @@ DROP CONSTRAINT IF EXISTS person_email;  -- no error
 > the newest backup in either; new backups are never written there, so move
 > old ones into `<data dir>/backups/` before that release ends.
 >
+> A backup's id is a random number; its file, `full_<id>.backup`, is only
+> ever created new. The list, `metadata.json`, is replaced as a whole under a
+> lock (`.metadata.lock` in the directory). A backup or an upload that cannot
+> have that lock within 5 seconds fails with `BackupListBusy`, and its file is
+> deleted. A file that was renamed is not listed. A list that cannot be read is kept
+> beside it as `metadata.json.unreadable-<hex>` and a new one is made from the
+> files. Whole backup files that the list misses (an older version lost all
+> entries but the last) are listed again at the next backup, upload or
+> removal, not by a restore; entries without a file and double ones are taken out
+> then. **Give each server a directory of its own.** Two servers that share one
+> may list each other's unfinished backups, also one that is then refused and
+> deleted. A server restore takes the newest backup, at or before the time asked
+> for, that is still there and that this server's keys open. Newer ones whose file
+> is missing, or that are sealed or encrypted under another key, are passed over:
+> the answer, the answer to a poll of the job, the server's log and the audit
+> record (`SERVER_RESTORE`, which also names the backup used) name each and say
+> why. A backup whose sealed or encrypted part was changed or damaged cannot be
+> told from one under another key; any other damage ends the restore. Offline,
+> `geode restore <dir>/metadata.json --target-time <time>` names the listed
+> backups whose file is missing, and does not pass over one it cannot open. An empty or partial `full_*.backup`, left by a
+> server that was killed while it wrote one, is never listed; delete it.
+>
 > **Restoring auth state needs the HMAC key.** Because the key is no longer
 > in the backup, `geode restore <file>` of a backup holding
 > `__geode_security` records needs the key it was sealed with:
@@ -398,8 +426,8 @@ DROP CONSTRAINT IF EXISTS person_email;  -- no error
 > it set one), never `--hmac-key-file`. If the key is lost,
 > `--unverified-auth` restores the records unverified: no server starts on
 > them (`AuthChainTampered`) until an operator who has checked them accepts
-> them with `geode auth reseal --data-dir <dir>`, which re-seals them under a
-> new key. Keep the HMAC key with your other key material (as for
+> them with `geode auth reseal --data-dir <dir> --accept-unverified --new-key`,
+> which re-seals them under a new key. Keep the HMAC key with your other key material (as for
 > `GEODE_TDE_KEY`), separate from the backups. A server restore copies the
 > server's own `.geode_hmac_key` into the restored directory, so its own
 > backups verify when a server starts there; a backup sealed under another

@@ -76,7 +76,7 @@
 - [ ] **Step 0.3: Reproduce the baseline `msft-graph` ingest cascade.**
 
   ```bash
-  pkill -9 -f "geode serve --data-dir /tmp/geode-" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf /tmp/geode-phase2-baseline && mkdir -p /tmp/geode-phase2-baseline
   zig build -Doptimize=ReleaseFast install 2>&1 | tail -3
   GEODE_ADMIN_PASSWORD="Geode1234Abc" GEODE_GROUP_COMMIT=1 \
@@ -1141,7 +1141,7 @@ Under deterministic shard routing, `transactions/manager.zig:hasWriteWriteConfli
 - [ ] **Step 9.1: Fresh build + fresh data dir.**
 
   ```bash
-  pkill -9 -f "geode serve --data-dir /tmp/geode-" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf /tmp/geode-phase2-final && mkdir -p /tmp/geode-phase2-final
   zig build -Doptimize=ReleaseFast install 2>&1 | tail -3
   ```

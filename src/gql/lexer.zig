@@ -10,10 +10,19 @@ pub const Lexer = struct {
     has_double_solidus_comment: bool = false,
     has_double_dash_comment: bool = false,
 
+    // CANARY: REQ=REQ-AUDIT-QUERY-BYTES; FEATURE="GQLLexer"; ASPECT=TokenProgress; STATUS=TESTED; TEST=tests/test_audit_query_bytes.zig; OWNER=parser; UPDATED=2026-12-24
+    /// The next token. Every token but `.eof` takes at least one byte of the
+    /// text, so that a loop over tokens that stops at `.eof` ends.
     pub fn next(self: *Lexer) t.Token {
         self.skipSeparators();
         if (self.idx >= self.src.len) return self.mkTok(.eof, 0);
+        const start = self.idx;
+        const token = self.scanToken();
+        return if (self.idx > start) token else self.invalidCharacter();
+    }
 
+    /// The token at `idx`, which is within the text and on no separator.
+    fn scanToken(self: *Lexer) t.Token {
         const c = self.peek();
 
         // Handle quotes first before other matching to avoid issues
@@ -38,18 +47,25 @@ pub const Lexer = struct {
         } else {
             // Potential Unicode identifier - decode manually to avoid std lib assertions
             const cp = decodeUtf8Codepoint(self.src, self.idx) orelse {
-                // Invalid UTF-8, treat as invalid token
-                // mkTok handles idx advancement — no separate advance() needed
-                return self.mkTok(.invalid, 1);
+                return self.invalidCharacter();
             };
+            // No other digit than 0 to 9 begins a number (ISO/IEC 39075
+            // <digit>); one within a word is a part of the word.
             if (t.isIdentifierStart(cp)) return self.scanIdentifierOrKeyword();
-            if (t.isUnicodeDigit(cp)) return self.scanNumeric();
         }
 
         if (self.matchSingle()) |tokv| return tokn(tokv);
 
-        // invalid byte — mkTok handles idx advancement
-        return self.mkTok(.invalid, 1);
+        return self.invalidCharacter();
+    }
+
+    /// The character at `idx`, or the byte if it is not UTF-8, as an invalid
+    /// token.
+    fn invalidCharacter(self: *Lexer) t.Token {
+        const cp = decodeUtf8Codepoint(self.src, self.idx) orelse return self.mkTok(.invalid, 1);
+        const token = self.mkTok(.invalid, std.unicode.utf8CodepointSequenceLength(cp) catch 1);
+        self.col = token.loc.column + 1;
+        return token;
     }
 
     fn tokn(tokv: t.Token) t.Token {
@@ -244,19 +260,13 @@ pub const Lexer = struct {
         const start = self.idx;
         const loc: t.Location = .{ .line = self.line, .column = self.col };
 
-        // Handle Unicode identifiers - read UTF-8 code points
-        var iter = std.unicode.Utf8Iterator{ .bytes = self.src[self.idx..], .i = 0 };
-        var first = true;
-
-        while (iter.nextCodepoint()) |cp| {
-            if (first) {
-                first = false;
-                if (!t.isIdentifierStart(cp)) break;
-            } else {
-                if (!t.isIdentifierContinue(cp)) break;
-            }
-            const cp_len = std.unicode.utf8CodepointSequenceLength(self.src[self.idx]) catch 1;
-            self.idx += cp_len;
+        // CANARY: REQ=REQ-AUDIT-QUERY-BYTES; FEATURE="GQLLexer"; ASPECT=InvalidUtf8InWord; STATUS=TESTED; TEST=tests/test_audit_query_bytes.zig; OWNER=parser; UPDATED=2026-12-24
+        // A client may send any bytes: a word ends before one that is not
+        // UTF-8, which is then an invalid token. std.unicode.Utf8Iterator
+        // panics on it, and one query ended the server.
+        while (decodeUtf8Codepoint(self.src, self.idx)) |cp| {
+            if (!(if (self.idx == start) t.isIdentifierStart(cp) else t.isIdentifierContinue(cp))) break;
+            self.idx += std.unicode.utf8CodepointSequenceLength(cp) catch 1;
             self.col += 1;
         }
         const slice = self.src[start..self.idx];

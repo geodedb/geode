@@ -1,357 +1,129 @@
 #!/usr/bin/env bash
-# Comprehensive Database Integration Tests for Geode
-# Tests all major database functionality including CRUD, transactions, constraints, etc.
-
-set -e
-
-echo "=== Geode Database Integration Tests ==="
-echo
-
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
-
-# Test results
-TESTS_PASSED=0
-TESTS_FAILED=0
-TOTAL_TESTS=0
-
-# Function to run a test
-run_test() {
-    local name="$1"
-    local cmd="$2"
-    local expected_pattern="$3"
-
-    ((TOTAL_TESTS++))
-    echo -n "Testing $name... "
-
-    if [ -n "$expected_pattern" ]; then
-        # Test with expected output pattern
-        if eval "$cmd" 2>&1 | grep -q "$expected_pattern"; then
-            echo -e "${GREEN}PASS${NC}"
-            ((TESTS_PASSED++))
-        else
-            echo -e "${RED}FAIL${NC}"
-            ((TESTS_FAILED++))
-            echo "  Expected pattern: $expected_pattern"
-            echo "  Actual output:"
-            eval "$cmd" 2>&1 | head -3 | sed 's/^/    /'
-        fi
-    else
-        # Test for successful execution (no error)
-        if eval "$cmd" > /dev/null 2>&1; then
-            echo -e "${GREEN}PASS${NC}"
-            ((TESTS_PASSED++))
-        else
-            echo -e "${RED}FAIL${NC}"
-            ((TESTS_FAILED++))
-            echo "  Command failed with error:"
-            eval "$cmd" 2>&1 | head -3 | sed 's/^/    /'
-        fi
-    fi
-}
-
-# Function to run a test expecting failure
-run_failure_test() {
-    local name="$1"
-    local cmd="$2"
-    local expected_error="$3"
-
-    ((TOTAL_TESTS++))
-    echo -n "Testing $name... "
-
-    if eval "$cmd" 2>&1 | grep -q "$expected_error"; then
-        echo -e "${GREEN}PASS${NC}"
-        ((TESTS_PASSED++))
-    else
-        echo -e "${RED}FAIL${NC}"
-        ((TESTS_FAILED++))
-        echo "  Expected error: $expected_error"
-        echo "  Actual output:"
-        eval "$cmd" 2>&1 | head -3 | sed 's/^/    /'
-    fi
-}
-
-# Build everything first
-echo "Building Geode..."
-make build > /dev/null 2>&1 || { echo "Build failed"; exit 1; }
-echo "Build successful"
-echo
-
-# Test 1: Basic Database Operations
-echo -e "${BLUE}=== Basic Database Operations ===${NC}"
-
-run_test "Simple return query" \
-    "./zig-out/bin/geode query 'RETURN 1 AS num' --server 127.0.0.1:3141 --insecure" \
-    '"num":1'
-
-run_test "Basic arithmetic" \
-    "./zig-out/bin/geode query 'RETURN 2 + 3 AS sum' --server 127.0.0.1:3141 --insecure" \
-    '"sum":5'
-
-run_test "Boolean values" \
-    "./zig-out/bin/geode query 'RETURN true AS bool_val, false AS bool_false' --server 127.0.0.1:3141 --insecure" \
-    '"bool_val":true'
-
-run_test "Multiple columns" \
-    "./zig-out/bin/geode query 'RETURN 1 AS a, 2 AS b, 3 AS c' --server 127.0.0.1:3141 --insecure" \
-    '"a":1'
-
-echo
-
-# Test 2: Node and Relationship Creation
-echo -e "${BLUE}=== Node and Relationship Creation ===${NC}"
-
-run_test "Create single node" \
-    "./zig-out/bin/geode query 'CREATE (n:Person {age: 30})' --server 127.0.0.1:3141 --insecure"
-
-run_test "Create multiple nodes" \
-    "./zig-out/bin/geode query 'CREATE (n:Person {name: \"Bob\", age: 25}), (m:Person {name: \"Charlie\", age: 35})' --server 127.0.0.1:3141 --insecure"
-
-run_test "Create relationship" \
-    "./zig-out/bin/geode query 'MATCH (a:Person {name: \"Alice\"}), (b:Person {name: \"Bob\"}) CREATE (a)-[:KNOWS {since: 2020}]->(b)' --server 127.0.0.1:3141 --insecure"
-
-run_test "Create complex graph" \
-    "./zig-out/bin/geode query 'CREATE (a:Person {name: \"David\"})-[:WORKS_AT {role: \"Engineer\"}]->(c:Company {name: \"TechCorp\"})' --server 127.0.0.1:3141 --insecure"
-
-echo
-
-# Test 3: Data Retrieval and MATCH Queries
-echo -e "${BLUE}=== Data Retrieval and MATCH Queries ===${NC}"
-
-run_test "Match all nodes" \
-    "./zig-out/bin/geode query 'MATCH (n) RETURN count(n) AS node_count' --server 127.0.0.1:3141 --insecure" \
-    '"node_count":'
-
-run_test "Match specific label" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) RETURN p.name AS name ORDER BY p.name' --server 127.0.0.1:3141 --insecure" \
-    '"name":'
-
-run_test "Match with property filter" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) WHERE p.age > 25 RETURN p.name, p.age ORDER BY p.age' --server 127.0.0.1:3141 --insecure" \
-    '"name":'
-
-run_test "Match relationships" \
-    "./zig-out/bin/geode query 'MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN a.name, r.since, b.name' --server 127.0.0.1:3141 --insecure" \
-    '"name":'
-
-run_test "Path traversal" \
-    "./zig-out/bin/geode query 'MATCH (p:Person)-[:WORKS_AT]->(c:Company) RETURN p.name, c.name' --server 127.0.0.1:3141 --insecure" \
-    '"name":'
-
-echo
-
-# Test 4: Data Modification Operations
-echo -e "${BLUE}=== Data Modification Operations ===${NC}"
-
-run_test "SET property" \
-    "./zig-out/bin/geode query 'MATCH (p:Person {name: \"Alice\"}) SET p.city = \"New York\"' --server 127.0.0.1:3141 --insecure"
-
-run_test "UPDATE property" \
-    "./zig-out/bin/geode query 'MATCH (p:Person {name: \"Bob\"}) SET p.age = p.age + 1' --server 127.0.0.1:3141 --insecure"
-
-run_test "REMOVE property" \
-    "./zig-out/bin/geode query 'MATCH (p:Person {name: \"Charlie\"}) REMOVE p.age' --server 127.0.0.1:3141 --insecure"
-
-run_test "Verify updates" \
-    "./zig-out/bin/geode query 'MATCH (p:Person {name: \"Alice\"}) RETURN p.city AS city' --server 127.0.0.1:3141 --insecure" \
-    '"city":"New York"'
-
-echo
-
-# Test 5: Aggregation and Advanced Queries
-echo -e "${BLUE}=== Aggregation and Advanced Queries ===${NC}"
-
-run_test "COUNT aggregation" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) RETURN count(p) AS person_count' --server 127.0.0.1:3141 --insecure" \
-    '"person_count":'
-
-run_test "AVG aggregation" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) WHERE p.age IS NOT NULL RETURN avg(p.age) AS avg_age' --server 127.0.0.1:3141 --insecure" \
-    '"avg_age":'
-
-run_test "MIN/MAX aggregation" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) WHERE p.age IS NOT NULL RETURN min(p.age) AS min_age, max(p.age) AS max_age' --server 127.0.0.1:3141 --insecure" \
-    '"min_age":'
-
-run_test "GROUP BY" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) RETURN count(p) AS count, \"people\" AS group_name' --server 127.0.0.1:3141 --insecure" \
-    '"count":'
-
-echo
-
-# Test 6: Ordering and Limiting
-echo -e "${BLUE}=== Ordering and Limiting ===${NC}"
-
-run_test "ORDER BY ASC" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) WHERE p.age IS NOT NULL RETURN p.name, p.age ORDER BY p.age ASC' --server 127.0.0.1:3141 --insecure" \
-    '"name":'
-
-run_test "ORDER BY DESC" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) WHERE p.age IS NOT NULL RETURN p.name, p.age ORDER BY p.age DESC' --server 127.0.0.1:3141 --insecure" \
-    '"name":'
-
-run_test "LIMIT results" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) RETURN p.name LIMIT 2' --server 127.0.0.1:3141 --insecure" \
-    '"name":'
-
-run_test "SKIP and LIMIT" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) RETURN p.name ORDER BY p.name SKIP 1 LIMIT 2' --server 127.0.0.1:3141 --insecure" \
-    '"name":'
-
-echo
-
-# Test 7: Data Types Testing
-echo -e "${BLUE}=== Data Types Testing ===${NC}"
-
-run_test "Integer types" \
-    "./zig-out/bin/geode query 'RETURN 42 AS int, 9223372036854775807 AS bigint' --server 127.0.0.1:3141 --insecure" \
-    '"int":42'
-
-run_test "Floating point types" \
-    "./zig-out/bin/geode query 'RETURN 3.14159 AS pi, 2.718281828 AS e' --server 127.0.0.1:3141 --insecure" \
-    '"pi":3.14159'
-
-run_test "Boolean types" \
-    "./zig-out/bin/geode query 'RETURN true AS bool_true, false AS bool_false' --server 127.0.0.1:3141 --insecure" \
-    '"bool_true":true'
-
-run_test "String types" \
-    "./zig-out/bin/geode query 'RETURN \"hello\" AS str, \"unicode: 🌟\" AS unicode_str' --server 127.0.0.1:3141 --insecure" \
-    '"str":"hello"'
-
-run_test "Date/Time types" \
-    "./zig-out/bin/geode query 'RETURN date(\"2023-12-25\") AS christmas' --server 127.0.0.1:3141 --insecure" \
-    '"christmas":'
-
-run_test "Array types" \
-    "./zig-out/bin/geode query 'RETURN [1, 2, 3, 4, 5] AS numbers' --server 127.0.0.1:3141 --insecure" \
-    '"numbers":'
-
-echo
-
-# Test 8: Set Operations
-echo -e "${BLUE}=== Set Operations ===${NC}"
-
-run_test "UNION operation" \
-    "./zig-out/bin/geode query 'RETURN 1 AS x UNION RETURN 2 AS x' --server 127.0.0.1:3141 --insecure" \
-    '"x":'
-
-run_test "UNION ALL operation" \
-    "./zig-out/bin/geode query 'RETURN 1 AS x UNION ALL RETURN 1 AS x' --server 127.0.0.1:3141 --insecure" \
-    '"x":1'
-
-run_test "INTERSECT operation" \
-    "./zig-out/bin/geode query 'RETURN 1 AS x INTERSECT RETURN 1 AS x' --server 127.0.0.1:3141 --insecure" \
-    '"x":1'
-
-run_test "EXCEPT operation" \
-    "./zig-out/bin/geode query 'RETURN 1 AS x EXCEPT RETURN 2 AS x' --server 127.0.0.1:3141 --insecure" \
-    '"x":1'
-
-echo
-
-# Test 9: Transaction Testing
-echo -e "${BLUE}=== Transaction Testing ===${NC}"
-
-run_test "Begin transaction" \
-    "./zig-out/bin/geode query 'BEGIN' --server 127.0.0.1:3141 --insecure"
-
-run_test "Transaction with CREATE" \
-    "./zig-out/bin/geode query 'BEGIN' --server 127.0.0.1:3141 --insecure && ./zig-out/bin/geode query 'CREATE (n:TestNode {id: 999})' --server 127.0.0.1:3141 --insecure"
-
-run_test "Commit transaction" \
-    "./zig-out/bin/geode query 'COMMIT' --server 127.0.0.1:3141 --insecure"
-
-run_test "Rollback transaction" \
-    "./zig-out/bin/geode query 'BEGIN' --server 127.0.0.1:3141 --insecure && ./zig-out/bin/geode query 'CREATE (n:TempNode {id: 888})' --server 127.0.0.1:3141 --insecure && ./zig-out/bin/geode query 'ROLLBACK' --server 127.0.0.1:3141 --insecure"
-
-echo
-
-# Test 10: Error Handling
-echo -e "${BLUE}=== Error Handling ===${NC}"
-
-run_failure_test "Invalid syntax" \
-    "./zig-out/bin/geode query 'INVALID QUERY SYNTAX' --server 127.0.0.1:3141 --insecure" \
-    "error"
-
-run_failure_test "Unordered pagination" \
-    "./zig-out/bin/geode query 'MATCH (n) RETURN n LIMIT 10 OFFSET 5' --server 127.0.0.1:3141 --insecure" \
-    "US001"
-
-run_failure_test "Invalid property access" \
-    "./zig-out/bin/geode query 'MATCH (n) RETURN n.nonexistent_property.invalid' --server 127.0.0.1:3141 --insecure" \
-    "error"
-
-run_failure_test "Type mismatch" \
-    "./zig-out/bin/geode query 'RETURN \"string\" + 123' --server 127.0.0.1:3141 --insecure" \
-    "error"
-
-echo
-
-# Test 11: Complex Graph Patterns
-echo -e "${BLUE}=== Complex Graph Patterns ===${NC}"
-
-run_test "Multi-hop traversal" \
-    "./zig-out/bin/geode query 'MATCH (a)-[*1..3]->(b) RETURN count(*) AS path_count' --server 127.0.0.1:3141 --insecure" \
-    '"path_count":'
-
-run_test "Variable length paths" \
-    "./zig-out/bin/geode query 'MATCH p = (a:Person)-[*]->(b) RETURN length(p) AS path_length LIMIT 5' --server 127.0.0.1:3141 --insecure" \
-    '"path_length":'
-
-run_test "Optional match" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(friend) RETURN p.name, friend.name' --server 127.0.0.1:3141 --insecure" \
-    '"name":'
-
-echo
-
-# Test 12: Performance and Stress Tests
-echo -e "${BLUE}=== Performance and Stress Tests ===${NC}"
-
-run_test "Large result set" \
-    "./zig-out/bin/geode query 'UNWIND range(1, 1000) AS i RETURN i AS number LIMIT 10' --server 127.0.0.1:3141 --insecure" \
-    '"number":'
-
-run_test "Complex aggregation" \
-    "./zig-out/bin/geode query 'UNWIND range(1, 100) AS i WITH i WHERE i % 2 = 0 RETURN count(i) AS even_count' --server 127.0.0.1:3141 --insecure" \
-    '"even_count":'
-
-run_test "Nested queries" \
-    "./zig-out/bin/geode query 'MATCH (p:Person) WITH count(p) AS person_count RETURN person_count * 2 AS doubled' --server 127.0.0.1:3141 --insecure" \
-    '"doubled":'
-
-echo
-
-# Test 13: Data Deletion
-echo -e "${BLUE}=== Data Deletion ===${NC}"
-
-run_test "DELETE nodes" \
-    "./zig-out/bin/geode query 'MATCH (n:TestNode) DELETE n' --server 127.0.0.1:3141 --insecure"
-
-run_test "DELETE relationships" \
-    "./zig-out/bin/geode query 'MATCH ()-[r:KNOWS]->() DELETE r' --server 127.0.0.1:3141 --insecure"
-
-run_test "DETACH DELETE" \
-    "./zig-out/bin/geode query 'MATCH (n:Person {name: \"David\"}) DETACH DELETE n' --server 127.0.0.1:3141 --insecure"
-
-echo
-
-# Summary
-echo -e "${BLUE}=== Test Summary ===${NC}"
-echo -e "Total tests run: ${YELLOW}$TOTAL_TESTS${NC}"
-echo -e "Tests passed: ${GREEN}$TESTS_PASSED${NC}"
-echo -e "Tests failed: ${RED}$TESTS_FAILED${NC}"
-
-if [ $TESTS_FAILED -eq 0 ]; then
-    echo -e "${GREEN}All database integration tests passed!${NC}"
-    echo -e "${GREEN}Geode database is functioning correctly.${NC}"
-    exit 0
-else
-    echo -e "${RED}Some database integration tests failed${NC}"
-    echo -e "${YELLOW}Success rate: $(( TESTS_PASSED * 100 / TOTAL_TESTS ))%${NC}"
-    exit 1
-fi
+# Database basics: CRUD, aggregation, ordering, types, set operations, transactions.
+# Every check compares the returned values, or the GQLSTATE of a statement that
+# must be refused, against a throwaway server. Expectations follow ISO/IEC
+# 39075 and the documentation: treat a failure as a defect.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+# shellcheck source=scripts/lib/throwaway_server.sh
+source scripts/lib/throwaway_server.sh
+# shellcheck source=tests/lib/rows.sh
+source tests/lib/rows.sh
+
+make build >/dev/null
+start_throwaway_server
+
+nodes="MATCH (n) RETURN count(n) AS total"
+
+echo "== Basic queries"
+check_rows "return" "RETURN 1 AS num" '[{"num":1}]'
+check_rows "arithmetic" "RETURN 2 + 3 AS total" '[{"total":5}]'
+check_rows "booleans" "RETURN true AS bool_val, false AS bool_false" '[{"bool_val":true,"bool_false":false}]'
+check_rows "multiple columns" "RETURN 1 AS a, 2 AS b, 3 AS c" '[{"a":1,"b":2,"c":3}]'
+
+echo "== Creation"
+check_write "single node" "CREATE (n:Person {name: 'Alice', age: 30})" "$nodes" '[{"total":1}]'
+check_write "two nodes" "CREATE (n:Person {name: 'Bob', age: 25}), (m:Person {name: 'Charlie', age: 35})" \
+    "$nodes" '[{"total":3}]'
+check_write "relationship" \
+    "MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Bob'}) CREATE (a)-[:KNOWS {since: 2020}]->(b)" \
+    "MATCH (a)-[r:KNOWS]->(b) RETURN a.name AS source, r.since AS since, b.name AS target" \
+    '[{"source":"Alice","since":2020,"target":"Bob"}]'
+check_write "path with new nodes" \
+    "CREATE (a:Person {name: 'David'})-[:WORKS_AT {role: 'Engineer'}]->(c:Company {name: 'TechCorp'})" \
+    "MATCH (a)-[r:WORKS_AT]->(c) RETURN a.name AS person, r.role AS role, c.name AS company" \
+    '[{"person":"David","role":"Engineer","company":"TechCorp"}]'
+
+echo "== Retrieval"
+check_rows "count all nodes" "$nodes" '[{"total":5}]'
+check_rows "match label" "MATCH (p:Person) RETURN p.name AS name ORDER BY p.name" \
+    '[{"name":"Alice"},{"name":"Bob"},{"name":"Charlie"},{"name":"David"}]'
+check_rows "property filter" \
+    "MATCH (p:Person) WHERE p.age > 25 RETURN p.name AS name, p.age AS age ORDER BY p.age" \
+    '[{"name":"Alice","age":30},{"name":"Charlie","age":35}]'
+
+echo "== Modification"
+check_write "SET property" "MATCH (p:Person {name: 'Alice'}) SET p.city = 'New York'" \
+    "MATCH (p:Person {name: 'Alice'}) RETURN p.city AS city" '[{"city":"New York"}]'
+check_write "update property" "MATCH (p:Person {name: 'Bob'}) SET p.age = p.age + 1" \
+    "MATCH (p:Person {name: 'Bob'}) RETURN p.age AS age" '[{"age":26}]'
+check_write "REMOVE property" "MATCH (p:Person {name: 'Charlie'}) REMOVE p.age" \
+    "MATCH (p:Person {name: 'Charlie'}) RETURN p.age AS age" '[{"age":null}]'
+
+echo "== Aggregation"
+check_rows "count" "MATCH (p:Person) RETURN count(p) AS person_count" '[{"person_count":4}]'
+check_rows "avg" "MATCH (p:Person) WHERE p.age IS NOT NULL RETURN avg(p.age) AS avg_age" '[{"avg_age":28}]'
+check_rows "min and max" \
+    "MATCH (p:Person) WHERE p.age IS NOT NULL RETURN min(p.age) AS min_age, max(p.age) AS max_age" \
+    '[{"min_age":26,"max_age":30}]'
+check_rows "count beside a literal" "MATCH (p:Person) RETURN count(p) AS total, 'people' AS group_name" \
+    '[{"total":4,"group_name":"people"}]'
+
+echo "== Ordering and limiting"
+aged="MATCH (p:Person) WHERE p.age IS NOT NULL RETURN p.name AS name ORDER BY p.age"
+check_rows "ascending" "$aged ASC" '[{"name":"Bob"},{"name":"Alice"}]'
+check_rows "descending" "$aged DESC" '[{"name":"Alice"},{"name":"Bob"}]'
+check_rows "LIMIT" "MATCH (p:Person) RETURN p.name AS name ORDER BY p.name LIMIT 2" \
+    '[{"name":"Alice"},{"name":"Bob"}]'
+check_rows "SKIP and LIMIT" "MATCH (p:Person) RETURN p.name AS name ORDER BY p.name SKIP 1 LIMIT 2" \
+    '[{"name":"Bob"},{"name":"Charlie"}]'
+
+echo "== Data types"
+check_rows "integers" "RETURN 42 AS small_value, 9223372036854775807 AS large_value" \
+    '[{"small_value":42,"large_value":9223372036854775807}]'
+check_rows "decimals" "RETURN 3.14159 AS pi, 2.718281828 AS e" '[{"pi":"3.14159","e":"2.718281828"}]'
+check_rows "strings" "RETURN 'hello' AS str, 'unicode: 🌟' AS unicode_str" \
+    '[{"str":"hello","unicode_str":"unicode: 🌟"}]'
+check_rows "date" "RETURN date('2023-12-25') AS christmas" '[{"christmas":{"type":"DATE","value":"2023-12-25"}}]'
+check_rows "list" "RETURN [1, 2, 3, 4, 5] AS numbers" '[{"numbers":[1,2,3,4,5]}]'
+
+echo "== Set operations"
+check_row_set "UNION" "RETURN 1 AS x UNION RETURN 2 AS x" '{"x":1}' '{"x":2}'
+check_rows "UNION ALL" "RETURN 1 AS x UNION ALL RETURN 1 AS x" '[{"x":1},{"x":1}]'
+check_rows "INTERSECT" "RETURN 1 AS x INTERSECT RETURN 1 AS x" '[{"x":1}]'
+check_rows "EXCEPT" "RETURN 1 AS x EXCEPT RETURN 2 AS x" '[{"x":1}]'
+
+echo "== Transactions"
+check_batch "COMMIT keeps the write" "START TRANSACTION
+CREATE (:TestNode {id: 999})
+COMMIT
+MATCH (n:TestNode) RETURN count(n) AS kept" '[{"kept":1}]'
+check_batch "ROLLBACK discards the write" "START TRANSACTION
+CREATE (:TempNode {id: 888})
+ROLLBACK
+MATCH (n:TempNode) RETURN count(n) AS undone" '[{"undone":0}]'
+
+echo "== Errors"
+check_status "invalid syntax" "INVALID QUERY SYNTAX" 42000
+check_row_count "OFFSET without ORDER BY" "MATCH (n) RETURN 1 AS id LIMIT 10 OFFSET 5" 1
+check_rows "property of a missing property is null" \
+    "MATCH (n:Company) RETURN n.nonexistent_property.invalid AS invalid" '[{"invalid":null}]'
+check_status "string plus integer" "RETURN 'string' + 123" 22G03
+
+echo "== Graph patterns"
+check_rows "multi-hop traversal" "MATCH (a)-[]->{1,3}(b) RETURN count(*) AS path_count" '[{"path_count":2}]'
+check_rows "path length" "MATCH p = (a:Person)-[]->{1,3}(b) RETURN length(p) AS hops LIMIT 5" \
+    '[{"hops":1},{"hops":1}]'
+check_rows "OPTIONAL MATCH" \
+    "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(friend) RETURN p.name AS name, friend.name AS friend ORDER BY p.name" \
+    '[{"name":"Alice","friend":"Bob"},{"name":"Bob","friend":null},{"name":"Charlie","friend":null},{"name":"David","friend":null}]'
+
+echo "== Larger queries"
+check_rows "LIMIT over a long FOR" "FOR i IN range(1, 1000) RETURN i AS item LIMIT 10" \
+    '[{"item":1},{"item":2},{"item":3},{"item":4},{"item":5},{"item":6},{"item":7},{"item":8},{"item":9},{"item":10}]'
+check_rows "FILTER then count" "FOR i IN range(1, 101) FILTER i % 2 = 0 RETURN count(i) AS even_count" \
+    '[{"even_count":50}]'
+check_rows "NEXT uses an earlier result" \
+    "MATCH (p:Person) RETURN count(p) AS person_count NEXT RETURN person_count * 2 AS doubled" \
+    '[{"doubled":8}]'
+
+echo "== Deletion"
+check_write "DELETE node" "MATCH (n:TestNode) DELETE n" \
+    "MATCH (n:TestNode) RETURN count(n) AS total" '[{"total":0}]'
+check_write "DELETE relationship" "MATCH ()-[r:KNOWS]->() DELETE r" \
+    "MATCH ()-[r:KNOWS]->() RETURN count(r) AS total" '[{"total":0}]'
+check_write "DETACH DELETE" "MATCH (n:Person {name: 'David'}) DETACH DELETE n" \
+    "MATCH (n:Person {name: 'David'}) RETURN count(n) AS total" '[{"total":0}]'
+
+report_checks

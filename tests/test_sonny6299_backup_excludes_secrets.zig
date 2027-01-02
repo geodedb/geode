@@ -734,7 +734,13 @@ test "SONNY-6299 geode restore of auth state needs the HMAC key it was sealed wi
         const v1 = try runGeode(&.{ geode_binary, "auth", "verify", "--data-dir", t }, &.{}, fx.cwd);
         defer v1.deinit();
         try testing.expect(v1.code != @as(?u8, 0));
-        const rs = try runGeode(&.{ geode_binary, "auth", "reseal", "--data-dir", t }, &.{}, fx.cwd);
+        const refused = try runGeode(&.{ geode_binary, "auth", "reseal", "--data-dir", t }, &.{}, fx.cwd);
+        defer refused.deinit();
+        try testing.expect(refused.code != @as(?u8, 0));
+        const no_key = try std.fmt.allocPrint(allocator, "{s}/.geode_hmac_key", .{t});
+        defer allocator.free(no_key);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(fsIo(), no_key, .{}));
+        const rs = try runGeode(&.{ geode_binary, "auth", "reseal", "--data-dir", t, "--accept-unverified", "--new-key" }, &.{}, fx.cwd);
         defer rs.deinit();
         try expectExit(rs, 0, "auth reseal");
         const v2 = try runGeode(&.{ geode_binary, "auth", "verify", "--data-dir", t }, &.{}, fx.cwd);

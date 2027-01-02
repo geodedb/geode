@@ -386,6 +386,28 @@ pub const PolicyCatalog = struct {
         return error.PolicyNotFound;
     }
 
+    /// Give an existing policy another USING expression, in one step: no
+    /// decision sees the catalog without the policy.
+    pub fn replaceExpression(self: *PolicyCatalog, name: []const u8, source: []const u8) !void {
+        var src: []const u8 = try self.allocator.dupe(u8, source);
+        defer self.allocator.free(src);
+        var compiled: ?policy_expression.CompiledExpression = if (std.mem.eql(u8, source, "true")) null else try policy_expression.compileExpression(self.allocator, source);
+        defer if (compiled) |*c| c.deinit();
+        self.rwlock.lockUncancelable(lock_io);
+        defer self.rwlock.unlock(lock_io);
+        for (self.policies.items) |*p| {
+            if (!std.mem.eql(u8, p.name, name)) continue;
+            if (hasRowCondition(p.compiled)) self.row_condition_policies -= 1;
+            if (hasRowCondition(compiled)) self.row_condition_policies += 1;
+            std.mem.swap([]const u8, &p.expression_source, &src);
+            std.mem.swap(?policy_expression.CompiledExpression, &p.compiled, &compiled);
+            _ = policy_version.incrementPolicyVersion();
+            if (decision_cache.getGlobalCache()) |c| c.invalidateAll();
+            return;
+        }
+        return error.PolicyNotFound;
+    }
+
     // CANARY: REQ=REQ-SONNY-4877-GRANT-RETIRE-FAIL-CLOSED; FEATURE="PerGraphGrants"; ASPECT=DisableAllowsByPrefix; STATUS=TESTED; TEST=tests/test_sonny4877_grant_retire_fail_closed.zig; OWNER=security; UPDATED=2026-11-11
     /// SONNY-4877: disable every enabled allow-effect policy whose name starts
     /// with `prefix`, in place. Deny policies are left as they are. Cannot

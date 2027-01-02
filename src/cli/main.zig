@@ -171,6 +171,7 @@ const cmdFLE = fle_cli.cmdFLE;
 // CANARY: REQ=REQ-AUTH-INIT-CLI-002; FEATURE="AuthInitCLI"; ASPECT=DispatcherIntegration; STATUS=TESTED; TEST=geodetestlab/specs/auth_chain_cli_offline.yml; OWNER=cli; UPDATED=2026-06-11
 // Auth chain management CLI module (init, reseal, verify)
 const auth_init_cli = @import("auth_init_cli.zig");
+const auth_duplicates_cli = @import("auth_duplicates_cli.zig");
 
 // SONNY-6560: the formats `geode query --format` renders.
 const transport_response = geode.cli_transport_response;
@@ -437,6 +438,7 @@ fn printAuthUsage() void {
         "  init                   Bootstrap admin user into graph store (offline)\n" ++
         "  reseal                 Recompute HMAC chain (offline)\n" ++
         "  verify                 Check HMAC chain integrity (offline)\n" ++
+        "  duplicates             List security records stored in versions that differ, and keep one (offline)\n" ++
         "  prune-legacy-permissions  Remove the inert permission records the old offline grant stored (offline; --dry-run lists them)\n" ++
         "\n" ++
         "Login Options:\n" ++
@@ -461,7 +463,7 @@ fn printAuthUsage() void {
         "  geode auth login -U alice --password-file /dev/stdin\n" ++
         "  geode auth logout\n" ++
         "  geode auth init --data-dir /var/lib/geode\n" ++
-        "  geode auth reseal --data-dir /var/lib/geode\n" ++
+        "  geode auth reseal --data-dir /var/lib/geode   (lists what does not verify)\n" ++
         "  geode auth verify --data-dir /var/lib/geode\n" ++
         "\n", .{});
 }
@@ -1370,6 +1372,12 @@ fn cmdQuery(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !voi
         insecure_tls_gate.enforceOrExit(); // SEC-CLI-01 (implicit via GEODE_SERVER_ADDRESS)
     }
 
+    // These send no field 4: the statements would run as the connection's user.
+    if ((file_statements != null or batch_mode) and (forward_principal != null or forward_principal_envelope_hex != null)) {
+        std.debug.print("Error: --forward-principal is not supported with --file or --batch\n", .{});
+        std.process.exit(@intFromEnum(ExitCode.usage_error));
+    }
+
     // CANARY: REQ=REQ-CLI-CHUNKED-EXEC-004; FEATURE="ChunkedExecution"; ASPECT=BatchExecution; STATUS=TESTED; TEST=geodetestlab/specs/transaction_chunked_execution.yml; OWNER=cli; UPDATED=2026-06-10
     // Handle chunked execution for large files
     if (file_statements) |statements| {
@@ -1560,6 +1568,7 @@ fn cmdQuery(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !voi
             .page_size = page_size,
             .params = params,
             .read_only = read_only,
+            .principal_envelope_bytes = forward_envelope_bytes,
             .failed_out = &query_failed,
         });
     } else {
@@ -1668,6 +1677,8 @@ const GrpcQueryOptions = struct {
     graph_for_hello: ?[]const u8 = null, // For HELLO handshake
     page_size: u32 = default_stream_page_size,
     params: std.ArrayList(schema.Param),
+    // As QuicQueryOptions.principal_envelope_bytes.
+    principal_envelope_bytes: ?[]const u8 = null,
     // Spec geode-vectorization-and-reranking: per-request hard read-only floor.
     // CANARY: REQ=REQ-EXEC-READ-ONLY-REQUEST-001; FEATURE="ReadOnlyExecute"; ASPECT=CliOption; STATUS=TESTED; TEST=tests/test_read_only_execute.zig; OWNER=engine; UPDATED=2026-08-28
     read_only: bool = false,
@@ -1760,7 +1771,7 @@ fn executeGrpcQuery(allocator: std.mem.Allocator, opts: GrpcQueryOptions) !void 
 
         // Execute query on the gRPC connection
         params_transferred = true;
-        return executeQueryOnGrpc(allocator, tcp_stream, query_text, format, username, password, graph, graph_for_hello, params, page_size, timeout_secs, opts.read_only, opts.failed_out, &query_sent) catch |err| {
+        return executeQueryOnGrpc(allocator, tcp_stream, query_text, format, username, password, graph, graph_for_hello, params, page_size, timeout_secs, opts.read_only, opts.principal_envelope_bytes, opts.failed_out, &query_sent) catch |err| {
             // CANARY: REQ=REQ-CLI-TIMEOUT-EXIT-CODE-002; FEATURE="QueryTimeoutClassification"; ASPECT=GrpcTransportTimeout; STATUS=TESTED; TEST=tests/test_cli_timeout_exit_code.zig; OWNER=cli; UPDATED=2026-09-01
             // CANARY: REQ=REQ-CLI-TIMEOUT-NO-RESUBMIT-001; FEATURE="QueryTimeoutClassification"; ASPECT=NoSilentResubmission; STATUS=TESTED; TEST=tests/test_cli_timeout_exit_code.zig; OWNER=cli; UPDATED=2026-09-01
             //
@@ -1914,6 +1925,7 @@ fn executeQueryOnGrpc(
     page_size: u32,
     timeout_secs: u32,
     read_only: bool,
+    principal_envelope_bytes: ?[]const u8,
     failed_out: ?*bool,
     sent_out: *bool,
 ) !void {
@@ -2001,6 +2013,7 @@ fn executeQueryOnGrpc(
         .page_size = page_size,
         .params = owned_params,
         .read_only = read_only,
+        .principal_envelope_bytes = principal_envelope_bytes,
     });
     defer result.deinit();
 
@@ -3508,6 +3521,8 @@ fn cmdAuth(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usize) !void
     } else if (std.mem.eql(u8, subcmd, "reseal")) {
         // CANARY: REQ=REQ-AUTH-INIT-CLI-004; FEATURE="AuthInitCLI"; ASPECT=Reseal; STATUS=TESTED; TEST=geodetestlab/specs/auth_chain_cli_offline.yml; OWNER=cli; UPDATED=2026-06-11
         try auth_init_cli.cmdAuthReseal(allocator, argv, subcmd_idx + 1);
+    } else if (std.mem.eql(u8, subcmd, "duplicates")) {
+        try auth_duplicates_cli.cmdAuthDuplicates(allocator, argv, subcmd_idx + 1);
     } else if (std.mem.eql(u8, subcmd, "prune-legacy-permissions")) {
         // SONNY-6647: remove the inert Permission records of the old offline grant.
         try auth_cli.cmdAuthPruneLegacyPermissions(allocator, argv, subcmd_idx + 1);

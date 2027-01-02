@@ -61,10 +61,13 @@ pub fn resolveRoleFromGraph(store: *geode.graph_store.GraphStore, record: user_s
             .String => |s| s,
             else => continue,
         };
-        if (std.mem.eql(u8, name_str, username)) {
-            user_node_id = nid;
-            break;
-        }
+        if (!std.mem.eql(u8, name_str, username)) continue;
+        // The node of this record: another one, also one that holds no
+        // record at all, may carry the name and a role.
+        const id_prop = (store.getNodePropertyOrError(nid, "id") catch return .None) orelse continue;
+        if (id_prop != .Int or id_prop.Int < 0 or @as(u64, @intCast(id_prop.Int)) != record.id) continue;
+        user_node_id = nid;
+        break;
     }
     const uid = user_node_id orelse return authRoleFromRecord(record);
 
