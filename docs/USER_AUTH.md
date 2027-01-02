@@ -1018,7 +1018,10 @@ exactly one of `totp_code` (field 11) or `recovery_code` (field 12).
 A successful TOTP check consumes the time step; a recovery code can be
 redeemed once. Password-only clients, including the LSP password callback,
 cannot log in to these accounts. Confirm client support before enabling MFA.
-Login enforcement does not imply automatic step-up for sensitive operations.
+For MFA-enabled sessions, the proof is valid for five minutes for state-changing
+GQL statements and self-service password changes. After expiry, reconnect with
+a fresh proof before writing. Reads do not renew the window. This check does
+not cover every non-query protocol operation.
 
 For `geode query` over QUIC or gRPC, supply exactly one of `GEODE_TOTP_CODE`
 or `GEODE_RECOVERY_CODE` in the command's environment. Scope it to that

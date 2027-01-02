@@ -377,6 +377,8 @@ pub const ServerState = struct {
     authenticated_role: ?u8 = null,
     authenticated_auth_version: u64 = 0,
     authenticated_auth_validation_epoch: u64 = 0,
+    /// Monotonic expiry of a login proof. Null for password-only sessions.
+    mfa_deadline_ns: ?u64 = null,
     // Whether the authenticated user must change their password before running queries
     password_reset_required: bool = false,
     // Per-session FLE role requested during HELLO. Owned by ServerState so
@@ -391,6 +393,12 @@ pub const ServerState = struct {
     // CANARY: REQ=REQ-DSN-GRAPH-BIND-001; FEATURE="DSNGraphBinding"; ASPECT=SessionGraphBound; STATUS=IMPL; OWNER=engine; UPDATED=2026-03-25
     // When true, this session was bound to a graph via DSN/HELLO and USE GRAPH is rejected
     graph_bound: bool = false,
+
+    // CANARY: REQ=REQ-SONNY-6603-STEPUP; FEATURE="MFA authentication"; ASPECT=StatementElevation; STATUS=IMPL; TEST=tests/test_sonny6619_mfa_limits.zig; OWNER=security; UPDATED=2027-01-02
+    pub fn requiresFreshProof(self: *const ServerState, now_ns: u64, class: geode_auth.OperationClass) bool {
+        const deadline = self.mfa_deadline_ns orelse return false;
+        return now_ns >= deadline and geode_auth.operationRequiresStepUp(class);
+    }
 
     /// SONNY-2776: note that the open transaction changes `graph`; its first
     /// change fixes the transaction's graph.

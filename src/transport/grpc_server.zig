@@ -2772,6 +2772,13 @@ pub fn handleHandshake(request_bytes: []const u8, trans: *GrpcTransport, allocat
         };
         defer if (auth_tenant) |t| allocator.free(t);
         const session_id = store.createSession(req.username, req.password, auth_result.role, auth_tenant, resolved_graph, auth_result.password_reset_required, auth_result.auth_version) catch |err| return helloSessionRefused(allocator, caps, err);
+        if (req.totp_code != null or req.recovery_code != null) {
+            const session = store.acquire(session_id) orelse return error.SessionNotFound;
+            defer store.release(session);
+            session.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+            defer session.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+            session.state.mfa_deadline_ns = profile_payload.monotonicNs() +| 5 * std.time.ns_per_min;
+        }
         // GAP-0284, SONNY-6334: the FLE role the HELLO named, validated as
         // QUIC does, kept on the session (its requests install it), never
         // on the Handshake's thread.
@@ -3066,6 +3073,11 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
         const intercepted = if (parsed_password) |p| proto_util.passwordInterceptApplies(state.authenticated_user, p.username) else false;
         if (intercepted) {
             const parsed = parsed_password.?;
+            if (state.requiresFreshProof(profile_payload.monotonicNs(), .security_admin)) {
+                var refusal = try buildErrorResponse(allocator, "28000", "Fresh MFA required: reconnect with a new proof", &.{}, &.{});
+                defer refusal.deinit(allocator);
+                return encodeMessage(allocator, refusal);
+            }
             // SONNY-2751: a read-only request refuses a password change, as
             // the read-only floor refuses the rest of the security DDL (see
             // the QUIC handler).
@@ -3423,6 +3435,11 @@ pub fn handleExecute(request_bytes: []const u8, allocator: std.mem.Allocator, ep
             // CANARY: REQ=REQ-EXEC-READ-ONLY-REQUEST-001; FEATURE="ReadOnlyExecute"; ASPECT=GrpcGate; STATUS=TESTED; TEST=tests/test_read_only_execute.zig; OWNER=engine; UPDATED=2026-08-28
             // SONNY-2751: any change of stored state, the security DDL
             // included (see the QUIC handler).
+            if (state.requiresFreshProof(profile_payload.monotonicNs(), if (stmt_plan.changes_state or stmt_plan.is_mutation) .write else .read)) {
+                var refusal = try buildErrorResponse(allocator, "28000", "Fresh MFA required: reconnect with a new proof", &.{}, &.{});
+                defer refusal.deinit(allocator);
+                return encodeMessage(allocator, refusal);
+            }
             if (req.read_only and stmt_plan.changes_state) {
                 var resp = try buildErrorResponse(allocator, "42501", "Read-only request: data modification rejected", &.{}, &.{});
                 defer resp.deinit(allocator);

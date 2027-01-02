@@ -262,6 +262,7 @@ test "SONNY-6603 login policy uses stored enabled state and refuses missing proo
     try installMfaPersistence(&w.agm);
     try fx.expectRuns(ga, w.admin, "CREATE USER policy6603 SET PASSWORD '" ++ user_pw ++ "'");
     try auth_dispatch.enforceLoginMfa(ga, "policy6603", null, null);
+    try testing.expectError(error.InvalidMfaCode, auth_dispatch.enforceLoginMfa(ga, "policy6603", "123456", null));
     const issued = try setup(ga, w.admin, "policy6603");
     try auth_dispatch.enforceLoginMfa(ga, "policy6603", null, null);
     const version_before_enable = (try storedUser(&w.agm, "policy6603")).auth_version;
@@ -296,6 +297,16 @@ test "SONNY-6603 login policy uses stored enabled state and refuses missing proo
     const accepted = try fx.decodeProto(schema.HelloResponse, ga, try grpc.handleHandshake(try fx.encodeProto(ga, proved_request), &trans, ga));
     try testing.expect(accepted.success);
     try testing.expect(accepted.session_id.len != 0);
+    {
+        const entry = w.sessions.acquire(accepted.session_id) orelse return error.SessionNotFound;
+        defer w.sessions.release(entry);
+        if (comptime !@hasField(@TypeOf(entry.state.*), "mfa_deadline_ns")) return error.MissingStepUpDeadline;
+        try testing.expect(entry.state.mfa_deadline_ns.? > geode.profile_payload.monotonicNs());
+        entry.state.mfa_deadline_ns = 0;
+    }
+    try fx.expectRuns(ga, accepted.session_id, "RETURN 1 AS ok");
+    const denied = try fx.expectRefused(ga, accepted.session_id, "CREATE (:ExpiredProof)", "28000");
+    try testing.expect(std.mem.indexOf(u8, denied.message, "MFA") != null);
     try testing.expectError(error.InvalidMfaCode, auth_dispatch.enforceLoginMfa(ga, "policy6603", "bad", null));
     try testing.expectError(error.InvalidArgs, auth_dispatch.enforceLoginMfa(ga, "policy6603", "123456", issued.codes[0]));
     try testing.expectError(error.InvalidMfaCode, auth_dispatch.enforceLoginMfa(ga, "policy6603", proved_request.totp_code, null));

@@ -1404,7 +1404,11 @@ pub fn enforceLoginMfa(allocator: std.mem.Allocator, username: []const u8, totp:
     defer guard.release();
     if (totp != null and recovery != null) return error.InvalidArgs;
     const enabled = g_mfa_persist.enabled_fn orelse return error.AuthUnavailable;
-    if (!try enabled(g_mfa_persist.ctx, username)) return;
+    if (!try enabled(g_mfa_persist.ctx, username)) {
+        // A session must never receive an elevation window for an unchecked proof.
+        if (totp != null or recovery != null) return error.InvalidMfaCode;
+        return;
+    }
     if (totp) |proof| return verifyLoginTotp(allocator, username, proof);
     if (recovery) |proof| return verifyLoginRecovery(allocator, username, proof);
     return error.MfaRequired;

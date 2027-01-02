@@ -2780,6 +2780,7 @@ pub const SharedConnState = struct {
     authenticated_auth_version: u64 = 0,
     /// Auth invalidation epoch observed after the last successful validation.
     authenticated_auth_validation_epoch: u64 = 0,
+    mfa_deadline_ns: ?u64 = null,
     /// Whether the user must reset their password.
     password_reset_required: bool = false,
     /// Tenant id captured from HELLO session config (owned).
@@ -2837,6 +2838,7 @@ pub const SharedConnState = struct {
         self.authenticated_role = state.authenticated_role;
         self.authenticated_auth_version = state.authenticated_auth_version;
         self.authenticated_auth_validation_epoch = state.authenticated_auth_validation_epoch;
+        self.mfa_deadline_ns = state.mfa_deadline_ns;
         self.password_reset_required = state.password_reset_required;
         if (state.session_config) |cfg| {
             if (cfg.tenant_id) |tid| {
@@ -2981,6 +2983,7 @@ pub const SharedConnState = struct {
         self.authenticated_role = state.authenticated_role;
         self.authenticated_auth_version = state.authenticated_auth_version;
         self.authenticated_auth_validation_epoch = state.authenticated_auth_validation_epoch;
+        self.mfa_deadline_ns = state.mfa_deadline_ns;
         self.password_reset_required = state.password_reset_required;
         try replaceOwnedOptionalString(
             self.allocator,
@@ -3359,6 +3362,7 @@ fn handleAdditionalStream(ctx_ptr: *anyopaque) void {
     state.authenticated_role = cs.authenticated_role;
     state.authenticated_auth_version = cs.authenticated_auth_version;
     state.authenticated_auth_validation_epoch = cs.authenticated_auth_validation_epoch;
+    state.mfa_deadline_ns = cs.mfa_deadline_ns;
     state.password_reset_required = cs.password_reset_required;
     if (cs.tenant_id) |tid| {
         state.session_config = geode.server_state.SessionConfiguration.init(gpa);
@@ -7324,6 +7328,7 @@ fn handleClientMessage(
                 state.authenticated_role = @intFromEnum(auth_result.role);
                 state.authenticated_auth_version = auth_result.auth_version;
                 state.authenticated_auth_validation_epoch = user_mgmt.authInvalidationEpoch();
+                state.mfa_deadline_ns = if (hello_req.totp_code != null or hello_req.recovery_code != null) profile_payload.monotonicNs() +| 5 * std.time.ns_per_min else null;
                 state.password_reset_required = auth_result.password_reset_required;
                 // GAP-0293: Zero plaintext password immediately after successful auth.
                 // Authentication has already completed — no need to retain password in memory.
@@ -7646,6 +7651,10 @@ fn handleClientMessage(
                             try sendExecuteError(gpa, stream, "42501", "Read-only request: data modification rejected", &.{}, &.{});
                             return;
                         }
+                        if (state.requiresFreshProof(profile_payload.monotonicNs(), .security_admin)) {
+                            try sendExecuteError(gpa, stream, "28000", "Fresh MFA required: reconnect with a new proof", &.{}, &.{});
+                            return;
+                        }
                         try handleAlterUserSetPassword(gpa, state, stream, parsed.username, parsed.new_password);
                         return;
                     }
@@ -7811,6 +7820,10 @@ fn handleClientMessage(
             // SONNY-2751: any change of stored state (`changes_state`), the
             // security DDL included; it took data changes only, so a
             // read-only request ran CREATE USER, GRANT and CREATE POLICY.
+            if (state.requiresFreshProof(profile_payload.monotonicNs(), if (stmt_plan.changes_state or stmt_plan.is_mutation) .write else .read)) {
+                try sendExecuteError(gpa, stream, "28000", "Fresh MFA required: reconnect with a new proof", &.{}, &.{});
+                return;
+            }
             if (exec_req.read_only and stmt_plan.changes_state) {
                 try sendExecuteError(gpa, stream, "42501", "Read-only request: data modification rejected", &.{}, &.{});
                 return;
