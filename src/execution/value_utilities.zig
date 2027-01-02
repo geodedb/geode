@@ -10,12 +10,13 @@ const std = @import("std");
 const ast_mod = @import("../gql/ast.zig");
 const eval = @import("../eval.zig");
 const graph_store = @import("../graph_store.zig");
-const fle_integration = @import("../fle_integration.zig");
+const fle_values = @import("../fle_values.zig");
 const property_codec = @import("../property_value_codec.zig");
 const execution = @import("../execution.zig");
 const value_types = @import("../value_types.zig");
 const decimal_text = @import("../types/decimal_text.zig");
 const query_arena = @import("../server/query_arena.zig");
+const read_budget = @import("../read_budget.zig");
 
 // CANARY: REQ=REQ-LIB-MIGRATION-JSON-019; FEATURE="JSON Library Migration"; ASPECT=ValueUtilities; STATUS=TESTED; OWNER=execution; UPDATED=2026-01-24
 const json_lib = @import("json");
@@ -134,27 +135,52 @@ pub fn duplicateResult(allocator: std.mem.Allocator, original: ExecutionResult) 
 /// aborted the server with an integer overflow in `nodeToProto`; a release
 /// build would have sent freed memory). One element held twice is copied
 /// once.
+///
+/// RD-5: so are the extended values, which `freeValue` does not free and
+/// `duplicateValue` therefore copies by reference: they pointed into the store.
 pub fn ownGraphEntities(allocator: std.mem.Allocator, result: *ExecutionResult) !void {
     const entities = try execution.OwnedGraphEntities.init(allocator);
     entities.destroy_node = destroyOwnedNode;
     entities.destroy_edge = destroyOwnedEdge;
-    var copier = EntityCopier{ .allocator = allocator, .entities = entities };
-    defer copier.nodes.deinit(allocator);
-    defer copier.edges.deinit(allocator);
     errdefer entities.deinit();
-    for (result.rows) |row| for (row) |*value| try copier.own(value);
-    if (entities.nodes.items.len == 0 and entities.edges.items.len == 0) {
+    {
+        // With a free of its own the result owns its extended values already.
+        var copier = EntityCopier{ .allocator = allocator, .entities = entities, .values = .init(allocator), .copy_values = result.free_value == null };
+        defer entities.values = copier.values.state;
+        defer copier.nodes.deinit(allocator);
+        defer copier.edges.deinit(allocator);
+        for (result.rows) |row| {
+            try read_budget.check();
+            for (row) |*value| try copier.own(value);
+        }
+    }
+    if (entities.nodes.items.len == 0 and entities.edges.items.len == 0 and entities.values.used_list == null) {
         entities.deinit();
         return;
     }
-    // The entities the result tracked before: no row points at them now.
-    if (result.owned_graph_entities) |old| old.deinit();
+    // What the result tracked before: no row points at it now, but for the
+    // path arrays of rows that do not own theirs.
+    if (result.owned_graph_entities) |old| {
+        if (result.owns_value_memory) old.deinit() else entities.link(old);
+    }
     result.owned_graph_entities = entities;
 }
+
+/// RD-5: make `result` own everything its rows hold, so that nothing it was
+/// read from (the store, a copy of it, a scratch arena) must outlive it.
+pub fn ownResult(allocator: std.mem.Allocator, result: *ExecutionResult) !void {
+    try ownResultValues(allocator, result);
+    try ownGraphEntities(allocator, result);
+}
+
+/// How many elements of a list are copied between two polls.
+const poll_every = 1024;
 
 const EntityCopier = struct {
     allocator: std.mem.Allocator,
     entities: *execution.OwnedGraphEntities,
+    values: std.heap.ArenaAllocator,
+    copy_values: bool,
     nodes: std.AutoHashMapUnmanaged(usize, *graph_store.Node) = .empty,
     edges: std.AutoHashMapUnmanaged(usize, *graph_store.Edge) = .empty,
 
@@ -162,7 +188,10 @@ const EntityCopier = struct {
         switch (value.*) {
             .Node => |n| value.* = .{ .Node = try self.node(n) },
             .Edge => |e| value.* = .{ .Edge = try self.edge(e) },
-            .List => |items| for (items) |*item| try self.own(item),
+            .List => |items| for (items, 0..) |*item, i| {
+                if (i % poll_every == poll_every - 1) try read_budget.check();
+                try self.own(item);
+            },
             .Map => |map| {
                 var it = map.valueIterator();
                 while (it.next()) |item| try self.own(item);
@@ -172,6 +201,15 @@ const EntityCopier = struct {
             .Path => |path| {
                 for (@constCast(path.nodes)) |*n| n.* = try self.node(n.*);
                 for (@constCast(path.edges)) |*e| e.* = try self.edge(e.*);
+            },
+            .ExtValue => |ext| if (self.copy_values) {
+                value.* = .{ .ExtValue = try property_codec.cloneExtValue(self.values.allocator(), ext) };
+            },
+            .Char, .Varchar, .Text, .Bytea, .Json, .Jsonb, .Xml, .Url, .Domain, .BitString, .VarBit => if (self.copy_values) {
+                value.* = property_codec.extValueToValue(try property_codec.valueToExtValue(self.values.allocator(), value.*));
+            },
+            .Decimal => |d| if (self.copy_values) if (d.orig_repr) |text| {
+                value.Decimal.orig_repr = try self.values.allocator().dupe(u8, text);
             },
             else => {},
         }
@@ -575,6 +613,27 @@ fn valueHoldsMap(v: Value, metadata: anytype) bool {
     return false;
 }
 
+/// `duplicateValue` for a cell that may be all a query answers
+/// (`collect(n)`): it ends with the read too.
+fn duplicatePolled(allocator: std.mem.Allocator, value: Value) !Value {
+    const list = switch (value) {
+        .List => |list| list,
+        else => return duplicateValue(allocator, value),
+    };
+    const copy = try allocator.alloc(Value, list.len);
+    var filled: usize = 0;
+    errdefer {
+        for (copy[0..filled]) |item| freeValue(allocator, item);
+        allocator.free(copy);
+    }
+    for (list, copy) |item, *out| {
+        if (filled % poll_every == poll_every - 1) try read_budget.check();
+        out.* = try duplicateValue(allocator, item);
+        filled += 1;
+    }
+    return .{ .List = copy };
+}
+
 /// SONNY-3148: make `result` own its row values (deep copies, and copies of
 /// its flag strings, which `deinit` then frees too), so that memory its rows
 /// borrowed can be freed. An owned result is left as it is: it holds copies.
@@ -612,8 +671,9 @@ pub fn ownResultValues(allocator: std.mem.Allocator, result: *ExecutionResult) !
     }
     for (result.rows) |row| {
         cells_done = 0;
+        try read_budget.check();
         for (row) |*val| {
-            val.* = try duplicateValue(allocator, val.*);
+            val.* = try duplicatePolled(allocator, val.*);
             cells_done += 1;
         }
         rows_done += 1;
@@ -687,6 +747,30 @@ pub fn freeValue(allocator: std.mem.Allocator, value: Value) void {
     }
 }
 
+/// A node's or edge's property as JSON. (`anyerror`: it and `writeValue` call
+/// each other.)
+fn writePropertyJson(allocator: std.mem.Allocator, writer: anytype, value: graph_store.PropertyValue) anyerror!void {
+    switch (value) {
+        .String => |s| {
+            try writer.writeByte('"');
+            try writeJsonEscapedString(writer, s);
+            try writer.writeByte('"');
+        },
+        .Int => |i| try writer.print("{d}", .{i}),
+        .Float => |f| try writer.print("{d}", .{f}),
+        // SONNY-2769: at any scale (`divisor *= 10` overflowed past 38; a
+        // value between -1 and 0 lost its sign).
+        .Decimal => |d| try decimal_text.write(writer, d.coeff, d.scale),
+        .Bool => |b| try writer.writeAll(if (b) "true" else "false"),
+        .Null => try writer.writeAll("null"),
+        .ExtValue => {
+            const projected = try property_codec.propertyValueToProjectedValue(allocator, value);
+            defer property_codec.freeValue(allocator, projected);
+            try writeValue(allocator, writer, projected);
+        },
+    }
+}
+
 /// P2-3: Now accepts allocator parameter for temporary allocations
 /// CANARY: REQ=REQ-LIB-MIGRATION-JSON-021; FEATURE="JSON Library Migration"; ASPECT=WriteValue; STATUS=TESTED; OWNER=execution; UPDATED=2026-01-24
 pub fn writeValue(allocator: std.mem.Allocator, writer: anytype, value: Value) !void {
@@ -751,33 +835,12 @@ pub fn writeValue(allocator: std.mem.Allocator, writer: anytype, value: Value) !
                     try writer.writeByte('"');
                     try writer.writeAll(entry.key_ptr.*);
                     try writer.writeAll("\":");
-                    switch (entry.value_ptr.*) {
-                        .String => |s| {
-                            // CANARY: REQ=REQ-PERF-FLE-SKIP-003; FEATURE="FLESkipOptimization"; ASPECT=NodePropertyWrite; STATUS=IMPL; OWNER=perf; UPDATED=2026-01-27
-                            // SONNY-6327: the shared FLE read policy (lock-free
-                            // with no FLE field configured). A decrypt failure is
-                            // an error, never the stored bytes; the value is
-                            // JSON-escaped (decrypted text was written raw).
-                            const type_name = if (node.labels.len > 0) node.labels[0] else "Unknown";
-                            const shown = try fle_integration.readStoredStringForEntity(allocator, .node, type_name, entry.key_ptr.*, s, node.id, node.tenant_id);
-                            defer allocator.free(shown);
-                            try writer.writeByte('"');
-                            try writeJsonEscapedString(writer, shown);
-                            try writer.writeByte('"');
-                        },
-                        .Int => |i| try writer.print("{d}", .{i}),
-                        .Float => |f| try writer.print("{d}", .{f}),
-                        // SONNY-2769: at any scale (`divisor *= 10` overflowed
-                        // past 38; a value between -1 and 0 lost its sign).
-                        .Decimal => |d| try decimal_text.write(writer, d.coeff, d.scale),
-                        .Bool => |b| try writer.writeAll(if (b) "true" else "false"),
-                        .Null => try writer.writeAll("null"),
-                        .ExtValue => {
-                            const projected = try property_codec.propertyValueToProjectedValue(allocator, entry.value_ptr.*);
-                            defer property_codec.freeValue(allocator, projected);
-                            try writeValue(allocator, writer, projected);
-                        },
-                    }
+                    // SONNY-6327: the shared FLE read policy (lock-free with
+                    // no FLE field configured). A decrypt failure is an error,
+                    // never the stored bytes.
+                    const shown = try fle_values.readForEntity(allocator, fle_values.nodeOwner(node), entry.key_ptr.*, entry.value_ptr.*);
+                    defer shown.deinit(allocator);
+                    try writePropertyJson(allocator, writer, shown.value);
                 }
                 try writer.writeAll("}");
             }
@@ -798,30 +861,9 @@ pub fn writeValue(allocator: std.mem.Allocator, writer: anytype, value: Value) !
                     try writer.writeByte('"');
                     try writer.writeAll(entry.key_ptr.*);
                     try writer.writeAll("\":");
-                    const prop_value = entry.value_ptr.*;
-                    switch (prop_value) {
-                        .String => |s| {
-                            // CANARY: REQ=REQ-PERF-FLE-SKIP-004; FEATURE="FLESkipOptimization"; ASPECT=EdgePropertyWrite; STATUS=IMPL; OWNER=perf; UPDATED=2026-01-27
-                            // SONNY-6327: the same policy as a node's property.
-                            const shown = try fle_integration.readStoredStringForEntity(allocator, .edge, edge.label, entry.key_ptr.*, s, edge.id, edge.tenant_id);
-                            defer allocator.free(shown);
-                            try writer.writeByte('"');
-                            try writeJsonEscapedString(writer, shown);
-                            try writer.writeByte('"');
-                        },
-                        .Int => |i| try writer.print("{d}", .{i}),
-                        .Float => |f| try writer.print("{d}", .{f}),
-                        // SONNY-2769: at any scale (`divisor *= 10` overflowed
-                        // past 38; a value between -1 and 0 lost its sign).
-                        .Decimal => |d| try decimal_text.write(writer, d.coeff, d.scale),
-                        .Bool => |b| try writer.writeAll(if (b) "true" else "false"),
-                        .Null => try writer.writeAll("null"),
-                        .ExtValue => {
-                            const projected = try property_codec.propertyValueToProjectedValue(allocator, prop_value);
-                            defer property_codec.freeValue(allocator, projected);
-                            try writeValue(allocator, writer, projected);
-                        },
-                    }
+                    const shown = try fle_values.readForEntity(allocator, fle_values.edgeOwner(edge), entry.key_ptr.*, entry.value_ptr.*);
+                    defer shown.deinit(allocator);
+                    try writePropertyJson(allocator, writer, shown.value);
                 }
                 try writer.writeAll("}");
             }
@@ -925,7 +967,7 @@ pub fn writeValue(allocator: std.mem.Allocator, writer: anytype, value: Value) !
                 },
                 .Time => |time| {
                     // Format time as HH:MM:SS.ffffff
-                    const micros = time.micros_since_midnight;
+                    const micros = @mod(time.micros_since_midnight, std.time.us_per_day);
                     const hours: u32 = @intCast(@divFloor(micros, 3600 * 1_000_000));
                     const remaining_after_hours = micros - @as(i64, hours) * 3600 * 1_000_000;
                     const minutes: u32 = @intCast(@divFloor(remaining_after_hours, 60 * 1_000_000));
@@ -1023,7 +1065,7 @@ pub fn writeValue(allocator: std.mem.Allocator, writer: anytype, value: Value) !
             try writer.print("\"{:0>4}-{:0>2}-{:0>2}\"", .{ @abs(y), m, d });
         },
         .Time => |time| {
-            const micros = time.micros_since_midnight;
+            const micros = @mod(time.micros_since_midnight, std.time.us_per_day);
             const hours: u32 = @intCast(@divFloor(micros, 3600 * 1_000_000));
             const remaining_after_hours = micros - @as(i64, hours) * 3600 * 1_000_000;
             const minutes: u32 = @intCast(@divFloor(remaining_after_hours, 60 * 1_000_000));
@@ -1033,7 +1075,7 @@ pub fn writeValue(allocator: std.mem.Allocator, writer: anytype, value: Value) !
             try writer.print("\"{:0>2}:{:0>2}:{:0>2}.{:0>6}\"", .{ hours, minutes, seconds, microseconds });
         },
         .TimeTZ => |t| {
-            const micros = t.time.micros_since_midnight;
+            const micros = @mod(t.time.micros_since_midnight, std.time.us_per_day);
             const hours: u32 = @intCast(@divFloor(micros, 3600 * 1_000_000));
             const remaining_after_hours = micros - @as(i64, hours) * 3600 * 1_000_000;
             const minutes: u32 = @intCast(@divFloor(remaining_after_hours, 60 * 1_000_000));

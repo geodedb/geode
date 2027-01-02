@@ -1,18 +1,200 @@
-# Audit Logging & Tracing System
+# Audit Logging
 
-A comprehensive, security-first audit logging and tracing subsystem for Geode. This system instruments authentication actions and database operations, emitting structured logs with tamper-evident guarantees.
+Geode writes audit records to local, append-only JSON Lines files with a hash
+chain and Ed25519-signed digests. There are three separate logs:
 
-## Key Features
+| Log | Records | Default |
+| --- | ------- | ------- |
+| `<data dir>/<graph uuid>/audit.jsonl` of `__geode_security` | security changes: users, roles, grants, policies, tenants, TDE, backup and restore | on |
+| `<data dir>/<graph uuid>/audit.jsonl` of a user graph | the statements run on it ([below](#statement-auditing-geode_audit_graphs)) | off: `GEODE_AUDIT_GRAPHS` |
+| Command audit | the start and end of `geode` commands ([below](#command-audit-geode---audit-geode_audit_)) | off: `GEODE_AUDIT_*` |
 
-- **Security-First Design**: Default-deny filtration with built-in sensitive data redaction
-- **Tamper-Evident Logging**: Hash-chained JSONL with Merkle digests and Ed25519 signatures
-- **RFC 5424 Syslog**: UDP/TCP transport with CEF:0 (Common Event Format) payloads
-- **Structured Logging**: JSON-Lines format with deterministic field ordering
-- **File Rotation**: Size-based rotation with configurable backup retention
-- **W3C Tracing**: Distributed tracing with trace_id and span_id propagation
-- **DB-Agnostic Auditing**: Never logs SQL text/parameters, only metadata
-- **Non-Blocking Operations**: Bounded queues with overflow protection
-- **Fail-Closed Security**: Drops events if redaction cannot guarantee safety
+The server writes its records on the thread that serves the request, to the
+file only: it sends them to no syslog or SIEM and does not trace them. It
+[rotates](#file-rotation) the files and deletes none. Ship and archive them
+with your own tools.
+
+## Statement auditing (`GEODE_AUDIT_GRAPHS`)
+
+`GEODE_AUDIT_GRAPHS=orders,customers` audits every statement run on those
+graphs, over QUIC and gRPC alike; `*` means every user graph, those created
+later included. Names are case sensitive. The variable is read at startup, and
+a listed name that no graph has is logged then (the graph is audited if it is
+created later). Unset or empty, nothing is audited and a statement pays for one
+check.
+
+A record holds:
+
+| Field | Content |
+| ----- | ------- |
+| `event_type` | `data_access`, `data_modification`, `schema_change` or `configuration_change` (users, roles, policies) |
+| `action` | the kind of each statement in the program, such as `Query` (a read, or a change of what `MATCH` found: see `details.changes`), `Create` or `CreateUser`; `Unparsed` when it does not parse |
+| `resource.graph` | the graph the record is about |
+| `result` | `success`; `failure` for a refusal for lack of permission or a login (SQLSTATE 42501, 28xxx); `error_` for any other error; `partial` for the record written before a change |
+| `tenant`, `session` | the session's tenant; the first 16 hex digits of the SHA-256 of its id (the id itself gives access to a gRPC session) |
+| `ip_address` | the client's address |
+| `details.username` | the authenticated user |
+| `details.phase` | `started` or `finished` |
+| `details.changes` | what the statement can do: `create`, `update`, `delete`, `schema`, `write`, `security`; empty for a read |
+| `details.sqlstate` | the error answered, if any (58000 for one the server did not expect) |
+| `details.statement` | a number shared by the records of one statement |
+| `details.transaction` | the number of the explicit transaction the statement ran in; absent outside one |
+| `details.rows` | the rows the statement produced; absent when it failed, and for a scan whose rows the client pulls page by page |
+
+**The statement's text, its literals and its parameters are never recorded,
+nor anything derived from the text.** (A hash of it, recorded for a short time
+in development builds, let a reader of the log recover short literals and
+mistyped password statements by guessing.)
+
+Where a statement is recorded:
+
+- in the log of each listed graph it reads or writes;
+- `USE GRAPH g` and `SESSION SET GRAPH g` also in the log of `g`, whatever
+  graph the session was on;
+- a statement of a user who has no access to `g`, a refused `USE GRAPH g` for
+  one, in the log of `__geode_security` instead: a user who may not use `g` can
+  neither fill its log nor use up its limit (see
+  [Refusals in large numbers](#refusals-in-large-numbers)). Whoever may use it
+  can, by using it. A request that did something on another graph before it was
+  refused is recorded in that graph's log too, whatever it was refused for: a
+  read is not hidden by the refused `USE GRAPH` after it;
+- `CREATE GRAPH g` and `DROP GRAPH g` also in the session graph's log, and,
+  when `g` is audited, in the log of `__geode_security`;
+- `CALL geode.fts.*` in the session graph's log, the graph it works on;
+- `CALL geode.ts.*` also in the log of `default`, whose store holds every time
+  series;
+- `CALL geode.tenant.drop` and `geode.tenant.backfill_edge_tags`, which change
+  rows in every graph, in the log of `__geode_security` and of every audited
+  graph;
+- one refused before its graphs are known (a syntax error) in the session
+  graph's log.
+
+The MCP server is a client of a server, which records its statements.
+
+### Refusals in large numbers
+
+A client can repeat a refused request as often as it likes. In the log of
+`__geode_security` and in the server's own log, refusals of one kind are
+therefore recorded one by one only up to 10 a minute. The rest are counted, and
+a further record says how many in `details.suppressed`, at the end of the minute
+and at shutdown. While it goes on the interval doubles, up to an hour. A crash
+loses the count of the current interval, not the record that refusals were being
+suppressed. Successful changes are always recorded, and so are failed logins,
+whose number the login rate limit bounds.
+
+What makes a kind, and the limits:
+
+| | |
+| - | - |
+| user | the authenticated user; clients without a login are one user, with no name |
+| client address | the addresses of an IPv6 /64 are one, except link-local (`fe80::/64`), NAT64 (`64:ff9b::/96`) and IPv4-mapped ones |
+| graph | the graph refused, by name; all graphs that do not exist are one, `(no such graph)` |
+| action | what was asked of the graph: `UseGraph`, `SessionSet`, `CreateGraph`, `DropGraph`, `CallProcedure` or `Statement`, whatever else the request holds; in the server's own log the procedure or the kind of change refused |
+| recorded in full | the first 10 of a kind in an interval, then one record with `suppressed` 1; these name the request's statements and graph in full |
+| kinds of one user | 64 in each of the two logs. Past them the user's kinds differ only by graph: address and action are left out, and the action reads `(several)` |
+| names | compared by their first 256 bytes |
+
+A user's kinds take no room from another's, so a flood hides neither what
+others do nor which graph is asked for: the first refusals on each graph are
+recorded with its name. Clients without a login share their 64.
+
+### Transactions
+
+An explicit transaction has records of its own in the log of every audited
+graph it touched, whether it is run by messages or by statements:
+
+| `action` | Written |
+| -------- | ------- |
+| `TransactionBegin` | when it first touches the graph |
+| `TransactionCommit` | `partial` before it commits, if it could have changed the graph; `success` once it has |
+| `TransactionRollback` | `success` with `details.reason` `rollback` when the client asked; otherwise `error_` with the reason |
+| `TransactionSavepoint`, `TransactionRollbackToSavepoint` | `details.savepoint` numbers the savepoint; its name is not recorded |
+
+The other reasons are `disconnect`, `session_timeout` (its session was closed
+for a timeout), `transaction_timeout` (`--transaction-timeout` or
+`--idle-in-transaction-timeout`, the session stays), `access_lost`,
+`statement_failed`, `commit_not_recorded` and `aborted`. A `success` record of
+a statement with a `details.transaction` says that the statement ran. Whether
+its changes were kept is what the transaction's last record says.
+
+### When a record cannot be written
+
+- **The log cannot be opened**: the graph does not open. Its statements fail
+  until the log can be opened, as `__geode_security` refuses to open unaudited.
+- **Before a change**: a statement that can change something writes a `started`
+  record before it runs. When that fails the statement is refused with 58000
+  and changes nothing.
+- **Before a COMMIT**: the `partial` record is written first. When that fails
+  the transaction is rolled back and the COMMIT answered with 58000.
+- **A read** is answered; the failure is logged (`AUDIT WRITE FAILED`).
+- **After a change**: the statement has already run, so its answer stands. The
+  failure is logged, and its `started` record shows that it ran.
+- **A graph is dropped or replaced**: its log is moved first (below). When the
+  log cannot be moved, or the statement not be recorded, the graph is not
+  dropped (58030, 58000).
+
+So a `started` record without a `finished` one, or a `partial` commit without
+its `success`, means a crash or a full disk in between, and that the outcome is
+unknown.
+
+### Limiting the size (`GEODE_AUDIT_MAX_BYTES`)
+
+A full disk stops writes on every graph. `GEODE_AUDIT_MAX_BYTES` (default 0:
+none) bounds the bytes that one user graph's log, rotated files included, may
+take. The server warns at 80 % of it. At the limit it refuses the graph's
+statements with 58000, **reads too**, because it could not record them; other
+graphs are not affected. An eighth is kept back for the records that end what
+has begun, so a request that is only `COMMIT` or `ROLLBACK` still ends an open
+transaction; one with anything else in it is refused.
+
+No record is ever deleted to make room. When the limit is reached the server
+rotates the log, so that everything in it can be archived: move the rotated
+files (`audit.jsonl.<ms>`) elsewhere, and the graph is served again within a
+second, without a restart. Moving `audit.jsonl` itself helps too: the server
+then goes on in a new one. Move it with a rename within the file system; a copy
+followed by a delete loses the records written in between. A running server
+continues the chain after either; verify what is left with
+`--allow-missing-start` (a new file has no DIGEST yet, which the verifier
+reports, until its 100th record or a shutdown).
+
+**Leave the newest file in place**, live or rotated. A server that starts takes
+the last number and hash from the files it finds. With none left it begins a new
+chain at 1, which verifies without an error and does not show that anything is
+missing. Keep the last `seq_no` and `event_hash` of what you archive somewhere
+else, and check that the log goes on from them.
+
+`GEODE_AUDIT_ROTATE_BYTES` must fit in the limit. The server does not start when
+both are set and the rotation size is 0 or larger than the limit. When only the
+limit is set, the rotation size is a quarter of it, at most 100 MiB.
+
+The limit does not apply to `__geode_security`, whose log takes logins and
+grants.
+
+Whoever may read the graph can use up its limit by reading, and so stop the
+graph for everybody until files are archived. Alert on the warning at 80 %
+(`the audit log is near GEODE_AUDIT_MAX_BYTES`), archive on a schedule, and set
+the limit to several times what the graph writes between two runs.
+
+### The log of a dropped graph
+
+`DROP GRAPH`, `CREATE OR REPLACE GRAPH` and the graphs dropped with a tenant
+keep the log. It is moved, with its rotated files and keys, to
+`<data dir>/dropped_audit/<graph uuid>/` (directory 0700, files 0600). The uuid
+is the graph's own, so a later graph with the same name does not collide with
+it. The records in it name the graph. Nothing deletes these directories; the
+size limit does not count them.
+
+### What it does not cover
+
+- An error while later pages of a result are fetched is not recorded.
+- Records are not synced to disk one by one: a power failure can lose the last
+  ones, and with them the `started` record of a change that did reach the disk.
+- The log is not encrypted, `GEODE_TDE_KEY` or not.
+- In a cluster the member that served the statement records it; members that
+  only apply it do not. A member that restores a graph from a Raft snapshot
+  replaces the graph's directory, its log included.
+- Refused logins, and requests refused before a session exists, are not
+  statements.
 
 ## Hash Chain & Verification
 
@@ -136,14 +318,54 @@ What a verifier can and cannot attest across an epoch boundary:
 
 ### File Rotation
 
-The server does not rotate its audit log: nothing acts on
-`rotation_size_mb`. The rotation code was reachable only from the
-`audit.configure_rotation` and `audit.test_rotation_continuity` procedures,
-which rotated a logger of their own in the working directory, not the
-server's log; SONNY-6340 refused those procedures and removed the code. A
-rotated file (`audit.jsonl.<ms>`) from an earlier release continues the chain
-of the file before it (see below), and `CALL audit.cleanup_log_files()`
-deletes such files older than the logger's `retention_days`.
+The server rotates each of its logs `F` when the next record would take it past
+`GEODE_AUDIT_ROTATE_BYTES` (default 104857600, 100 MiB; 0: never). It ends the
+file with a signed DIGEST, renames it to `F.<ms>` (the time in milliseconds, or
+one more than the newest file's when the clock was set back) and goes on in a new `F` (0600). The chain, `seq_no` and the keys continue, and no
+record is lost: a crash between the two steps leaves a rotated file without a
+new one, and the next start continues from it. When `F` itself is moved away the
+server notices with a record written at least a second later, whether a limit is
+set or not, and goes on in a new `F`; until then it writes to the moved file.
+If there is another file at `F` by then, the server continues the chain in it
+only when it is empty, a regular file with one name, owned by the server's user
+and of mode 0600. Anything else (a symbolic link, a file with content, another
+owner or mode) is neither written nor renamed: the server logs an error once a
+minute, with the reason, and goes on in the moved file without rotating it until
+the other file is removed.
+
+The server's own rotation needs no logrotate. To use logrotate instead, set
+`GEODE_AUDIT_ROTATE_BYTES=0` (not possible together with
+`GEODE_AUDIT_MAX_BYTES`) and use for example:
+
+```text
+/var/lib/geode/data/*/audit.jsonl {
+    su geode geode
+    daily
+    rotate 3650
+    nocreate
+    missingok
+    notifempty
+    compress
+    delaycompress
+}
+```
+
+- `nocreate` lets the server make the file. `create 0600 geode geode`, with the
+  server's own user, works too.
+- Never `copytruncate`: it loses the records written during the copy.
+- `delaycompress` is needed. The server may still write to the file for a
+  moment, and a server that starts with an empty `F` continues the chain from
+  the newest uncompressed file.
+- logrotate deletes what is beyond `rotate`; archive the files before. To
+  verify, uncompress them: `geode audit verify` reads `F.<number>`.
+
+`CALL audit.cleanup_log_files()`
+deletes the rotated files of the process log (`GEODE_AUDIT_LOG_PATH`), older
+than the logger's `retention_days`; nothing deletes those of a graph's log.
+
+SONNY-6340 had removed an earlier rotation that only
+`audit.configure_rotation` and `audit.test_rotation_continuity` reached; those
+procedures stay refused.
 
 ## Verification CLI
 
@@ -192,9 +414,13 @@ only the records since the logger opened). The server-side
 `valid=true` for any log without comparing anything; verify with
 `geode audit verify` and trusted keys.
 
-A rotated file (`audit.jsonl.<ms>`) continues the chain of the file before
-it, so it does not verify on its own (its first `prev_hash` follows the
-previous file's last record, and its `seq_no` does not start at 1); verify the files concatenated in order.
+A rotated file (`audit.jsonl.<ms>`) continues the chain of the file before it.
+`geode audit verify --file audit.jsonl` therefore reads the rotated files beside
+the log first, in the order of their record numbers, and then the log, as one
+chain. When the oldest
+ones were archived elsewhere the chain does not start at record 1 and the
+command fails; `--allow-missing-start` accepts that and verifies what is there
+from its first record on.
 
 ### Audit Procedures (`CALL audit.*`)
 
@@ -235,142 +461,10 @@ figures, synthetic events written into the server's real audit log, or a
 `test_corruption_handling`, `test_invalid_config`, `export_for_verification`,
 `prepare_forensic_package`, `compliance_verification`.
 
-## Quick Start
-
-### Basic Usage
-
-```zig
-const std = @import("std");
-const audit = @import("audit/logger.zig");
-const config = @import("audit/config.zig");
-const events = @import("audit/events.zig");
-const time = @import("audit/time.zig");
-
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    // Load configuration
-    const audit_config = try config.loadConfig(allocator, "config/logging.json");
-    defer audit_config.deinit();
-
-    // Initialize logger with system clock and ID generation
-    var sys_clock = time.SystemClock{};
-    var sys_id_gen = time.SystemIdGen.init();
-
-    const logger = try audit.AuditLogger.init(
-        allocator,
-        audit_config,
-        sys_clock.clock(),
-        sys_id_gen.idGen()
-    );
-    defer logger.deinit();
-
-    // Create and emit audit event
-    const auth_event = events.AuditEvent{
-        .category = "auth",
-        .action = "login",
-        .outcome = .success,
-        .ts_unix_ms = 0, // Auto-filled
-        .severity = .INFO,
-        .actor_id = "user@example.com",
-        .subject_id = null,
-        .request_id = "req-12345",
-        .session_id = "ses-abcdef",
-        .source_ip = "192.168.1.100",
-        .trace_id = null, // Auto-generated
-        .span_id = null,  // Auto-generated
-        .metadata = null,
-    };
-
-    try logger.audit(&auth_event);
-}
-```
-
-## Configuration
-
-The system is configured via a JSON file. Default location: `config/logging.json`
-
-### Schema
-
-```json
-{
-  "version": 1,
-  "service": {
-    "name": "authsvc",
-    "host": "app-host",
-    "pid": 1234
-  },
-  "identity": {
-    "cef": {
-      "vendor": "DEVNW",
-      "product": "GEODE",
-      "version": "0.1.0"
-    }
-  },
-  "sinks": {
-    "file": {
-      "enabled": true,
-      "path": "zig-out/tmp/audit.log",
-      "max_bytes": 1048576,
-      "backup_count": 5
-    },
-    "syslog": {
-      "enabled": true,
-      "protocol": "udp",
-      "host": "{{SYSLOG_HOST}}",
-      "port": 514,
-      "rfc5424": {
-        "facility": "local4"
-      }
-    }
-  },
-  "filters": {
-    "default_deny": true,
-    "allow_fields": [
-      "actor_id", "subject_id", "request_id", "session_id", "source_ip",
-      "trace_id", "span_id", "category", "action", "outcome", "severity",
-      "db.operation", "db.table", "db.rowCount", "duration_ms"
-    ],
-    "deny_key_patterns": ["password", "secret"],
-    "pii_mode": "mask",
-    "pci_mode": true
-  }
-}
-```
-
-## Testing
-
-```bash
-# Format code
-zig fmt .
-
-# Run all tests
-zig build test --summary all
-
-# Run demo application
-zig build run
-```
-
-## Security Considerations
-
-### Never Log Sensitive Information
-
-The system is designed with multiple layers of protection:
-
-1. **Key Detection**: Automatic detection of sensitive key patterns
-2. **Value Analysis**: Content-based detection of sensitive data patterns
-3. **Default Deny**: Only explicitly allowed fields are logged
-4. **Fail Closed**: Drop entire event if redaction cannot guarantee safety
-5. **No SQL**: Database adapter never accepts SQL text or parameters
-
 ## Operational Notes
 
 - Files are opened 0600, append-only
 - On startup, tail scan resumes last_seq/last_hash and tolerates one trailing partial line (WARN)
-- SIGNING_KEY_ROTATION events are emitted when keys change
-- Limits: RSS <= 512 MiB; append latency <= 500 us (excluding fsync)
 
 ## Command audit (`geode --audit*`, `GEODE_AUDIT_*`)
 
@@ -401,19 +495,3 @@ non-zero with a message naming the setting, before it does anything. A
 own audit file cannot be opened. These used to print a warning (or nothing:
 a bad port became 514 and a host name dropped every message) and run
 unaudited. The `--audit-syslog` flag is validated the same way (SONNY-6487).
-
-## Design Rationale
-
-- **Security-First Architecture**: Default-deny filtering with fail-closed behavior ensures no sensitive data can be accidentally logged, providing defense in depth against data leakage.
-
-- **Standards Compliance**: RFC 5424 syslog with CEF:0 formatting ensures broad compatibility with existing SIEM systems and log management infrastructure.
-
-- **Non-Blocking Design**: Bounded queues with overflow protection prevent audit logging from impacting application performance while maintaining delivery guarantees.
-
-- **Deterministic Testing**: Injectable time and ID providers enable reproducible test cases with exact output validation, ensuring audit trail integrity.
-
-- **Zero SQL Exposure**: Database adapter strictly prohibits SQL text/parameters, eliminating risk of query injection or sensitive data exposure through audit logs.
-
-- **Configurable Redaction**: Multiple detection methods (key patterns, value analysis, content heuristics) with configurable PII/PCI modes provide flexible privacy protection.
-
-- **Operational Robustness**: File rotation, queue management, and error handling designed for production environments with clear failure modes and recovery procedures.

@@ -14,7 +14,7 @@
 #
 # NOTE: Dockerfile.dev is a separate, unrelated artifact (the developer
 # environment / devcontainer). This file is the slim runtime server image.
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Docker sets TARGETARCH to amd64 / arm64 per --platform; select the matching
@@ -34,6 +34,7 @@ COPY dist/linux-${TARGETARCH}/geode /usr/local/bin/geode
 COPY docker/health-check.sh /usr/local/bin/health-check.sh
 RUN chmod +x /usr/local/bin/geode /usr/local/bin/health-check.sh
 
+# hadolint ignore=DL3066
 USER geode
 WORKDIR /home/geode
 
@@ -47,7 +48,7 @@ ENV GEODE_METRICS_PORT=9090
 EXPOSE 3141/udp 50051/tcp 9090/tcp
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD /usr/local/bin/health-check.sh
+    CMD ["/usr/local/bin/health-check.sh"]
 
 ENTRYPOINT ["/usr/local/bin/geode"]
 CMD ["serve", "--data-dir", "/data", "--log-level", "error"]

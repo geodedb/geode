@@ -107,6 +107,9 @@ pub const HelloOptions = struct {
     /// The tenant the session asks to be bound to (SONNY-7102: the server
     /// binds it only as the user's tenant-binding grants allow).
     tenant_id: ?[]const u8 = null,
+    /// The FLE role the session asks to act under (SONNY-6341: the server
+    /// takes it only when the user holds it).
+    role: ?[]const u8 = null,
 };
 
 const H2Frame = struct {
@@ -139,6 +142,18 @@ pub fn setSocketTimeouts(stream: std.Io.net.Stream, timeout_secs: u32) void {
     std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, tv_bytes) catch {};
 }
 
+// CANARY: REQ=REQ-AUDIT-GRPC-CLIENT-NODELAY; FEATURE="GrpcTransport"; ASPECT=NoDelay; STATUS=TESTED; TEST=tests/test_audit_grpc_client_nodelay.zig; OWNER=transport; UPDATED=2026-12-24
+/// Send every write at once. `writeFrame` writes a frame's header and its
+/// payload apart; with Nagle's algorithm on, the second one waited for the
+/// server's delayed ACK of the first, about 45 ms in every request. Best
+/// effort: without the option the client is slow, not wrong.
+fn setNoDelay(stream: std.Io.net.Stream) void {
+    if (builtin.os.tag == .windows) return;
+    const one = std.mem.toBytes(@as(c_int, 1));
+    // error-policy: A — without the option the client is slow, not wrong
+    std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &one) catch {};
+}
+
 pub fn connectPlaintext(
     allocator: std.mem.Allocator,
     host: []const u8,
@@ -154,6 +169,7 @@ pub fn connectPlaintext(
     errdefer stream.close(io);
 
     setSocketTimeouts(stream, timeout_secs);
+    setNoDelay(stream);
     // A new connection (on a socket handle an earlier one may have used)
     // starts at the default; refined when the peer's SETTINGS arrive.
     setPeerMaxFrameSize(stream, null);
@@ -546,6 +562,7 @@ pub fn helloOn(
         .password = options.password orelse "",
         .tenant_id = options.tenant_id,
         .graph = options.graph,
+        .role = options.role,
     };
     const hello_bytes = try encodeMessage(allocator, hello_req);
     defer allocator.free(hello_bytes);
@@ -587,6 +604,7 @@ pub const StreamingQueryAdapter = struct {
             .session_id = opts.session_id,
             .query = opts.query_text,
             .params = opts.params,
+            .principal_envelope_bytes = opts.principal_envelope_bytes,
             .read_only = opts.read_only,
         };
         const exec_bytes = try encodeMessage(allocator, exec_req);

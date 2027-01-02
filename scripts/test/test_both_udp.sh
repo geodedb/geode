@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Start geode server
-timeout 15 ./zig-out/bin/geode serve --listen 127.0.0.1:3141 2>&1 | grep -E "recvfrom got" &
+timeout 15 ./zig-out/bin/geode serve --listen 127.0.0.1:3141 > >(grep -E "recvfrom got") 2>&1 &
 PID=$!
 
 sleep 3
@@ -20,7 +20,7 @@ timeout 8 go run tests/quic_tests/test_quic_connection.go 2>&1 || echo "QUIC tes
 
 sleep 2
 
-kill -9 $PID 2>/dev/null || true
-pkill -9 geode 2>/dev/null || true
+# timeout passes the signal on to the server it started.
+kill "$PID" 2>/dev/null || true
 
 echo "Test complete"

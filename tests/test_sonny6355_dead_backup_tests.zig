@@ -144,6 +144,6 @@ test "SONNY-6355 (4) every canaryscan status row names a source file that exists
         }
     }
     try testing.expect(rows > 1000);
-    if (stale != 0) std.debug.print("SONNY-6355: {d} canaryscan rows name a file that does not exist (regenerate: go build -o bin/canaryscan ./tools/canaryscan && bin/canaryscan --root . --out tools/canaryscan/status.json --csv tools/canaryscan/status.csv)\n", .{stale});
+    if (stale != 0) std.debug.print("SONNY-6355: {d} canaryscan rows name a file that does not exist (regenerate: (cd tools/canaryscan && go build -o ../../bin/canaryscan .) && bin/canaryscan --root . --out tools/canaryscan/status.json --csv tools/canaryscan/status.csv)\n", .{stale});
     try testing.expectEqual(@as(usize, 0), stale);
 }

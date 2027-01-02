@@ -68,6 +68,15 @@
 //! (`countNodesMissing`). Every enforced row, of any kind, raises its
 //! graph's fast-path fence (`graph_store.addUniqueFence`).
 //!
+//! Open transactions (`undo_conflicts`): a statement of an explicit
+//! transaction claims, until the transaction ends, each key it takes from a
+//! node (undoing it gives the key back) and each node on which it changed a
+//! constrained label or property. Another session's statement that needs one,
+//! or finds its key on a node such a transaction created or changed, is
+//! refused with `error.TransactionConflict` (40001: the key may be free when
+//! that transaction ends), not 23505, which stays the answer for a key that
+//! committed data holds.
+//!
 //! What is NOT checked here, by design: Raft apply, snapshot install, WAL
 //! recovery and restore replay writes that were validated when made; they
 //! run outside any statement scope. In cluster mode a leader's writes are
@@ -81,10 +90,14 @@ const graph_store = @import("../graph_store.zig");
 const graph_storage_adapter = @import("../storage/graph_storage_adapter.zig");
 const catalog_mod = @import("../schema/catalog.zig");
 const statement_undo = @import("../statement_undo.zig");
+const txn_undo_log = @import("../txn_undo_log.zig");
+const undo_conflicts = @import("../undo_conflicts.zig");
 const statement_proposals = @import("../distributed/statement_proposals.zig");
 const cluster_mod = @import("../distributed/cluster.zig");
 const property_codec = @import("../property_value_codec.zig");
 const value_equality = @import("value_equality.zig");
+const fle_values = @import("../fle_values.zig");
+const fle_integration = @import("../fle_integration.zig");
 const logging = @import("logging");
 const log = logging.scoped("unique_constraints");
 const Attr = logging.Attr;
@@ -92,6 +105,7 @@ const Attr = logging.Attr;
 const PropertyValue = graph_store.PropertyValue;
 const ConstraintInfo = catalog_mod.ConstraintInfo;
 const PropKV = graph_storage_adapter.StorageAdapter.PropKV;
+const UndoEntry = txn_undo_log.UndoEntry;
 
 pub const Error = error{
     /// 23505: the statement would leave two nodes holding one key.
@@ -103,6 +117,14 @@ pub const Error = error{
     UniqueConstraintCheckFailed,
     /// Cluster leader: a held write could break a constraint.
     ClusterWriteNotReplicable,
+    /// 0A000: a UNIQUE property is FLE-encrypted by another label of the
+    /// node; its values are randomized ciphertext and cannot be compared.
+    IndexOnEncryptedField,
+    /// 40001, 53200: see "Open transactions" above.
+    TransactionConflict,
+    TransactionTooLarge,
+    UserTransactionsTooLarge,
+    OpenTransactionsTooLarge,
     OutOfMemory,
 };
 
@@ -383,6 +405,24 @@ fn holdsAll(rule: ConstraintInfo, snap: Snapshot, keys: []const []const u8) bool
     return true;
 }
 
+/// Does some label of the node protect a property the UNIQUE `rule` names?
+fn protectsKey(rule: ConstraintInfo, labels: []const []const u8) bool {
+    for (rule.properties) |p| if (fle_values.governingLabel(labels, p) != null) return true;
+    return false;
+}
+
+/// Could `change` have given its node a protected value of `rule`'s key? A
+/// write of anything else to a node that has one already is not refused.
+fn writesKey(rule: ConstraintInfo, change: anytype) bool {
+    return switch (change) {
+        .CreateNode, .AddNodeLabel => true,
+        .SetNodeProperty => |e| for (rule.properties) |p| {
+            if (std.mem.eql(u8, p, e.key)) break true;
+        } else false,
+        else => false,
+    };
+}
+
 /// SONNY-2846: check the writes of the statement whose scope this thread
 /// owns, before they are kept. See the module comment. SONNY-6281: the
 /// existence rows too.
@@ -413,19 +453,35 @@ pub fn checkStatementWrites(cat: *catalog_mod.Catalog) Error!void {
     const store = statement_undo.recordStore() orelse return;
     const keys = try ruleKeys(arena, rules);
 
-    var checked = std.AutoHashMap(u64, void).init(arena);
-    for (changes) |change| {
+    // Audit GS-2: a protected value cannot be held unique: refused, rather
+    // than kept unchecked.
+    if (fle_integration.hasEncryptedFields()) for (changes) |change| {
         const id = switch (change) {
             .CreateNode => |e| e.node_id,
             .SetNodeProperty => |e| e.node_id,
             .AddNodeLabel => |e| e.node_id,
-            // SONNY-6281: a removed property can break an existence row.
-            .RemoveNodeProperty => |e| e.node_id,
             else => continue,
         };
-        if ((try checked.getOrPut(id)).found_existing) continue;
         const snap = (try snapshotNode(arena, store, id, keys)) orelse continue;
         for (rules) |rule| {
+            if (!catalog_mod.enforcesUnique(rule) or !catalog_mod.rowInGraph(rule.graph, snap.graph)) continue;
+            if (!snap.hasLabel(rule.label) or !writesKey(rule, change) or !protectsKey(rule, snap.labels)) continue;
+            if ((try ruleValues(arena, rule, snap, keys)) != null) return error.IndexOnEncryptedField;
+        }
+    };
+
+    // Each changed node, as the statement leaves it.
+    var checked: Snapshots = .empty;
+    for (changes) |change| {
+        const id = changedNode(change) orelse continue;
+        const gop = try checked.getOrPut(arena, id);
+        if (!gop.found_existing) gop.value_ptr.* = try snapshotNode(arena, store, id, keys);
+    }
+    const claims = undo_conflicts.live.openTxns() > 0 or statement_undo.txnId() != 0;
+    const taken: Taken = if (claims) try claimKeys(arena, rules, keys, changes, &checked) else .empty;
+    for (checked.keys(), checked.values()) |id, after| {
+        const snap = after orelse continue;
+        for (rules, 0..) |rule, n| {
             if (!catalog_mod.rowInGraph(rule.graph, snap.graph)) continue;
             if (!snap.hasLabel(rule.label)) continue;
             if (catalog_mod.enforcesExistence(rule) and !holdsAll(rule, snap, keys)) {
@@ -435,7 +491,12 @@ pub fn checkStatementWrites(cat: *catalog_mod.Catalog) Error!void {
             if (!catalog_mod.enforcesUnique(rule)) continue;
             const values = (try ruleValues(arena, rule, snap, keys)) orelse continue;
             const holds = Holds{ .graph = snap.graph, .tenant = snap.tenant, .label = rule.label, .keys = rule.properties, .values = values };
-            if ((try findOtherHolder(arena, store, &holds, id)) != null) {
+            if (taken.contains(.{ .id = id, .rule = n })) try undo_conflicts.check(.{ .unique_key = try keyHash(rule, snap, values) });
+            if (try findOtherHolder(arena, store, &holds, id)) |holder| {
+                if (claims) {
+                    try undo_conflicts.check(.{ .node_rule = .{ .id = holder, .rule = ruleHash(rule) } });
+                    try undo_conflicts.check(.{ .node_label = .{ .id = holder, .label = rule.label } });
+                }
                 setViolation(rule);
                 return error.UniqueConstraintViolation;
             }
@@ -443,9 +504,136 @@ pub fn checkStatementWrites(cat: *catalog_mod.Catalog) Error!void {
     }
 }
 
+/// The nodes whose label or properties of a rule (its index) the statement
+/// changed: each may have taken a key.
+const Taken = std.AutoHashMapUnmanaged(struct { id: u64, rule: usize }, void);
+
+/// By node id; null: the statement deleted the node.
+const Snapshots = std.AutoArrayHashMapUnmanaged(u64, ?Snapshot);
+
+/// The node whose label, property or existence `change` changed.
+fn changedNode(change: UndoEntry) ?u64 {
+    return switch (change) {
+        inline .CreateNode, .DeleteNode, .SetNodeProperty, .RemoveNodeProperty, .AddNodeLabel, .RemoveNodeLabel => |e| e.node_id,
+        .CreateEdge, .DeleteEdge, .SetEdgeProperty, .RemoveEdgeProperty => null,
+    };
+}
+
+/// Claim what undoing the statement's `changes` gives back under a rule (see
+/// "Open transactions" in the module comment). `after` is each changed node as
+/// they left it.
+fn claimKeys(arena: std.mem.Allocator, rules: []const ConstraintInfo, keys: []const []const u8, changes: []const UndoEntry, after: *const Snapshots) Error!Taken {
+    var taken: Taken = .empty;
+    // Each node before the statement: its changes undone, newest first.
+    var before = try after.clone(arena);
+    for (before.values()) |*snap| if (snap.*) |*s| {
+        s.values = try arena.dupe(?PropertyValue, s.values);
+    };
+    var i = changes.len;
+    while (i > 0) {
+        i -= 1;
+        const id = changedNode(changes[i]) orelse continue;
+        const slot = before.getPtr(id).?;
+        switch (changes[i]) {
+            .CreateNode => slot.* = null,
+            .DeleteNode => |e| {
+                slot.* = .{
+                    .graph = e.graph_name,
+                    .tenant = if (e.tenant_id.len > 0) e.tenant_id else graph_store.DEFAULT_TENANT_ID,
+                    .labels = e.labels,
+                    .values = try arena.alloc(?PropertyValue, keys.len),
+                };
+                @memset(slot.*.?.values, null);
+                for (e.properties) |p| try restoreValue(arena, &slot.*.?, keys, p.key, p);
+            },
+            .SetNodeProperty => |e| if (slot.*) |*s| try restoreValue(arena, s, keys, e.key, if (e.had_old_value) e.old_value else null),
+            .RemoveNodeProperty => |e| if (slot.*) |*s| try restoreValue(arena, s, keys, e.old_value.key, e.old_value),
+            .AddNodeLabel => |e| if (slot.*) |*s| {
+                var labels = std.ArrayList([]const u8).empty;
+                for (s.labels) |l| if (!std.mem.eql(u8, l, e.label)) try labels.append(arena, l);
+                s.labels = labels.items;
+            },
+            .RemoveNodeLabel => |e| if (slot.*) |*s| {
+                s.labels = try std.mem.concat(arena, []const u8, &.{ s.labels, &.{e.label} });
+            },
+            .CreateEdge, .DeleteEdge, .SetEdgeProperty, .RemoveEdgeProperty => unreachable,
+        }
+    }
+    for (before.keys(), before.values(), after.values()) |id, was, is| {
+        const graph = if (is) |s| s.graph else if (was) |s| s.graph else continue;
+        for (rules, 0..) |rule, n| {
+            if (!catalog_mod.rowInGraph(rule.graph, graph)) continue;
+            const had = was != null and was.?.hasLabel(rule.label);
+            const has = is != null and is.?.hasLabel(rule.label);
+            // Also of a node without the label: another transaction may add it.
+            if (had == has and sameValues(rule, was, is, keys)) continue;
+            try undo_conflicts.claim(graph, .{ .node_rule = .{ .id = id, .rule = ruleHash(rule) } });
+            try taken.put(arena, .{ .id = id, .rule = n }, {});
+            if (!had or !catalog_mod.enforcesUnique(rule)) continue;
+            const values = (try ruleValues(arena, rule, was.?, keys)) orelse continue;
+            try undo_conflicts.claim(graph, .{ .unique_key = try keyHash(rule, was.?, values) });
+        }
+    }
+    return taken;
+}
+
+fn restoreValue(arena: std.mem.Allocator, snap: *Snapshot, keys: []const []const u8, key: []const u8, old: ?txn_undo_log.SerializedProperty) Error!void {
+    for (keys, snap.values) |k, *v| if (std.mem.eql(u8, k, key)) {
+        v.* = if (old) |o| o.toPropertyValue(arena) catch |err| return readFailed(err) else null;
+    };
+}
+
+/// Do the two hold the same value of each property of `rule`?
+fn sameValues(rule: ConstraintInfo, a: ?Snapshot, b: ?Snapshot, keys: []const []const u8) bool {
+    for (rule.properties) |p| {
+        const x: PropertyValue = if (a) |s| s.value(keys, p) orelse .Null else .Null;
+        const y: PropertyValue = if (b) |s| s.value(keys, p) orelse .Null else .Null;
+        if (isNullish(x) != isNullish(y)) return false;
+        if (!isNullish(x) and !value_equality.valuesEqual(property_codec.propertyValueToValue(x), property_codec.propertyValueToValue(y))) return false;
+    }
+    return true;
+}
+
+fn hashText(h: *std.hash.Wyhash, text: []const u8) void {
+    h.update(std.mem.asBytes(&text.len));
+    h.update(text);
+}
+
+/// By what the rule is on, not its name: a constraint may be dropped and
+/// created again meanwhile.
+fn ruleHash(rule: ConstraintInfo) u64 {
+    var h = std.hash.Wyhash.init(0);
+    hashText(&h, rule.label);
+    for (rule.properties) |p| hashText(&h, p);
+    return h.final();
+}
+
+/// `values` of `rule` in `snap`'s graph and tenant. Equal values hash alike.
+fn keyHash(rule: ConstraintInfo, snap: Snapshot, values: []const PropertyValue) error{OutOfMemory}!u64 {
+    var h = std.hash.Wyhash.init(ruleHash(rule));
+    hashText(&h, snap.graph);
+    hashText(&h, snap.tenant);
+    for (values) |v| try value_equality.hashValue(&h, property_codec.propertyValueToValue(v));
+    return h.final();
+}
+
 // ---------------------------------------------------------------------------
 // CREATE CONSTRAINT over existing data.
 // ---------------------------------------------------------------------------
+
+/// Called with the graph's write lock held: refuse CREATE CONSTRAINT while the
+/// undo of an open transaction could change a node's label `label` or one of
+/// `props`: it would do so without the check.
+pub fn refuseWhileUndoTouches(graph: []const u8, label: []const u8, props: []const []const u8) error{ TransactionConflict, ConstraintAfterOwnChange }!void {
+    const txn = undo_conflicts.live.undoTouches(graph, label, props) orelse return;
+    return if (txn == statement_undo.txnId()) error.ConstraintAfterOwnChange else error.TransactionConflict;
+}
+
+/// CREATE CONSTRAINT found data in `graph` that breaks it: `err`, or a
+/// conflict while another transaction is open there, whose data it may be.
+pub fn violationOrConflict(graph: []const u8, err: anytype) (@TypeOf(err) || error{TransactionConflict}) {
+    return if (undo_conflicts.live.othersIn(statement_undo.txnId(), graph)) error.TransactionConflict else err;
+}
 
 /// SONNY-2846: how many groups of nodes of `label` in `graph` (two or more
 /// nodes of one tenant tag holding equal, non-NULL values of `props`) exist
@@ -481,6 +669,7 @@ pub fn countDuplicateGroups(store: *graph_store.GraphStore, graph: []const u8, l
             out.* = pv;
         }
         if (!complete) continue;
+        for (props) |p| if (fle_values.governingLabel(snap.labels, p) != null) return error.IndexOnEncryptedField;
 
         var key = std.ArrayList(u8).empty;
         try key.appendSlice(arena, snap.tenant);

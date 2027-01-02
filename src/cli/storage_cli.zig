@@ -66,6 +66,8 @@ fn printStorageUsage() void {
 const verify_usage =
     "Usage: geode storage verify [--data-dir <dir>] [--check <name>]\n" ++
     "Checks: graph_store, tde-page-tail\n" ++
+    "  graph_store opens and builds every graph, and lists the node records\n" ++
+    "  without an id, which no read returns (exit 1 while there is any).\n" ++
     "  tde-page-tail reads the store files without opening the store and\n" ++
     "  reports, as JSON, the pages still in the page-encryption envelope of\n" ++
     "  graph_storage <= 0.4.11 (AES-GCM tag over the last 16 page bytes) and\n" ++
@@ -164,10 +166,37 @@ fn cmdStorageVerify(allocator: std.mem.Allocator, argv: [][:0]u8, start_idx: usi
     }
 }
 
+/// Builds every graph; an error when one cannot be.
+fn findUnnamed(store: *graph_store.GraphStore, allocator: std.mem.Allocator, out: *std.ArrayList(geode.unnamed_nodes.Found)) !void {
+    const adapter = graph_store.getGlobalAdapter() orelse return;
+    const names = try adapter.listGraphNames(allocator);
+    defer {
+        for (names) |n| allocator.free(n);
+        allocator.free(names);
+    }
+    for (names) |name| {
+        try store.requireGraphHydrated(name);
+        const found = try adapter.unnamedNodes(name, allocator);
+        defer allocator.free(found);
+        errdefer for (found) |f| f.deinit(allocator);
+        try out.appendSlice(allocator, found);
+    }
+}
+
 fn runCheck(store: *graph_store.GraphStore, check_name: []const u8, json_output: bool) !void {
     const stdout = getStdOut() catch return error.StdioUnavailable;
 
     if (std.mem.eql(u8, check_name, "graph_store")) {
+        const allocator = store.allocator;
+        var unnamed: std.ArrayList(geode.unnamed_nodes.Found) = .empty;
+        defer {
+            for (unnamed.items) |f| f.deinit(allocator);
+            unnamed.deinit(allocator);
+        }
+        findUnnamed(store, allocator, &unnamed) catch |err| {
+            if (json_output) try printTo(stdout, "{{\"graph_store_ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
+            return err;
+        };
         const node_count = store.getNodeCount();
         // Checkpoint via adapter (no more graph_store.dat)
         store.saveToFile() catch |err| {
@@ -178,6 +207,21 @@ fn runCheck(store: *graph_store.GraphStore, check_name: []const u8, json_output:
             }
             return err;
         };
+        if (unnamed.items.len > 0) {
+            if (json_output) {
+                const text = try std.fmt.allocPrint(allocator, "{{\"graph_store_ok\":false,\"error\":\"NodesWithoutId\",\"node_count\":{d},\"nodes_without_id\":{f}}}\n", .{ node_count, std.json.fmt(unnamed.items, .{}) });
+                defer allocator.free(text);
+                writeStdout(text);
+            } else {
+                std.debug.print("{d} node record(s) without an id ({d} nodes). No read returns them; they are kept, as they can be the last trace of a node:\n", .{ unnamed.items.len, node_count });
+                for (unnamed.items) |f| {
+                    std.debug.print("    graph {s}, slot {d}: labels", .{ f.graph, f.slot });
+                    for (f.labels) |l| std.debug.print(" {s}", .{l});
+                    std.debug.print("; {d} properties; {s}\n", .{ f.properties, if (f.relationships) "relationships" else "no relationships" });
+                }
+            }
+            return error.NodesWithoutId;
+        }
         if (json_output) {
             try printTo(stdout, "{{\"graph_store_ok\":true,\"node_count\":{}}}\n", .{@as(u64, @intCast(node_count))});
         } else {

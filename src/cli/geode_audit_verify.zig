@@ -170,6 +170,14 @@ fn objString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     };
 }
 
+fn signatureVerifies(sig_hex: ?[]const u8, ev_hash: [32]u8, key: [32]u8) bool {
+    const sig_bytes = hex64(sig_hex orelse return false) catch return false;
+    var kp = cb.Sig.KeyPair.fromPublicBytes(.ed25519, &key) catch return false;
+    defer kp.deinit();
+    cb.Sig.verify(.ed25519, &kp, &ev_hash, &sig_bytes) catch return false;
+    return true;
+}
+
 /// Verify the record's Ed25519 `signature` over its event hash with `key`.
 fn signatureValid(sig_hex: ?[]const u8, ev_hash: [32]u8, key: [32]u8, seq: u64) bool {
     const sh = sig_hex orelse {
@@ -243,7 +251,73 @@ pub fn verifyFile(allocator: std.mem.Allocator, path: []const u8, algo: HashAlgo
 /// (after a restore it is not available), so that the new epoch belongs to
 /// the same store is attested by the operator who restored it.
 pub fn verifyFileEpochs(allocator: std.mem.Allocator, path: []const u8, algo: HashAlgo, digest_interval_events: u32, require_digest: bool, trusted_keys: []const [32]u8, is_default_path: bool) VerifyError!EpochSummary {
-    var file = std.Io.Dir.cwd().openFile(std.Io.Threaded.global_single_threaded.io(), path, .{}) catch |err| {
+    return verifyLog(allocator, path, algo, digest_interval_events, require_digest, trusted_keys, is_default_path, false);
+}
+
+// CANARY: REQ=REQ-AUDIT-SI2-LOG-ROTATION; FEATURE="Audit Verification"; ASPECT=RotatedFiles; STATUS=TESTED; TEST=tests/test_audit_transport.zig; OWNER=security; UPDATED=2026-12-22
+/// The rotated files `<path>.<ms>` beside the log, in the order of the numbers
+/// their records have, then the log. The `<ms>` is the clock's, which may have
+/// been set back; it orders them when a file does not begin with a record.
+fn logFiles(a: std.mem.Allocator, path: []const u8) ![]const []const u8 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = std.fs.path.dirname(path) orelse ".";
+    const base = std.fs.path.basename(path);
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    const Rotated = struct {
+        ms: u64,
+        first: ?u64,
+
+        fn before(numbered: bool, x: @This(), y: @This()) bool {
+            if (numbered and x.first.? != y.first.?) return x.first.? < y.first.?;
+            return x.ms < y.ms;
+        }
+    };
+    var rotated: std.ArrayList(Rotated) = .empty;
+    var numbered = true;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.name.len <= base.len + 1 or !std.mem.startsWith(u8, entry.name, base) or entry.name[base.len] != '.') continue;
+        const ms = std.fmt.parseInt(u64, entry.name[base.len + 1 ..], 10) catch continue;
+        const first = try firstNumber(a, dir, entry.name);
+        numbered = numbered and first != null;
+        try rotated.append(a, .{ .ms = ms, .first = first });
+    }
+    std.mem.sort(Rotated, rotated.items, numbered, Rotated.before);
+    var out: std.ArrayList([]const u8) = .empty;
+    for (rotated.items) |r| try out.append(a, try std.fmt.allocPrint(a, "{s}.{d}", .{ path, r.ms }));
+    try out.append(a, path);
+    return out.items;
+}
+
+/// The number of the first record of `name`; null when it begins with none.
+fn firstNumber(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8) !?u64 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var file = try dir.openFile(io, name, .{});
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var rd = file.reader(io, &buf);
+    var line: std.Io.Writer.Allocating = .init(a);
+    _ = rd.interface.streamDelimiterEnding(&line.writer, '\n') catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
+    const Numbered = struct { seq_no: u64 };
+    const record = std.json.parseFromSliceLeaky(Numbered, a, line.written(), .{ .ignore_unknown_fields = true }) catch return null;
+    return record.seq_no;
+}
+
+/// `verifyFileEpochs`, over the log's rotated files as well: they are one
+/// chain. `allow_missing_start`: its oldest files are archived elsewhere, so
+/// the first record is taken as it is, which a removal of records before it
+/// looks like too.
+pub fn verifyLog(allocator: std.mem.Allocator, path: []const u8, algo: HashAlgo, digest_interval_events: u32, require_digest: bool, trusted_keys: []const [32]u8, is_default_path: bool, allow_missing_start: bool) VerifyError!EpochSummary {
+    var files_arena = std.heap.ArenaAllocator.init(allocator);
+    defer files_arena.deinit();
+    const files = logFiles(files_arena.allocator(), path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => &[_][]const u8{path},
+        else => return error.ReadError,
+    };
+    var next_file: usize = 1;
+    var file = std.Io.Dir.cwd().openFile(std.Io.Threaded.global_single_threaded.io(), files[0], .{}) catch |err| {
         if (err == error.FileNotFound and is_default_path) {
             // Default path not found — nothing to verify, treat as clean.
             std.debug.print("audit log not found: {s} (0 records verified)\n", .{path});
@@ -272,18 +346,31 @@ pub fn verifyFileEpochs(allocator: std.mem.Allocator, path: []const u8, algo: Ha
     var v1_records: u64 = 0;
     var v2_records: u64 = 0;
 
+    var epoch_unknown = false;
+
     while (true) {
         line_buf.clearRetainingCapacity();
-        while (true) {
+        const file_over = while (true) {
             var one: [1]u8 = undefined;
             const n = rd.interface.readSliceShort(&one) catch return error.ReadError;
-            if (n == 0) break;
-            if (one[0] == '\n') break;
+            if (n == 0) break true;
+            if (one[0] == '\n') break false;
             line_buf.append(allocator, one[0]) catch return error.OutOfMemory;
+        };
+        if (line_buf.items.len == 0 and file_over) {
+            if (next_file == files.len) break;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const next = std.Io.Dir.cwd().openFile(io, files[next_file], .{}) catch return error.ReadError;
+            file.close(io);
+            file = next;
+            rd = file.reader(io, &buf);
+            next_file += 1;
+            continue;
         }
-        if (line_buf.items.len == 0) break;
+        // An empty line is no record (RECORD_TAIL below): records after one
+        // are not to go unread.
         const line = line_buf.items;
-        const at = seq + 1;
+        var at = seq + 1;
 
         // SONNY-3147: the record tail has a fixed shape; take prev_hash,
         // event_hash and signature from it, never from a search of the
@@ -318,9 +405,21 @@ pub fn verifyFileEpochs(allocator: std.mem.Allocator, path: []const u8, algo: Ha
         // Verify chain integrity. Bug #828 / GAP-0305: the writer stores
         // prev_hash = SHA256(last_hash), not the bare previous event_hash.
         const prev_buf = try hex32(rec.prev_hex);
+        const start_missing = blk: {
+            if (!allow_missing_start or records > 0) break :blk false;
+            const first = switch (obj.get("seq_no") orelse break :blk false) {
+                .integer => |v| v,
+                else => break :blk false,
+            };
+            if (first <= 1) break :blk false;
+            std.debug.print("NOTICE ⚠  the log starts at record {d}: the {d} before it are not here and were not checked\n", .{ first, first - 1 });
+            at = @intCast(first);
+            epoch_unknown = trusted_keys.len > 0;
+            break :blk true;
+        };
         var expected_prev: [32]u8 = undefined;
         _ = cb.Hash.digest(.sha256, &last_hash, &expected_prev) catch return error.ReadError;
-        if (!std.mem.eql(u8, &prev_buf, &expected_prev)) {
+        if (!start_missing and !std.mem.eql(u8, &prev_buf, &expected_prev)) {
             std.debug.print("TAMPER chain ❌  at_record={} reason=PREV_HASH_MISMATCH (a record before it was removed, inserted, reordered or changed)\n", .{at});
             return error.ChainMismatch;
         }
@@ -405,6 +504,7 @@ pub fn verifyFileEpochs(allocator: std.mem.Allocator, path: []const u8, algo: Ha
             }
             epoch = n;
             epoch_key = new_key;
+            epoch_unknown = false;
             epochs_seen += 1;
             std.debug.print("KEY_EPOCH ⚠  at_record={} epoch={} key={s}... (records before verify with the previous key; continuity across this boundary is attested by the operator who restored the store, not by the previous key)\n", .{ at, n, id[colon + 1 ..][0..16] });
         }
@@ -413,6 +513,16 @@ pub fn verifyFileEpochs(allocator: std.mem.Allocator, path: []const u8, algo: Ha
             digest_count += 1;
             // GAP-0151: Verify the Ed25519 signature on DIGEST events, with
             // the current epoch's key (SONNY-6322).
+            // Which epoch a log without its start begins in: that of the
+            // key its first DIGEST verifies with.
+            if (epoch_unknown) {
+                epoch_unknown = false;
+                for (trusted_keys, 0..) |key, n| {
+                    if (!signatureVerifies(rec.sig_hex, ev_hash, key)) continue;
+                    epoch = @intCast(n);
+                    epoch_key = key;
+                }
+            }
             if (epoch_key) |pk| {
                 if (signatureValid(rec.sig_hex, ev_hash, pk, at)) {
                     signature_verified_count += 1;
@@ -434,7 +544,7 @@ pub fn verifyFileEpochs(allocator: std.mem.Allocator, path: []const u8, algo: Ha
         }
 
         records += 1;
-        seq += 1;
+        seq = at;
     }
 
     // GAP-0151: Enforce require_digest at end of file

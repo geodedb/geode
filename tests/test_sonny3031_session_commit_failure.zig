@@ -24,10 +24,13 @@
 const std = @import("std");
 const testing = std.testing;
 const geode = @import("geode");
+const schema = @import("schema");
 const fx = @import("sonny738_r12_grpc_fixture.zig");
 
 const graph_store = geode.graph_store;
 const gsa = geode.graph_storage_adapter;
+const statement_undo = geode.statement_undo;
+const grpc = @import("grpc_impl").impl;
 
 fn engineAborted(graph: []const u8) u64 {
     const ad = graph_store.getGlobalAdapter() orelse return 0;
@@ -112,4 +115,74 @@ test "SONNY-3031: over gRPC a COMMIT statement whose engine commit fails fails (
     try testing.expectEqual(@as(usize, 0), fx.engineActive("g2"));
     try testing.expect(!entry.state.in_txn);
     try expectQuarantined(ga, s, "g2");
+}
+
+/// The code a COMMIT message is refused with.
+fn commitCode(ga: std.mem.Allocator, s: []const u8) ![]const u8 {
+    const req = try fx.encodeProto(ga, schema.CommitRequest{ .session_id = s });
+    const resp = try fx.decodeProto(schema.CommitResponse, ga, try grpc.handleCommit(req, ga));
+    try testing.expect(!resp.success);
+    return (resp.@"error" orelse return error.CommitErrorMissing).code;
+}
+
+// CANARY: REQ=REQ-AUDIT-COMMIT-OUTCOME; FEATURE="TransactionManagement"; ASPECT=FailedCommitAnswer; STATUS=TESTED; TEST=tests/test_sonny3031_session_commit_failure.zig; OWNER=storage; UPDATED=2026-12-24
+// 40000 tells a client that nothing of its transaction is stored. A COMMIT
+// answered it also when the rollback that followed could not undo a change:
+// the COMMIT message only logged that, and the COMMIT statement answered
+// before the rollback ran.
+test "audit: a COMMIT that fails answers 40000 when all of the transaction was undone, and 40003 when not" {
+    var f: fx.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    defer statement_undo.test_fail_commit_record.store(false, .release);
+    defer statement_undo.test_fail_undo_entries.store(0, .release);
+    const ga = f.ga();
+    const s = try f.session("outcome");
+    const entry = f.sessions.getEntry(s) orelse return error.SessionMissing;
+
+    // A graph each: one whose undo failed may refuse access afterwards.
+    const Case = struct { graph: []const u8, message: bool, undo_fails: bool };
+    for ([_]Case{
+        .{ .graph = "o1", .message = true, .undo_fails = false },
+        .{ .graph = "o2", .message = true, .undo_fails = true },
+        .{ .graph = "o3", .message = false, .undo_fails = false },
+        .{ .graph = "o4", .message = false, .undo_fails = true },
+    }) |c| {
+        errdefer std.debug.print("graph {s}\n", .{c.graph});
+        const want = if (c.undo_fails) "40003" else "40000";
+        try f.st.createGraph(c.graph);
+        var qb: [32]u8 = undefined;
+        try fx.expectRuns(ga, s, try std.fmt.bufPrint(&qb, "USE GRAPH {s}", .{c.graph}));
+        try fx.begin(ga, s);
+        try fx.expectRuns(ga, s, "CREATE (:X)"); // one undo entry
+        statement_undo.test_fail_commit_record.store(true, .release);
+        if (c.undo_fails) statement_undo.test_fail_undo_entries.store(1, .release);
+        const code = if (c.message) try commitCode(ga, s) else (try fx.expectRefused(ga, s, "COMMIT", want)).code;
+        try testing.expectEqualStrings(want, code);
+        try testing.expectEqual(@as(u32, 0), statement_undo.test_fail_undo_entries.load(.acquire));
+        try testing.expect(!entry.state.in_txn);
+        try testing.expect(!entry.state.txn_aborted);
+        try testing.expectEqual(@as(usize, if (c.undo_fails) 1 else 0), fx.countLabel(f.st, c.graph, "X"));
+    }
+}
+
+test "audit: a program that fails before its COMMIT, and cannot be undone whole, leaves the session refusing until ROLLBACK says 40003" {
+    var f: fx.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    defer statement_undo.test_fail_undo_entries.store(0, .release);
+    const ga = f.ga();
+    const s = try f.session("program");
+    try fx.expectRuns(ga, s, "USE GRAPH g1");
+
+    // Undone whole: the session goes on.
+    _ = try fx.expectRefused(ga, s, "START TRANSACTION; CREATE (:P); RETURN 1 / 0 AS x; COMMIT", "22012");
+    try fx.expectRuns(ga, s, "RETURN 1 AS x");
+
+    statement_undo.test_fail_undo_entries.store(1, .release);
+    _ = try fx.expectRefused(ga, s, "START TRANSACTION; CREATE (:P); RETURN 1 / 0 AS x; COMMIT", "22012");
+    try testing.expectEqual(@as(u32, 0), statement_undo.test_fail_undo_entries.load(.acquire));
+    _ = try fx.expectRefused(ga, s, "RETURN 1 AS x", "25P02");
+    _ = try fx.expectRefused(ga, s, "ROLLBACK", "40003");
+    try fx.expectRuns(ga, s, "RETURN 1 AS x");
 }

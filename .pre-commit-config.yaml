@@ -64,7 +64,7 @@ repos:
   hooks:
   - id: shellcheck
     args: [--severity=error, --shell=bash]
-    exclude: ^(vendor/|dist/|docker/zig-packages/|tests/|scripts/test/|scripts/modularization/|geodetestlab/fixtures/|scripts/comprehensive_graph_test\.sh|scripts/current_graph_capabilities_test\.sh|scripts/graph_data_integration_test\.sh)
+    exclude: ^(vendor/|dist/|docker/zig-packages/|tests/|scripts/test/|scripts/modularization/|geodetestlab/fixtures/|scripts/current_graph_capabilities_test\.sh|scripts/graph_data_integration_test\.sh)
 
   # =============================================================================
   # Python linting (for test scripts and tools)
@@ -493,6 +493,12 @@ repos:
     exclude: ^(vendor/|dist/|zig-out/|docker/zig-packages/)
     pass_filenames: false
     stages: [pre-push]
+  - id: error-swallow
+    name: no new catch {} without a reason
+    entry: bash scripts/hook-env.sh bash -c 'python3 tools/test_error_swallow_check.py && python3 tools/error_swallow_check.py'
+    language: system
+    files: ^(src/.*\.zig|tools/(test_)?error_swallow_check\.py)$
+    pass_filenames: false
   - id: check-todos
     name: check for TODOs/FIXMEs
     entry: bash

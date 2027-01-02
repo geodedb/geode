@@ -2,8 +2,578 @@
 
 ## [Unreleased] - Time-Series Audit and Gap Closure
 
+### Security
+
+- **`domain_labels` answers the labels of the domain.** It answered 32 bytes of
+  server memory for each label, never written, which could hold what an earlier
+  request left there. `zig build test-appsec-hostile-values`.
+- **A pattern of `=~` cannot hold up the server.** A pattern with many `.*` or
+  `a?` items took time that doubled with each, without looking at the time limit
+  or a cancelled query, and a long one overflowed the stack and ended the server.
+  The time is now the length of the text times that of the pattern. A pattern is
+  at most 4096 bytes (22023). Results that were wrong change: `[abc]?`, `.?` and
+  an escaped character with `?` are optional wherever they stand, and `[..]+`
+  works in patterns of more than 255 bytes.
+  `zig build test-appsec-hostile-values`.
+- **Dates, times and polygons outside their range do not end the server.** A
+  CAST of a far DATE to TIMESTAMP answers 22008, and a time outside the day or a
+  polygon that says it has more points than it holds is no value of its type.
+  `zig build test-appsec-hostile-values`.
+- **The smallest integer does not end the server.** `ORDER BY -x` over it
+  answers 22003, and so does a DECIMAL subtraction whose result is the smallest
+  128-bit integer. `zig build test-appsec-hostile-values`.
+- **A binary parameter must be a value of its type.** An ARRAY cut inside an
+  element, a TIME outside the day, and a JSONB document that does not parse or
+  nests more than 64 levels are refused with 22023; the first function that used
+  one ended the server. `zig build test-appsec-hostile-values`.
+- **What a message takes in memory is limited.** An empty list element is two
+  bytes in a message and 80 in the server, so one message of 16 MiB took more
+  than 600 MiB. A request that decodes to more than 256 MiB is refused with
+  54000, over QUIC (which closes the connection, as for one over the size limit)
+  and gRPC; a refused one leaves nothing behind. A message of map rows close to
+  16 MiB stays under the limit. `zig build test-appsec-hostile-values`.
+- **Users forwarded on one connection no longer share its session.** A ReadOnly
+  user read a graph they may not bind because the peer was on it, read another
+  user's uncommitted changes and rolled their transaction back; session
+  parameters carried over too. A forwarded request now passes the graph check of
+  its user's own login (42501), has its own graph and parameters, and cannot
+  touch a transaction somebody else opened (25000). BEGIN, COMMIT and ROLLBACK messages
+  count as the peer's own, so a forwarded user's transaction is ended by a
+  statement. A second login on a QUIC stream as somebody else starts over: open
+  transaction, graph and parameters of the first are gone, also when a change to
+  the first user had ended their login before.
+  `zig build test-audit-forwarded-session`.
+- **What a connection keeps of forwarded users is bounded.** A time limit ends a
+  transaction one of them abandoned, and nothing else: the others go on, and its
+  user is told (25P02) at their next statement. Refused requests do
+  not keep a transaction alive. A user disabled or dropped on the server is
+  refused (28000) and their open transaction undone, which they are told once
+  enabled again; a new user of the name inherits nothing. So is the transaction
+  of a user who lost the grant of its graph or tenant, at their next request
+  (42501), whatever graph that names: one that named another graph could still
+  commit it, and else they could not even roll it back, and it kept its graph
+  and the connection from everybody else. That holds for every tenant the
+  transaction changed, not only the first; a transaction changes at most 64
+  (54000), and one whose change cannot be remembered is undone. A connection
+  keeps at most 256 users and tells one it dropped (55000).
+  `zig build test-audit-forwarded-limits`, `test-audit-forwarded-txn-tenants`.
+- **A forwarded user gets the tenant their own login would.** Under strict
+  tenancy the tenant of a request a cluster peer forwards was the one the
+  envelope or the peer's own login named, so a user without a tenant-binding
+  grant read that tenant. The server now decides it from the user's own grants;
+  a tenant they hold no grant for answers 42501.
+  `zig build test-audit-forwarded-tenant`.
+- **A forwarded request runs as its user in every respect.** Only the gates
+  before a statement and the row policies took the user a cluster peer named;
+  the tenant scope, field encryption, the role checks of procedures and the
+  label filters on finished results took the peer. So the user of one tenant
+  read the rows of all, and an Admin was refused what an Admin may do.
+  Name, role and tenant are now the forwarded user's for the whole request and
+  every later page of its result, over QUIC and gRPC, and the peer's again for
+  the next request. See [CLUSTER_WRITES.md](CLUSTER_WRITES.md), "Requests
+  forwarded for a user". A peer's gRPC login also keeps the FLE role it names,
+  as on QUIC. `zig build test-audit-forwarded-reads`.
+- **A request whose forwarded identity is damaged is refused.** A cluster peer
+  names the user it asks for in ExecuteRequest field 4. When that envelope was
+  cut short, damaged or empty, the server ran the request with the peer's own
+  rights, so a ReadOnly user's write was accepted. It now answers 28000 and
+  writes an audit record (`FORWARDED_IDENTITY`); only a request without the
+  field is the peer's own. The gRPC server, which ignored the field, applies the
+  same rule, and `geode query --forward-principal` sends it over gRPC too. With
+  `--file` or `--batch`, which never sent it, the option is refused (exit 2).
+  Refused too, since 2026-12-24: a user, role, tenant or graph name of over 255
+  bytes. `zig build test-audit-forwarded-identity`.
+
+### Changed (breaking)
+
+- **A stop that did not save the data files exits non-zero (audit 2026-12-22,
+  LIVE-G).** The server printed `data flush complete` and exited 0 after a
+  checkpoint that failed, and exited 0 after a flush that ran out of time. It now
+  retries a failed checkpoint for 10 seconds, prints `[shutdown] ERROR` and
+  exits 74 (failed) or 75 (out of time), also with a statement running; the next
+  start recovers from the write-ahead log. Exit codes and the grace period that
+  Docker and Kubernetes need: [SERVER_FEATURES.md](SERVER_FEATURES.md#15-stopping-the-server).
+  `zig build test-audit-live-stop-status`.
+- **A read that does not end no longer keeps the server from stopping.** The
+  final flush waited for the lock of the graph it read for up to
+  `GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS` (30 minutes). It now waits until the
+  stop's one deadline (`GEODE_SHUTDOWN_DRAIN_TIMEOUT_MS` plus 12 s, 42 s by
+  default), leaves that graph out, says so and exits 74; the next start replays
+  the graph's committed writes from the write-ahead log. `FOR`,
+  projections, groupings, aggregates, sorts, DISTINCT and the filters after a
+  projection now end when they are cancelled or over their memory budget.
+  `zig build test-audit-shutdown-handlers`, `test-audit-polled-sort`.
+- **A stop no longer waits for a whole light checkpoint.** On a slow disk the
+  periodic checkpoint wrote all 16 shards of every graph, with pauses for
+  writers between them, before the stop went on (5.5 s measured). It now ends
+  after the write in progress; the full checkpoint of the stop writes the rest.
+  `[shutdown] persistence thread stopped` names the time of that write.
+  `zig build test-sonny6456-shutdown-persistence-stop`.
+- **A write that overlaps another open transaction's change answers 40001
+  (audit 2026-12-22, QR-3).** It used to run, and undoing the first transaction
+  then lost data: a crash could delete a committed node and leave a
+  relationship without its end node, a ROLLBACK could leave half of a created
+  node, two nodes with one UNIQUE key, or a node without a required property.
+  Refused: changing, deleting or linking what an open transaction changed or
+  created, a MERGE that finds it, taking a UNIQUE key it holds or gave up (23505
+  before), and CREATE CONSTRAINT and DROP TENANT on such data. Repeat an
+  auto-commit statement; in a transaction, which the failure rolled back,
+  repeat the whole transaction. See
+  [ENHANCED_TRANSACTION_ISOLATION.md](ENHANCED_TRANSACTION_ISOLATION.md).
+  `zig build test-audit-txn-claims`.
+  **Before you upgrade, end all transactions and stop the server cleanly.** A
+  start on the undo log of an earlier version that was killed with transactions
+  open undoes them, and can undo with them what auto-commit statements of other
+  sessions had changed over theirs. It logs a warning that names the graphs.
+- **`--idle-in-transaction-timeout` (10 minutes) covers QUIC sessions too.**
+  The transaction is rolled back; the session answers 25P02 until the client
+  ends it. On both transports a transaction whose user was dropped or changed
+  is rolled back at once, not at the session's next request.
+  `zig build test-audit-txn-wire`.
+- **`geode serve` refuses a timeout or limit that is not a whole number** (exit
+  2), on the command line and in the config file: `--idle-timeout`,
+  `--idle-in-transaction-timeout`, `--transaction-timeout`,
+  `--grpc-session-idle-timeout`, `--grpc-max-sessions-per-principal`,
+  `--max-connections`, `--persist-interval`. `--transaction-timeout 10s` used to
+  mean never. An unquoted number in the config file, ignored before, now counts.
+  **Before you upgrade, check unquoted numbers there: times are milliseconds
+  (`idle_timeout: 30` drops idle connections after 30 ms), and 0 turns the
+  transaction and gRPC limits off.**
+  `zig build test-sonny6442-serve-unknown-options`.
+- **`geode serve` also refuses a malformed or out-of-range `--cluster-port`,
+  `--lsp-port`, `--auth-lockout-attempts`, `--auth-lockout-secs` and
+  `--auth-lockout-ip-attempts`** (exit 2), and `GEODE_LSP_PORT`,
+  `GEODE_QUIC_MAX_CONNECTIONS` and the `GEODE_AUTH_RATE_*` variables behind them.
+  `--auth-lockout-secs 1h` used to mean 60 seconds. An address ceiling at or
+  under the attempts per user is refused too; an empty variable counts as unset.
+  `GEODE_CLUSTER_PORT=0` is refused. The timeouts have a maximum: 4294967295 ms
+  for `--idle-timeout`, above which the server crashed at startup, and
+  9223372036854 ms for the others.
+  `zig build test-sonny6442-serve-unknown-options`, `test-cluster-bootstrap`.
+- **`geode serve` refuses a malformed or out-of-range number in every
+  environment variable it reads one from** (exit 2, the variable is named), not
+  only in those behind an option: `GEODE_METRICS_PORT`, the `GEODE_QUIC_*` numbers,
+  timeouts, cache sizes, checkpoint, cluster and capture settings. They fell back
+  to the default, or were moved into range, in silence: `GEODE_METRICS_PORT=909O`
+  served metrics on 9090 and a malformed cache size turned the cache off. The
+  variables whose documentation says they are adjusted still are, with a warning
+  (`GEODE_QUIC_STALL_CANCEL_MS`, `GEODE_PASSWORD_MIN_LENGTH`, ...), and so is a
+  `--persist-interval` under 100 ms. All are listed with default and range in
+  SERVER_FEATURES.md, "Number Variables".
+  `zig build test-sonny6442-serve-unknown-options`.
+
+- **The LSP listener of `geode serve` closes connections (audit 2026-12-22,
+  SI-7).** It took any number of them and kept each, with a thread and up to
+  16 MiB, for as long as the peer liked. Now a connection that has not logged
+  in after 30 s is closed, and a session that sends nothing for 8 hours. With
+  32 connections waiting for a login one more closes the oldest, but never one
+  whose password is being checked (8 are at a time); with 256 sessions, or 64 of
+  one user, one more is refused; before the login a message may have 1 MiB.
+  Settings: `GEODE_LSP_LOGIN_TIMEOUT_MS`,
+  `GEODE_LSP_IDLE_TIMEOUT_MS`, `GEODE_LSP_MAX_LOGINS`,
+  `GEODE_LSP_MAX_SESSIONS`, `GEODE_LSP_MAX_SESSIONS_PER_USER`. `zig build test-audit-lsp-session-limits`.
+
+### Changed
+
+- **A MATCH without a label warns once a minute at most (audit 2026-12-22,
+  PS-10)**, for each of its three shapes, with the number since the line
+  before; it wrote a WARN line for each statement.
+  `zig build test-audit-scan-warning`.
+- **Removing a field-level encrypted value needs an FLE role from the field's
+  `visibility` list; removing a label that encrypts a field needs an Admin
+  acting under such a role (audit 2026-12-22).** Any writer could run
+  `REMOVE n:Person` or `REMOVE n.ssn` and so have the next value stored in
+  plaintext or handed to another label's readers. Such a statement now answers 42501 without the role, for an Admin too, in every form
+  (`SET n.ssn = null` and `SET n = {...}` included) and in cluster mode; for a
+  label also when the node has no value yet, and for each field the label
+  encrypts. Overwriting the value and deleting the node stay allowed. **A
+  service account that removes such values needs a role from the list
+  (`CALL geode.fle.grantRole`) and must name it when it connects; it need not
+  be an Admin. Labels that encrypt a field are an Admin's to remove.** The
+  server also warns, once per property, when a value of a protected property is
+  stored on a node without a protected label. Regression:
+  `zig build test-audit-fle-label-removal`.
+
+### Added
+
+- **`--transaction-timeout <ms>`** (config `transaction_timeout`, default 0 =
+  never) ends a transaction open that long, however busy its client is, over
+  QUIC and gRPC. `zig build test-audit-txn-wire`,
+  `test-sonny3032-grpc-session-expiry`.
+- **Limits for open transactions**, in changed nodes, relationships, properties,
+  labels and UNIQUE keys: 4,000,000 for one transaction and for one user's
+  together, 8,000,000 for all. The statement past one answers 53200, which names
+  the limit, and its transaction is rolled back. Every transaction may change
+  1,000 whatever the others hold.
+  `zig build test-audit-txn-claims`.
+
 ### Fixed
 
+- **Reading stored grants no longer races a checkpoint (audit 2026-12-22,
+  MEM-ENG).** SHOW GRANTS, the LSP's graph visibility check and the load at
+  startup read cached grants while a checkpoint of `__geode_security` could
+  free them: a user could be denied a granted graph, or the list show a wrong
+  graph name. They hold the graph now. If it stays busy for 10 s they answer
+  53000 (retry), not "no access" or a short list.
+  `zig build test-audit-grant-readers`.
+- **The full-text hook of a bulk write no longer indexes freed memory (audit
+  2026-12-22, MEM-ENG).** After its commit it read a node that had left the
+  cache through a pointer into the cache, without the graph's lock; a
+  checkpoint could free the node meanwhile. It reads a copy now, and skips
+  there, as for a cached node, a field another label protects.
+  `zig build test-audit-fts-hook-copy`.
+- **A transaction's memory follows the pages it changes, and is limited (audit
+  2026-12-22, MEM-ENG).** The storage engine held an 8 KiB image for every
+  write of a statement and never gave the buffer back: 100,000 SETs of one node
+  took 3.7 GB with a 512 MB limit, and each failed large CREATE left its
+  images behind. One image of a page is held now and the buffer is freed. An
+  explicit transaction counts as a whole against
+  `GEODE_WRITE_EXECUTOR_BUDGET_MB`: past it a statement answers 53200. **What
+  still grows:** each SET leaves the node's earlier version (0.7 KB for a small
+  node) until the next checkpoint, so 100,000 SETs take about 70 MB until then.
+  The first checkpoints with much to write keep a buffer of 7 MB for each shard
+  they wrote (115 MB for all 16). The page space of a deleted node's properties
+  is not used again, nor is that of the nodes of a failed CREATE, whose undo
+  deletes them: the data files grow by it, and the buffer pool, up to its size.
+  Regression: `zig build test-audit-engine-memory`.
+- **The open transactions of all sessions share the write budget (audit
+  2026-12-22, MEM-ENG).** Each had `GEODE_WRITE_EXECUTOR_BUDGET_MB` for itself,
+  so six sessions could hold six times as much. What the open transactions and
+  the running write statements hold together stays within it now; the statement
+  that would pass it answers 53200, and the server log says who held what. A
+  transaction whose changes need no more than 1 MiB to undo is not refused for
+  the others, whatever page images its statement holds up to 32 MiB. The
+  entries count with what the allocator rounds them up to. A large ROLLBACK
+  still undoes one change at a time under the graph's write lock, and its client
+  waits: see docs/ENHANCED_TRANSACTION_ISOLATION.md.
+- **A deleted node or relationship leaves nothing in memory (audit 2026-12-22,
+  MEM-ENG).** The storage engine kept a digest of its property names (about
+  150 bytes) until the restart, also for the nodes of a failed CREATE, and brought it back at the
+  restart after a session that only deleted.
+  `zig build test-audit-deleted-chains`.
+- **A failed COMMIT answers 40003 when its rollback was not complete (audit
+  2026-12-22).** It answered 40000, which says that nothing is stored: the
+  COMMIT message only logged the failed undo, and the COMMIT statement answered
+  before the rollback ran. A program that failed before its last COMMIT and
+  could not be undone whole now leaves the session refusing (25P02) until
+  ROLLBACK, which answers 40003.
+  `zig build test-sonny3031-session-commit-failure`.
+- **Writes during a light checkpoint count for the next one (audit 2026-12-22,
+  CKPT-STALL).** Bulk writes made between two shards were forgotten, so the
+  checkpoint due after a number of them could come later than set.
+  `zig build test-audit-checkpoint-stall`.
+- **A CREATE that runs out of memory or buffer pool leaves no damaged node
+  (audit 2026-12-22, ST-SLOT).** When giving its storage slot back failed too,
+  the slot was committed as a node without an id: after a restart the graph
+  answered DataCorruption, or DETACH DELETE failed. The commit now gives the
+  slot back first; if that fails, nothing is committed and the graph refuses
+  requests until a restart. A slot an earlier version left is not repaired.
+  Regression: `zig build test-audit-stray-slot`.
+- **SIGTERM does not free the store under a running statement (audit
+  2026-12-22, SHUT-UAF).** A statement on a connection's first stream that
+  outlived the drain timeout could crash the server while it stopped. The
+  server now waits for it for up to 3 more seconds, and then, with the data
+  written, exits without the teardown. Regression:
+  `zig build test-audit-shutdown-handlers`.
+- **Writers get in during a light checkpoint (audit 2026-12-22, CKPT-STALL).**
+  It held the graph while it wrote all 16 shards, which stopped 32 writers for
+  1.7 to 4.7 s about every 32 s. It now lets them in between two shards.
+  Regression: `zig build test-audit-checkpoint-stall`.
+- **A query whose rows stop coming is an error in the client.** When no further
+  page arrived in time, `geode query`, the shell and `geode mcp` gave the rows
+  they had, often none, as the whole result. `zig build test-sonny6511-lib-inline`,
+  `test-gap0514-repl`.
+- **Geode's own plaintext gRPC client no longer waits about 45 ms in every
+  request (audit 2026-12-22).** It sent a request in several small writes
+  without TCP_NODELAY, so each one waited for a delayed acknowledgement. The
+  server was not the cause: a client that sets TCP_NODELAY, or sends a request
+  in one write, is not affected.
+- **QUIC CANCEL is scoped to one statement of the sender's own connection
+  (SI-1).** It cancels the statement running on the named stream of the
+  connection it arrives on, and nothing else: the stream's later statements
+  run normally. `cancelled` is now `true` only when a statement was running
+  and its cancellation was requested (a statement that never checks for it
+  still completes); a CANCEL for an idle or unknown stream answers `false`,
+  so a client that sends it before the server has started the statement
+  should send it again.
+- **`CREATE GRAPH TYPE` with a field annotation is refused (audit
+  2026-12-22).** `ssn text @encrypted(...)` answered OK and did nothing: a
+  graph type is parsed, not stored, so the field stayed in plaintext. It is
+  now refused with 0A000 and names `CALL geode.fle.configureField`; the editor
+  and MCP suggestions recommend that call too, not the annotation. No version
+  stored an annotation, so none is left behind in a data directory: **if you
+  declared a field that way, it is not encrypted; configure it and run
+  `migrateEncrypt`.** Regression: `zig build test-audit-fle-annotation`.
+- **In a cluster, writers and Raft snapshots no longer block each other
+  (audit 2026-12-22).** With a field-level encrypted field configured, every
+  replicated `MATCH ... SET` waited for the leader's store while it held the
+  graph's lock, which a snapshot needed before it let the store go on: each
+  such write took up to 5 s and could answer 40001. The wait now holds no
+  lock, and a statement that touches no protected field or label does not
+  wait. Regression: `zig build test-audit-fle-cluster-log`.
+- **`migrateEncrypt` goes on past a value it cannot encrypt (audit
+  2026-12-22).** One value over 64 KiB stopped it (58000) and left every other
+  value in plaintext. It is now logged with its record id and counted (new
+  columns `too_large` and `values_left`), the others are encrypted and
+  `complete` is false. A write of such a value answers 22001 and names the
+  limit. Regression: `zig build test-audit-fle-types-labels`.
+- **Field-level encryption covers every value type and every label (audit
+  2026-12-22 GS-1, GS-2, GD-1, GD-2).** Only strings of a protected field were
+  encrypted: numbers, booleans, lists, temporals and vectors were stored in
+  plaintext and returned to every role. And only a node's first label was
+  looked at: `(:Audit:Person {ssn})` stayed plaintext, as did a value already
+  there when the protected label was added later, and
+  `geode.fle.migrateEncrypt` skipped such nodes yet reported
+  `complete = true`. Every value is now encrypted and comes back with its own
+  type for a permitted role; any label of the node protects the field (the
+  bytewise-smallest governs the first value when several do; the label a value
+  was encrypted under keeps governing it, also when it is rewritten, so adding
+  a label hands it to no other role); adding a label encrypts the values it
+  protects; `migrateEncrypt` converts both kinds and repairs values encrypted
+  twice (new column `repaired`). **After upgrading, run `migrateEncrypt` for every configured
+  field.** Behaviour changes: a role without access reads `"[REDACTED]"`
+  where it read a number; a cluster refuses a `CREATE` that sets a
+  protected field (0A000; the Raft log held its plaintext) and replicates a
+  `MATCH ... SET` of one sealed; a UNIQUE constraint on another label of the
+  node refuses a protected value (0A000). **Upgrading is one-way: back up
+  first, upgrade every node of a cluster before writing protected values, and
+  never run an older build's `migrateEncrypt` on the upgraded store** (it
+  encrypts the new values a second time and reports `complete = true`); an
+  older build fails with 58030 on a new value that is not a string. The documentation no longer claims online key
+  rotation, which does not exist. See
+  [FIELD_LEVEL_ENCRYPTION.md](FIELD_LEVEL_ENCRYPTION.md). Regression:
+  `zig build test-audit-fle-types-labels`.
+- **A cluster leader no longer decides on labels older than its log (audit
+  2026-12-22 GD-2).** A proposal is answered once committed, before it is
+  applied, so `MATCH (n:L) SET n:Person` followed by `SET n.ssn = ...` put the
+  value into `raft/entries.wal` in plaintext. With a field configured, the
+  leader now waits for its store to apply the log and refuses a write whose
+  node changed meanwhile (`ClusterFleStateNotCurrent`, 40001: retry); a label
+  change that cannot encrypt what it protects is refused before it is
+  proposed. Regression: `zig build test-audit-fle-cluster-log`.
+- **No old value stays in the hydration snapshot after `migrateEncrypt` or
+  `geode.storage.scrub` (audit 2026-12-22 SR-2).** Both cleared the store
+  files and the WAL but left `<graph dir>/hydration_merge.snap`, which holds
+  indexed property values in plaintext, until the next start. Both now remove
+  it before they report success and fail if they cannot; no snapshot written
+  later in the run holds a removed value. The next start may rebuild that
+  index from the store. Regression: `zig build test-audit-fle-types-labels`.
+- **`GEODE_QUIC_STALL_CANCEL_MS` above 60 s counts.** A second watchdog, over all
+  connections, cancelled every read after a fixed 60 s without a message while a
+  read ran on any stream but a connection's first.
+  `zig build test-sonny6466-abandoned-read-cancel`.
+- **`START TRANSACTION READ` is a syntax error** (42000). Without `ONLY` or
+  `WRITE` it started a read-write transaction. `zig build test-audit-txn-wire`.
+- **A write no longer loses the node it works on to the node cache.** The cache
+  is one for all graphs, and a write to one graph could evict the node or edge
+  that a write to another had just read. The write then failed with
+  `NodeNotFound` (`CREATE USER`: 58030), or part of it was skipped behind a
+  success: a `REMOVE` did nothing, a bulk insert dropped the edge of an evicted
+  endpoint, a later `MERGE` created a second node with the same key, and a
+  replicated `DELETE` skipped the node on that member. A write now holds its
+  entries in the cache until it is done, and what a read builds while a write
+  changes it is not cached. Likely only with a small `GEODE_NODE_CACHE_ENTRIES`
+  or `GEODE_EDGE_CACHE_ENTRIES`, or more data than the default of 1,000,000.
+- **A replayed edge create makes no second edge.** A create with a given id
+  (Raft apply, the undo of a `DELETE`) looked for the edge in the bounded edge
+  cache only. When the cache had evicted it, or after a restart, the edge was
+  stored a second time under the same id: `MATCH` returned it twice, and
+  `DELETE` removed one copy. The durable id map is asked too now, as for nodes.
+- **Refused memory while a graph loads no longer crashes a later shutdown.** A
+  label, edge type or property counter whose name could not be copied stayed in
+  its map without a name, and closing the store freed it.
+- **Deleting a node deletes its edges from the store.** `DROP USER`, a tenant's
+  drop and other deletes that take a node's edges with it left the edges in the
+  storage engine and the id map, unreadable. The id of such an edge can be
+  created again now (the undo of the delete does), also in a store that has
+  edges left over from an earlier version.
+- **A tenant's read that cannot read a node's tenant fails.** When memory was
+  refused, or the tag could not be read, the node or path was left out and the
+  statement succeeded with fewer rows, a smaller `count`, or no
+  `shortestPath`. It answers the error now (53200 for memory).
+  `CALL geode.tenant.backfill_edge_tags()` fails in the same case instead of
+  taking the endpoint for a missing node.
+- **An edge whose stored id cannot be read is no longer skipped.** For edges
+  written before ids were kept in the adjacency records, a failed read dropped
+  the edge from its node's list, which was then cached, and from the list by
+  type, and an edge `MERGE` on the fast path created the edge a second time.
+  The statement fails with the read's error now, and nothing is cached.
+- **`SET n:L` on a node that already has `L` no longer duplicates it.** A
+  `MATCH` that seeks the node by a property returned it twice, also after a
+  clean restart, which loads the saved index. A saved index that holds such
+  entries is cleaned when it is loaded.
+- **A node whose load runs out of memory is no longer taken for absent.** When
+  the last step of loading it for a read was refused memory, the store answered
+  that the node does not exist, so a statement could leave it out. It now
+  reports that memory ran out (53200).
+- **A checkpoint during a read no longer stops the server (RD-5).** A read of a
+  session with a tenant, or under row-level security, ran on the live graph
+  with no lock, and a checkpoint freed the nodes in its rows: the server died,
+  and could have returned other data. Rows also pointed into the graph while
+  they were sent. They are copied before the graph is let go of, those of a
+  `UNION` arm that ran on a thread of its own and stored lists included, and a
+  relationship held by a read stays what it was when the cache evicts it.
+- **A checkpoint cannot free an auth record that a login reads (RD-6).** The
+  lookup of a user held the lock of the store, not that of the security graph
+  whose records it reads. It waits up to 10 s for that one and then answers
+  that the store is unavailable.
+- **A read returns one version of the data (GAP-0959).** A read could return
+  some rows from before a concurrent write and some from after it, over QUIC
+  and gRPC. A result built whole is now built under the graph's shared lock:
+  a write to that graph waits until it is built, not until it is sent; so is
+  what `PROFILE` runs. Raft applies wait at most 400 ms for a read, which
+  answers 40001 when it needs longer and they changed what it reads. The copy
+  of a result that is sent counts against `GEODE_READ_EXECUTOR_BUDGET_MB`
+  (53200) and ends when the client is gone. A
+  streamed node scan does not hold up writes; changed nodes are kept for it up
+  to `GEODE_SCAN_SNAPSHOT_MAX_BYTES` (default 64 MiB), past which it fails
+  with 53200. A write copies a node it changes once, however many cursors are
+  open: those that need the same version share the copy. A streamed cursor idle for `GEODE_SCAN_CURSOR_IDLE_SECONDS` (new,
+  default 60) ends with 24000, and so does the one that waited longest when a
+  user has more than `GEODE_SCAN_CURSORS_PER_USER` (new, default 256) waiting
+  for a fetch, or a graph more than `GEODE_SCAN_CURSORS_PER_GRAPH` (new,
+  default 1024).
+- **BREAKING: every read has a time limit, on QUIC and gRPC (GAP-0959).**
+  `GEODE_SCAN_QUERY_TIMEOUT_MS` (default 300000, 0 turns it off) applied to
+  streamed node scans over QUIC only. It now applies to every read on both
+  transports, new for gRPC, and counts the read's waits and, for a streamed
+  result, the time the client takes to fetch all pages. A read past it answers
+  57014 and never a short result. Raise it for slow consumers and for long
+  analytical reads.
+- **BREAKING: every write that waits too long for its graph is refused
+  (GAP-0959).** `GEODE_GRAPH_WRITE_LOCK_TIMEOUT_MS` (default 120000) now also
+  limits the bulk `CREATE` and `MERGE` paths and gRPC, which waited without
+  limit: 40001, nothing written; run the statement again.
+- **A long read and one write no longer hold up the other reads of the graph
+  (GAP-0959).** New reads queue behind a waiting write for 1 s, not until the
+  long read ends, and a long read no longer holds the lock that every graph
+  shares. That lock also let overlapping reads make the periodic check of the
+  auth HMAC chain skip its rounds; no read can now.
+- **A node scan that cannot be finished is an error (GAP-0959).** A streamed
+  scan that passed its 300 s deadline, was cancelled, met a record it could not
+  read or a graph being dropped could end with a short last page and status
+  00000. It now answers 57014, 58000 or 40001 and its transaction is rolled
+  back.
+- **A change of rights ends open results (SEC-011).** Later pages were served
+  under the rights the statement started with. After a policy, grant, field
+  encryption or tenant hierarchy change, or when a policy's time window opens
+  or passes, the next page now answers 42501; run the read again.
+- **Transport hardening (2026-12-22 audit: SI-2, SI-3, SI-6, T3, T5, T6, T7,
+  GS-7).** gRPC closes a client that does not finish its TLS and HTTP/2 setup
+  in 10 s and caps the connections of one address
+  ([GRPC_TRANSPORT.md](GRPC_TRANSPORT.md#connection-limits)); reads and
+  writes no longer run at once in one OpenSSL object. `/health` answers while
+  slow clients are connected. A QUIC connection has one deadline from its
+  first stream to authentication: one that only sends PINGs is now closed. A
+  scan that cannot read a node fails (58000) instead of leaving rows out.
+  A malformed
+  `GEODE_METRICS_PORT` refuses startup. The LSP server no longer keeps a
+  closed document's freed URI. Regressions: `zig build test-audit-transport`,
+  `test-grpc-raw-io`, `test-lsp-debounce`.
+- **gRPC and QUIC connection limits, second pass (2026-12-22 audit review).** A
+  gRPC client that has not logged in after 30 s
+  (`GEODE_GRPC_LOGIN_TIMEOUT_MS`) gets a GOAWAY without an error and is closed,
+  whatever it sends; a client that does not read what it is sent for 30 s
+  (`GEODE_GRPC_WRITE_TIMEOUT_MS`) is closed; a flood of TLS key updates no
+  longer passes the setup deadline or the bound on unsent bytes. A streamed
+  gRPC result that fails part way ends with a non-zero status instead of OK.
+  `GEODE_QUIC_HELLO_READ_TIMEOUT_MS` defaults to 5000 (1000 before), and a
+  HELLO that had arrived by the deadline is answered.
+- **Statement auditing per graph: `GEODE_AUDIT_GRAPHS`.** Statements on the
+  listed graphs (`*`: every user graph; off by default) are recorded in the
+  graph's signed log with user, tenant, session, kind, result and row count, the
+  same over QUIC and gRPC, refusals and failures included, and never with their
+  text or a hash of it. The end of each transaction is recorded. A statement or a
+  COMMIT that changes an audited graph is refused (58000) when it cannot be
+  recorded. The log of a dropped or replaced graph is kept in
+  `<data dir>/dropped_audit`. Logs are rotated (`GEODE_AUDIT_ROTATE_BYTES`) and
+  can be bounded (`GEODE_AUDIT_MAX_BYTES`); `geode audit verify` reads the rotated
+  files too. No statement on a user graph was audited before, whatever the
+  documentation said. See
+  [AUDIT_LOGGING.md](AUDIT_LOGGING.md#statement-auditing-geode_audit_graphs).
+- **Shutdown, failed streams and QUIC logins (2026-12-22 audit, second
+  review).** `geode serve` cancels and waits for its QUIC requests, as for gRPC
+  ones, before it frees the store: it crashed when one was still running. Every
+  gRPC result that is not sent whole ends with an error, a status that is not 0
+  and its transaction aborted. One address holds at most
+  `GEODE_QUIC_MAX_LOGINS_PER_IP` QUIC connections without a login (default 1024).
+  A gRPC client that floods TLS key updates is cut off, logged in or not. A
+  statement whose result is larger than gRPC can send is undone, and an error
+  answered after a commit says that the change is stored. Regressions:
+  `zig build test-audit-transport`, `test-audit-shutdown`,
+  `test-shutdown-drain-timeout`, `test-grpc-raw-io`.
+- **The audit fixes together (2026-12-22 audit).** The audit record of a
+  transaction that `--transaction-timeout` or `--idle-in-transaction-timeout`
+  rolled back gives the reason `transaction_timeout`. **Breaking:** a malformed
+  `GEODE_SCAN_SNAPSHOT_MAX_BYTES`, `GEODE_SCAN_CURSOR_IDLE_SECONDS`,
+  `GEODE_SCAN_CURSORS_PER_USER` or `GEODE_SCAN_CURSORS_PER_GRAPH` refuses
+  startup, as every other number does. A CANCEL also ends a streamed scan's
+  wait for its graph's lock. Regressions: `zig build test-audit-merge-reads`,
+  `test-audit-transport`, `test-sonny6442-serve-unknown-options`.
+- **A streamed scan obeys its time limit while it waits (2026-12-22 audit).** One
+  that waited for its graph's lock ignored `GEODE_SCAN_QUERY_TIMEOUT_MS` until it
+  had the lock. `zig build test-audit-merge-reads`.
+- **A full checkpoint covers every graph (2026-12-22 audit).** It left out the
+  graphs after the 64th without a word: a clean stop or a backup of a server
+  with 65 graphs or more reported success while the last changes of the rest
+  were in their logs only. Committed data was recovered from there at the next
+  start or restore. **Before you stop an earlier version with more than 64 graphs,
+  give it time: the rest is written at the very end, for which it allows 30 s.**
+  A graph that could not be opened for want of file descriptors is tried again
+  at the next access. `zig build test-audit-checkpoint-many-graphs`.
+- **No answer after a stored change advises to run the statement again
+  (2026-12-22 audit).** When a later part of the request, or a later page of its
+  result, failed, the message could say both "Run the statement again" and that the
+  change is stored, and the answer to a `Pull` left the second out. **Breaking:**
+  such an answer carries 40003 where it carried 40001, which drivers repeat by
+  themselves, and gRPC status 13 instead of 10. gRPC gives the note in the status
+  message as well. `zig build test-audit-read-snapshot`.
+- **A stop that did not save the data files exits non-zero (audit 2026-12-22,
+  LIVE-G).** The server printed `data flush complete` and exited 0 after a
+  checkpoint that failed, and exited 0 after a flush that ran out of time. It now
+  prints `[shutdown] ERROR` and exits 74 (failed) or 75 (out of time); the next
+  start recovers from the write-ahead log. Exit codes and the grace period that
+  Docker and Kubernetes need: [SERVER_FEATURES.md](SERVER_FEATURES.md#15-stopping-the-server).
+  `zig build test-audit-live-stop-status`, `test-audit-shutdown`.
+- **The waits of a stopping server share one deadline (2026-12-22 audit).** They
+  added up to 75 s and more with the default settings, and one of them took its time
+  from the flush. Together they now take at most
+  `GEODE_SHUTDOWN_DRAIN_TIMEOUT_MS` plus 12 s (42 s by default), and the flush
+  always gets all of `GEODE_CLEAN_SHUTDOWN_FLUSH_TIMEOUT_MS`.
+  `zig build test-audit-shutdown-waits`.
+- **The language server's work grows with the text, not with its square
+  (2026-12-22 audit).** Every unknown label, undefined variable, recommendation and
+  outline entry was placed by a new scan from the start of the text, so a
+  logged-in user could keep a session's thread busy for 49 s with one text of 2 MB,
+  and four times as long with each doubling. One pass now places them all. In a text with thousands of different
+  labels some "did you mean" and "possible typo" hints are left out. The outline of
+  a text that does not parse no longer leaks memory.
+  `zig build test-lsp-one-pass`.
+- **CANCEL ends a streamed scan (2026-12-22 audit).** A CANCEL did not stop a node
+  scan whose pages were being sent, or a `Pull` of one, and over gRPC neither did a
+  client that went away, nor a stop of the server: it ran on to its end or its time
+  limit. It now ends with 57014 within 512 nodes.
+  `zig build test-audit-merge-reads`, `test-audit-si1-cancel-scope`.
+- **Audit logs and connections (2026-12-22 audit, third review).** A user
+  without access to a graph can no longer fill its audit log: refusals go to the
+  log of `__geode_security`, 10 a minute of a kind, the rest counted. At
+  `GEODE_AUDIT_MAX_BYTES` only a lone `COMMIT` or `ROLLBACK` of an open
+  transaction is still served, the log is rotated so that it can be archived,
+  and moving `audit.jsonl` itself also frees the graph. **Breaking:** a
+  `GEODE_AUDIT_ROTATE_BYTES` that is 0 or above the limit refuses startup. A
+  clock set back no longer makes `geode audit verify` report tampering. An error
+  after a COMMIT in the same request says that the change is stored in every
+  case. The addresses of an IPv6 /64 count as one client. The server waits for
+  its LSP sessions before it frees the store, and closes a QUIC connection that
+  floods key updates. Regressions: `zig build test-audit-transport`,
+  `test-audit-shutdown`.
+- **Audit logs (2026-12-22 audit, fourth review).** What a request read of an
+  audited graph is recorded even when a later statement of it is refused for
+  another graph. Suppressed refusals always name the graph, and one user's do
+  not hide another's. A live audit log that was moved away is begun again with
+  no size limit set too, also when logrotate put an empty file in its place; any
+  other file found there is left alone. Link-local and NAT64 clients count by address.
+  Regressions: `zig build test-audit-transport`, `test-audit-shutdown`.
 - **Document imports with combining marks (SONNY-3055).** Hash canonical
   strings directly after normalization. Repeating normalization on an
   already normalized combining sequence could exhaust the stack.
@@ -16,6 +586,55 @@
 - **UTF-8 input (SONNY-6487, SONNY-6477).** Preserve editing boundaries next
   to malformed or incomplete sequences with the strict strings iterator.
 
+- **A rollback that could not be recorded no longer undoes later commits
+  (audit 2026-12-22, QR-3).** When a ROLLBACK's end record failed to reach
+  `txn_undo.wal` (a full disk), the server went on accepting writes and the
+  next start undid the transaction again, over them. Writes are now refused
+  with 40000 until the record is written. A rollback or a failed
+  statement that could not undo every change (40003) is no longer recorded
+  as undone: its graph (only that one) is quarantined (58000) until the
+  restart that undoes it. A full disk alone does not make a rollback
+  incomplete. `zig build test-audit-txn-functions`.
+- **A restart that could not undo every change keeps `txn_undo.wal` (audit
+  2026-12-22, QR-3).** It was emptied, and the uncommitted changes stayed for
+  good. The graphs concerned refuse reads and writes (58000) until a restart
+  undoes the rest. `zig build test-audit-txn-claims`.
+- **A kill cannot leave a node without its id any more (audit 2026-12-22).**
+  The id was written in an engine commit after the node's. A server killed
+  between the two, while it undid a DELETE at the start or ran a CREATE of
+  several nodes, kept a labelled record that names no node. Later, an ordered
+  read of that label failed with `58000 NodeNotFound`, but counts passed. What
+  an earlier version left is now skipped by every read, named in one ERROR per
+  graph and start, and listed by `geode storage verify`, which then exits 1.
+  It is kept, as it can be the last trace of a node; only a proven leftover of
+  the undo is deleted. See
+  [ENHANCED_TRANSACTION_ISOLATION.md](ENHANCED_TRANSACTION_ISOLATION.md).
+  `zig build test-audit-undo-kill-steps`.
+- **A change whose engine commit fails is undone once (audit 2026-12-22).**
+  The engine takes a failed commit back itself. The undo of the statement, or
+  the ROLLBACK, then made the same changes in the engine again: a failed
+  DELETE could store a node twice, and one of the two came back after a later
+  DELETE. Now the restart that opens the refused graph (58000) undoes what
+  other engine commits of the change had stored. A clean stop no longer
+  saves that graph's id map and property index. The start also logs the undo
+  when it begins and every 10 seconds. `zig build test-audit-undo-kill-steps`.
+- **Read-only transactions are enforced (QR-8).** `BeginRequest.read_only`
+  (QUIC and gRPC) and `START TRANSACTION READ ONLY` were ignored; a change in
+  such a transaction now answers 25G03 (invalid transaction state, read-only
+  GQL-transaction).
+- **The MCP `query` tool refuses `USE GRAPH`, `START TRANSACTION`, `COMMIT`
+  and other session statements sent alone (QR-7).** Each call is a session of
+  its own, so they reported success and did nothing; the next write went to
+  the default graph and committed. Send them with their statements in one
+  query. See [MCP_SERVER.md](MCP_SERVER.md).
+- **`round()` with negative digits, `cosine()` and `jaccard()` (QR-4, QR-5,
+  QR-6).** `round(-19, -1)` is -20 (it was -10): integers round half away from
+  zero as decimals and doubles do. `cosine()` over lists reads every numeric
+  element (it skipped DOUBLE ones), answers NULL for a NULL element and 22G03
+  for a non-number. `jaccard()` compares its lists as sets (`jaccard([1,1],
+  [1])` was 2.00), numbers by value (`jaccard([1], [1.0])` is 1.00).
+- **An empty `MATCH (n:L) RETURN n` declares its column `NODE` on gRPC as on
+  QUIC (QR-9).** It was `NULL`.
 - **A server killed after deleting every node under a label restarts with
   its graph online (SONNY-7109).** A SIGKILL that cut short a checkpoint
   after it wrote its pages but before its manifest left the deleted nodes'
@@ -312,6 +931,76 @@
   A test fix; no engine change.
 
 ### Security
+
+- **One query with a byte that is not UTF-8 ended the server (audit
+  2026-12-22).** A byte outside UTF-8 right after a letter of a word, as a
+  client that sends Latin-1 writes it (`MATCH (n:Stra\xDFe)`), stopped `geode
+  serve` for every session. Any logged-in user could send it, over QUIC and
+  gRPC; before a login no query is read. All versions up to v0.8.27 are
+  affected, and no setting prevents it: **upgrade.** In a test on v0.8.23, no
+  confirmed write was lost. Such a query is now refused with 42000, naming the
+  byte with its line and column, and the session goes on. A string value, and a
+  name in backquotes or double quotes, may still hold any bytes. Regression:
+  `zig build test-audit-query-bytes`.
+
+- **One query with a digit of another script kept a thread of the server busy
+  for ever (audit 2026-12-22).** A digit such as `٣` or `３` where a number
+  may begin was read as a number without any text, again and again. In a query
+  with the word `NEXT` (`RETURN ٣ AS x NEXT RETURN x`, since v0.8.26), after
+  `WITH name(` and in some DDL statements (all versions), the server never came
+  to the end of it: one processor core per query, also after the client had
+  left, until the server was stopped (which then took over 30 seconds). Any
+  logged-in user could send it, over QUIC and gRPC, and no setting prevents it:
+  **upgrade.** Only the digits 0 to 9 begin a number now (ISO/IEC 39075); any
+  other is refused with 42000, naming the character with its line and column.
+  Within a word such digits may still be used. Regression: `zig build test-audit-query-bytes`.
+- **A LET of many definitions that read each other took far more time and
+  memory than its text is worth (audit 2026-12-22).** `LET z = 1, a0 = z, a1 =
+  z, ... RETURN z` cost four times as much for each doubling: 8 KB of text kept
+  a processor core busy for 15 seconds, 34 KB took 839 MB. Any logged-in user
+  could send it, over QUIC and gRPC, and the parser's limit of 64 MiB did not
+  stop it, because the limit was looked at only now and then. Such a LET costs
+  about as much as its text is long now, and may hold at most 4096 definitions
+  (54000 past it; a LET whose definitions neither read each other nor contain a
+  subquery has no such limit). The parser is refused memory past 64 MiB where it takes it, whatever
+  the query. A LET or FOR after a MATCH of thousands of variables is no longer
+  slow either. EXPLAIN shows such a LET as one part, not as one per definition.
+  Regression: `zig build test-audit-parse-cost`, `test-audit-let-definitions`.
+- **A query whose later part failed could free rows twice (audit 2026-12-22),**
+  which could end the server for everyone. Any user who may run queries could
+  send one. Released in v0.8.26 and v0.8.27 (not in v0.8.23): a part that fails
+  after an aggregating, DISTINCT or limited WITH (`MATCH (n) WITH n WITH n.g AS
+  g, count(*) AS c WITH 1 / (g - g) AS d RETURN d`). In v0.8.27 too: a WHERE
+  after `CALL { }` or a FILTER after an OPTIONAL MATCH that fails after it
+  dropped a row. When an allocation is refused, also a SKIP or LIMIT of a WITH,
+  a set operation and the start nodes of a pattern. `EXCEPT ALL` with more
+  copies of a row on its right than on its left counted below zero (in v0.8.23
+  and v0.8.27 too): it keeps none of them now.
+  Regression: `zig build test-audit-rows-freed-once`,
+  `test-sonny6540-chain-with-stage`.
+- **A part of a query that no row reaches returns no row (audit 2026-12-22).**
+  It ran once with nothing bound, and what that returned was the answer: `FOR x
+  IN [] LET a = 1 RETURN a` and `FOR x IN [] MATCH (n) RETURN n` answered a row
+  for every node of the graph, and a part that could fail failed. It is not run
+  now (ISO/IEC 39075 14.3); an aggregate without a group still has its one row.
+  In v0.8.23 (after a WITH) and v0.8.27. A part that writes was never run so:
+  no data was changed.
+  Regression: `zig build test-audit-no-incoming-row`.
+- **A query that returned a node, relationship or path with a map, JSON or
+  array property could end the server (audit 2026-12-22).** `CREATE (:Val
+  {owner: {k: 'bob'}})`, then `MATCH (v:Val) WITH v RETURN v`; also through
+  ORDER BY, DISTINCT, collect, FOR, UNION and OPTIONAL MATCH, over QUIC and
+  gRPC. A JSON document and an array remembered the allocator they were made
+  with, and freeing them used it after the read that owned it had ended. They
+  remember none now. Never released. A map in the arm of a UNION ALL kept such
+  an allocator too (in v0.8.27 as well).
+  Regression: `zig build test-audit-value-allocators`,
+  `test-sonny3315-parallel-union-allocator`.
+- **gRPC: the status message of a stream that failed is valid text.** It could
+  hold bytes of a quoted name that are not UTF-8, or control characters, and
+  was cut at 127 bytes in the middle of a character. `%` and characters outside
+  ASCII are percent-encoded in it, as gRPC asks; clients decode them.
+  `zig build test-audit-read-snapshot`.
 
 - **A row DENY policy now withholds a row whose comparison is unknown
   (SONNY-4878).** A deny row condition such as `owner <> current_user()` read

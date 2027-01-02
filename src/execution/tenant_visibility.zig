@@ -493,7 +493,8 @@ inline fn tenantTagFallbackAllowed() bool {
 /// Resident-first with an engine fallback (`dupeNodeTenantForRead`), because a
 /// bounded node cache can evict a node that very much exists. A node that
 /// resolves NOWHERE is NOT visible — a traversal must treat an unresolvable
-/// neighbour as absent, never as implicitly permitted.
+/// neighbour as absent, never as implicitly permitted. A node whose tag cannot
+/// be read is an error: the answer would lack it without saying so.
 ///
 /// Used by the graph procedures for the start node and for every node admitted
 /// to a frontier.
@@ -501,12 +502,12 @@ pub fn nodeIdVisible(
     store: *graph_store.GraphStore,
     node_id: u64,
     filter_tenant: ?[]const u8,
-) bool {
+) !bool {
     if (filter_tenant == null) return true;
     // Resident fast path: no allocation for the overwhelmingly common case.
     if (store.nodes.get(node_id)) |node| return passesTenantFilterSlice(node.tenant_id, filter_tenant);
     if (!tenantTagFallbackAllowed()) return false; // SONNY-1330
-    const tag = store.dupeNodeTenantForRead(store.allocator, node_id) orelse return false;
+    const tag = (try store.dupeNodeTenantForRead(store.allocator, node_id)) orelse return false;
     defer store.allocator.free(tag);
     return passesTenantFilterSlice(tag, filter_tenant);
 }
@@ -542,11 +543,11 @@ pub fn edgeTraversable(
     store: *graph_store.GraphStore,
     edge: graph_store.Edge,
     filter_tenant: ?[]const u8,
-) bool {
+) !bool {
     if (filter_tenant == null) return true;
     if (!passesTenantFilterEdge(edge, filter_tenant)) return false;
-    return nodeIdVisible(store, edge.from_id, filter_tenant) and
-        nodeIdVisible(store, edge.to_id, filter_tenant);
+    return try nodeIdVisible(store, edge.from_id, filter_tenant) and
+        try nodeIdVisible(store, edge.to_id, filter_tenant);
 }
 
 /// SONNY-1318: same decision, resolving the edge body by id first. Returns

@@ -459,7 +459,7 @@ This reproduces the failure on `edges_contains.jsonl` alone (after seeding only 
   SERVER_LOG="$REPRO_DIR/repro-server.log"
   INGEST_LOG="$REPRO_DIR/repro-ingest.log"
 
-  pkill -9 -f "geode serve --data-dir /tmp/geode-edges-contains" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true  # only the server started here
   rm -rf /tmp/geode-edges-contains && mkdir -p /tmp/geode-edges-contains
 
   # Subset the dataset to only the files msft-graph processes up to and

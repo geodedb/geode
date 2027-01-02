@@ -2986,18 +2986,19 @@ fn collectStartSlots(
         }
         break :blk try slots.toOwnedSlice(allocator);
     };
-    errdefer allocator.free(initial);
+    var initial_live = true;
+    defer if (initial_live) allocator.free(initial);
 
     // Fewer label-index slots than the window needs: the index may be stale,
     // so collect the start slots from a full scan instead.
     if (stale_index_threshold) |needed| {
         if (pattern.labels.len > 0 and initial.len < needed) {
-            allocator.free(initial);
             return scanAndFilterStartSlots(allocator, adapter, graph_name, pattern, param_names, param_values, context);
         }
     }
 
     if (pattern.labels.len <= 1 and pattern.props == null) {
+        initial_live = false;
         return initial;
     }
 
@@ -3008,7 +3009,6 @@ fn collectStartSlots(
             try filtered.append(allocator, slot_id);
         }
     }
-    allocator.free(initial);
     return try filtered.toOwnedSlice(allocator);
 }
 
@@ -3543,6 +3543,7 @@ fn applyResultFilters(
     const keep = try allocator.alloc(bool, result.rows.len);
     defer allocator.free(keep);
     for (result.rows, keep) |row, *k| {
+        try execution.checkBudgets();
         const env = Env{
             .names = result.columns,
             .values = row,

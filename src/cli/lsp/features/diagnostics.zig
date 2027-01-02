@@ -6,6 +6,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const protocol = @import("../protocol.zig");
 const Document = @import("../document.zig").Document;
+const IdentifierIndex = @import("../document.zig").IdentifierIndex;
+const countSteps = @import("../document.zig").countSteps;
 const geode = @import("geode");
 const semantic = @import("../semantic.zig");
 const ast_cache = @import("../ast_cache.zig");
@@ -149,6 +151,9 @@ pub fn provideDiagnostics(
             // without the semantic and recommendation diagnostics.
             const sem_errors = try analyzer.analyze(result.program);
 
+            var names: ?IdentifierIndex = if (sem_errors.len > 0) try IdentifierIndex.init(allocator, doc) else null;
+            defer if (names) |*n| n.deinit();
+
             for (sem_errors) |sem_err| {
                 // Try to find the position of the undefined variable in the document
                 var line = sem_err.line;
@@ -159,7 +164,7 @@ pub fn provideDiagnostics(
                 const prefix = "Undefined variable: ";
                 if (std.mem.startsWith(u8, sem_err.message, prefix)) {
                     const var_name = sem_err.message[prefix.len..];
-                    if (doc.findIdentifierPosition(var_name)) |pos| {
+                    if (try names.?.find(var_name)) |pos| {
                         line = pos.line;
                         column = pos.character;
                         end_column = pos.character + @as(u32, @intCast(var_name.len));
@@ -219,6 +224,9 @@ pub fn provideDiagnostics(
         if (schema) |sp| (if (caller.schemaTenantMatches(sp.ctx.tenant_id)) sp else null) else null;
     if (schema_for_caller) |sp| {
         const known = sp.getLabels() catch &[_][]const u8{};
+        var names = try nameSet(allocator, known);
+        defer names.deinit(allocator);
+        var comparisons_left: usize = max_hint_comparisons;
         const text = doc.text;
         var i: usize = 0;
         while (i < text.len) : (i += 1) {
@@ -236,23 +244,16 @@ pub fn provideDiagnostics(
             const lbl = text[lbl_start..j];
             if (lbl.len == 0) continue;
 
-            var is_known = false;
-            for (known) |l| {
-                if (std.mem.eql(u8, l, lbl)) {
-                    is_known = true;
-                    break;
-                }
-            }
-            if (is_known) continue;
+            if (names.contains(lbl)) continue;
 
-            const hint = closestLabel(lbl, known);
+            const hint = closestLabel(lbl, known, &comparisons_left);
             const msg = if (hint) |h|
                 try std.fmt.allocPrint(allocator, "Unknown label `{s}`. Did you mean `{s}`?", .{ lbl, h })
             else
                 try std.fmt.allocPrint(allocator, "Unknown label `{s}`.", .{lbl});
 
-            const start_pos = offsetToLineCol(text, lbl_start);
-            const end_pos = offsetToLineCol(text, j);
+            const start_pos = positionOf(doc, lbl_start);
+            const end_pos = positionOf(doc, j);
             try appendOwned(allocator, &diagnostics, .{
                 .range = .{ .start = start_pos, .end = end_pos },
                 .severity = .Warning,
@@ -266,6 +267,8 @@ pub fn provideDiagnostics(
         // false-positive on `(var:Label)`. Same memory contract: each
         // `.message` is allocPrint'd and owned by the caller.
         const known_types = sp.getEdgeTypes() catch &[_][]const u8{};
+        var type_names = try nameSet(allocator, known_types);
+        defer type_names.deinit(allocator);
         var t_i: usize = 0;
         const t_text = doc.text;
         while (t_i < t_text.len) : (t_i += 1) {
@@ -283,23 +286,16 @@ pub fn provideDiagnostics(
             const et = t_text[t_start..k];
             if (et.len == 0) continue;
 
-            var et_known = false;
-            for (known_types) |kt| {
-                if (std.mem.eql(u8, kt, et)) {
-                    et_known = true;
-                    break;
-                }
-            }
-            if (et_known) continue;
+            if (type_names.contains(et)) continue;
 
-            const hint = closestLabel(et, known_types);
+            const hint = closestLabel(et, known_types, &comparisons_left);
             const msg = if (hint) |h|
                 try std.fmt.allocPrint(allocator, "Unknown edge type `{s}`. Did you mean `{s}`?", .{ et, h })
             else
                 try std.fmt.allocPrint(allocator, "Unknown edge type `{s}`.", .{et});
 
-            const start_pos = offsetToLineCol(t_text, t_start);
-            const end_pos = offsetToLineCol(t_text, k);
+            const start_pos = positionOf(doc, t_start);
+            const end_pos = positionOf(doc, k);
             try appendOwned(allocator, &diagnostics, .{
                 .range = .{ .start = start_pos, .end = end_pos },
                 .severity = .Warning,
@@ -311,6 +307,16 @@ pub fn provideDiagnostics(
 
     return diagnostics.toOwnedSlice(allocator);
 }
+/// 1000 unknown names in a schema of 1000.
+const max_hint_comparisons = 1_000_000;
+
+fn nameSet(allocator: Allocator, names: []const []const u8) !std.StringHashMapUnmanaged(void) {
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer set.deinit(allocator);
+    for (names) |name| try set.put(allocator, name, {});
+    return set;
+}
+
 /// Levenshtein edit distance between two byte slices. Cap inputs at 64
 /// chars (typical labels are 4-16); longer slices return maxInt(usize)
 /// so the caller treats them as "no close match". Allocation-free —
@@ -335,7 +341,14 @@ fn levenshtein(a: []const u8, b: []const u8) usize {
 /// distance, returning null when the best candidate is more than 2 edits
 /// away (the threshold beyond which a "did you mean" hint becomes more
 /// confusing than helpful).
-fn closestLabel(target: []const u8, labels: []const []const u8) ?[]const u8 {
+///
+/// Each unknown name is compared with the whole schema, so a text with very
+/// many of them gets hints for as many as `comparisons_left` reaches; the
+/// warnings themselves are never left out.
+fn closestLabel(target: []const u8, labels: []const []const u8, comparisons_left: *usize) ?[]const u8 {
+    if (comparisons_left.* < labels.len) return null;
+    comparisons_left.* -= labels.len;
+    countSteps(labels.len);
     var best_dist: usize = std.math.maxInt(usize);
     var best: ?[]const u8 = null;
     for (labels) |l| {
@@ -348,23 +361,11 @@ fn closestLabel(target: []const u8, labels: []const []const u8) ?[]const u8 {
     return if (best_dist <= 2) best else null;
 }
 
-/// Convert a byte offset in `text` to an LSP Position (zero-indexed line
-/// + UTF-16 character — we approximate as byte column, which matches the
-/// `completion_context.lineColToOffset` ASCII convention used elsewhere
-/// in this LSP).
-fn offsetToLineCol(text: []const u8, offset: usize) protocol.Position {
-    var line: u32 = 0;
-    var col: u32 = 0;
-    var i: usize = 0;
-    while (i < offset and i < text.len) : (i += 1) {
-        if (text[i] == '\n') {
-            line += 1;
-            col = 0;
-        } else {
-            col += 1;
-        }
-    }
-    return .{ .line = line, .character = col };
+/// The zero-indexed line and byte column of a byte offset; the sender turns
+/// the column into the client's code units.
+fn positionOf(doc: *const Document, offset: usize) protocol.Position {
+    const pos = doc.positionAt(offset);
+    return .{ .line = pos.line, .character = pos.character };
 }
 
 /// SONNY-6511: appends a diagnostic whose `.message` the list owns, freeing

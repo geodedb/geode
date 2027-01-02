@@ -252,6 +252,8 @@ pub const TcpTransport = struct {
         .read_ctx = undefined,
     },
     framer_bound: bool = false,
+    /// SI-7: less until the session has logged in.
+    max_message: usize = MAX_LSP_MESSAGE,
 
     pub fn init(allocator: Allocator, io: std.Io, stream: std.Io.net.Stream) TransportError!TcpTransport {
         return .{ .allocator = allocator, .io = io, .stream = stream };
@@ -284,7 +286,7 @@ pub const TcpTransport = struct {
             self.framer.read_ctx = self;
             self.framer_bound = true;
         }
-        return self.framer.readMessage(MAX_LSP_MESSAGE, self.allocator) catch |e| switch (e) {
+        return self.framer.readMessage(self.max_message, self.allocator) catch |e| switch (e) {
             framer_mod.FramerError.EndOfStream => return TransportError.EndOfStream,
             framer_mod.FramerError.MissingContentLength => return TransportError.MissingContentLength,
             framer_mod.FramerError.InvalidContentLength => return TransportError.InvalidContentLength,

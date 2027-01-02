@@ -18,6 +18,10 @@ const std = @import("std");
 
 var g_policy_version: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
+/// SEC-011: how many of the increments this thread made
+/// (`authorization_epoch.ofRequest`).
+pub threadlocal var own_changes: u64 = 0;
+
 /// Return the current policy version.  Acquire-ordered so that code observing
 /// a version bump also sees all writes that preceded it.
 pub fn getPolicyVersion() u64 {
@@ -27,6 +31,7 @@ pub fn getPolicyVersion() u64 {
 /// Atomically increment the version and return the NEW value.
 /// Uses acq_rel ordering so the increment is a full memory barrier.
 pub fn incrementPolicyVersion() u64 {
+    own_changes +%= 1;
     return g_policy_version.fetchAdd(1, .acq_rel) + 1;
 }
 

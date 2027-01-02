@@ -44,10 +44,11 @@ pub fn Array(comptime T: type) type {
     };
 }
 
+/// Freed with the allocator it was made with, which it does not keep (as
+/// `jsonb.JsonbDocument`).
 pub const DynamicArray = struct {
     elem_type: ElemType,
     data: []const u8,
-    allocator: std.mem.Allocator,
 
     pub const ElemType = enum(u16) {
         int = 0x20,
@@ -75,7 +76,6 @@ pub const DynamicArray = struct {
         return DynamicArray{
             .elem_type = .int,
             .data = try data.toOwnedSlice(allocator),
-            .allocator = allocator,
         };
     }
 
@@ -106,6 +106,26 @@ pub const DynamicArray = struct {
         };
     }
 
+    // CANARY: REQ=REQ-APPSEC-HOSTILE-VALUES; FEATURE="Array"; ASPECT=WireBounds; STATUS=TESTED; TEST=tests/test_appsec_hostile_values.zig; OWNER=security; UPDATED=2026-12-29
+    /// Whether `data` is a whole number of elements.
+    pub fn wellFormed(self: DynamicArray) bool {
+        switch (self.elem_type) {
+            .int => return self.data.len % 8 == 0,
+            .bool => return true,
+            .decimal => return self.data.len % 18 == 0,
+            .text => {
+                var rest = self.data;
+                while (rest.len > 0) {
+                    if (rest.len < 4) return false;
+                    const len: usize = std.mem.readInt(u32, rest[0..4], .little);
+                    if (len > rest.len - 4) return false;
+                    rest = rest[4 + len ..];
+                }
+                return true;
+            },
+        }
+    }
+
     pub fn contains(self: DynamicArray, value: anytype) bool {
         const T = @TypeOf(value);
         switch (T) {
@@ -120,15 +140,15 @@ pub const DynamicArray = struct {
         return false;
     }
 
-    pub fn deinit(self: DynamicArray) void {
-        self.allocator.free(self.data);
+    pub fn deinit(self: DynamicArray, allocator: std.mem.Allocator) void {
+        allocator.free(self.data);
     }
 };
 
 test "array operations" {
     const allocator = std.testing.allocator;
     const arr = try DynamicArray.fromInts(allocator, &[_]i64{ 1, 2, 3 });
-    defer arr.deinit();
+    defer arr.deinit(allocator);
 
     std.testing.expect(arr.length() == 3) catch unreachable;
     std.testing.expect(arr.contains(@as(i64, 2))) catch unreachable;

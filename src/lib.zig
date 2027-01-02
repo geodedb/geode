@@ -159,6 +159,7 @@ pub const planned_read_runtime = @import("execution/planned_read_runtime.zig");
 pub const restore_service = @import("server/restore_service.zig");
 pub const restore_jobs = @import("server/restore_jobs.zig");
 pub const graph_storage_adapter = @import("storage/graph_storage_adapter.zig");
+pub const unnamed_nodes = @import("storage/unnamed_nodes.zig");
 /// SONNY-6636: the GEODBAK1 file archive (backups, durable Raft snapshots).
 pub const graph_archive = @import("storage/graph_archive.zig");
 // SONNY-6524: opening a graph whose shard label dictionaries disagree.
@@ -249,6 +250,7 @@ pub const statement_undo = @import("statement_undo.zig");
 pub const update_counts = @import("update_counts.zig");
 /// SONNY-2979: the durable transaction undo log (`txn_undo.wal`).
 pub const txn_durable_undo = @import("txn_durable_undo.zig");
+pub const undo_conflicts = @import("undo_conflicts.zig");
 
 // Machine Learning and Analytics
 pub const ml = struct {
@@ -275,6 +277,8 @@ pub const streaming = struct {
 pub const server_state = @import("server/server_state.zig");
 pub const capability_gate = @import("server/capability_gate.zig");
 pub const node_scan_stream = @import("server/node_scan_stream.zig");
+pub const read_regime = @import("server/read_regime.zig");
+pub const acting_identity = @import("server/acting_identity.zig");
 // Note: query_ast_cache is imported directly by server files to avoid circular dependency
 // (it needs ParseOptions/ParseResult which are defined in this file)
 // Re-export query_plan_cache for unified binary
@@ -287,6 +291,8 @@ pub const server_flags = @import("server/server_flags.zig");
 pub const backup_manager = @import("server/backup_manager.zig");
 // Re-export proto_util for unified binary
 pub const proto_util = @import("server/proto_util.zig");
+pub const request_decode = @import("server/request_decode.zig");
+pub const query_audit = @import("server/query_audit.zig");
 // Re-export fd_limit helper so tests can exercise the startup hook directly.
 pub const fd_limit = @import("server/fd_limit.zig");
 // Re-export explain/profile payload builders for server handlers and tests
@@ -306,6 +312,7 @@ pub const bulk_ingest = @import("execution/bulk_ingest.zig");
 // the 'geode' module (avoids putting the file in two modules at once — see
 // Zig-0.16 "file exists in modules" error).
 pub const property_value_codec = @import("property_value_codec.zig");
+pub const value_equality = @import("execution/value_equality.zig");
 // Re-export heap for test_integration and other modules
 pub const heap = @import("storage/heap.zig");
 // Re-export catalog for tests
@@ -347,6 +354,7 @@ pub const index = struct {
     pub const vector_index = @import("index/vector_index.zig");
     pub const spatial_index = @import("index/spatial_index.zig");
     pub const advanced_types_index = @import("index/advanced_types_index.zig");
+    pub const vector_graph_check = @import("index/vector_graph_check.zig");
 };
 
 // Re-export wire-neutral protocol value types for distributed coordination.
@@ -465,6 +473,7 @@ pub const security = struct {
     pub const auth = @import("geode_auth");
     pub const multi_graph_security = @import("security/multi_graph_security.zig");
     pub const audit = @import("security/audit.zig");
+    pub const audit_refusals = @import("security/audit_refusals.zig");
     // SONNY-3045: the Windows Event Log, syslog and JSON audit exporters.
     pub const audit_formatter = @import("security/audit_formatter.zig");
     pub const tenant_quota = @import("security/tenant_quota.zig");
@@ -493,6 +502,8 @@ pub const security = struct {
     pub const policy_expression = @import("security/policy_expression.zig");
     // GPS Phase 6 (Task 6-1): global monotonic policy version counter for cache invalidation.
     pub const policy_version = @import("security/policy_version.zig");
+    /// SEC-011: ends a result's cursor when a policy or grant changes.
+    pub const authorization_epoch = @import("security/authorization_epoch.zig");
     // GPS Phase 7 (Task 7-1): bounded LRU decision cache keyed by (auth_version, policy_version, action, resource_hash).
     pub const decision_cache = @import("security/decision_cache.zig");
     // NOTE: policy_persistence.zig is NOT exported from lib.zig because it imports
@@ -731,7 +742,7 @@ pub const ParseOutcome = union(enum) {
 /// error, 42000. The limits' own messages name them (`Parser.max_*`).
 pub fn parseErrorCode(err: anyerror) []const u8 {
     return switch (err) {
-        error.TooManyWriteClauses, error.TooManyStatements, error.ParseMemoryLimit => "54000",
+        error.TooManyWriteClauses, error.TooManyLetDefinitions, error.TooManyStatements, error.ParseMemoryLimit => "54000",
         error.QueryNestingTooDeep => "54001",
         // SONNY-6433: an undirected edge pattern (Feature GH02) is a feature
         // Geode does not support, not a syntax error.
@@ -756,6 +767,33 @@ pub fn parseErrorStatus(pe: @FieldType(ParseOutcome, "Err")) gql.status.GqlStatu
     var st = gql.status.syntaxError(pe.msg, pe.line, pe.column, @tagName(pe.token));
     if (pe.code.len == st.sqlstate.len) @memcpy(&st.sqlstate, pe.code);
     return st;
+}
+
+/// The first byte of `token`, a part of `src`, if no UTF-8 sequence begins
+/// with it and `src` is not UTF-8.
+fn byteOutsideUtf8(src: []const u8, token: []const u8) ?u8 {
+    if (token.len == 0 or std.unicode.utf8ValidateSlice(src)) return null;
+    const rest = src[@intFromPtr(token.ptr) - @intFromPtr(src.ptr) ..];
+    const len = std.unicode.utf8ByteSequenceLength(rest[0]) catch return rest[0];
+    return if (len <= rest.len and std.unicode.utf8ValidateSlice(rest[0..len])) null else rest[0];
+}
+
+/// The character of an invalid `token`, if it is one outside ASCII and no
+/// more (the token of `DATE 'x'` is the whole text in the quotes).
+fn characterOutsideAscii(token: []const u8) ?u21 {
+    if (token.len < 2 or token[0] < 0x80) return null;
+    // utf8Decode asserts the length.
+    if ((std.unicode.utf8ByteSequenceLength(token[0]) catch return null) != token.len) return null;
+    // error-policy: A — not a character; the message quotes the token.
+    return std.unicode.utf8Decode(token) catch null;
+}
+
+/// A copy of a message that may quote a delimited name, which can hold any
+/// bytes: a protobuf string must be UTF-8.
+fn dupeAsUtf8(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    const out = try allocator.dupe(u8, text);
+    unicode_tables.replaceOutsideUtf8(out);
+    return out;
 }
 
 pub fn parseGqlOutcome(src: []const u8, allocator: std.mem.Allocator, opts: ParseOptions) !ParseOutcome {
@@ -783,9 +821,16 @@ pub fn parseGqlOutcome(src: []const u8, allocator: std.mem.Allocator, opts: Pars
         // use-after-free that segfaults the moment the caller reads
         // `msg` (e.g. LSP provideDiagnostics doing
         // `try allocator.dupe(u8, err_info.msg)`).
-        const has_dynamic_msg = p.last_error != null;
-        const owned_msg: []const u8 = if (has_dynamic_msg)
-            try allocator.dupe(u8, raw_msg)
+        const bad_byte: ?u8 = if (kind == .invalid) byteOutsideUtf8(lx.src, p.cur.lexeme) else null;
+        const bad_char: ?u21 = if (kind == .invalid) characterOutsideAscii(p.cur.lexeme) else null;
+        const has_dynamic_msg = p.last_error != null or bad_byte != null or bad_char != null;
+        errdefer arena.deinit();
+        const owned_msg: []const u8 = if (bad_byte) |byte|
+            try std.fmt.allocPrint(allocator, "the query text is not UTF-8: byte 0x{X:0>2} at line {d} col {d}; the client must send its text in UTF-8", .{ byte, loc.line, loc.column })
+        else if (bad_char) |cp|
+            try std.fmt.allocPrint(allocator, "unexpected character U+{X:0>4} at line {d} col {d}{s}", .{ cp, loc.line, loc.column, if (unicode_tables.isDecimalDigit(cp)) "; a number is written with the digits 0 to 9" else "" })
+        else if (has_dynamic_msg)
+            try dupeAsUtf8(allocator, raw_msg)
         else
             raw_msg; // static literal "parse error" — safe across deinit.
         arena.deinit();
@@ -842,6 +887,7 @@ pub const write_budget = @import("write_budget.zig");
 // GAP-ENT-0044/0045 (T5): read-executor working-set budget + cancel-on-
 // disconnect — re-exported for the budget/cancel regression tests.
 pub const read_budget = @import("read_budget.zig");
+pub const read_gate = @import("storage/read_gate.zig");
 // CANARY: REQ=REQ-AUTH-GRAPH-PERSIST-030; FEATURE="AuthDDLPersistence"; ASPECT=LibExport; STATUS=IMPL; OWNER=security; UPDATED=2026-05-12
 // Re-export auth_dispatch so server_init can install callbacks without needing a
 // separate module import (auth_dispatch is part of root_mod, not a standalone module).
@@ -1040,4 +1086,5 @@ test "sonny6494-lib: inline test roots" {
     _ = @import("log/logger.zig");
     _ = @import("security/key_rotation.zig");
     _ = @import("pagination/calibration.zig");
+    _ = @import("server/request_decode.zig");
 }

@@ -41,7 +41,9 @@ pub fn create(pol_cat: *PolicyCatalog, spec: policy_catalog.PolicySpec) !void {
             Attr.string("name", spec.name),
             Attr.string("error", @errorName(err)),
         });
-        pol_cat.removePolicy(spec.name) catch {};
+        // error-policy: B — the primary error is returned; the policy is then
+        // enforced until a restart, and stored nowhere.
+        pol_cat.removePolicy(spec.name) catch |undo| log.err("a policy that could not be stored could not be taken out either", &.{ Attr.string("name", spec.name), Attr.string("error", @errorName(undo)) });
         return err;
     };
 }

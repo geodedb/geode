@@ -33,10 +33,10 @@ MANUAL_REQUIRED_FIELDS = {"path", "title"}
 # matches none of these fails closed: add the distro release here, with its
 # real glibc version, before shipping a release image on it.
 BASE_IMAGE_PROFILES: tuple[tuple[re.Pattern[str], dict[str, Any]], ...] = (
-    (re.compile(r"[:\-]bookworm(?:-|$)"), {"glibc": (2, 36), "libssl": "libssl3"}),
-    (re.compile(r"[:\-]trixie(?:-|$)"), {"glibc": (2, 41), "libssl": "libssl3t64"}),
-    (re.compile(r"ubuntu[:\-]?22\.04(?:-|$)"), {"glibc": (2, 35), "libssl": "libssl3"}),
-    (re.compile(r"ubuntu[:\-]?24\.04(?:-|$)"), {"glibc": (2, 39), "libssl": "libssl3t64"}),
+    (re.compile(r"[:\-]bookworm(?:-|@|$)"), {"glibc": (2, 36), "libssl": "libssl3"}),
+    (re.compile(r"[:\-]trixie(?:-|@|$)"), {"glibc": (2, 41), "libssl": "libssl3t64"}),
+    (re.compile(r"ubuntu[:\-]?22\.04(?:-|@|$)"), {"glibc": (2, 35), "libssl": "libssl3"}),
+    (re.compile(r"ubuntu[:\-]?24\.04(?:-|@|$)"), {"glibc": (2, 39), "libssl": "libssl3t64"}),
 )
 
 # The in-build smoke check: execute the copied release binary as the non-root

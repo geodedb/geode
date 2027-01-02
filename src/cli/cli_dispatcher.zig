@@ -394,6 +394,7 @@ pub fn dispatch(
         var path: []const u8 = "audit.jsonl";
         var is_default_path = true;
         var require_digest = false;
+        var allow_missing_start = false;
         // SONNY-6322: one --pubkey per audit key epoch, in order (epoch 0 is
         // audit.jsonl.pub, epoch n audit.jsonl.pub.<n>).
         var pubkeys: [64][32]u8 = undefined;
@@ -425,6 +426,8 @@ pub fn dispatch(
                 };
             } else if (std.mem.eql(u8, arg, "--require-digest")) {
                 require_digest = true;
+            } else if (std.mem.eql(u8, arg, "--allow-missing-start")) {
+                allow_missing_start = true;
             } else if (std.mem.startsWith(u8, arg, "-") and !std.mem.eql(u8, arg, "--pubkey")) {
                 std.debug.print("Error: geode audit verify: unknown option '{s}' (see geode audit --help)\n", .{arg});
                 std.process.exit(@intFromEnum(ExitCode.usage_error));
@@ -450,7 +453,7 @@ pub fn dispatch(
         // OK summary only when everything verified; a failure ends with this
         // FAILED line and a non-zero exit (3 for a broken chain link, as
         // before; 1 otherwise). No record contents are printed.
-        _ = audit_cli.verifyFileEpochs(allocator, path, algo, 100, require_digest, pubkeys[0..pubkey_count], is_default_path) catch |err| {
+        _ = audit_cli.verifyLog(allocator, path, algo, 100, require_digest, pubkeys[0..pubkey_count], is_default_path, allow_missing_start) catch |err| {
             std.debug.print("FAILED ❌  audit log {s} did not verify: {s}\n", .{ path, @errorName(err) });
             std.process.exit(if (err == error.ChainMismatch) 3 else @intFromEnum(ExitCode.general_error));
         };
@@ -946,7 +949,10 @@ fn printAuditHelp() void {
     std.debug.print("Subcommands:\n", .{});
     std.debug.print("  verify                  Verify audit log integrity\n\n", .{});
     std.debug.print("Options:\n", .{});
-    std.debug.print("  --file <path>          Audit log file path (default: audit.jsonl)\n", .{});
+    std.debug.print("  --file <path>          Audit log file path (default: audit.jsonl); its rotated files\n", .{});
+    std.debug.print("                         (<path>.<ms>) are verified before it, as one chain\n", .{});
+    std.debug.print("  --allow-missing-start  The oldest rotated files are archived elsewhere: start at the first\n", .{});
+    std.debug.print("                         record found\n", .{});
     std.debug.print("  --algo <algorithm>     Hash algorithm: sha256, blake3 (default: sha256)\n", .{});
     std.debug.print("  --require-digest       Require all entries to have digest\n", .{});
     std.debug.print("  --pubkey <hex>         Ed25519 public key of an audit key epoch, once per epoch in order\n", .{});

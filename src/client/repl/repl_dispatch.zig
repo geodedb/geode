@@ -2627,7 +2627,8 @@ pub fn executeGql(state: anytype, gql: []const u8) !void {
                     return err;
                 };
             } else {
-                return error.WouldBlock;
+                // Not WouldBlock: `executeGql` says nothing about that one.
+                return error.Timeout;
             };
             defer allocator.free(response);
 

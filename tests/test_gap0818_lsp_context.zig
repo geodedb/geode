@@ -30,8 +30,8 @@ const protocol = features.Protocol;
 const graph_store = geode.graph_store;
 const user_management = geode.user_management;
 
-fn makeDoc(uri: []const u8, text: []const u8) Document {
-    return Document{ .uri = uri, .text = text, .version = 1, .allocator = testing.allocator };
+fn makeDoc(uri: []const u8, text: []const u8) !*Document {
+    return Document.init(testing.allocator, uri, text, 1);
 }
 
 /// Free completion items produced by the STATIC keyword/function/type/
@@ -91,8 +91,9 @@ test "GAP-0818 completion for tenant A does not leak tenant B labels" {
     const ctx_a = LspContext{ .tenant_id = "tenant-a", .user_id = "alice", .session_id = "sess-a" };
 
     // Completion in label position: "MATCH (n:" — kind == .label.
-    var doc = makeDoc("file:///t.gql", "MATCH (n:");
-    const items = try features.provideCompletion(alloc, &doc, 0, 9, &sp_b, ctx_a);
+    const doc = try makeDoc("file:///t.gql", "MATCH (n:");
+    defer doc.deinit();
+    const items = try features.provideCompletion(alloc, doc, 0, 9, &sp_b, ctx_a);
     defer freeStaticCompletionItems(alloc, items);
 
     // tenant-b's "Beta" label MUST NOT appear.
@@ -122,8 +123,9 @@ test "GAP-0818 hover for tenant A does not leak tenant B label card" {
     // Hover over the word "Beta" — a tenant-b label. Since "Beta" is not
     // a static keyword/function/type/procedure either, the result must
     // be null (no schema card leaked).
-    var doc = makeDoc("file:///t.gql", "MATCH (n:Beta)");
-    const hover = try features.provideHover(alloc, &doc, 0, 10, &sp_b, ctx_a);
+    const doc = try makeDoc("file:///t.gql", "MATCH (n:Beta)");
+    defer doc.deinit();
+    const hover = try features.provideHover(alloc, doc, 0, 10, &sp_b, ctx_a);
     if (hover) |h| {
         alloc.free(h.contents.value);
         try testing.expect(false); // should have been null
@@ -154,8 +156,9 @@ test "GAP-0818 diagnostics for tenant A does not leak tenant B label in hint" {
     // "Beto" is Levenshtein-distance 1 from "Beta": without the tenant gate,
     // closestLabel would surface "Beta" in the hint, leaking the other
     // tenant's label name.
-    var doc = makeDoc("file:///t.gql", "MATCH (n:Beto) RETURN n");
-    const diags = try features.provideDiagnostics(alloc, &doc, &sp_b, ctx_a);
+    const doc = try makeDoc("file:///t.gql", "MATCH (n:Beto) RETURN n");
+    defer doc.deinit();
+    const diags = try features.provideDiagnostics(alloc, doc, &sp_b, ctx_a);
     defer {
         for (diags) |d| alloc.free(d.message);
         alloc.free(diags);
@@ -185,8 +188,9 @@ test "GAP-0818 matching tenant still gets its own schema" {
 
     const ctx_a = LspContext{ .tenant_id = "tenant-a", .user_id = "alice", .session_id = "sess-a" };
 
-    var doc = makeDoc("file:///t.gql", "MATCH (n:");
-    const items = try features.provideCompletion(alloc, &doc, 0, 9, &sp_a, ctx_a);
+    const doc = try makeDoc("file:///t.gql", "MATCH (n:");
+    defer doc.deinit();
+    const items = try features.provideCompletion(alloc, doc, 0, 9, &sp_a, ctx_a);
     defer freeSchemaCompletionItems(alloc, items);
 
     var found = false;
@@ -219,15 +223,17 @@ test "GAP-0818 anonymous caller (no verified principal) gets no tenant-scoped sc
 
     const anon = LspContext.stdio;
 
-    var doc = makeDoc("file:///t.gql", "MATCH (n:");
-    const items = try features.provideCompletion(alloc, &doc, 0, 9, &sp_b, anon);
+    const doc = try makeDoc("file:///t.gql", "MATCH (n:");
+    defer doc.deinit();
+    const items = try features.provideCompletion(alloc, doc, 0, 9, &sp_b, anon);
     defer freeStaticCompletionItems(alloc, items);
     for (items) |it| {
         try testing.expect(!std.mem.eql(u8, it.label, "Beta"));
     }
 
-    var hover_doc = makeDoc("file:///t2.gql", "MATCH (n:Beta)");
-    const hover = try features.provideHover(alloc, &hover_doc, 0, 10, &sp_b, anon);
+    const hover_doc = try makeDoc("file:///t2.gql", "MATCH (n:Beta)");
+    defer hover_doc.deinit();
+    const hover = try features.provideHover(alloc, hover_doc, 0, 10, &sp_b, anon);
     if (hover) |h| {
         alloc.free(h.contents.value);
         try testing.expect(false); // should have been null
@@ -252,8 +258,9 @@ test "GAP-0818 definition is tenant-independent variable lookup" {
     const ctx_a = LspContext{ .tenant_id = "tenant-a", .user_id = "alice", .session_id = "sess-a" };
     // Definition resolves an in-document variable; it carries the context
     // for audit/telemetry parity but does not consult tenant schema.
-    var doc = makeDoc("file:///t.gql", "MATCH (n:Alpha) RETURN n");
-    const loc = try features.provideDefinition(alloc, &doc, 0, 23, ctx_a);
+    const doc = try makeDoc("file:///t.gql", "MATCH (n:Alpha) RETURN n");
+    defer doc.deinit();
+    const loc = try features.provideDefinition(alloc, doc, 0, 23, ctx_a);
     // `n` is defined at the pattern; a Location should resolve.
     try testing.expect(loc != null);
 }

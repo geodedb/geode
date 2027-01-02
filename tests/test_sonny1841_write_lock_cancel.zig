@@ -4,8 +4,7 @@
 // deadline.
 //
 // The shipped CANCEL plumbing (proto oneof tag 15 ->
-// proto_reader_registry.requestCancelByStreamId -> the reader's cancel_requested
-// atomic) was CORRECT, but the flag was polled ONLY on the READ path: the read
+// proto_reader_registry.requestCancelStream -> the reader's cancel state) was CORRECT, but the flag was polled ONLY on the READ path: the read
 // budget/cancel scope is installed only for NON-write queries
 // (query_execution.zig `!write_carrying`), and write_budget.check() carried NO
 // cancel source. A write-carrying MATCH..SET therefore ignored the CANCEL and
@@ -127,9 +126,13 @@ const Harness = struct {
     }
 };
 
+/// The two signals that abort a statement: the stall watchdog's flag and a
+/// client's CANCEL of the running statement.
+const CancelSource = enum { watchdog, client };
+
 const WriterCtx = struct {
     h: *Harness,
-    cancel_flag: *std.atomic.Value(bool),
+    source: CancelSource,
     engaged: *std.atomic.Value(u32),
     done: *std.atomic.Value(u32),
     got_cancelled: *std.atomic.Value(u32),
@@ -145,8 +148,14 @@ fn abandonedWriter(ctx: *WriterCtx) void {
     // The transport installs the stream's cancel_requested atomic here; the
     // QUIC CANCEL message has already set it (pre-armed) for this abandoned
     // stream. The WRITE scope installed inside executeStatement must capture it.
-    read_budget.setWatchdogCancelSource(ctx.cancel_flag);
+    var flag = std.atomic.Value(bool).init(true);
+    var statement = read_budget.StatementCancel.init(.cancelled);
+    switch (ctx.source) {
+        .watchdog => read_budget.setWatchdogCancelSource(&flag),
+        .client => read_budget.setStatementCancelSource(&statement),
+    }
     defer read_budget.setWatchdogCancelSource(null);
+    defer read_budget.setStatementCancelSource(null);
 
     ctx.engaged.store(1, .release);
 
@@ -167,6 +176,14 @@ fn abandonedWriter(ctx: *WriterCtx) void {
 }
 
 test "SONNY-1841: a canceled write-carrying mutation releases the per-graph write lock for a waiting writer" {
+    try expectCancelReleasesLock(.watchdog);
+}
+
+test "SI-1: a client CANCEL of a running write releases the per-graph write lock" {
+    try expectCancelReleasesLock(.client);
+}
+
+fn expectCancelReleasesLock(source: CancelSource) !void {
     var h = try Harness.init(testing.allocator);
     defer h.deinit();
 
@@ -177,7 +194,6 @@ test "SONNY-1841: a canceled write-carrying mutation releases the per-graph writ
 
     // Pre-armed CANCEL: the client already sent per-stream CANCEL for this
     // (now abandoned) stream before the mutation began polling.
-    var cancel_flag = std.atomic.Value(bool).init(true);
     var engaged = std.atomic.Value(u32).init(0);
     var done = std.atomic.Value(u32).init(0);
     var got_cancelled = std.atomic.Value(u32).init(0);
@@ -185,7 +201,7 @@ test "SONNY-1841: a canceled write-carrying mutation releases the per-graph writ
 
     var wctx = WriterCtx{
         .h = &h,
-        .cancel_flag = &cancel_flag,
+        .source = source,
         .engaged = &engaged,
         .done = &done,
         .got_cancelled = &got_cancelled,
