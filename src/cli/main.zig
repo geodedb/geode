@@ -1931,6 +1931,8 @@ fn executeQueryOnGrpc(
         .{
             .username = username,
             .password = password,
+            .totp_code = posixGetenv("GEODE_TOTP_CODE"),
+            .recovery_code = posixGetenv("GEODE_RECOVERY_CODE"),
             .graph = binding.graph_for_hello,
         },
         .{ .on_progress = touchActiveQueryDeadlineWatchdog },
@@ -3003,6 +3005,8 @@ fn helloOnConnection(
         .username = username orelse "",
         .password = password orelse "",
         .tenant_id = null,
+        .totp_code = posixGetenv("GEODE_TOTP_CODE"),
+        .recovery_code = posixGetenv("GEODE_RECOVERY_CODE"),
         .graph = graph_for_hello,
         .role = fle_role,
     };

@@ -52,6 +52,10 @@ const Run = struct { code: u8, output: []const u8 };
 
 /// Run the geode binary with `args` (MFA turned on); stdout and stderr.
 fn runGeode(aa: std.mem.Allocator, args: []const []const u8) !Run {
+    return runWithRecovery(aa, args, null);
+}
+
+fn runWithRecovery(aa: std.mem.Allocator, args: []const []const u8, recovery: ?[]const u8) !Run {
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -60,6 +64,7 @@ fn runGeode(aa: std.mem.Allocator, args: []const []const u8) !Run {
     if (getenv("HOME")) |p| try env.put("HOME", p);
     try env.put("GEODE_DATA_DIR_LOCK_TIMEOUT_MS", "0");
     try env.put("GEODE_ENABLE_MFA", "1");
+    if (recovery) |proof| try env.put("GEODE_RECOVERY_CODE", proof);
     const child = try std.process.spawn(io, .{
         .argv = args,
         .environ_map = &env,
@@ -216,6 +221,7 @@ test "SONNY-6609 (1)(4): no file of the data directory holds the TOTP secret; ge
     const dir = try freshDir(aa, "scan");
     defer removeDir(dir);
 
+    var recovery: []const u8 = "";
     var secret: []const u8 = "";
     {
         var s = try Server.start(testing.allocator, dir);
@@ -223,6 +229,8 @@ test "SONNY-6609 (1)(4): no file of the data directory holds the TOTP secret; ge
         _ = try adminRow(aa, s.addr, "CREATE USER sc6609 SET PASSWORD '" ++ user_pw ++ "'");
         const row = try adminRow(aa, s.addr, "CALL geode.auth.mfa_setup('sc6609')");
         secret = row[0]["MFA secret: ".len..];
+        var codes = std.mem.tokenizeScalar(u8, row[1]["Recovery codes: ".len..], ' ');
+        recovery = codes.next() orelse return error.NoRecoveryCode;
         // Some data in another graph, so a checkpoint has work.
         _ = try adminRow(aa, s.addr, "CREATE (:Doc6609 {v: 1})");
         try s.stopGracefully(testing.allocator);
@@ -254,6 +262,21 @@ test "SONNY-6609 (1)(4): no file of the data directory holds the TOTP secret; ge
     // A user with no enrollment.
     out = try runOk(aa, &.{ binary_path, "user", "show", util.defaultUsername(), "--data-dir", dir });
     try testing.expect(std.mem.indexOf(u8, out, "MFA: disabled (not enrolled)") != null);
+
+    // SONNY-6603: an actual QUIC client must supply a fresh second factor.
+    {
+        var s = try Server.start(testing.allocator, dir);
+        defer s.stop(testing.allocator);
+        const args = &[_][]const u8{ binary_path, "query", "--server", s.addr, "--insecure", "--no-saved-session", "-U", "sc6609", "-P", user_pw, "RETURN 78321 AS proof_result" };
+        try testing.expect((try runGeode(aa, args)).code != 0);
+        const accepted = try runWithRecovery(aa, args, recovery);
+        try testing.expectEqual(@as(u8, 0), accepted.code);
+        try testing.expect(std.mem.indexOf(u8, accepted.output, "78321") != null);
+        try testing.expect(std.mem.indexOf(u8, accepted.output, recovery) == null);
+        const replay = try runWithRecovery(aa, args, recovery);
+        try testing.expect(replay.code != 0);
+        try testing.expect(std.mem.indexOf(u8, replay.output, recovery) == null);
+    }
 
     // Still nothing in plaintext after the offline change.
     hits.clearRetainingCapacity();

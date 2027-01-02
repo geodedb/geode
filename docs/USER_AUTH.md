@@ -1020,6 +1020,12 @@ redeemed once. Password-only clients, including the LSP password callback,
 cannot log in to these accounts. Confirm client support before enabling MFA.
 Login enforcement does not imply automatic step-up for sensitive operations.
 
+For `geode query` over QUIC or gRPC, supply exactly one of `GEODE_TOTP_CODE`
+or `GEODE_RECOVERY_CODE` in the command's environment. Scope it to that
+invocation and a trusted server only. Do not put proofs in a DSN, command
+arguments, shared environment file or shell history. Use a fresh proof for
+another connection.
+
 - `geode.auth.mfa_setup(user)` generates a TOTP secret and recovery codes.
   Enrollment alone does not enable MFA. The `warning` column explains this.
 - `geode.auth.mfa_verify(user, code)` checks a code against the stored

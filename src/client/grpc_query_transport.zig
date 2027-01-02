@@ -101,6 +101,8 @@ pub const ProgressHooks = struct {
 };
 
 pub const HelloOptions = struct {
+    totp_code: ?[]const u8 = null,
+    recovery_code: ?[]const u8 = null,
     username: ?[]const u8 = null,
     password: ?[]const u8 = null,
     graph: ?[]const u8 = null,
@@ -544,6 +546,8 @@ pub fn helloOn(
     const hello_req = schema.HelloRequest{
         .username = options.username orelse "",
         .password = options.password orelse "",
+        .totp_code = options.totp_code,
+        .recovery_code = options.recovery_code,
         .tenant_id = options.tenant_id,
         .graph = options.graph,
     };
